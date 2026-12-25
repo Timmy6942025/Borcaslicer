@@ -1,0 +1,38 @@
+diff -ruN a/slic3r/GUI/Plater.cpp b/slic3r/GUI/Plater.cpp
+--- a/slic3r/GUI/Plater.cpp	2026-12-25 18:59:39
++++ b/slic3r/GUI/Plater.cpp	2026-12-25 18:59:39
+@@ -17374,6 +17374,12 @@
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << __LINE__ << " load project done";
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// The page's download watcher (page-bridge-web.js): every file closed or renamed in the download
++// folder is handed to the browser as a download (wxFileDialog's save path installs it too).
++extern "C" void wxWasmWatchDownloads(const char *dir) __asm__("wxpage_fd_watch_downloads");
++#endif
++
+ // BBS: save logic
+ int Plater::save_project(bool saveAs, const wxString& path)
+ {
+@@ -17392,6 +17398,21 @@
+         return wxID_NO;
+     if (filename == "<cancel>")
+         return wxID_CANCEL;
++
++#ifdef __EMSCRIPTEN__
++    // The browser build has no folder the person can open: a project saved over its existing file
++    // (Save Project, Cmd+S) goes to the download folder under the same name, where the page hands
++    // it to the browser as a download, as Save Project as does. The project filename follows it,
++    // so the title, dirty state and later saves stay on the same file.
++    {
++        const wxString download_dir = wxString::FromUTF8(wxWASM_DOWNLOAD_DIR);
++        boost::system::error_code ec;
++        boost::filesystem::create_directories(into_path(download_dir), ec);
++        wxWasmWatchDownloads(wxWASM_DOWNLOAD_DIR);
++        if (!filename.StartsWith(download_dir + "/"))
++            filename = download_dir + "/" + from_u8(into_path(filename).filename().string());
++    }
++#endif
+ 
+     // The project file records "name;uuid;capability" references for its plugin-backed settings. A
+     // value the resolver cannot map loses its reference when written. Ask before writing; Cancel

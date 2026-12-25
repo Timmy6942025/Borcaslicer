@@ -1,0 +1,1837 @@
+diff --git a/src/libslic3r/Format/STEP.cpp b/src/libslic3r/Format/STEP.cpp
+--- a/src/libslic3r/Format/STEP.cpp
++++ b/src/libslic3r/Format/STEP.cpp
+@@ -548,7 +548,7 @@
+     bool cb_cancel = false;
+     int progress = 0;
+     bool load_result = false;
+-    auto task = new boost::thread(Slic3r::create_thread([&]() -> void {
++    auto load_work = [&]() -> void {
+ 
+         STEPCAFControl_Reader reader;
+         reader.SetNameMode(true);
+@@ -600,7 +600,12 @@
+         progress = 10;
+         load_result = true;
+         task_result = true;
+-    }));
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: read the STEP file inline on the calling thread.
++    load_work();
++#else
++    auto task = new boost::thread(Slic3r::create_thread(load_work));
+     while (!task_result) {
+         boost::this_thread::sleep_for(boost::chrono::milliseconds(200));
+         update_process(LOAD_STEP_STAGE_READ_FILE, progress, 10, cb_cancel);
+@@ -621,6 +626,7 @@
+             delete task;
+         }
+     }
++#endif
+     if (load_result) {
+         return Step_Status::LOAD_SUCCESS;
+     }else {
+@@ -648,7 +654,7 @@
+     new_object->name.assign((last_slash == nullptr) ? m_path.c_str() : last_slash + 1);
+     new_object->input_file = m_path.c_str();
+ 
+-    auto task = new boost::thread(Slic3r::create_thread([&]() -> void {
++    auto mesh_work = [&]() -> void {
+         NCollection_Sequence<TDF_Label> topLevelShapes;
+         m_shape_tool->GetFreeShapes(topLevelShapes);
+         unsigned int id{ 1 };
+@@ -762,7 +768,12 @@
+             }
+         }
+         task_result = true;
+-    }));
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: mesh the STEP solids inline on the calling thread.
++    mesh_work();
++#else
++    auto task = new boost::thread(Slic3r::create_thread(mesh_work));
+ 
+     while (!task_result) {
+         boost::this_thread::sleep_for(boost::chrono::milliseconds(300));
+@@ -799,6 +810,7 @@
+             delete task;
+         }
+     }
++#endif
+ 
+     //BBS: no valid shape from the step, delete the new object as well
+     if (new_object->volumes.size() == 0) {
+diff --git a/src/libslic3r/Format/bbs_3mf.cpp b/src/libslic3r/Format/bbs_3mf.cpp
+--- a/src/libslic3r/Format/bbs_3mf.cpp
++++ b/src/libslic3r/Format/bbs_3mf.cpp
+@@ -9501,7 +9501,10 @@
+         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " inital and interval = " << m_interval;
+         m_next_backup = boost::get_system_time() + boost::posix_time::seconds(m_interval);
+         boost::unique_lock lock(m_mutex);
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
++        // Single-threaded browser build: no backup worker thread (automatic backups are disabled).
+         m_thread = boost::thread(boost::ref(*this));
++#endif
+     }
+ 
+     ~_BBS_Backup_Manager() {
+@@ -9513,8 +9516,10 @@
+         }
+         m_mutex.unlock();
+ #endif
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         push_task({Exit});
+         m_thread.join();
++#endif
+     }
+ 
+     void push_task(Task const & t) {
+diff --git a/src/libslic3r/PrintBlood.cpp b/src/libslic3r/PrintBlood.cpp
+--- a/src/libslic3r/PrintBlood.cpp
++++ b/src/libslic3r/PrintBlood.cpp
+@@ -1007,7 +1007,7 @@
+ #ifdef __EMSCRIPTEN__
+     std::string report;
+     int rc = -1;
+-    std::thread worker([&report, &rc]() {
++    auto run_probe = [&report, &rc]() {
+         std::string r;
+         const int probe = orca_blood_probe(&r);
+         r += " abi_version=" + std::to_string(orca_blood_abi_version());
+@@ -1039,10 +1039,16 @@
+             rc = -1;
+         }
+         report = r;
+-    });
++    };
++#if defined(__EMSCRIPTEN_PTHREADS__)
++    std::thread worker(run_probe);
+     worker.join();
++#else
++    // Single-threaded: run the probe on the calling thread (no pthreads to spawn).
++    run_probe();
++#endif
+     g_selftest_report = report;
+-    BOOST_LOG_TRIVIAL(info) << "[orca-blood] selftest (pthread): " << report << " rc=" << rc;
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] selftest: " << report << " rc=" << rc;
+     return rc;
+ #else
+     return ORCA_E_UNSUPPORTED;
+diff --git a/src/slic3r/GUI/BackgroundSlicingProcess.cpp b/src/slic3r/GUI/BackgroundSlicingProcess.cpp
+--- a/src/slic3r/GUI/BackgroundSlicingProcess.cpp
++++ b/src/slic3r/GUI/BackgroundSlicingProcess.cpp
+@@ -550,6 +550,10 @@
+ 
+ void BackgroundSlicingProcess::join_background_thread()
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: there is no worker thread to join; start() runs the slicing on the calling thread.
++    m_state = STATE_EXITED;
++#else
+     std::unique_lock<std::mutex> lck(m_mutex);
+     if (m_state == STATE_INITIAL) {
+         // Worker thread has not been started yet.
+@@ -564,6 +568,7 @@
+         // Wait until the worker thread exits.
+         m_thread.join();
+     }
++#endif
+ }
+ 
+ bool BackgroundSlicingProcess::start()
+@@ -575,6 +580,48 @@
+     }
+ 
+     std::unique_lock<std::mutex> lck(m_mutex);
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: there is no worker thread. Run the slicing synchronously on the calling
++    // (UI) thread, replicating the body of thread_proc()'s loop, and post the same SlicingProcessCompletedEvent.
++    if (m_state == STATE_INITIAL)
++        m_state = STATE_IDLE;
++    assert(m_state == STATE_IDLE || this->running());
++    if (this->running())
++        return false;
++    if (!this->idle())
++        throw Slic3r::RuntimeError("Cannot start a background task, the worker thread is not idle.");
++    m_state = STATE_STARTED;
++    m_print->set_cancel_callback([this]() { this->stop_internal(); });
++    lck.unlock();
++    m_state = STATE_RUNNING;
++    m_internal_cancelled = false;
++    std::exception_ptr exception;
++    this->call_process(exception);
++    m_print->finalize();
++    lck.lock();
++    m_state = m_print->canceled() ? STATE_CANCELED : STATE_FINISHED;
++    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__
++                             << boost::format(": process finished, state %1%, print cancel_status %2%") % m_state %
++                                    m_print->cancel_status();
++    if (m_print->cancel_status() != Print::CANCELED_INTERNAL) {
++        // Only post the canceled event, if canceled by user.
++        // Don't post the canceled event, if canceled from Print::apply().
++        SlicingProcessCompletedEvent evt(m_event_finished_id, 0,
++                                         (m_state == STATE_CANCELED) ? SlicingProcessCompletedEvent::Cancelled :
++                                         exception                   ? SlicingProcessCompletedEvent::Error :
++                                                                       SlicingProcessCompletedEvent::Finished,
++                                         exception);
++        BOOST_LOG_TRIVIAL(info) << __FUNCTION__
++                                << boost::format(": send SlicingProcessCompletedEvent to main, status %1%") % evt.status();
++        wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, evt.Clone());
++    } else {
++        // BBS: internal cancel
++        m_internal_cancelled = true;
++    }
++    m_print->restart();
++    lck.unlock();
++    return true;
++#else
+     if (m_state == STATE_INITIAL) {
+         // The worker thread is not running yet. Start it.
+         assert(!m_thread.joinable());
+@@ -599,6 +646,7 @@
+     lck.unlock();
+     m_condition.notify_one();
+     return true;
++#endif
+ }
+ 
+ // To be called on the UI thread.
+@@ -612,6 +660,15 @@
+         return false;
+     }
+     //	assert(this->running());
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    if (m_state == STATE_STARTED || m_state == STATE_RUNNING) {
++        // Single-threaded: slicing runs on this thread, so this is a re-entrant cancel request. The slicing loop
++        // throws CanceledException and start() sets STATE_CANCELED before returning; nothing to wait for here.
++        cancel_ui_task(m_ui_task);
++        m_print->cancel();
++        return true;
++    }
++#endif
+     if (m_state == STATE_STARTED || m_state == STATE_RUNNING) {
+         // Cancel any task planned by the background thread on UI thread.
+         cancel_ui_task(m_ui_task);
+@@ -654,7 +711,15 @@
+         return;
+     std::unique_lock<std::mutex> lck(m_mutex);
+     assert(m_state == STATE_STARTED || m_state == STATE_RUNNING || m_state == STATE_FINISHED || m_state == STATE_CANCELED);
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+     if (m_state == STATE_STARTED || m_state == STATE_RUNNING) {
++        // Single-threaded: slicing runs on this thread; there is no worker to wait for.
++        cancel_ui_task(m_ui_task);
++        m_print->cancel_internal();
++        return;
++    }
++#endif
++    if (m_state == STATE_STARTED || m_state == STATE_RUNNING) {
+         // Cancel any task planned by the background thread on UI thread.
+         cancel_ui_task(m_ui_task);
+         // At this point of time the worker thread may be blocking on m_print->state_mutex().
+@@ -677,6 +742,13 @@
+ // Execute task from background thread on the UI thread. Returns true if processed, false if cancelled.
+ bool BackgroundSlicingProcess::execute_ui_task(std::function<void()> task)
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: the slicing runs on the UI thread, so the task can run right here (no CallAfter/wait).
++    if (m_print->canceled())
++        return false;
++    task();
++    return true;
++#else
+     bool running = false;
+     if (m_mutex.try_lock()) {
+         // Cancellation is either not in process, or already canceled and waiting for us to finish.
+@@ -715,6 +787,7 @@
+     }
+ 
+     return result;
++#endif
+ }
+ 
+ // To be called on the UI thread from ::stop() and ::stop_internal().
+diff --git a/src/slic3r/GUI/CAD/DesignPanel.cpp b/src/slic3r/GUI/CAD/DesignPanel.cpp
+--- a/src/slic3r/GUI/CAD/DesignPanel.cpp
++++ b/src/slic3r/GUI/CAD/DesignPanel.cpp
+@@ -4941,6 +4941,12 @@
+ static void run_off_ui_thread(wxWindow* parent, const wxString& message, const std::function<void()>& work)
+ {
+     struct Busy { Busy() { ++s_doc_worker_busy; } ~Busy() { --s_doc_worker_busy; } } busy;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the CAD work inline on the UI thread.
++    (void) parent; (void) message;
++    work();
++    return;
++#endif
+     std::atomic<bool> done{false};
+     std::thread worker([&work, &done]() {
+         work();
+diff --git a/src/slic3r/GUI/CalibrationPanel.cpp b/src/slic3r/GUI/CalibrationPanel.cpp
+--- a/src/slic3r/GUI/CalibrationPanel.cpp
++++ b/src/slic3r/GUI/CalibrationPanel.cpp
+@@ -276,6 +276,7 @@
+ 
+     const std::string provider = wxGetApp().get_printer_cloud_provider();
+     if (wxGetApp().is_user_login(provider)) {
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         if (!get_print_info_thread) {
+             get_print_info_thread = new boost::thread(Slic3r::create_thread([this, token = std::weak_ptr<int>(m_token), provider] {
+                 NetworkAgent* agent = wxGetApp().getAgent();
+@@ -298,6 +299,7 @@
+                 });
+             }));
+         }
++#endif // !single-threaded browser build
+     }
+ 
+     wxPostEvent(this, wxTimerEvent(*m_refresh_timer));
+diff --git a/src/slic3r/GUI/DeviceManager.cpp b/src/slic3r/GUI/DeviceManager.cpp
+--- a/src/slic3r/GUI/DeviceManager.cpp
++++ b/src/slic3r/GUI/DeviceManager.cpp
+@@ -3224,12 +3224,14 @@
+                     if ((!check_version_valid() && get_version_retry-- >= 0)
+                         && get_version_result) {
+                             BOOST_LOG_TRIVIAL(info) << "get_version_retry = " << get_version_retry;
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+                             boost::thread retry = boost::thread([this] {
+                                 boost::this_thread::sleep_for(boost::chrono::milliseconds(RETRY_INTERNAL));
+                                 GUI::wxGetApp().CallAfter([this] {
+                                     this->command_get_version(false);
+                             });
+                         });
++#endif
+                     }
+                 }
+                 std::string version = parse_version();
+@@ -5003,6 +5005,7 @@
+         delete rating_info;
+         rating_info = nullptr;
+     }
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     get_model_task_thread = new boost::thread([this, curr_instance_id, token = std::weak_ptr<int>(m_token)]{
+         if (token.expired()) { return; }
+         try {
+@@ -5063,6 +5066,7 @@
+             BOOST_LOG_TRIVIAL(info) << "get mall model rating id failed and hide scoring page";
+         }
+     });
++#endif // !single-threaded browser build
+ }
+ 
+ void MachineObject::free_slice_info()
+@@ -5107,6 +5111,7 @@
+ 
+         BOOST_LOG_TRIVIAL(trace) << "slice_info: start";
+         slice_info = new BBLSliceInfo();
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         get_slice_info_thread = new boost::thread([this, project_id, profile_id, subtask_id, plate_idx] {
+             int plate_index = -1;
+ 
+@@ -5183,6 +5188,7 @@
+             }
+             // this->m_plate_index = plate_index;
+             });
++#endif // !single-threaded browser build
+     }
+ }
+ 
+@@ -5192,6 +5198,7 @@
+     if (m_firmware_thread_started)
+         return;
+ 
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     boost::thread update_info_thread = Slic3r::create_thread(
+         [&] {
+             m_firmware_thread_started = true;
+@@ -5269,6 +5276,7 @@
+             m_firmware_valid = true;
+         }
+     );
++#endif // !single-threaded browser build
+     return;
+ }
+ 
+diff --git a/src/slic3r/GUI/DownloaderFileGet.cpp b/src/slic3r/GUI/DownloaderFileGet.cpp
+--- a/src/slic3r/GUI/DownloaderFileGet.cpp
++++ b/src/slic3r/GUI/DownloaderFileGet.cpp
+@@ -407,9 +407,14 @@
+ 	}
+ 	p->m_cancel = false;
+ 	p->m_pause = false;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	// Single-threaded browser build: run the transfer inline on the calling thread.
++	p->get_perform();
++#else
+ 	p->m_io_thread = std::thread([this]() {
+ 		p->get_perform();
+ 		});
++#endif
+ }
+ 
+ void FileGet::cancel()
+@@ -446,9 +451,14 @@
+ 	}
+ 	p->m_cancel = false;
+ 	p->m_pause = false;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	// Single-threaded browser build: run the transfer inline on the calling thread.
++	p->get_perform();
++#else
+ 	p->m_io_thread = std::thread([this]() {
+ 		p->get_perform();
+ 		});
++#endif
+ }
+ }
+ }
+diff --git a/src/slic3r/GUI/GLTexture.cpp b/src/slic3r/GUI/GLTexture.cpp
+--- a/src/slic3r/GUI/GLTexture.cpp
++++ b/src/slic3r/GUI/GLTexture.cpp
+@@ -54,6 +54,12 @@
+ 
+ void GLTexture::Compressor::reset()
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: compress() ran synchronously in start_compressing(); just drop the levels.
++    m_levels.clear();
++    m_num_levels_compressed = 0;
++    m_abort_compressing = false;
++#else
+ 	if (m_thread.joinable()) {
+         m_abort_compressing = true;
+ 		m_thread.join();
+@@ -61,6 +67,7 @@
+ 	    m_num_levels_compressed = 0;
+ 	    m_abort_compressing = false;
+ 	}
++#endif
+ 	assert(m_levels.empty());
+ 	assert(m_abort_compressing == false);
+ 	assert(m_num_levels_compressed == 0);
+@@ -74,8 +81,13 @@
+ 	assert(m_abort_compressing == false);
+ 	assert(m_num_levels_compressed == 0);
+ 	if (! m_levels.empty()) {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        // Single-threaded: compress synchronously; send_compressed_data_to_gpu() uploads the levels as usual.
++        this->compress();
++#else
+ 		std::thread thrd(&GLTexture::Compressor::compress, this);
+     	m_thread = std::move(thrd);
++#endif
+     }
+ }
+ 
+diff --git a/src/slic3r/GUI/GUI_App.cpp b/src/slic3r/GUI/GUI_App.cpp
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -1315,6 +1315,10 @@
+ 
+ void GUI_App::start_exit_watchdog()
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no watchdog thread (and no process to _Exit).
++    return;
++#endif
+     // Last resort for code that never returns while the app closes (plugins, vendor libraries,
+     // network calls). The app config is saved on idle and again in MainFrame::shutdown, so ending
+     // the process loses little; static destructors and atexit handlers are skipped too, as they may
+@@ -3794,6 +3798,7 @@
+         const std::string cloud_user_id = m_agent->get_user_id();
+         plugin_mgr.set_cloud_user(cloud_user_id);
+         // Sync cloud plugin metadata off the UI thread; the network round trips took ~2 s of startup.
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         m_startup_cloud_plugin_fetch_thread = Slic3r::create_thread([this, cloud_user_id] {
+             std::vector<std::string> not_found, unauthorized;
+             try {
+@@ -3849,6 +3854,7 @@
+                     m_startup_cloud_report = std::move(report);
+             });
+         });
++#endif // !single-threaded browser build
+     } else {
+         enable_user_preset_folder(false);
+         plugin_mgr.set_cloud_user("");
+@@ -6344,6 +6350,11 @@
+     if (!orca)
+         return;
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no cloud sign-in and no worker threads.
++    return;
++#endif
++
+     // The endpoint call blocks on network I/O (and possibly a cross-process token refresh), so
+     // it must not run on the UI thread. Hand off to a worker and marshal the token back.
+     boost::thread([this, orca, state, gen]() {
+@@ -6413,9 +6424,14 @@
+     DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
+     if (!dev) return;
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run inline (no cloud login in this build).
++    dev->update_user_machine_list_info(provider);
++#else
+     boost::thread update_thread = boost::thread([dev, provider] {
+         dev->update_user_machine_list_info(provider);
+     });
++#endif
+ 
+     if (online_login && provider == ORCA_CLOUD_PROVIDER) {
+         // The steps below run synchronously on the UI thread (cloud plugin fetch and
+@@ -8166,6 +8182,7 @@
+             if (std::chrono::steady_clock::now() - m_last_401_error_time < std::chrono::seconds(30)
+                 && !m_migration_retry_pending.exchange(true)) {
+                 BOOST_LOG_TRIVIAL(info) << "Scheduling migration retry after token propagation window.";
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+                 boost::thread([this]() {
+                     std::this_thread::sleep_for(std::chrono::seconds(5));
+                     CallAfter([this]() {
+@@ -8179,6 +8196,9 @@
+                         }
+                     });
+                 }).detach();
++#else
++                m_migration_retry_pending = false;
++#endif
+             }
+             return false;
+         }
+@@ -8849,6 +8869,10 @@
+ {
+     if (app_config->get_stealth_mode())
+         return;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no cloud preset sync (and no worker threads).
++    return;
++#endif
+ 
+     if (!m_agent || !m_agent->is_user_login()) return;
+     if(!m_agent->get_cloud_agent())
+@@ -9228,6 +9252,14 @@
+ 
+     auto old_thread = std::move(m_sync_update_thread);
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: join the old sync inline (it was never started in this build) and restart directly.
++    if (old_thread.joinable())
++        old_thread.join();
++    m_restart_sync_pending = false;
++    if (!is_closing())
++        start_sync_user_preset(true);
++#else
+     std::thread([this, old_thread = std::move(old_thread)]() mutable {
+         if (old_thread.joinable())
+             old_thread.join();
+@@ -9238,6 +9270,7 @@
+                     start_sync_user_preset(true);
+             });
+     }).detach();
++#endif
+ }
+ 
+ void GUI_App::force_push_conflicting_preset(const std::string& setting_id)
+diff --git a/src/slic3r/GUI/Gizmos/GLGizmoFdmSupports.cpp b/src/slic3r/GUI/Gizmos/GLGizmoFdmSupports.cpp
+--- a/src/slic3r/GUI/Gizmos/GLGizmoFdmSupports.cpp
++++ b/src/slic3r/GUI/Gizmos/GLGizmoFdmSupports.cpp
+@@ -823,7 +823,12 @@
+         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "join thread returns "<<ret;
+     }
+     m_cancel = false;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: generate the support volumes inline on the UI thread.
++    this->run_thread();
++#else
+     m_thread = create_thread([this]{this->run_thread();});
++#endif
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ",created thread to generate support volumes";
+     return;
+ }
+diff --git a/src/slic3r/GUI/Gizmos/GLGizmoSimplify.cpp b/src/slic3r/GUI/Gizmos/GLGizmoSimplify.cpp
+--- a/src/slic3r/GUI/Gizmos/GLGizmoSimplify.cpp
++++ b/src/slic3r/GUI/Gizmos/GLGizmoSimplify.cpp
+@@ -514,7 +514,7 @@
+     // copy (which would happen when passing to std::thread).
+     auto its = std::make_unique<indexed_triangle_set>(m_volume->mesh().its);
+ 
+-    m_worker = std::thread([this](std::unique_ptr<indexed_triangle_set> its) {
++    auto worker = [this](std::unique_ptr<indexed_triangle_set> its) {
+ 
+         // Checks that the UI thread did not request cancellation, throws if so.
+         std::function<void(void)> throw_on_cancel = [this]() {
+@@ -563,7 +563,13 @@
+ 
+         // Update UI. Use CallAfter so the function is run on UI thread.
+         call_after_if_active([this]() { worker_finished(); });
+-    }, std::move(its));
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the simplification inline on the UI thread.
++    worker(std::move(its));
++#else
++    m_worker = std::thread(worker, std::move(its));
++#endif
+ }
+ 
+ void GLGizmoSimplify::apply_simplify() {
+diff --git a/src/slic3r/GUI/HttpServer.cpp b/src/slic3r/GUI/HttpServer.cpp
+--- a/src/slic3r/GUI/HttpServer.cpp
++++ b/src/slic3r/GUI/HttpServer.cpp
+@@ -179,6 +179,10 @@
+ {
+     if (start_http_server)
+         return;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no HTTP server thread (and no listening sockets in a tab).
++    return;
++#endif
+ 
+     BOOST_LOG_TRIVIAL(info) << "start_http_service...";
+     server_             = std::make_unique<IOServer>(*this);
+diff --git a/src/slic3r/GUI/ImGuiWrapper.cpp b/src/slic3r/GUI/ImGuiWrapper.cpp
+--- a/src/slic3r/GUI/ImGuiWrapper.cpp
++++ b/src/slic3r/GUI/ImGuiWrapper.cpp
+@@ -3219,7 +3219,12 @@
+     std::lock_guard<std::mutex> lock(m_atlas_mutex);
+     if (m_atlas_thread.joinable() || m_atlas_ready) return;
+     m_font_size = font_size;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: build the atlas synchronously (init_font() then finds it ready and only uploads it).
++    build_font_atlas();
++#else
+     m_atlas_thread = std::thread([this] { build_font_atlas(); });
++#endif
+ }
+ 
+ // The CPU part of init_font(), unchanged: fonts, glyph ranges, icon rectangles, the atlas pixels and the icons drawn into them.
+diff --git a/src/slic3r/GUI/Jobs/BoostThreadWorker.cpp b/src/slic3r/GUI/Jobs/BoostThreadWorker.cpp
+--- a/src/slic3r/GUI/Jobs/BoostThreadWorker.cpp
++++ b/src/slic3r/GUI/Jobs/BoostThreadWorker.cpp
+@@ -74,17 +74,33 @@
+ 
+ void BoostThreadWorker::update_status(int st, const std::string &msg)
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: jobs run on the calling (UI) thread, so update the progress indicator directly.
++    if (m_progress) {
++        m_progress->set_progress(st);
++        m_progress->set_status_text(msg.c_str());
++    }
++#else
+     m_output_queue.push(st, msg);
++#endif
+ }
+ 
+ std::future<void> BoostThreadWorker::call_on_main_thread(std::function<void ()> fn)
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: we are already on the main thread; run the callback now and return a ready future.
++    fn();
++    std::promise<void> promise;
++    promise.set_value();
++    return promise.get_future();
++#else
+     MainThreadCallData cbdata{std::move(fn), {}};
+     std::future<void> future = cbdata.promise.get_future();
+ 
+     m_output_queue.push(std::move(cbdata));
+ 
+     return future;
++#endif
+ }
+ 
+ BoostThreadWorker::BoostThreadWorker(std::shared_ptr<ProgressIndicator> pri,
+@@ -95,10 +111,15 @@
+     if (m_progress)
+         m_progress->set_cancel_callback([this](){ cancel(); });
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: no worker thread; push() runs each job synchronously on the calling thread.
++    (void) attribs;
++#else
+     m_thread = create_thread(attribs, [this] { this->run(); });
+ 
+     std::string nm{name};
+     if (!nm.empty()) set_thread_name(m_thread, name);
++#endif
+ }
+ 
+ constexpr int ABORT_WAIT_MAX_MS = 10000;
+@@ -186,8 +207,25 @@
+     if (!job)
+         return false;
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded: run the job on the calling (UI) thread and deliver its finalize message right away.
++    JobEntry e{std::move(job)};
++    m_running.store(true);
++    m_canceled.store(false);
++    try {
++        e.job->process(*this);
++    } catch (...) {
++        e.eptr = std::current_exception();
++    }
++    e.canceled = m_canceled.load();
++    m_running.store(false);
++    WorkerMessage msg(std::move(e));
++    msg.deliver(*this);
++    return true;
++#else
+     m_input_queue.push(JobEntry{std::move(job)});
+     return true;
++#endif
+ }
+ 
+ }} // namespace Slic3r::GUI
+diff --git a/src/slic3r/GUI/Mcp/McpCore.cpp b/src/slic3r/GUI/Mcp/McpCore.cpp
+--- a/src/slic3r/GUI/Mcp/McpCore.cpp
++++ b/src/slic3r/GUI/Mcp/McpCore.cpp
+@@ -369,7 +369,7 @@
+     // The job thread owns copies of what it needs; the core outlives it, as the owner destroys the
+     // core only once drain() has seen every job thread leave.
+     try {
+-        std::thread([this, def, args, job, parent, plugin, origin, seq, call, done]() {
++        auto job_task = [this, def, args, job, parent, plugin, origin, seq, call, done]() {
+             CallContext ctx(*this, def, job, parent, plugin, m_journal, seq, m_observers, call);
+             ToolResult  result;
+             // The plugin may have unloaded since the job was registered; its handler then never starts.
+@@ -388,7 +388,13 @@
+             m_jobs.finish(job, std::move(result));
+             set_dialog_of(job, 0);
+             leave();
+-        }).detach();
++        };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        // Single-threaded browser build: run the MCP job inline on the calling thread.
++        job_task();
++#else
++        std::thread(std::move(job_task)).detach();
++#endif
+     } catch (const std::system_error& e) {
+         refused = ToolResult::error(std::string("Cannot start the call: ") + e.what());
+         notify(m_observers, [&](CallObserver& o) { o.call_ended(call, refused); });
+diff --git a/src/slic3r/GUI/Mcp/McpHttpServer.cpp b/src/slic3r/GUI/Mcp/McpHttpServer.cpp
+--- a/src/slic3r/GUI/Mcp/McpHttpServer.cpp
++++ b/src/slic3r/GUI/Mcp/McpHttpServer.cpp
+@@ -353,6 +353,11 @@
+ {
+     if (m_impl->running)
+         return true;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no MCP HTTP server thread (and no listening sockets in a tab).
++    error = "MCP HTTP server is not available in the single-threaded browser build";
++    return false;
++#endif
+     try {
+         const tcp::endpoint endpoint(net::ip::address_v4::loopback(), port);
+         m_impl->acceptor.open(endpoint.protocol());
+diff --git a/src/slic3r/GUI/Mcp/McpStdioBridge.cpp b/src/slic3r/GUI/Mcp/McpStdioBridge.cpp
+--- a/src/slic3r/GUI/Mcp/McpStdioBridge.cpp
++++ b/src/slic3r/GUI/Mcp/McpStdioBridge.cpp
+@@ -282,7 +282,9 @@
+     }
+     // The app stays this process's child, so reap it whenever it exits: an app quit while the bridge
+     // still runs would otherwise stay a zombie until the bridge exits.
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
++#endif
+     return true;
+ #endif
+ }
+diff --git a/src/slic3r/GUI/MediaPlayCtrl.cpp b/src/slic3r/GUI/MediaPlayCtrl.cpp
+--- a/src/slic3r/GUI/MediaPlayCtrl.cpp
++++ b/src/slic3r/GUI/MediaPlayCtrl.cpp
+@@ -166,9 +166,12 @@
+     sizer->Add(m_label_status, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(25));
+     SetSizer(sizer);
+ 
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
++    // Single-threaded browser build: no media worker thread (the camera stream is not played here).
+     m_thread = boost::thread([this] {
+         media_proc();
+     });
++#endif
+ 
+ //#if BBL_RELEASE_TO_PUBLIC
+ //    m_next_retry = wxDateTime::Now();
+@@ -191,9 +194,11 @@
+         m_tasks.push_back({"<exit>", nullptr});
+         m_cond.notify_all();
+     }
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     while (!m_thread.try_join_for(boost::chrono::milliseconds(10))) {
+         wxEventLoopBase::GetActive()->Yield();
+     }
++#endif
+ 
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": " << this;
+ }
+diff --git a/src/slic3r/GUI/Mouse3DController.cpp b/src/slic3r/GUI/Mouse3DController.cpp
+--- a/src/slic3r/GUI/Mouse3DController.cpp
++++ b/src/slic3r/GUI/Mouse3DController.cpp
+@@ -830,8 +830,9 @@
+ 	assert(! m_thread.joinable());
+     if (! m_thread.joinable()) {
+     	m_stop = false;
+-#ifndef _WIN32
++#if !defined(_WIN32) && !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     	// Don't start the background thread on Windows, as the HID messages are sent as Windows messages.
++	    // Single-threaded browser build: no threads (and no USB HID devices in a tab).
+ 	    m_thread = std::thread(&Mouse3DController::run, this);
+ #endif // _WIN32
+ 	}
+diff --git a/src/slic3r/GUI/NetworkTestDialog.cpp b/src/slic3r/GUI/NetworkTestDialog.cpp
+--- a/src/slic3r/GUI/NetworkTestDialog.cpp
++++ b/src/slic3r/GUI/NetworkTestDialog.cpp
+@@ -260,6 +260,15 @@
+ 
+ void NetworkTestDialog::start_all_job_sequence()
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	// Single-threaded browser build: run the sequence inline on the UI thread.
++	update_status(-1, "start_test_sequence");
++	start_test_url(TEST_BING_JOB, "Bing", "http://www.bing.com");
++	if (m_closing) return;
++	start_test_url(TEST_ORCA_JOB, "OrcaSlicer(GitHub)", "https://github.com/OrcaSlicer/OrcaSlicer");
++	if (m_closing) return;
++	update_status(-1, "end_test_sequence");
++#else
+ 	m_sequence_job = new boost::thread([this] {
+ 		update_status(-1, "start_test_sequence");
+         start_test_url(TEST_BING_JOB, "Bing", "http://www.bing.com");
+@@ -268,6 +277,7 @@
+ 		if (m_closing) return;
+ 		update_status(-1, "end_test_sequence");
+ 	});
++#endif
+ }
+ 
+ void NetworkTestDialog::start_test_url(TestJob job, wxString name, wxString url)
+@@ -312,25 +322,38 @@
+ 
+ void NetworkTestDialog::start_test_ping_thread()
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	m_in_testing[TEST_PING_JOB] = true;
++	m_in_testing[TEST_PING_JOB] = false;
++#else
+ 	test_job[TEST_PING_JOB] = new boost::thread([this] {
+ 		m_in_testing[TEST_PING_JOB] = true;
+ 
+ 		m_in_testing[TEST_PING_JOB] = false;
+ 	});
++#endif
+ }
+ void NetworkTestDialog::start_test_github_thread()
+ {
+     if (m_in_testing[TEST_ORCA_JOB])
+         return;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    start_test_url(TEST_ORCA_JOB, "OrcaSlicer(GitHub)", "https://github.com/OrcaSlicer/OrcaSlicer");
++#else
+     test_job[TEST_ORCA_JOB] = new boost::thread([this] {
+         start_test_url(TEST_ORCA_JOB, "OrcaSlicer(GitHub)", "https://github.com/OrcaSlicer/OrcaSlicer");
+     });
++#endif
+ }
+ void NetworkTestDialog::start_test_bing_thread()
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    start_test_url(TEST_BING_JOB, "Bing", "http://www.bing.com");
++#else
+     test_job[TEST_BING_JOB] = new boost::thread([this] {
+         start_test_url(TEST_BING_JOB, "Bing", "http://www.bing.com");
+     });
++#endif
+ }
+ 
+ void NetworkTestDialog::on_close(wxCloseEvent& event)
+diff --git a/src/slic3r/GUI/Operations/PluginOps.cpp b/src/slic3r/GUI/Operations/PluginOps.cpp
+--- a/src/slic3r/GUI/Operations/PluginOps.cpp
++++ b/src/slic3r/GUI/Operations/PluginOps.cpp
+@@ -335,7 +335,7 @@
+         if (loop.IsRunning())
+             loop.Exit();
+     };
+-    std::thread([state, work, on_finish] {
++    auto work_task = [state, work, on_finish] {
+         Outcome<Done> result = Refusal{RefusalKind::Failed, "failed", L("Unknown error")};
+         try {
+             result = work();
+@@ -349,7 +349,13 @@
+         }
+         if (wxTheApp != nullptr)
+             wxTheApp->CallAfter(on_finish);
+-    }).detach();
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the work inline on the UI thread.
++    work_task();
++#else
++    std::thread(std::move(work_task)).detach();
++#endif
+     if (!finished)
+         loop.Run();
+     std::lock_guard<std::mutex> lock(state->mutex);
+@@ -512,6 +518,15 @@
+ {
+     const std::shared_ptr<Runs> runs = m_runs;
+     const auto                  run  = std::make_shared<RefreshRunState>();
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the queued refresh inline on the calling thread.
++    {
++        std::lock_guard<std::mutex> lock(runs->mutex);
++        runs->waiting.emplace_back(run, std::move(work));
++    }
++    run_queue(runs);
++    return Ticket(run);
++#endif
+     std::thread                 queue;
+     {
+         std::lock_guard<std::mutex> lock(runs->mutex);
+diff --git a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
+--- a/src/slic3r/GUI/Plater.cpp
++++ b/src/slic3r/GUI/Plater.cpp
+@@ -17513,7 +17513,7 @@
+     p->project.reset();
+ 
+     /* prepare project and profile */
+-    boost::thread import_thread = Slic3r::create_thread([&percent, &cont, &retry_count, &msg, &target_path, &download_ok, download_url, &filename] {
++    auto import_task = [&percent, &cont, &retry_count, &msg, &target_path, &download_ok, download_url, &filename] {
+ 
+         // Orca: NetworkAgent is not needed and only prevents this from running
+ //        NetworkAgent* m_agent = Slic3r::GUI::wxGetApp().getAgent();
+@@ -17631,7 +17631,13 @@
+                 //cont = false;
+         }
+ 
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the download inline on the UI thread.
++    import_task();
++#else
++    boost::thread import_thread = Slic3r::create_thread(import_task);
++#endif
+ 
+     while (cont && cont_dlg) {
+         wxMilliSleep(50);
+@@ -17645,8 +17651,10 @@
+             break;
+     }
+ 
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     if (import_thread.joinable())
+         import_thread.join();
++#endif
+ 
+     dlg.Hide();
+ 
+diff --git a/src/slic3r/GUI/PluginsDialog.hpp b/src/slic3r/GUI/PluginsDialog.hpp
+--- a/src/slic3r/GUI/PluginsDialog.hpp
++++ b/src/slic3r/GUI/PluginsDialog.hpp
+@@ -95,7 +95,7 @@
+ 
+     timer->Start(100);
+ 
+-    std::thread([alive,
++    auto work = [alive,
+                  progress,
+                  timer,
+                  run                                            = std::forward<Run>(run),
+@@ -131,7 +131,13 @@
+                 on_finish();
+             }
+         });
+-    }).detach();
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the work inline on the UI thread.
++    work();
++#else
++    std::thread(std::move(work)).detach();
++#endif
+ }
+ 
+ // Wait for a worker behind a progress dialog, returning its result (or rethrowing). The waiting
+diff --git a/src/slic3r/GUI/PresetBundleDialog.cpp b/src/slic3r/GUI/PresetBundleDialog.cpp
+--- a/src/slic3r/GUI/PresetBundleDialog.cpp
++++ b/src/slic3r/GUI/PresetBundleDialog.cpp
+@@ -87,6 +87,11 @@
+ 
+     m_dialog_worker_token = std::make_shared<int>(0);
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no cloud bundle worker thread.
++    return;
++#endif
++
+     m_dialog_worker_thread = Slic3r::create_thread([this, token = std::weak_ptr<int>(m_dialog_worker_token)] {
+         while (!token.expired()) {
+             // after comparing version with the cloud, if there is an update, we will update the rows to reflect
+diff --git a/src/slic3r/GUI/PrintHostDialogs.cpp b/src/slic3r/GUI/PrintHostDialogs.cpp
+--- a/src/slic3r/GUI/PrintHostDialogs.cpp
++++ b/src/slic3r/GUI/PrintHostDialogs.cpp
+@@ -1984,30 +1984,36 @@
+ 
+     // Reads off the UI thread, since a printer without a CFS may never answer the slot query.
+     // The read gets its own host, since the upload job uses m_printhost once the dialog closes.
+-    try {
+-        std::thread([this, alive = m_alive, host = *static_cast<CrealityPrint*>(m_printhost)]() {
+-            CrealityPrinterInfo info;
+-            try {
+-                std::lock_guard<std::mutex> lock(creality_read_mutex(host.get_host()));
+-                if (!alive->load(std::memory_order_acquire))
+-                    return;
+-                info = host.read_printer_info();
+-            } catch (const std::exception& e) {
+-                BOOST_LOG_TRIVIAL(error) << "CrealityPrint dialog: Failed to read the printer: " << e.what();
+-            } catch (...) {
+-                BOOST_LOG_TRIVIAL(error) << "CrealityPrint dialog: Failed to read the printer";
+-            }
+-            if (wxTheApp == nullptr || wxGetApp().is_closing())
++    auto read_printer = [this, alive = m_alive, host = *static_cast<CrealityPrint*>(m_printhost)]() {
++        CrealityPrinterInfo info;
++        try {
++            std::lock_guard<std::mutex> lock(creality_read_mutex(host.get_host()));
++            if (!alive->load(std::memory_order_acquire))
+                 return;
+-            wxGetApp().CallAfter([this, alive, info = std::move(info)]() {
+-                if (!wxGetApp().is_closing() && alive->load(std::memory_order_acquire))
+-                    show_printer(info);
+-            });
+-        }).detach();
++            info = host.read_printer_info();
++        } catch (const std::exception& e) {
++            BOOST_LOG_TRIVIAL(error) << "CrealityPrint dialog: Failed to read the printer: " << e.what();
++        } catch (...) {
++            BOOST_LOG_TRIVIAL(error) << "CrealityPrint dialog: Failed to read the printer";
++        }
++        if (wxTheApp == nullptr || wxGetApp().is_closing())
++            return;
++        wxGetApp().CallAfter([this, alive, info = std::move(info)]() {
++            if (!wxGetApp().is_closing() && alive->load(std::memory_order_acquire))
++                show_printer(info);
++        });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: read inline on the UI thread.
++    read_printer();
++#else
++    try {
++        std::thread(std::move(read_printer)).detach();
+     } catch (const std::system_error& e) {
+         BOOST_LOG_TRIVIAL(error) << "CrealityPrint dialog: Failed to start reading the printer: " << e.what();
+         show_read_failure(_L("Could not read the printer. Close this dialog and try again."));
+     }
++#endif
+     GetSizer()->SetSizeHints(this);
+     Layout();
+ }
+diff --git a/src/slic3r/GUI/Printer/PrinterFileSystem.cpp b/src/slic3r/GUI/Printer/PrinterFileSystem.cpp
+--- a/src/slic3r/GUI/Printer/PrinterFileSystem.cpp
++++ b/src/slic3r/GUI/Printer/PrinterFileSystem.cpp
+@@ -699,6 +699,10 @@
+ void PrinterFileSystem::Attached()
+ {
+     boost::unique_lock lock(m_mutex);
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no receive thread.
++    return;
++#endif
+     m_recv_thread = boost::thread([w = weak_from_this()] {
+         boost::shared_ptr<PrinterFileSystem> s = w.lock();
+         if (s) s->RecvMessageThread();
+diff --git a/src/slic3r/GUI/PrinterWebViewHandler.cpp b/src/slic3r/GUI/PrinterWebViewHandler.cpp
+--- a/src/slic3r/GUI/PrinterWebViewHandler.cpp
++++ b/src/slic3r/GUI/PrinterWebViewHandler.cpp
+@@ -224,7 +224,7 @@
+         }
+ 
+         stop_upload = false;
+-        upload_thread = std::thread([this, request_id, method, file_path, file_name, source_path, print_host = std::move(print_host)]() mutable {
++        auto do_upload = [this, request_id, method, file_path, file_name, source_path, print_host = std::move(print_host)]() mutable {
+             std::string error_message;
+ 
+             PrintHostUpload upload_data;
+@@ -268,7 +268,13 @@
+                     error_message = "Upload failed";
+                 send_ipc_message("response", request_id, method, 1, error_message);
+             }
+-        });
++        };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        // Single-threaded browser build: run the upload inline on the calling thread.
++        do_upload();
++#else
++        upload_thread = std::thread(std::move(do_upload));
++#endif
+     }
+ 
+     void handle_open_file_dialog_request(const std::string& request_id, const std::string& method, const std::string& params_json)
+diff --git a/src/slic3r/GUI/ProcessRunner.cpp b/src/slic3r/GUI/ProcessRunner.cpp
+--- a/src/slic3r/GUI/ProcessRunner.cpp
++++ b/src/slic3r/GUI/ProcessRunner.cpp
+@@ -34,6 +34,11 @@
+ {
+     join_reader_threads();
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no child processes and no reader threads.
++    return;
++#endif
++
+     if (m_stdout_pipe) {
+         m_stdout_thread = std::thread([this]() {
+             std::string line;
+@@ -131,7 +136,7 @@
+     m_launch_failed.store(false);
+     m_launching.store(true);
+ 
+-    m_launch_thread = std::thread([this, command_line]() {
++    auto launch = [this, command_line]() {
+         namespace bp = boost::process;
+ 
+         try {
+@@ -165,7 +170,13 @@
+         }
+ 
+         m_launching.store(false);
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the launch inline (it fails cleanly: no child processes in a tab).
++    launch();
++#else
++    m_launch_thread = std::thread(launch);
++#endif
+ 
+     m_poll_timer.Start(50);
+     return true;
+@@ -231,6 +242,7 @@
+                         bp::std_out > std_out,
+                         bp::std_err > std_err);
+ 
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         // Read both streams on separate threads while the process runs
+         std::thread stdout_reader([&]() {
+             std::string line;
+@@ -243,10 +255,13 @@
+             while (std::getline(std_err, line))
+                 result.stderr_output += line + '\n';
+         });
++#endif
+ 
+         child.wait();
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         stdout_reader.join();
+         stderr_reader.join();
++#endif
+ 
+         result.exit_code = child.exit_code();
+     } catch (const std::exception&) {
+diff --git a/src/slic3r/GUI/Project.cpp b/src/slic3r/GUI/Project.cpp
+--- a/src/slic3r/GUI/Project.cpp
++++ b/src/slic3r/GUI/Project.cpp
+@@ -194,7 +194,7 @@
+         m_reload_task->join();
+ 
+     const auto cancel_token = m_reload_cancel_token;
+-    m_reload_task = std::make_unique<boost::thread>([this, cancel_token] {
++    auto reload = [this, cancel_token] {
+         if (cancel_token->load(std::memory_order_acquire) || wxTheApp == nullptr || wxGetApp().is_closing())
+             return;
+         std::string update_type;
+@@ -334,7 +334,13 @@
+                     RunScript(m_info_script);
+             });
+         }
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the reload inline on the UI thread.
++    reload();
++#else
++    m_reload_task = std::make_unique<boost::thread>(reload);
++#endif
+ }
+ 
+ void ProjectPanel::msw_rescale() 
+diff --git a/src/slic3r/GUI/ReleaseNote.cpp b/src/slic3r/GUI/ReleaseNote.cpp
+--- a/src/slic3r/GUI/ReleaseNote.cpp
++++ b/src/slic3r/GUI/ReleaseNote.cpp
+@@ -1972,7 +1972,12 @@
+     std::string str_ca_file = is_bbl_agent() ? into_u8(m_input_cafile->GetValue().Strip(wxString::both)) : std::string();
+ 
+     token_.reset(this, nop_deleter);
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the connection test inline on the UI thread.
++    workerThreadFunc(str_ip, str_access_code, str_sn, str_model_id, str_name, str_ca_file);
++#else
+     m_thread = new boost::thread(boost::bind(&InputIpAddressDialog::workerThreadFunc, this, str_ip, str_access_code, str_sn, str_model_id, str_name, str_ca_file));
++#endif
+ }
+ 
+ // Bambu printers check certificates in the network plug-in and keep their CA per device; other
+diff --git a/src/slic3r/GUI/RemovableDriveManager.cpp b/src/slic3r/GUI/RemovableDriveManager.cpp
+--- a/src/slic3r/GUI/RemovableDriveManager.cpp
++++ b/src/slic3r/GUI/RemovableDriveManager.cpp
+@@ -415,7 +415,8 @@
+     this->register_window_osx();
+ #endif
+ 
+-#ifdef REMOVABLE_DRIVE_MANAGER_OS_CALLBACKS
++#if defined(REMOVABLE_DRIVE_MANAGER_OS_CALLBACKS) || (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
++	// Single-threaded browser build: no worker thread; enumerate drives on demand like the OS-callback builds.
+ 	this->update();
+ #else // REMOVABLE_DRIVE_MANAGER_OS_CALLBACKS
+ 	// Don't call update() manually, as the UI triggered APIs call this->update() anyways.
+diff --git a/src/slic3r/GUI/RunScriptPanel.cpp b/src/slic3r/GUI/RunScriptPanel.cpp
+--- a/src/slic3r/GUI/RunScriptPanel.cpp
++++ b/src/slic3r/GUI/RunScriptPanel.cpp
+@@ -644,7 +644,7 @@
+         return;
+     }
+     m_api_asked  = true;
+-    m_api_thread = std::thread([this, alive = m_alive] {
++    auto read_api_task = [this, alive = m_alive] {
+         json entries = json::array();
+         try {
+             if (PythonInterpreter::instance().is_initialized())
+@@ -663,7 +663,13 @@
+             m_api = entries;
+             send({{"command", "api"}, {"entries", m_api}});
+         });
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run inline on the UI thread.
++    read_api_task();
++#else
++    m_api_thread = std::thread(read_api_task);
++#endif
+ }
+ 
+ // ---- the script ---------------------------------------------------------------------------------------------------
+diff --git a/src/slic3r/GUI/SelectMachine.cpp b/src/slic3r/GUI/SelectMachine.cpp
+--- a/src/slic3r/GUI/SelectMachine.cpp
++++ b/src/slic3r/GUI/SelectMachine.cpp
+@@ -4092,6 +4092,7 @@
+     NetworkAgent* m_agent = wxGetApp().getAgent();
+     const std::string provider = wxGetApp().get_printer_cloud_provider();
+     if (m_agent && m_agent->is_user_login(provider)) {
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         boost::thread get_print_info_thread = Slic3r::create_thread([this, token = std::weak_ptr<int>(m_token), provider] {
+             NetworkAgent* agent = wxGetApp().getAgent();
+             unsigned int http_code;
+@@ -4110,6 +4111,7 @@
+                 wxPostEvent(this, event);
+             });
+         });
++#endif
+     } else {
+         wxCommandEvent event(EVT_UPDATE_USER_MACHINE_LIST);
+         event.SetEventObject(this);
+diff --git a/src/slic3r/GUI/SelectMachinePop.cpp b/src/slic3r/GUI/SelectMachinePop.cpp
+--- a/src/slic3r/GUI/SelectMachinePop.cpp
++++ b/src/slic3r/GUI/SelectMachinePop.cpp
+@@ -433,6 +433,7 @@
+ 
+     const std::string provider = wxGetApp().get_printer_cloud_provider();
+     if (wxGetApp().is_user_login(provider)) {
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         if (!get_print_info_thread) {
+             get_print_info_thread = new boost::thread(Slic3r::create_thread([this, token = std::weak_ptr<int>(m_token), provider] {
+                 NetworkAgent* agent = wxGetApp().getAgent();
+@@ -453,6 +454,7 @@
+                 });
+             }));
+         }
++#endif
+     }
+ 
+     {
+diff --git a/src/slic3r/GUI/SendSystemInfoDialog.cpp b/src/slic3r/GUI/SendSystemInfoDialog.cpp
+--- a/src/slic3r/GUI/SendSystemInfoDialog.cpp
++++ b/src/slic3r/GUI/SendSystemInfoDialog.cpp
+@@ -797,6 +797,10 @@
+         job_done = true; // So that the dialog knows we are done.
+     };
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: send inline on the UI thread (no worker thread, no progress dialog).
++    send(m_system_info_json);
++#else
+     std::thread sending_thread(send, m_system_info_json);
+     //SendSystemInfoProgressDialog dlg(this, _L("Sending system info..."));
+     SendSystemInfoProgressDialog dlg(this, wxEmptyString);
+@@ -807,6 +811,7 @@
+     // The dialog is closed, either by user, or by the now terminated worker thread.
+     job_done = true;       // In case the user closed the dialog, let the other thread know
+     sending_thread.join(); // and wait until it terminates.
++#endif
+ 
+     message = result.value == Result::Cancelled ? wxString("") : result.str;
+     return result.value == Result::Success;
+diff --git a/src/slic3r/GUI/SendToPrinter.cpp b/src/slic3r/GUI/SendToPrinter.cpp
+--- a/src/slic3r/GUI/SendToPrinter.cpp
++++ b/src/slic3r/GUI/SendToPrinter.cpp
+@@ -1116,6 +1116,7 @@
+     NetworkAgent* m_agent = wxGetApp().getAgent();
+     const std::string provider = wxGetApp().get_printer_cloud_provider();
+     if (m_agent && m_agent->is_user_login(provider)) {
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         boost::thread get_print_info_thread = Slic3r::create_thread([this, token = std::weak_ptr<int>(m_token), provider] {
+             NetworkAgent* agent = wxGetApp().getAgent();
+             unsigned int http_code;
+@@ -1134,6 +1135,7 @@
+                 wxPostEvent(this, event);
+             });
+         });
++#endif
+     } else {
+         wxCommandEvent event(EVT_UPDATE_USER_MACHINE_LIST);
+         event.SetEventObject(this);
+diff --git a/src/slic3r/GUI/StepMeshDialog.cpp b/src/slic3r/GUI/StepMeshDialog.cpp
+--- a/src/slic3r/GUI/StepMeshDialog.cpp
++++ b/src/slic3r/GUI/StepMeshDialog.cpp
+@@ -431,7 +431,7 @@
+     mesh_face_number_text->SetLabel(newText);
+     stop_task();
+     if (!m_task) {
+-        m_task = new boost::thread(Slic3r::create_thread([this]() -> void {
++        auto compute = [this]() -> void {
+             m_mesh_number = m_file.get_triangle_num(get_linear_deflection(), get_angle_deflection());
+             if (m_mesh_number != 0) {
+                 wxString number_text = wxString::Format("%d", m_mesh_number);
+@@ -441,6 +441,12 @@
+                 m_last_linear = get_linear_deflection();
+                 m_last_angle  = get_angle_deflection();
+             }
+-        }));
++        };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        // Single-threaded browser build: compute inline on the UI thread.
++        compute();
++#else
++        m_task = new boost::thread(Slic3r::create_thread(compute));
++#endif
+     }
+ }
+diff --git a/src/slic3r/GUI/SyncAmsInfoDialog.cpp b/src/slic3r/GUI/SyncAmsInfoDialog.cpp
+--- a/src/slic3r/GUI/SyncAmsInfoDialog.cpp
++++ b/src/slic3r/GUI/SyncAmsInfoDialog.cpp
+@@ -2039,6 +2039,7 @@
+     NetworkAgent *m_agent = wxGetApp().getAgent();
+     const std::string provider = wxGetApp().get_printer_cloud_provider();
+     if (m_agent && m_agent->is_user_login(provider)) {
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         boost::thread get_print_info_thread = Slic3r::create_thread([this, token = std::weak_ptr(m_token), provider] {
+             NetworkAgent *agent = wxGetApp().getAgent();
+             unsigned int  http_code;
+@@ -2056,6 +2057,7 @@
+                 wxPostEvent(this, event);
+             });
+         });
++#endif
+     } else {
+         wxCommandEvent event(EVT_UPDATE_USER_MACHINE_LIST);
+         event.SetEventObject(this);
+diff --git a/src/slic3r/GUI/TaskManager.cpp b/src/slic3r/GUI/TaskManager.cpp
+--- a/src/slic3r/GUI/TaskManager.cpp
++++ b/src/slic3r/GUI/TaskManager.cpp
+@@ -232,6 +232,50 @@
+     task->set_state(TaskState::TS_SENDING);
+ 
+     BOOST_LOG_TRIVIAL(trace) << "task_manager: schedule a task to dev_id = " << task->params().dev_id;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the send inline on the calling thread.
++    [this, task]() {
++        LifecycleEventContext start_ctx;
++        start_ctx.name = task->params().project_name;
++        start_ctx.device_id = task->params().dev_id;
++        start_ctx.job_id = std::to_string(task->task_info_id);
++        start_ctx.source = "task_manager";
++        fire_lifecycle_event(LifecycleEvent::PrintJobStarted, start_ctx);
++        int result = -1;
++        NetworkAgent* agent = m_agent;
++        if (agent) {
++            try {
++                result = agent->start_print(task->get_params(), task->update_status_fn, task->cancel_fn, task->wait_fn);
++            } catch (const std::exception& ex) {
++                BOOST_LOG_TRIVIAL(error) << "task_manager: start_print threw: " << ex.what();
++            } catch (...) {
++                BOOST_LOG_TRIVIAL(error) << "task_manager: start_print threw an unknown exception";
++            }
++        }
++        if (result == 0) {
++            last_sent_timestamp = std::chrono::system_clock::now();
++            task->set_sent_time(last_sent_timestamp);
++            task->set_state(TaskState::TS_SEND_COMPLETED);
++        } else {
++            task->set_state(task->is_canceled() ? TaskState::TS_SEND_CANCELED : TaskState::TS_SEND_FAILED);
++        }
++        LifecycleEventContext finish_ctx;
++        finish_ctx.name = task->params().project_name;
++        finish_ctx.device_id = task->params().dev_id;
++        finish_ctx.job_id = std::to_string(task->task_info_id);
++        finish_ctx.source = "task_manager";
++        finish_ctx.code = result == 0 ? LifecycleEvtCode::Ok :
++            (task->is_canceled() ? LifecycleEvtCode::Warn : LifecycleEvtCode::Error);
++        finish_ctx.msg = result == 0 ? "" : (task->is_canceled() ? "cancelled" : "failed");
++        fire_lifecycle_event(LifecycleEvent::PrintJobFinished, finish_ctx);
++        m_scedule_mutex.lock();
++        auto it = std::find(m_scedule_list.begin(), m_scedule_list.end(), task);
++        if (it != m_scedule_list.end())
++            m_scedule_list.erase(it);
++        m_scedule_mutex.unlock();
++    }();
++    return 0;
++#else
+     boost::thread* new_sending_thread = new boost::thread();
+     *new_sending_thread = Slic3r::create_thread(
+         [this, task] {
+@@ -302,6 +346,7 @@
+     );
+     m_sending_thread_list.push_back(new_sending_thread);
+     return 0;
++#endif
+ }
+ 
+ void TaskManager::start()
+@@ -309,6 +354,10 @@
+     if (m_started) {
+         return;
+     }
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no scheduler thread.
++    return;
++#endif
+     m_started = true;
+     m_scedule_thread = Slic3r::create_thread(
+         [this] {
+diff --git a/src/slic3r/GUI/TextureImportDialog.cpp b/src/slic3r/GUI/TextureImportDialog.cpp
+--- a/src/slic3r/GUI/TextureImportDialog.cpp
++++ b/src/slic3r/GUI/TextureImportDialog.cpp
+@@ -2349,7 +2349,7 @@
+     Slic3r::TexturedMesh mesh_copy = m_textured_mesh;
+     wxEvtHandler* handler = this;
+ 
+-    m_worker = std::make_unique<std::thread>([this, settings, mesh_copy, handler]() {
++    auto compute = [this, settings, mesh_copy, handler]() {
+         Slic3r::PaintedMesh result;
+ 
+         auto progress_cb = [handler](int percent, const char*) {
+@@ -2393,7 +2393,13 @@
+         } else {
+             wxQueueEvent(handler, new wxCommandEvent(EVT_TEXTURE_COMPUTE_ERROR));
+         }
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the computation inline on the UI thread.
++    compute();
++#else
++    m_worker = std::make_unique<std::thread>(std::move(compute));
++#endif
+ }
+ 
+ void TextureImportDialog::cancel_computation()
+diff --git a/src/slic3r/GUI/WebGuideDialog.cpp b/src/slic3r/GUI/WebGuideDialog.cpp
+--- a/src/slic3r/GUI/WebGuideDialog.cpp
++++ b/src/slic3r/GUI/WebGuideDialog.cpp
+@@ -480,11 +480,20 @@
+                     on_profile_loaded();
+             } else {
+                 // Presets not yet in memory — delegate to background thread.
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++                // Single-threaded browser build: load inline (no worker thread).
++                LoadProfileData();
++#else
+                 m_load_task = std::make_unique<boost::thread>(boost::bind(&GuideFrame::LoadProfileData, this));
++#endif
+             }
+         } catch (const std::exception& e) {
+             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ", init error: " << e.what();
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++            LoadProfileData();
++#else
+             m_load_task = std::make_unique<boost::thread>(boost::bind(&GuideFrame::LoadProfileData, this));
++#endif
+         }
+     }
+ 
+diff --git a/src/slic3r/Utils/Bonjour.cpp b/src/slic3r/Utils/Bonjour.cpp
+--- a/src/slic3r/Utils/Bonjour.cpp
++++ b/src/slic3r/Utils/Bonjour.cpp
+@@ -1193,10 +1193,15 @@
+ 	auto self = std::make_shared<Bonjour>(std::move(*this));
+ 
+ 	if (self->p) {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++		// Single-threaded browser build: run the lookup inline.
++		self->p->lookup_perform();
++#else
+ 		auto io_thread = std::thread([self]() {
+ 				self->p->lookup_perform();
+ 			});
+ 		self->p->io_thread = std::move(io_thread);
++#endif
+ 	}
+ 
+ 	return self;
+@@ -1208,10 +1213,15 @@
+ 	auto self = std::make_shared<Bonjour>(std::move(*this));
+ 
+ 	if (self->p) {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++		// Single-threaded browser build: run the resolve inline.
++		self->p->resolve_perform();
++#else
+ 		auto io_thread = std::thread([self]() {
+ 			self->p->resolve_perform();
+ 			});
+ 		self->p->io_thread = std::move(io_thread);
++#endif
+ 	}
+ 
+ 	return self;
+diff --git a/src/slic3r/Utils/FixModelByCgal.cpp b/src/slic3r/Utils/FixModelByCgal.cpp
+--- a/src/slic3r/Utils/FixModelByCgal.cpp
++++ b/src/slic3r/Utils/FixModelByCgal.cpp
+@@ -78,7 +78,7 @@
+         condition.notify_all();
+     };
+ 
+-    auto worker_thread = std::thread([&]() {
++    auto work = [&]() {
+         set_current_thread_name("cgal_fix_model");
+         try {
+             for (std::size_t i = 0; i < volumes.size(); ++i) {
+@@ -106,7 +106,12 @@
+         model_object.invalidate_bounding_box();
+         finished = true;
+         on_progress(_u8L("Repair finished"), 100);
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: repair inline on the UI thread.
++    work();
++#else
++    auto worker_thread = std::thread(work);
+ 
+     while (!finished) {
+         Progress shown;
+@@ -122,6 +127,7 @@
+ 
+     if (worker_thread.joinable())
+         worker_thread.join();
++#endif
+ 
+     fix_result = canceled ? std::string() : errors;
+     if (modified)
+diff --git a/src/slic3r/Utils/Http.cpp b/src/slic3r/Utils/Http.cpp
+--- a/src/slic3r/Utils/Http.cpp
++++ b/src/slic3r/Utils/Http.cpp
+@@ -812,10 +812,15 @@
+ 	auto self = std::make_shared<Http>(std::move(*this));
+ 
+ 	if (self->p) {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++		// Single-threaded browser build: run the request synchronously (callbacks fire before perform() returns).
++		self->p->http_perform();
++#else
+ 		auto io_thread = std::thread([self](){
+ 				self->p->http_perform();
+ 			});
+ 		self->p->io_thread = std::move(io_thread);
++#endif
+ 	}
+ 
+ 	return self;
+diff --git a/src/slic3r/Utils/MoonrakerPrinterAgent.cpp b/src/slic3r/Utils/MoonrakerPrinterAgent.cpp
+--- a/src/slic3r/Utils/MoonrakerPrinterAgent.cpp
++++ b/src/slic3r/Utils/MoonrakerPrinterAgent.cpp
+@@ -355,6 +355,11 @@
+     last_print_state.clear();
+ 
+     // Launch connection in background thread (capture by value to avoid data races)
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: connect inline on the calling thread.
++    perform_connection_async(params.dev_id, base_url, api_key, gen);
++    return BAMBU_NETWORK_SUCCESS;
++#endif
+     {
+         std::lock_guard<std::recursive_mutex> lock(connect_mutex);
+         // Each connection thread joins the one it supersedes, so the destructor's join waits for all of them
+@@ -1834,6 +1839,10 @@
+ 
+     std::lock_guard<std::mutex> lock(ws_abort_mutex);
+     ws_stop.store(false);
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no status stream thread.
++    return;
++#endif
+     ws_thread = std::thread(
+         [this, dev_id, base_url, api_key, timings = ws_timings]() { run_status_stream(dev_id, base_url, api_key, timings); });
+ }
+diff --git a/src/slic3r/Utils/OrcaCloudServiceAgent.cpp b/src/slic3r/Utils/OrcaCloudServiceAgent.cpp
+--- a/src/slic3r/Utils/OrcaCloudServiceAgent.cpp
++++ b/src/slic3r/Utils/OrcaCloudServiceAgent.cpp
+@@ -1057,6 +1057,11 @@
+         return BAMBU_NETWORK_SUCCESS;
+     if (health_check_thread.joinable())
+         health_check_thread.join(); // the previous check is done; only its thread exit is left
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: no cloud health-check thread.
++    health_check_running.store(false);
++    return BAMBU_NETWORK_ERR_CONNECTION_TO_SERVER_FAILED;
++#endif
+     try {
+         health_check_thread = std::thread([this] {
+             try {
+@@ -1891,6 +1896,10 @@
+     };
+ 
+     if (async) {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        // Single-threaded browser build: run the refresh inline.
++        return worker();
++#endif
+         if (refresh_thread.joinable()) {
+             refresh_thread.join();
+         }
+diff --git a/src/slic3r/Utils/OrcaMqttConnection.cpp b/src/slic3r/Utils/OrcaMqttConnection.cpp
+--- a/src/slic3r/Utils/OrcaMqttConnection.cpp
++++ b/src/slic3r/Utils/OrcaMqttConnection.cpp
+@@ -713,7 +713,9 @@
+             m_last_connack_rc.store(-1);
+         }
+         stopping.store(false);
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+         worker = std::thread(&OrcaMqttConnection::run, this);
++#endif
+     }
+ 
+     // Wait without holding lifecycle_mutex so a concurrent stop() can cancel the
+diff --git a/src/slic3r/Utils/PresetUpdater.cpp b/src/slic3r/Utils/PresetUpdater.cpp
+--- a/src/slic3r/Utils/PresetUpdater.cpp
++++ b/src/slic3r/Utils/PresetUpdater.cpp
+@@ -1387,6 +1387,10 @@
+ //BBS: refine the preset updater logic
+ void PresetUpdater::sync(std::string http_url, std::string language, std::string plugin_version, PresetBundle * /*preset_bundle*/)
+ {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	// Single-threaded browser build: no preset update sync thread (the browser build is always offline).
++	return;
++#endif
+ 	//p->set_download_prefs(GUI::wxGetApp().app_config);
+ 	if (!p->enabled_version_check && !p->enabled_config_update) { return; }
+ 
+diff --git a/src/slic3r/Utils/PrintHost.cpp b/src/slic3r/Utils/PrintHost.cpp
+--- a/src/slic3r/Utils/PrintHost.cpp
++++ b/src/slic3r/Utils/PrintHost.cpp
+@@ -513,7 +513,9 @@
+ void PrintHostJobQueue::enqueue(PrintHostJob job)
+ {
+     wxCHECK_RET(!job.empty(), "PrintHostJobQueue: Attempt to enqueue an empty job");
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+     p->start_bg_thread();
++#endif
+ 
+     // Jobs come from the background slicing thread, and the queue's rows are UI state, so the row is added on the
+     // UI thread. What it shows is read now, since the upload thread may finish the job and remove its source file
+@@ -529,7 +531,12 @@
+     p->queue_dialog->CallAfter([dialog = p->queue_dialog, host = job.printhost->get_host(), path = job.upload_data.upload_path, size]() {
+         dialog->append_job(host, path, size);
+     });
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: perform the upload inline on the calling thread (no bg thread).
++    p->perform_job(std::move(job));
++#else
+     p->channel_jobs.push(std::move(job));
++#endif
+ }
+ 
+ void PrintHostJobQueue::cancel(size_t id)
+diff --git a/src/slic3r/plugin/PluginManager.cpp b/src/slic3r/plugin/PluginManager.cpp
+--- a/src/slic3r/plugin/PluginManager.cpp
++++ b/src/slic3r/plugin/PluginManager.cpp
+@@ -305,10 +305,16 @@
+ {
+     auto task = [this, clear]() { run_discovery_task(clear); };
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the discovery inline.
++    (void) async;
++    task();
++#else
+     if (async)
+         std::thread(std::move(task)).detach();
+     else
+         task();
++#endif
+ }
+ 
+ void PluginManager::run_discovery_task(bool clear)
+@@ -1030,7 +1036,7 @@
+ 
+     clear_plugin_error(plugin_id);
+ 
+-    std::thread([this, plugin_id, skip_deps, capabilities_to_enable]() {
++    auto load_task = [this, plugin_id, skip_deps, capabilities_to_enable]() {
+         auto fail_unexpected = [this, &plugin_id](std::string message) {
+             BOOST_LOG_TRIVIAL(error) << "[load_plugin] Unexpected worker failure plugin=" << plugin_id << " error=" << message;
+             set_plugin_error(plugin_id, message);
+@@ -1055,7 +1061,13 @@
+         // including a load that was cancelled mid-flight, which is what keeps
+         // wait_for_all_plugin_loads() blocking until the worker is really gone.
+         release_load_slot(plugin_id);
+-    }).detach();
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: load inline on the calling thread.
++    load_task();
++#else
++    std::thread(std::move(load_task)).detach();
++#endif
+ }
+ 
+ void PluginManager::load_plugin_impl(const std::string& plugin_key, bool skip_deps, const std::vector<std::string>& capabilities_to_enable)
+@@ -2974,6 +2986,11 @@
+     // thread. The thread holds `run` (and so the capability) until it finishes; the runtime tracks
+     // it in `active` and waits for it on shutdown.
+     Impl* impl = m_impl.get();
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: run the invocation inline on the calling thread.
++    impl->run_invocation(run);
++    return true;
++#endif
+     try {
+         std::thread([impl, run] { impl->run_invocation(run); }).detach();
+     } catch (...) {
+diff --git a/src/slic3r/plugin/PluginResolver.cpp b/src/slic3r/plugin/PluginResolver.cpp
+--- a/src/slic3r/plugin/PluginResolver.cpp
++++ b/src/slic3r/plugin/PluginResolver.cpp
+@@ -421,7 +421,7 @@
+ 
+     // subscribe_and_install_cloud_plugin blocks on network + load, so run off the UI thread. On
+     // success the capability-load callback re-validates the plate and clears the notification.
+-    std::thread worker([uuids, progress = std::move(progress)]() {
++    auto install_worker = [uuids, progress = std::move(progress)]() {
+         PluginManager& mgr      = PluginManager::instance();
+         const std::size_t total = uuids.size();
+         for (std::size_t i = 0; i < total; ++i) {
+@@ -456,8 +456,14 @@
+         }
+         if (progress.on_finished)
+             progress.on_finished();
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: install inline on the calling thread.
++    install_worker();
++#else
++    std::thread worker(std::move(install_worker));
+     worker.detach();
++#endif
+ }
+ 
+ void resolve_inactive_plugins(const std::vector<std::string>& refs)
+@@ -483,7 +489,7 @@
+     // notification, so wait for each load off the UI thread and re-validate once. That clears the
+     // inactive notification, or flips it to broken if the plugin does not provide the capability.
+     std::vector<std::pair<std::string, std::vector<std::string>>> work(by_plugin.begin(), by_plugin.end());
+-    std::thread([work = std::move(work)]() {
++    auto resolve_worker = [work = std::move(work)]() {
+         PluginManager& mgr = PluginManager::instance();
+         for (auto& [plugin_key, capabilities] : work) {
+             mgr.load_plugin(plugin_key, /*skip_deps=*/false, capabilities);
+@@ -494,7 +500,13 @@
+             if (GUI::Plater* plater = GUI::wxGetApp().plater())
+                 plater->revalidate_current_plate_if_plugins_missing();
+         });
+-    }).detach();
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // Single-threaded browser build: resolve inline on the calling thread.
++    resolve_worker();
++#else
++    std::thread(std::move(resolve_worker)).detach();
++#endif
+ }
+ 
+ void open_missing_plugins_on_cloud(const std::vector<std::string>& local_refs)
+diff --git a/src/slic3r/Utils/WxFontUtils.cpp b/src/slic3r/Utils/WxFontUtils.cpp
+index 4d28fa54..b2ec8379 100644
+--- a/src/slic3r/Utils/WxFontUtils.cpp
++++ b/src/slic3r/Utils/WxFontUtils.cpp
+@@ -86,6 +86,8 @@ bool WxFontUtils::can_load(const wxFont &font)
+     // font config check file path take about 4000ms for chech them all
+     //std::string font_path = Slic3r::GUI::get_font_path(font);
+     //return !font_path.empty();
++#elif defined(__EMSCRIPTEN__)
++    return true;
+ #endif
+     return false;
+ }
+@@ -110,6 +112,10 @@ std::unique_ptr<Emboss::FontFile> WxFontUtils::create_font_file(const wxFont &fo
+         return nullptr;
+     }
+     return Emboss::create_font_file(font_path.c_str());
++#elif defined(__EMSCRIPTEN__)
++    // The browser build has no system font files: every wx font is rendered with the bundled TTF.
++    std::string font_path = Slic3r::resources_dir() + "/fonts/HarmonyOS_Sans_SC_Regular.ttf";
++    return Emboss::create_font_file(font_path.c_str());
+ #else
+     // HERE is place to add implementation for another platform
+     // to convert wxFont to font data as windows or font file path as linux
+@@ -123,7 +129,7 @@ EmbossStyle::Type WxFontUtils::get_current_type()
+     return EmbossStyle::Type::wx_win_font_descr;
+ #elif defined(__APPLE__)
+     return EmbossStyle::Type::wx_mac_font_descr;
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__EMSCRIPTEN__)
+     return EmbossStyle::Type::wx_lin_font_descr;
+ #else
+     return EmbossStyle::Type::undefined;
+diff --git a/src/libslic3r/Print.cpp b/src/libslic3r/Print.cpp
+--- a/src/libslic3r/Print.cpp
++++ b/src/libslic3r/Print.cpp
+@@ -3644,6 +3644,9 @@
+ #ifdef __EMSCRIPTEN__
+     if (orca_blood_enabled() && this->process_blood(time_cost_with_cache, use_cache))
+         return;
++#ifdef ORCA_BLOOD_ONLY
++    throw Slic3r::RuntimeError("Blood slicing is unavailable; this build has no C++ slicing fallback");
++#endif
+ #endif
+     long long start_time = 0, end_time = 0;
+     if (time_cost_with_cache)
+@@ -4394,7 +4397,10 @@
+         if (this->export_gcode_blood(path_template, result, thumbnail_cb, blood_path))
+             return blood_path;
+     }
++#ifdef ORCA_BLOOD_ONLY
++    throw Slic3r::RuntimeError("Blood G-code export is unavailable; this build has no C++ export fallback");
+ #endif
++#endif
+     // output everything to a G-code file
+     // The following call may die if the filename_format template substitution fails.
+     std::string path = this->output_filepath(path_template);
+diff --git a/src/libslic3r/PrintObject.cpp b/src/libslic3r/PrintObject.cpp
+--- a/src/libslic3r/PrintObject.cpp
++++ b/src/libslic3r/PrintObject.cpp
+@@ -4656,7 +4656,10 @@
+ #ifdef __EMSCRIPTEN__
+     if (orca_blood_enabled() && this->generate_support_preview_blood())
+         return;
++#ifdef ORCA_BLOOD_ONLY
++    throw Slic3r::RuntimeError("Blood support preview is unavailable; this build has no C++ support preview fallback");
+ #endif
++#endif
+     POProfiler profiler;
+ 
+     boost::posix_time::ptime ts1 = boost::posix_time::microsec_clock::local_time();

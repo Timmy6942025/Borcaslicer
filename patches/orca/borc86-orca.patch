@@ -1,0 +1,150 @@
+--- a/src/slic3r/GUI/Preferences.cpp
++++ b/src/slic3r/GUI/Preferences.cpp
+@@ -2187,7 +2187,17 @@
+     g_sizer = add_tab(PreferencesTab::Online, _L("Online"));
+ 
+     //// ONLINE > Connection, Cloud Providers, Update & sync, Network plugin
+-#ifndef __WXWASM__
++#ifdef __WXWASM__
++    {
++        auto* placeholder = new ::Label(m_parent, ::Label::Body_13, _L("Cloud and online settings are unavailable in the browser build."));
++        placeholder->SetForegroundColour(wxColour("#6B6B6B"));
++        placeholder->Wrap(FromDIP(MCP_INTRO_WIDTH));
++        auto* item_placeholder = new wxBoxSizer(wxHORIZONTAL);
++        item_placeholder->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
++        item_placeholder->Add(placeholder, 0, wxBOTTOM, FromDIP(4));
++        g_sizer->Add(item_placeholder);
++    }
++#else
+     add_preference_rows(g_sizer, "online");
+ #endif
+     end_tab();
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -10075,6 +10075,11 @@
+ 
+ void GUI_App::open_plugins_dialog(size_t open_on_tab, const std::string& highlight_option)
+ {
++#ifdef __WXWASM__
++    InfoDialog dlg(mainframe, _L("Plugins"), _L("Plugins are not available in the browser build."));
++    dlg.ShowModal();
++    return;
++#endif
+     if (m_plugins_dlg) {
+         m_plugins_dlg->Show();
+         m_plugins_dlg->Raise();
+--- a/src/slic3r/GUI/GUI.cpp
++++ b/src/slic3r/GUI/GUI.cpp
+@@ -118,6 +118,8 @@
+ 	static const std::string str =
+ #ifdef __APPLE__
+ 		u8"\u2318+"  // "⌘+" (Mac Command+)
++#elif defined(__WXWASM__)
++		(wxGetOsVersion() & wxOS_MAC) ? std::string(u8"\u2318+") : _u8L("Ctrl+")
+ #else
+ 		_u8L("Ctrl+")
+ #endif
+@@ -130,6 +132,8 @@
+ 	static const std::string str =
+ #ifdef __APPLE__
+ 		u8"\u2325+"  // "⌥+" (Mac Option+)
++#elif defined(__WXWASM__)
++		(wxGetOsVersion() & wxOS_MAC) ? std::string(u8"\u2325+") : _u8L("Alt+")
+ #else
+ 		_u8L("Alt+")
+ #endif
+--- a/src/slic3r/GUI/Widgets/WebViewHostDialog.cpp
++++ b/src/slic3r/GUI/Widgets/WebViewHostDialog.cpp
+@@ -15,6 +15,7 @@
+ #include <string>
+ #include <wx/colour.h>
+ #include <wx/event.h>
++#include <wx/file.h>
+ #include <wx/filename.h>
+ #include <wx/filesys.h>
+ #include <wx/gdicmn.h>
+@@ -26,6 +27,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstring>
+ #include <functional>
+ #include <memory>
+ #include <utility>
+@@ -92,6 +94,66 @@
+ })();)JS";
+ }
+ 
++#ifdef __WXWASM__
++// Touch a MEMFS file so the lazy loader makes its chunk resident. The open suspends this wasm
++// stack through JSPI until the chunk has been read back from IndexedDB.
++void touch_memfs_file(const boost::filesystem::path& path)
++{
++    boost::system::error_code ec;
++    if (!boost::filesystem::exists(path, ec) || ec)
++        return;
++    wxFile file(from_path(path), wxFile::read);
++    if (file.IsOpened()) {
++        char byte;
++        file.Read(&byte, 1);
++    }
++}
++
++// The page bridge rewrites the page and its subresources synchronously (FS.readFile), so every
++// lazy chunk they live in must be resident before the webview loads the page. Touch the page and
++// each src/href it names: a dialog's scripts and styles can live in other chunks (web/js,
++// web/include) than its index.html (web/dialog).
++void touch_page_resources(const boost::filesystem::path& page_path)
++{
++    touch_memfs_file(page_path);
++    wxFile page(from_path(page_path), wxFile::read);
++    if (!page.IsOpened())
++        return;
++    const wxFileOffset len = page.Length();
++    if (len <= 0 || len > (1 << 20))
++        return;
++    std::string html(static_cast<size_t>(len), '\0');
++    if (page.Read(&html[0], static_cast<size_t>(len)) != static_cast<ssize_t>(len))
++        return;
++    const boost::filesystem::path dir = page_path.parent_path();
++    for (const char* attr : {"src=", "href="}) {
++        const size_t n = std::strlen(attr);
++        for (size_t pos = 0; (pos = html.find(attr, pos)) != std::string::npos; pos += n) {
++            const size_t at = pos + n;
++            if (at >= html.size())
++                break;
++            const char quote = html[at];
++            if (quote != '"' && quote != '\'')
++                continue;
++            const size_t end = html.find(quote, at + 1);
++            if (end == std::string::npos)
++                break;
++            std::string ref = html.substr(at + 1, end - at - 1);
++            const size_t cut = ref.find_first_of("?#");
++            if (cut != std::string::npos)
++                ref.resize(cut);
++            if (ref.empty() || ref[0] == '#' || ref.rfind("data:", 0) == 0 || ref.rfind("http:", 0) == 0 ||
++                ref.rfind("https:", 0) == 0 || ref.rfind("//", 0) == 0 || ref.rfind("javascript:", 0) == 0)
++                continue;
++            boost::system::error_code ec;
++            const boost::filesystem::path resolved = boost::filesystem::weakly_canonical(dir / ref, ec);
++            if (!ec)
++                touch_memfs_file(resolved);
++        }
++    }
++}
++#endif
++
+ } // namespace
+ 
+ std::string WebViewHostDialog::theme_apply_script() { return host_theme_apply_js(); }
+@@ -316,6 +378,9 @@
+     register_theme_user_scripts();
+     m_browser->Bind(EVT_WEBVIEW_RECREATED, &WebViewHostDialog::on_webview_recreated, this);
+ 
++#ifdef __WXWASM__
++    touch_page_resources(boost::filesystem::path(resources_dir()) / resource_path);
++#endif
+     load_url(target_url);
+     wxGetApp().UpdateDlgDarkUI(this);
+     return true;

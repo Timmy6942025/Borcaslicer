@@ -1,0 +1,90 @@
+--- a/w/owx/build/wasm/wx.js
++++ b/w/owx/build/wasm/wx.js
+@@ -185,6 +185,8 @@
+     var windowData = windowMap.get(id);
+     if (!windowData) return;   // destroyed before its canvas came
+     windowData.canvas = canvas;
++    // BORC-75: hidden windows keep no pixel buffer; the page div's display tells whether it is shown
++    windowData.visible = !(canvas.parentNode && canvas.parentNode.style.display === 'none');
+     if (windowData.pendingRect) {
+       var r = windowData.pendingRect; windowData.pendingRect = null;
+       setWindowRect(id, r[0], r[1], r[2], r[3]);
+@@ -451,7 +453,21 @@
+     //console.log('setWindowVisibility: ' + id + ': ' + isVisible);
+ 
+     var windowData = windowMap.get(id);
++    if (!windowData) return;
++    windowData.visible = !!isVisible;
+     if (windowData.window) windowData.window.style.display = isVisible ? 'block' : 'none';
++    if (!windowData.canvas) return;
++    if (isVisible) {
++      if (windowData.pendingRect) {
++        var r = windowData.pendingRect; windowData.pendingRect = null;
++        setWindowRect(id, r[0], r[1], r[2], r[3]);
++      }
++    } else if (windowData.rect) {
++      // BORC-75: a hidden window keeps no pixel buffer; remember its rect and restore it on show
++      windowData.pendingRect = windowData.rect.slice();
++      if (windowData.canvas.width !== 0) { windowData.canvas.width = 0; windowData.canvas.height = 0; }
++      windowData.width = 0; windowData.height = 0;
++    }
+   };
+ 
+   var setWindowRect = function (id, x, y, width, height) {
+@@ -475,6 +491,25 @@
+ 
+     var canvas = windowData.canvas;
+     windowData.rect = [x, y, width, height];   // (z59) remade at a new devicePixelRatio
++
++    if (canvas && windowData.visible === false) {
++      // BORC-75: hidden window: no backing store; remember the rect for the show
++      windowData.pendingRect = [x, y, width, height];
++      windowData.devScale = wxDevScale();
++      if (canvas.width !== 0) { canvas.width = 0; canvas.height = 0; }
++      windowData.width = 0; windowData.height = 0;
++      if (!windowData.context) {
++        var hctx = canvas.getContext('2d');
++        hctx.lineJoin = "round";
++        hctx.lineCap = "round";
++        hctx.imageSmoothingEnabled = false;
++        hctx.textBaseline = 'alphabetic';
++        hctx.depth = 0;
++        hctx.stack = [];
++        windowData.context = hctx;
++      }
++      return;
++    }
+ 
+     if (canvas) {
+       // (z59) the device pixels the browser shows this window at (a rounded scale stretched it: soft at 1.25)
+@@ -482,8 +517,15 @@
+       windowData.devScale = scaleFactor;
+       var wxTop = (wxInWorker || wxSingleThreaded()) ? wxPageMainTop : 0;
+ 
+-      canvas.width = wxDevSpan(x, width, scaleFactor);
+-      canvas.height = wxDevSpan(y + wxTop, height, scaleFactor);
++      // BORC-75: assigning canvas.width/height reallocates the backing store even when the size is
++      // unchanged (the main window is set to the same rect several times at boot: 3 cached 3.48 MiB
++      // resources). Only resize when the device-pixel size really changes.
++      var newW = wxDevSpan(x, width, scaleFactor);
++      var newH = wxDevSpan(y + wxTop, height, scaleFactor);
++      if (canvas.width !== newW || canvas.height !== newH) {
++        canvas.width = newW;
++        canvas.height = newH;
++      }
+       if (canvas.style) {
+         canvas.style.width = width + 'px';
+         canvas.style.height = height + 'px';
+@@ -491,12 +533,6 @@
+ 
+       windowData.width = canvas.width;
+       windowData.height = canvas.height;
+-
+-      if (windowData.width > 0 && windowData.height > 0) {
+-        windowData.imageData = new ImageData(windowData.width, windowData.height);
+-      } else {
+-        windowData.imageData = null;
+-      }
+ 
+       var ctx = canvas.getContext('2d');
+       ctx.lineJoin = "round";

@@ -1,0 +1,116 @@
+diff -ruN a/shared/js/page-bridge-web.js b/shared/js/page-bridge-web.js
+--- a/shared/js/page-bridge-web.js	2026-12-25 18:59:39
++++ b/shared/js/page-bridge-web.js	2026-12-25 18:59:39
+@@ -129,6 +129,51 @@
+   wxpage_wv_setup__deps: ['$wxPageWeb'],
+   wxpage_wv_setup: function () {
+     wxPageWeb.ensure();
++    // The wizard's Welcome page (guide/1) shows web/image/logo.png. The webview reads its pages from MEMFS
++    // synchronously (FS.readFile), which cannot wait for a lazy data chunk spilled to IndexedDB: bring the small
++    // web/image chunk in at setup so the page's <img> maps to a blob URL instead of a file:// URL that fails.
++    if (!Module.__wxwvLazyPreload) {
++      Module.__wxwvLazyPreload = true;
++      try {
++        var L = window.__BORCA_LAZY__;
++        if (L && L.chunks) for (var li = 0; li < L.chunks.length; li++) {
++          var lc = L.chunks[li];
++          if (lc.name === 'web/image' && !lc.raw) {
++            if (lc.br) L.loadChunk(lc);
++            else L.loadChunkAsync(lc).catch(function () {});
++          }
++        }
++      } catch (e) {}
++    }
++    // A subresource in a lazy chunk that is not resident yet: read its bytes from the lazy loader when the
++    // chunk is in memory, so the page's URL maps to a blob URL instead of staying a file:// URL.
++    if (Module.__wxwvBlob && !Module.__wxwvBlob.__wxwvLazy) {
++      var origBlob = Module.__wxwvBlob;
++      var lazyBlob = function (path, mime, search, view) {
++        var url = origBlob.apply(this, arguments);
++        if (url) return url;
++        if (mime === 'text/css' || mime === 'text/javascript' || mime === 'text/html') return null;
++        try {
++          var L = window.__BORCA_LAZY__;
++          var e = L && L.byPath ? L.byPath.get(path) : null;
++          if (!e) return null;
++          var ch = e.chunk;
++          if (!ch.raw) {
++            if (ch.br) L.loadChunk(ch);
++            else { L.loadChunkAsync(ch).catch(function () {}); return null; }
++          }
++          if (!ch.raw) return null;
++          var key = mime + '|' + path;
++          var hit = Module.__wxwvBlobCache.get(key);
++          if (hit) return hit;
++          url = URL.createObjectURL(new Blob([ch.raw.subarray(e.off, e.off + e.len)], { type: mime }));
++          Module.__wxwvBlobCache.set(key, url);
++          return url;
++        } catch (err) { return null; }
++      };
++      lazyBlob.__wxwvLazy = true;
++      Module.__wxwvBlob = lazyBlob;
++    }
+     if (Module.wxwvViews) return 1;
+     Module.wxwvViews = new Map();
+     // Cross-origin frames (file://): the bridge script's 'hello' arrives as a window message with the frame's
+diff -ruN a/shared/net/net-worker.js b/shared/net/net-worker.js
+--- a/shared/net/net-worker.js	2026-12-25 18:59:39
++++ b/shared/net/net-worker.js	2026-12-25 18:59:39
+@@ -264,6 +264,11 @@
+     try { personAsked = localStorage.getItem('b3d-lan-linked') === '1'; } catch (e) {}
+     if (new URLSearchParams(location.search).get('bridge')) personAsked = true; // an address naming Printer Link: their own setup
+     if (token()) personAsked = true; // paired before: the person gave the browser's permission then
++    // A bridge address (Module.lanBridge or ?bridge=), a pairing token or a link made before: only then does the page
++    // look for Printer Link by itself. Without one, the Device tab shows the helper box and the probe starts when the
++    // person downloads Printer Link or types its code (a failed ws://localhost:8770 probe logs a browser console error
++    // on every retry).
++    let probe = personAsked || (typeof Module !== 'undefined' && !!Module.lanBridge);
+     let parked = null; // the program's background request (Bambu: its printer search), sent once the person asks
+     const background = (m) => { if (typeof m !== 'string' || !o.background) return false; try { return o.background(JSON.parse(m)); } catch (e) { return false; } };
+     let opened = false;   // the link opened at least once (Printer Link is there)
+@@ -452,7 +457,7 @@
+       const pairNow = function () {
+         const code = (input.value || '').toUpperCase().replace(/[\s-]/g, '');
+         if (code.length < 6) { status.textContent = 'The code is 6 letters and digits, as Printer Link shows it.'; return; }
+-        if (!ws || ws.readyState !== 1) { status.textContent = 'Printer Link is not reachable yet. Is it open? This page looks for it at ' + url + '.'; open(); return; }
++        if (!ws || ws.readyState !== 1) { status.textContent = 'Printer Link is not reachable yet. Is it open? This page looks for it at ' + url + '.'; probe = true; open(); return; }
+         status.textContent = 'Pairing…'; go.disabled = true;
+         ws.send(JSON.stringify({ op: 'pair', code: code, name: browserName() }));
+       };
+@@ -615,6 +620,7 @@
+       a.download = 'boolean3d-helper-' + (secret() || newSecret()) + (system === 'win-x64' ? '.exe' : '.zip');
+       hbox.system = system;
+       personAsked = true;
++      probe = true;
+       setTimeout(function () { showHelperBox('open'); open(); }, 300);
+     }
+     // The person asked for a printer: show where they stand, before they type anything.
+@@ -623,11 +629,11 @@
+       wants = true;
+       if (helper && helper.paired) return;
+       if (token() && !(helper && !helper.paired)) return open();   // paired before: the line will say if not any more
+-      open();
++      if (probe) open();
+       clearTimeout(looking);
+       looking = setTimeout(function () {
+         if (helper && helper.paired) return;
+-        if (!ws || ws.readyState !== 1) showHelperBox(lna === 'denied' ? 'blocked' : secret() || token() ? 'open' : 'download');
++        if (!ws || ws.readyState !== 1) showHelperBox(probe && lna === 'denied' ? 'blocked' : secret() || token() ? 'open' : 'download');
+       }, 1500);
+     }
+     function browserName() {
+@@ -697,12 +703,14 @@
+       // moment it starts, through a relay or a helper that is running). The box offers Printer Link only once the line
+       // failed to open (onclose below), never while the program is still starting (reported 11-25: it offered "Download
+       // Printer Link" while it loaded).
++      if (!probe) { if (!boxUp()) showHelperBox(secret() || token() ? 'open' : 'download'); return; }
+       if (!opened && failedOnce) showHelperBox(secret() ? 'open' : 'download');
+       else if (helper && !helper.paired && hstep !== 'linking') showHelperBox('code');
+     }
+ 
+     function open() {
+       if (!personAsked) return;
++      if (!probe) return;
+       if (accountCheck && !signedIn()) return;
+       if (ws && ws.readyState <= 1) return;
+       ws = new WebSocket(lineUrl());

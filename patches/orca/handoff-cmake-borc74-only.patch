@@ -1,0 +1,86 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -612,6 +612,83 @@
+ #else
+         m_ProfileJson[\"network_plugin_install\"] = wxGetApp().app_config->get(\"app\",\"installed_networking\");
+ #endif // __EMSCRIPTEN__")
++# BORC-74: boot heap deep cut. The ImGui font atlas is built at boot for the 3D view's text: the two
++# HarmonyOS TTFs (16.4 MB) are read into the atlas and the CPU atlas (alpha8 + RGBA32, 2048x3958 =
++# 40.5 MB) is kept after the GL upload. Free the TTF bytes once the glyphs are rasterized, upload the
++# alpha8 atlas directly (GL_R8 + swizzle, no 32.4 MB RGBA32 expansion) and free the CPU pixels once the
++# texture is uploaded (m_atlas_ready is already false after init_font, so a later language/scale change
++# rebuilds the atlas from the font files).
++orca_gui_patch(libslic3r_gui slic3r/GUI/ImGuiWrapper.cpp
++    FIND "    unsigned char* pixels;
++    int width, height;
++    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);   // Load as RGBA 32-bits (75% of the memory is wasted, but default font is so small) because it is more likely to be compatible with user's existing shaders. If your ImTextureId represent a higher-level concept than just a GL texture id, consider calling GetTexDataAsAlpha8() instead to save on GPU memory.
++    BOOST_LOG_TRIVIAL(trace) << \"Build default font texture done. width: \" << width << \", height: \" << height;"
++    REPLACE "    // BORC-74: the raw TTF bytes (16.4 MB for the two HarmonyOS fonts) are only read while the glyphs are
++    // rasterized; free them now, before the atlas pixels are allocated. ConfigData/CustomRects stay for the
++    // icon rect lookups.
++    for (int i = 0; i < io.Fonts->ConfigData.Size; ++i)
++        if (io.Fonts->ConfigData[i].FontData && io.Fonts->ConfigData[i].FontDataOwnedByAtlas) {
++            IM_FREE(io.Fonts->ConfigData[i].FontData);
++            io.Fonts->ConfigData[i].FontData = nullptr;
++        }
++
++    unsigned char* pixels;
++    int width, height;
++    // BORC-74: upload the alpha8 atlas directly (GL_R8 + swizzle in init_font) instead of expanding it to
++    // RGBA32 (4x the memory: 32.4 MB at boot for a 2048x3958 atlas).
++    io.Fonts->GetTexDataAsAlpha8(&pixels, &width, &height);
++    BOOST_LOG_TRIVIAL(info) << \"BORC-74 font atlas \" << width << \"x\" << height << \" font_size \" << m_font_size;
++    BOOST_LOG_TRIVIAL(trace) << \"Build default font texture done. width: \" << width << \", height: \" << height;"
++    FIND "            if (!raw_data.empty()) {
++                const ImU32* pIn = (ImU32*)raw_data.data();
++                for (unsigned y = 0; y < outheight; y++) {
++                    ImU32* pOut = (ImU32*)pixels + (rect->Y + y) * width + (rect->X);
++                    for (unsigned x = 0; x < outwidth; x++)
++                        *pOut++ = *pIn++;
++                }
++            }"
++    REPLACE "            if (!raw_data.empty()) {
++                // BORC-74: the atlas is alpha8; the SVG rasterizer returns RGBA, so keep the alpha byte.
++                const ImU32* pIn = (ImU32*)raw_data.data();
++                for (unsigned y = 0; y < outheight; y++) {
++                    unsigned char* pOut = pixels + (rect->Y + y) * width + (rect->X);
++                    for (unsigned x = 0; x < outwidth; x++)
++                        *pOut++ = (unsigned char)((*pIn++) >> 24);
++                }
++            }"
++    FIND "    if (compress && GLAD_GL_EXT_texture_compression_s3tc)
++        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels));
++    else
++        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels));"
++    REPLACE "    if (compress && GLAD_GL_EXT_texture_compression_s3tc)
++        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels));
++    else {
++        // BORC-74: the atlas is alpha8; upload it as R8 and swizzle RGB to white, alpha to red.
++        glsafe(::glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
++        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, pixels));
++        glsafe(::glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
++        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_ONE));
++        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_ONE));
++        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ONE));
++        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_RED));
++    }"
++    FIND "    // Store our identifier
++    io.Fonts->TexID = (ImTextureID)(intptr_t)m_font_texture;
++
++    // Restore state
++    glsafe(::glBindTexture(GL_TEXTURE_2D, last_texture));
++}"
++    REPLACE "    // Store our identifier
++    io.Fonts->TexID = (ImTextureID)(intptr_t)m_font_texture;
++
++    // Restore state
++    glsafe(::glBindTexture(GL_TEXTURE_2D, last_texture));
++
++    // BORC-74: the CPU atlas (alpha8, ~8 MB at boot) is only needed for the upload; free it.
++    // m_atlas_ready is already false, so a later init_font rebuilds the atlas from the font files.
++    io.Fonts->ClearTexData();
++    m_atlas_pixels = nullptr;
++}")
+ # Resources: Orca's resources/ preloaded at /orca/resources (see start-up.js; with a start list the package fetches
+ # each file when first read). resources/web is in the program's files too: dialogs check a page exists before
+ # loading it (WipingDialog: "Flushing volumes" stayed blank without it), as Bambu Studio's list has it.

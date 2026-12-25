@@ -1,0 +1,2199 @@
+diff -ruN a/src/OrcaSlicer.cpp orca/src/OrcaSlicer.cpp
+--- a/src/OrcaSlicer.cpp	2026-12-23 21:21:54
++++ b/src/OrcaSlicer.cpp	2026-12-25 03:22:46
+@@ -194,7 +194,10 @@
+     return option != nullptr ? option->values : Pointfs{};
+ }
+ 
+-std::map<int, std::string> cli_errors = {
++static const std::map<int, std::string>& cli_errors()
++{
++    // BORC-77: only CLI error paths read this table; build it on first use instead of at static init.
++    static const std::map<int, std::string> errors = {
+     {CLI_SUCCESS, "Success."},
+     {CLI_ENVIRONMENT_ERROR, "Failed setting up server environment."},
+     {CLI_INVALID_PARAMS, "Invalid parameters to the slicer."},
+@@ -243,9 +246,11 @@
+     {CLI_MIXED_FILAMENT_INVALID, "A mixed filament is invalid: its components are different filament types, or it has no filament of its own."},
+     {CLI_SLICING_ERROR, "Failed slicing the model. Please verify the slicing of all plates on Orca Slicer before uploading."},
+     {CLI_GCODE_PATH_CONFLICTS, " G-code conflicts detected after slicing. Please make sure the 3mf file can be successfully sliced in the latest Orca Slicer. If the file slices normally in Orca Slicer, try moving the wipe tower further from other models, as we use more conservative parameters for it during upload."},
+-    {CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, "Found G-code in unprintable area of multi-extruder printers after slicing. Please make sure the 3mf file can be successfully sliced in the latest Orca Slicer."}
+-};
++    {CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, "Found G-code in unprintable area of multi-extruder printers after slicing. Please make sure the 3mf file can be successfully sliced in the latest Orca Slicer."}    };
++    return errors;
++}
+ 
++
+ typedef struct  _sliced_plate_info{
+     int plate_id{0};
+     size_t sliced_time {0};
+@@ -1444,7 +1449,7 @@
+     // would make --strict a no-op or depend on argument order, so refuse it.
+     if (sliced_info.strict_mode && m_config.opt_bool("no_check")) {
+         boost::nowide::cerr << "--strict cannot be combined with --no-check" << std::endl;
+-        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+         flush_and_exit(CLI_INVALID_PARAMS);
+     }
+     std::map<std::string, std::string> record_key_values;
+@@ -1464,14 +1469,14 @@
+                 std::string flag = action;
+                 std::replace(flag.begin(), flag.end(), '_', '-');
+                 boost::nowide::cerr << "--inspect-mesh cannot be combined with --" << flag << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+         }
+         // Without input there is nothing to inspect; fail rather than print nothing and exit 0.
+         if (m_input_files.empty() && m_config.opt_string("load_assemble_list").empty()) {
+             boost::nowide::cerr << "--inspect-mesh needs an input file or --load-assemble-list" << std::endl;
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+     }
+@@ -1487,14 +1492,14 @@
+                 std::string flag = action;
+                 std::replace(flag.begin(), flag.end(), '_', '-');
+                 boost::nowide::cerr << "--inspect-paint cannot be combined with --" << flag << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+         }
+         // Without input there is nothing to inspect; fail rather than print nothing and exit 0.
+         if (m_input_files.empty() && m_config.opt_string("load_assemble_list").empty()) {
+             boost::nowide::cerr << "--inspect-paint needs an input file or --load-assemble-list" << std::endl;
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+     }
+@@ -1511,7 +1516,7 @@
+                     std::string flag = opt_key;
+                     std::replace(flag.begin(), flag.end(), '_', '-');
+                     boost::nowide::cerr << "--export-settings - cannot be combined with --" << flag << std::endl;
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                     flush_and_exit(CLI_INVALID_PARAMS);
+                 }
+             }
+@@ -1524,7 +1529,7 @@
+         std::string flag = m_actions.empty() ? std::string("downward_check") : m_actions.front();
+         std::replace(flag.begin(), flag.end(), '_', '-');
+         boost::nowide::cerr << "--run cannot be combined with --" << flag << std::endl;
+-        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+         flush_and_exit(CLI_INVALID_PARAMS);
+     }
+     if (start_gui) {
+@@ -1595,6 +1600,9 @@
+         return (argc == 0) ? 0 : 1;
+ #endif // SLIC3R_GUI
+     }
++    // BORC-77: the CLI-only body below is ~200 KB of code the GUI path never runs. Wrapping it in a noinline
++    // lambda keeps it out of CLI::run's body, so V8 only compiles it when a CLI action is actually given.
++    auto run_cli_body = [&]() __attribute__((noinline)) -> int {
+ 
+     // --debug is applied above, so this applies only the option's own default.
+     const ConfigOptionInt* opt_loglevel = m_config.opt<ConfigOptionInt>("debug");
+@@ -1637,7 +1645,7 @@
+     if (metadata_name.size() != metadata_value.size())
+     {
+         BOOST_LOG_TRIVIAL(error) << boost::format("metadata_name should be the same size with metadata_value");
+-        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+         flush_and_exit(CLI_INVALID_PARAMS);
+     }
+ 
+@@ -1752,13 +1760,13 @@
+         if (clone_objects.size() != m_input_files.size())
+         {
+             BOOST_LOG_TRIVIAL(error) << boost::format("clone_objects size %1% should be the same with input files size %2%")%clone_objects.size() %m_input_files.size();
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+         else if (load_filaments.size() == 0)
+         {
+             BOOST_LOG_TRIVIAL(error) << boost::format("clone_objects should be used with load_filaments together");
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+     }
+@@ -1767,13 +1775,13 @@
+         if (loaded_filament_ids.size() != m_input_files.size())
+         {
+             BOOST_LOG_TRIVIAL(error) << boost::format("loaded_filament_ids size %1% should be the same with input files size %2%")%loaded_filament_ids.size() %m_input_files.size();
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+         else if (load_filaments.size() == 0)
+         {
+             BOOST_LOG_TRIVIAL(error) << boost::format("loaded_filament_ids should be used with load_filaments together");
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+     }
+@@ -1790,14 +1798,14 @@
+     if (!load_assemble_list.empty() && ((m_input_files.size() > 0) || (m_transforms.size() > 0)))
+     {
+         BOOST_LOG_TRIVIAL(error) << boost::format("load_assemble_list should not be used with input model files to load and should not be sued with transforms");
+-        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+         flush_and_exit(CLI_INVALID_PARAMS);
+     }
+     if (load_assemble_list.empty()) {
+         for (const std::string& file : m_input_files) {
+             if (!boost::filesystem::exists(file)) {
+                 boost::nowide::cerr << "No such file: " << file << std::endl;
+-                record_exit_reson(outfile_dir, CLI_FILE_NOTFOUND, 0, cli_errors[CLI_FILE_NOTFOUND], sliced_info);
++                record_exit_reson(outfile_dir, CLI_FILE_NOTFOUND, 0, cli_errors().at(CLI_FILE_NOTFOUND), sliced_info);
+                 flush_and_exit(CLI_FILE_NOTFOUND);
+             }
+             Model model;
+@@ -1816,7 +1824,7 @@
+                     if ((clone_objects.size() > 0) || (loaded_filament_ids.size() > 0))
+                     {
+                         BOOST_LOG_TRIVIAL(error) << boost::format("can not load 3mf when set loaded_filament_ids or clone_objects");
+-                        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                         flush_and_exit(CLI_INVALID_PARAMS);
+                     }
+                     strategy = LoadStrategy::LoadModel | LoadStrategy::LoadConfig|LoadStrategy::AddDefaultInstances | LoadStrategy::LoadAuxiliary;
+@@ -1834,7 +1842,7 @@
+                     if (!first_file)
+                     {
+                         BOOST_LOG_TRIVIAL(info) << "The BBL 3mf file should be placed at the first position, filename=" << file << "\n";
+-                        record_exit_reson(outfile_dir, CLI_FILELIST_INVALID_ORDER, 0, cli_errors[CLI_FILELIST_INVALID_ORDER], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_FILELIST_INVALID_ORDER, 0, cli_errors().at(CLI_FILELIST_INVALID_ORDER), sliced_info);
+                         flush_and_exit(CLI_FILELIST_INVALID_ORDER);
+                     }
+                     BOOST_LOG_TRIVIAL(info) << boost::format("the first file is a 3mf, version %1%, got plate count %2%") %file_version.to_string() %plate_data_src.size();
+@@ -1848,7 +1856,7 @@
+                     Semver cli_ver = *Semver::parse(SoftFever_VERSION);
+                     if (!allow_newer_file && ((cli_ver.maj() < file_version.maj()) || ((cli_ver.maj() == file_version.maj()) && (cli_ver.min() < file_version.min())))){
+                         BOOST_LOG_TRIVIAL(error) << boost::format("Version Check: File Version %1% not supported by current cli version %2%")%file_version.to_string() %SoftFever_VERSION;
+-                        record_exit_reson(outfile_dir, CLI_FILE_VERSION_NOT_SUPPORTED, 0, cli_errors[CLI_FILE_VERSION_NOT_SUPPORTED], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_FILE_VERSION_NOT_SUPPORTED, 0, cli_errors().at(CLI_FILE_VERSION_NOT_SUPPORTED), sliced_info);
+                         flush_and_exit(CLI_FILE_VERSION_NOT_SUPPORTED);
+                     }
+                     Semver old_version(1, 5, 9), old_version2(1, 5, 9), old_version3(2, 0, 0), old_version4(2, 2, 0);
+@@ -1876,7 +1884,7 @@
+                             std::vector<std::string> postprocess_values = postprocess_scripts->values;
+                             if (postprocess_values.size() > 0) {
+                                 BOOST_LOG_TRIVIAL(error) << boost::format("normative_check: postprocess not supported, array size %1%")%postprocess_values.size();
+-                                record_exit_reson(outfile_dir, CLI_POSTPROCESS_NOT_SUPPORTED, 0, cli_errors[CLI_POSTPROCESS_NOT_SUPPORTED], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_POSTPROCESS_NOT_SUPPORTED, 0, cli_errors().at(CLI_POSTPROCESS_NOT_SUPPORTED), sliced_info);
+                                 flush_and_exit(CLI_POSTPROCESS_NOT_SUPPORTED);
+                             }
+                         }
+@@ -1996,7 +2004,7 @@
+                         if (loaded_filament_ids[input_index] > 0) {
+                             if (loaded_filament_ids[input_index] > load_filaments.size()) {
+                                 BOOST_LOG_TRIVIAL(error) << boost::format("invalid filament_id %1% at index %2%, max %3%")%loaded_filament_ids[input_index] % (input_index + 1) %load_filaments.size();
+-                                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                                 flush_and_exit(CLI_INVALID_PARAMS);
+                             }
+                             object_extruder_id = loaded_filament_ids[input_index];
+@@ -2008,7 +2016,7 @@
+                         if (clone_objects[input_index] > 0) {
+                             if (clone_objects[input_index] > MAX_CLONEABLE_SIZE) {
+                                 BOOST_LOG_TRIVIAL(error) << boost::format("invalid clone count %1% at index %2%, max %3%")%clone_objects[input_index] % (input_index + 1) %MAX_CLONEABLE_SIZE;
+-                                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                                 flush_and_exit(CLI_INVALID_PARAMS);
+                             }
+                             clone_count = clone_objects[input_index];
+@@ -2053,7 +2061,7 @@
+                 }
+                 if ((printer_technology != other_printer_technology) && (other_printer_technology != ptUnknown)) {
+                     boost::nowide::cerr << "invalid printer_technology " <<printer_technology<<", from source file "<< file <<std::endl;
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors[CLI_INVALID_PRINTER_TECH], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors().at(CLI_INVALID_PRINTER_TECH), sliced_info);
+                     flush_and_exit(CLI_INVALID_PRINTER_TECH);
+                 }
+                 cli_report_config_substitutions(file, config_substitutions.substitutions, sliced_info);
+@@ -2065,7 +2073,7 @@
+             }
+             catch (std::exception& e) {
+                 boost::nowide::cerr << file << ": " << e.what() << std::endl;
+-                record_exit_reson(outfile_dir, CLI_DATA_FILE_ERROR, 0, cli_errors[CLI_DATA_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_DATA_FILE_ERROR, 0, cli_errors().at(CLI_DATA_FILE_ERROR), sliced_info);
+                 flush_and_exit(CLI_DATA_FILE_ERROR);
+             }
+             if (model.objects.empty()) {
+@@ -2086,20 +2094,20 @@
+         else if (list_result == AssembleListResult::ConfigError)
+             ret = CLI_CONFIG_FILE_ERROR;
+         if (ret) {
+-            record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++            record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+             flush_and_exit(ret);
+         }
+ 
+         try {
+             ret = construct_assemble_list(assemble_plate_info_list, model, plate_data_src, input_obj_colours);
+             if (ret) {
+-                record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                 flush_and_exit(ret);
+             }
+         }
+         catch (std::exception& e) {
+             boost::nowide::cerr << "construct_assemble_list: " << e.what() << std::endl;
+-            record_exit_reson(outfile_dir, CLI_DATA_FILE_ERROR, 0, cli_errors[CLI_DATA_FILE_ERROR], sliced_info);
++            record_exit_reson(outfile_dir, CLI_DATA_FILE_ERROR, 0, cli_errors().at(CLI_DATA_FILE_ERROR), sliced_info);
+             flush_and_exit(CLI_DATA_FILE_ERROR);
+         }
+         model.add_default_instances();
+@@ -2119,7 +2127,7 @@
+         std::string file = custom_gcode_file;
+         if(!boost::filesystem::exists(file)) {
+             boost::nowide::cerr << __FUNCTION__ << ": can not find custom_gcode file: " << file << std::endl;
+-            record_exit_reson(outfile_dir, CLI_FILE_NOTFOUND, 0, cli_errors[CLI_FILE_NOTFOUND], sliced_info);
++            record_exit_reson(outfile_dir, CLI_FILE_NOTFOUND, 0, cli_errors().at(CLI_FILE_NOTFOUND), sliced_info);
+             flush_and_exit(CLI_FILE_NOTFOUND);
+         }
+         try {
+@@ -2142,7 +2150,7 @@
+         }
+         catch (std::exception &ex) {
+             boost::nowide::cerr << __FUNCTION__<< ":Loading custom-gcode file \"" << file << "\" failed: " << ex.what() << std::endl;
+-            record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++            record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+             flush_and_exit(CLI_CONFIG_FILE_ERROR);
+         }
+     }
+@@ -2349,14 +2357,14 @@
+         std::string config_type, config_name, filament_id, config_from;
+         int ret = load_config_file(file, config, config_type, config_name, filament_id, config_from);
+         if (ret) {
+-            record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++            record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+             flush_and_exit(ret);
+         }
+ 
+         if (config_type == "machine") {
+             if (!new_printer_name.empty()) {
+                 boost::nowide::cerr << "duplicate machine config file: " << file << std::endl;
+-                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                 flush_and_exit(CLI_CONFIG_FILE_ERROR);
+             }
+             new_printer_name = config_name;
+@@ -2396,7 +2404,7 @@
+         else if (config_type == "process") {
+             if (!new_process_name.empty()) {
+                 boost::nowide::cerr << "duplicate process config file: " << file << std::endl;
+-                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                 flush_and_exit(CLI_CONFIG_FILE_ERROR);
+             }
+             new_process_name = config_name;
+@@ -2427,7 +2435,7 @@
+ 
+         if ((printer_technology != other_printer_technology)&&(other_printer_technology != ptUnknown)){
+             boost::nowide::cerr << "invalid printer_technology " <<printer_technology<<", from config "<< file <<std::endl;
+-            record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors[CLI_INVALID_PRINTER_TECH], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors().at(CLI_INVALID_PRINTER_TECH), sliced_info);
+             flush_and_exit(CLI_INVALID_PRINTER_TECH);
+         }
+     }
+@@ -2452,13 +2460,13 @@
+                 std::string config_type, config_name, filament_id, config_from;
+                 int ret = load_config_file(file, config, config_type, config_name, filament_id, config_from);
+                 if (ret) {
+-                    record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                    record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                     flush_and_exit(ret);
+                 }
+ 
+                 if (config_type != "filament") {
+                     BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(": unknown config type %1% of file %2% in load-filaments") % config_type % file;
+-                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                 }
+ 
+@@ -2478,7 +2486,7 @@
+         if ((load_filament_count > 0) && default_filament_file.empty())
+         {
+             BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(": load_filament_count is %1%, but can not load a default filament") % load_filament_count;
+-            record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++            record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+             flush_and_exit(CLI_CONFIG_FILE_ERROR);
+         }
+     }
+@@ -2490,13 +2498,13 @@
+             std::string config_type, config_name, filament_id, config_from;
+             int ret = load_config_file(file, config, config_type, config_name, filament_id, config_from);
+             if (ret) {
+-                record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                 flush_and_exit(ret);
+             }
+ 
+             if (config_type != "filament") {
+                 BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(": unknown config type %1% of file %2% in load-filaments") % config_type % file;
+-                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                 flush_and_exit(CLI_CONFIG_FILE_ERROR);
+             }
+ 
+@@ -2506,7 +2514,7 @@
+             }
+             if ((printer_technology != other_printer_technology) && (other_printer_technology != ptUnknown)) {
+                 BOOST_LOG_TRIVIAL(error) << "invalid printer_technology " <<printer_technology<<", from filament file "<< file;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors[CLI_INVALID_PRINTER_TECH], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors().at(CLI_INVALID_PRINTER_TECH), sliced_info);
+                 flush_and_exit(CLI_INVALID_PRINTER_TECH);
+             }
+             std::string inherits;
+@@ -2544,7 +2552,7 @@
+         int input_color_count = input_obj_colours.size();
+         if (load_filament_count == 0) {
+             BOOST_LOG_TRIVIAL(error) << boost::format("filament config not loaded when loading colored obj");
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+ 
+@@ -2552,7 +2560,7 @@
+         ConfigOptionStrings *selected_filament_colors_option = m_extra_config.option<ConfigOptionStrings>("filament_colour");
+         if (selected_filament_colors_option) {
+             BOOST_LOG_TRIVIAL(error) << boost::format("filament_colour should not be set when loading colored obj");
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+         if (load_filament_count < input_color_count) {
+@@ -2611,14 +2619,14 @@
+                 std::string config_type, config_name, filament_id, config_from;
+                 int ret = load_config_file(file, config, config_type, config_name, filament_id, config_from);
+                 if (ret) {
+-                    record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                    record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                     flush_and_exit(ret);
+                 }
+ 
+                 if (config_type == "machine") {
+                     if ( config_name != current_printer_system_name ) {
+                         BOOST_LOG_TRIVIAL(error) << boost::format("wrong machine config file %1% loaded, current machine config name %2% ")%config_name %current_printer_system_name;
+-                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                     }
+                     upward_compatible_printers = config.option<ConfigOptionStrings>("upward_compatible_machine", true)->values;
+@@ -2672,7 +2680,7 @@
+                 else if (config_type == "process") {
+                     if ( config_name != current_process_system_name ) {
+                         BOOST_LOG_TRIVIAL(error) << boost::format("wrong process config file %1% loaded, current process config name %2% ")%config_name %current_process_system_name;
+-                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                     }
+                     current_print_compatible_printers  = config.option<ConfigOptionStrings>("compatible_printers", true)->values;
+@@ -2685,7 +2693,7 @@
+                 }
+                 else {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("found invalid config type %1% from config %2% ")%config_type %file;
+-                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                 }
+             }
+@@ -2703,7 +2711,7 @@
+                     std::string config_type, config_name, filament_id, config_from;
+                     int ret = load_config_file(system_printer_path, config, config_type, config_name, filament_id, config_from);
+                     if (ret) {
+-                        record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                        record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                         flush_and_exit(ret);
+                     }
+ 
+@@ -2744,7 +2752,7 @@
+                     std::string config_type, config_name, filament_id, config_from;
+                     int ret = load_config_file(system_process_path, config, config_type, config_name, filament_id, config_from);
+                     if (ret) {
+-                        record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                        record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                         flush_and_exit(ret);
+                     }
+                     current_print_compatible_printers  = config.option<ConfigOptionStrings>("compatible_printers", true)->values;
+@@ -2764,7 +2772,7 @@
+                 if (uptodate_filaments.size() != (size_t)filament_count)
+                 {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("uptodate_filaments size %1% not equal to filament_count %2% ")%uptodate_filaments.size() %filament_count;
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                     flush_and_exit(CLI_INVALID_PARAMS);
+                 }
+                 for (int index = 0; index < filament_count; index ++)
+@@ -2775,19 +2783,19 @@
+                     int ret = load_config_file(file, config, config_type, config_name, filament_id, config_from);
+                     if (ret) {
+                         BOOST_LOG_TRIVIAL(error) << boost::format("load uptodate_filaments %1% fail, index %2%!")%file %index;
+-                        record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                        record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                         flush_and_exit(ret);
+                     }
+ 
+                     if (config_type != "filament") {
+                         BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(": unknown config type %1% of file %2% in load-filaments") % config_type % file;
+-                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                     }
+ 
+                     if (config_name != current_filaments_system_name[index]) {
+                         BOOST_LOG_TRIVIAL(error) << boost::format("wrong filament config file %1% loaded, current filament config name %2%, index %3%")%config_name %current_filaments_system_name[index] %index;
+-                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                     }
+ 
+@@ -2814,13 +2822,13 @@
+                     std::string config_type, config_name, filament_id, config_from;
+                     int ret = load_config_file(system_filament_path, config, config_type, config_name, filament_id, config_from);
+                     if (ret) {
+-                        record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                        record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                         flush_and_exit(ret);
+                     }
+ 
+                     if (config_type != "filament") {
+                         BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(": unknown config type %1% of file %2% in load-filaments") % config_type % system_filament_path;
+-                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                     }
+ 
+@@ -2898,7 +2906,7 @@
+                 std::string config_type, config_name, filament_id, config_from;
+                 int ret = load_config_file(system_printer_path, config, config_type, config_name, filament_id, config_from);
+                 if (ret) {
+-                    record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                    record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                     flush_and_exit(ret);
+                 }
+                 upward_compatible_printers = config.option<ConfigOptionStrings>("upward_compatible_machine", true)->values;
+@@ -2922,7 +2930,7 @@
+                 std::string config_type, config_name, filament_id, config_from;
+                 int ret = load_config_file(system_process_path, config, config_type, config_name, filament_id, config_from);
+                 if (ret) {
+-                    record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                    record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                     flush_and_exit(ret);
+                 }
+                 current_print_compatible_printers  = config.option<ConfigOptionStrings>("compatible_printers", true)->values;
+@@ -3053,20 +3061,20 @@
+             }
+             if (!process_compatible) {
+                 BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(" %1% : current 3mf file not support the new printer %2%, new_printer_system_name %3%")%__LINE__%new_printer_name %new_printer_system_name;
+-                record_exit_reson(outfile_dir, CLI_3MF_NEW_MACHINE_NOT_SUPPORTED, 0, cli_errors[CLI_3MF_NEW_MACHINE_NOT_SUPPORTED], sliced_info);
++                record_exit_reson(outfile_dir, CLI_3MF_NEW_MACHINE_NOT_SUPPORTED, 0, cli_errors().at(CLI_3MF_NEW_MACHINE_NOT_SUPPORTED), sliced_info);
+                 flush_and_exit(CLI_3MF_NEW_MACHINE_NOT_SUPPORTED);
+             }
+         }
+         /*else {
+             BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(" %1%: current 3mf file not support upward_compatible_printers, can not change machine preset.")%__LINE__;
+-            record_exit_reson(outfile_dir, CLI_3MF_NOT_SUPPORT_MACHINE_CHANGE, 0, cli_errors[CLI_3MF_NOT_SUPPORT_MACHINE_CHANGE], sliced_info);
++            record_exit_reson(outfile_dir, CLI_3MF_NOT_SUPPORT_MACHINE_CHANGE, 0, cli_errors().at(CLI_3MF_NOT_SUPPORT_MACHINE_CHANGE), sliced_info);
+             flush_and_exit(CLI_3MF_NOT_SUPPORT_MACHINE_CHANGE);
+         }*/
+     }
+ 
+     if (!process_compatible) {
+         BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << boost::format(" %1%: process not compatible with printer.")%__LINE__;
+-        record_exit_reson(outfile_dir, CLI_PROCESS_NOT_COMPATIBLE, 0, cli_errors[CLI_PROCESS_NOT_COMPATIBLE], sliced_info);
++        record_exit_reson(outfile_dir, CLI_PROCESS_NOT_COMPATIBLE, 0, cli_errors().at(CLI_PROCESS_NOT_COMPATIBLE), sliced_info);
+         flush_and_exit(CLI_PROCESS_NOT_COMPATIBLE);
+     }
+     sliced_info.upward_machines = upward_compatible_printers;
+@@ -3281,7 +3289,7 @@
+         for (int slot = filament_count + 1; slot <= load_filament_count; slot++) {
+             if (std::find(load_filaments_index.begin(), load_filaments_index.end(), slot) == load_filaments_index.end()) {
+                 boost::nowide::cerr << boost::format("--load-filaments slot %1% is empty, but the project defines only %2% filaments, so there is none to keep in it") % slot % filament_count << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+         }
+@@ -3419,7 +3427,7 @@
+         }
+ 
+         if (ret) {
+-            record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++            record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+             flush_and_exit(ret);
+         }
+     }
+@@ -3522,7 +3530,7 @@
+         current_print_variant_count = m_print_config.option<ConfigOptionStrings>("print_extruder_variant", true)->values.size();
+ 
+         if (ret) {
+-            record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++            record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+             flush_and_exit(ret);
+         }
+     }
+@@ -3576,7 +3584,7 @@
+         if (new_process_name.empty() && ((current_extruder_count != new_extruder_count) || (current_print_variant_count != new_printer_variant_count))) {
+             if (new_default_process_name.empty()) {
+                 BOOST_LOG_TRIVIAL(error) << boost::format("machine_switch: default process configis null, should not happen, new_printer_name %1%")%new_printer_name;
+-                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                 flush_and_exit(CLI_CONFIG_FILE_ERROR);
+             }
+             else {
+@@ -3586,12 +3594,12 @@
+                 std::string config_type, config_name, filament_id, config_from, downward_printer;
+                 int ret = load_config_file(file_path, config, config_type, config_name, filament_id, config_from);
+                 if (ret) {
+-                    record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                    record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                     flush_and_exit(ret);
+                 }
+                 if ((config_type != "process") || (config_from != "system")) {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("found invalid config type %1% or from %2% in file %3% when downward_check")%config_type %config_from %file_path;
+-                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                 }
+                 BOOST_LOG_TRIVIAL(info) << boost::format("%1%, machine_switch: loaded default process config %2%, from %3%")%__LINE__ %config_name %file_path ;
+@@ -3609,7 +3617,7 @@
+ 
+                 if (ret) {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("current_is_multi_extruder %1% new_is_multi_extruder %2%, update_values failed") % current_is_multi_extruder % new_is_multi_extruder;
+-                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                 }
+             }
+@@ -3778,7 +3786,7 @@
+                 if (source_opt == nullptr) {
+                     // The key was not found in the source config, therefore it will not be initialized!
+                     BOOST_LOG_TRIVIAL(error) << boost::format("can not find %1% from filament %2%: %3%")%opt_key%filament_index%load_filaments_name[index];
+-                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                 }
+ 
+@@ -3801,7 +3809,7 @@
+                                     // opt_key does not exist in this ConfigBase and it cannot be created, because it is not defined by this->def().
+                                     // This is only possible if other is of DynamicConfig type.
+                                     BOOST_LOG_TRIVIAL(error) << boost::format("can not find option %1% from config, but can find it in different settings")%opt_key;
+-                                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                                 }
+                                 ConfigOptionVectorBase* opt_vec_dst = static_cast<ConfigOptionVectorBase*>(opt);
+@@ -3817,7 +3825,7 @@
+                                 } catch (const std::exception &ex) {   // Was an uncaught abort
+                                     BOOST_LOG_TRIVIAL(error) << boost::format("filament %1%: option %2% could not be applied: %3%") % filament_index % opt_key % ex.what();
+                                     boost::nowide::cerr << "filament " << filament_index << ": option " << opt_key << " could not be applied: " << ex.what() << std::endl;
+-                                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                                 }
+                             }
+@@ -3860,7 +3868,7 @@
+                         // opt_key does not exist in this ConfigBase and it cannot be created, because it is not defined by this->def().
+                         // This is only possible if other is of DynamicConfig type.
+                         BOOST_LOG_TRIVIAL(error) << boost::format("can not create option %1% to config, from filament %2%: %3%")%opt_key%filament_index%load_filaments_name[index];
+-                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                     }
+                     ConfigOptionVectorBase* opt_vec_dst = static_cast<ConfigOptionVectorBase*>(opt);
+@@ -3875,7 +3883,7 @@
+                         } catch (const std::exception &ex) {   // Was an uncaught abort
+                             BOOST_LOG_TRIVIAL(error) << boost::format("filament %1%: option %2% could not be applied: %3%") % filament_index % opt_key % ex.what();
+                             boost::nowide::cerr << "filament " << filament_index << ": option " << opt_key << " could not be applied: " << ex.what() << std::endl;
+-                            record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                            record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                             flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                         }
+ 
+@@ -4047,7 +4055,7 @@
+             if (filament_is_support->size() != project_filament_count)
+             {
+                 BOOST_LOG_TRIVIAL(error) << boost::format("filament_is_support's count %1% not equal to filament_colour's size %2%")%filament_is_support->size() %project_filament_count;
+-                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                 flush_and_exit(CLI_CONFIG_FILE_ERROR);
+             }
+ 
+@@ -4358,7 +4366,7 @@
+             BOOST_LOG_TRIVIAL(error) << boost::format("mixed filament slot %1% has no filament of its own, only %2% filaments are loaded; "
+                                                       "load one filament per slot, including each mixed one")
+                                             % (slot + 1) % filament_count;
+-            record_exit_reson(outfile_dir, CLI_MIXED_FILAMENT_INVALID, 0, cli_errors[CLI_MIXED_FILAMENT_INVALID], sliced_info);
++            record_exit_reson(outfile_dir, CLI_MIXED_FILAMENT_INVALID, 0, cli_errors().at(CLI_MIXED_FILAMENT_INVALID), sliced_info);
+             flush_and_exit(CLI_MIXED_FILAMENT_INVALID);
+         }
+     }
+@@ -4383,7 +4391,7 @@
+         normalize_filament_values_to_variants(m_print_config);
+     } else {
+         boost::nowide::cerr << "invalid printer_technology " << std::endl;
+-        record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors[CLI_INVALID_PRINTER_TECH], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors().at(CLI_INVALID_PRINTER_TECH), sliced_info);
+         flush_and_exit(CLI_INVALID_PRINTER_TECH);
+         /*assert(printer_technology == ptSLA);
+         sla_print_config.filename_format.value = "[input_filename_base].sl1";
+@@ -4403,7 +4411,7 @@
+         boost::nowide::cerr << "Param values in 3mf/config error: "<< std::endl;
+         for (std::map<std::string, std::string>::iterator it=validity.begin(); it!=validity.end(); ++it)
+             boost::nowide::cerr << it->first <<": "<< it->second << std::endl;
+-        record_exit_reson(outfile_dir, CLI_INVALID_VALUES_IN_3MF, 0, cli_errors[CLI_INVALID_VALUES_IN_3MF], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_VALUES_IN_3MF, 0, cli_errors().at(CLI_INVALID_VALUES_IN_3MF), sliced_info);
+         flush_and_exit(CLI_INVALID_VALUES_IN_3MF);
+     }
+ 
+@@ -4543,7 +4551,7 @@
+         {
+             BOOST_LOG_TRIVIAL(error) << boost::format("old printable size {%1%, %2%, %3%} is larger than new printable size {%4%, %5%, %6%}, the object size should be limited")
+                 %old_printable_width %old_printable_depth %old_printable_height %current_printable_width %current_printable_depth %current_printable_height;
+-            /*record_exit_reson(outfile_dir, CLI_PRINTABLE_SIZE_REDUCED, 0, cli_errors[CLI_PRINTABLE_SIZE_REDUCED], sliced_info);
++            /*record_exit_reson(outfile_dir, CLI_PRINTABLE_SIZE_REDUCED, 0, cli_errors().at(CLI_PRINTABLE_SIZE_REDUCED), sliced_info);
+             flush_and_exit(CLI_PRINTABLE_SIZE_REDUCED);*/
+             shrink_to_new_bed = 2;
+         }
+@@ -4874,12 +4882,12 @@
+             std::string file_path = use_default?(default_path+file+".json"):file;
+             int ret = load_config_file(file_path, config, config_type, config_name, filament_id, config_from);
+             if (ret) {
+-                record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
++                record_exit_reson(outfile_dir, ret, 0, cli_errors().at(ret), sliced_info);
+                 flush_and_exit(ret);
+             }
+             if ((config_type != "machine") || (config_from != "system")) {
+                 BOOST_LOG_TRIVIAL(info) << boost::format("found invalid config type %1% or from %2% in file %3% when downward_check")%config_type %config_from %file_path;
+-                record_exit_reson(outfile_dir, ret, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, ret, 0, cli_errors().at(CLI_CONFIG_FILE_ERROR), sliced_info);
+                 flush_and_exit(ret);
+ 
+             }
+@@ -5046,12 +5054,12 @@
+         if (opt_key == "assemble") {
+             if (clone_objects.size() > 0) {
+                 BOOST_LOG_TRIVIAL(error) << "Invalid params: can not set assemble and clone_objects together." << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+             if (m_models.empty()) {
+                 boost::nowide::cerr << "Invalid params: --assemble needs at least one input model." << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+             Model m;
+@@ -5079,12 +5087,12 @@
+             else {
+                 if (plate_to_slice == 0) {
+                     BOOST_LOG_TRIVIAL(error) << "Invalid params: can not set repetitions when slice all." << std::endl;
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                     flush_and_exit(CLI_INVALID_PARAMS);
+                 }
+                 else if (plate_to_slice > partplate_list.get_plate_count()) {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("Invalid params:invalid plate %1% to slice, total %2%")%plate_to_slice %partplate_list.get_plate_count();
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                     flush_and_exit(CLI_INVALID_PARAMS);
+                 }
+ 
+@@ -5155,7 +5163,7 @@
+                     }
+                 } catch (std::exception &ex) {
+                     boost::nowide::cerr << "error: " << ex.what() << std::endl;
+-                    record_exit_reson(outfile_dir, CLI_COPY_OBJECTS_ERROR, 0, cli_errors[CLI_COPY_OBJECTS_ERROR], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_COPY_OBJECTS_ERROR, 0, cli_errors().at(CLI_COPY_OBJECTS_ERROR), sliced_info);
+                     flush_and_exit(CLI_COPY_OBJECTS_ERROR);
+                 }
+             }
+@@ -5232,7 +5240,7 @@
+                 if (sscanf(value.c_str(), "%lf,%lf,%lf%n", &v.x(), &v.y(), &v.z(), &consumed) != 3 || consumed != int(value.size()) ||
+                     !v.allFinite() || (opt_key == "ground_face_normal" && v.norm() < EPSILON)) {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("Invalid params: %1% expects three comma-separated numbers, got \"%2%\"") % opt_key % value;
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                     flush_and_exit(CLI_INVALID_PARAMS);
+                 }
+                 if (opt_key == "ground_face_normal")
+@@ -5270,7 +5278,7 @@
+                 }
+                 if (laid == 0 && missed > 0) {
+                     BOOST_LOG_TRIVIAL(error) << boost::format("Invalid params: %1%: no face of any object contains the point") % opt_key;
+-                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                    record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                     flush_and_exit(CLI_INVALID_PARAMS);
+                 }
+             }
+@@ -5278,7 +5286,7 @@
+             float ratio = m_config.opt_float(opt_key);
+             if (ratio <= 0.f) {
+                 BOOST_LOG_TRIVIAL(error) << boost::format("Invalid params:invalid scale ratio %1%")%ratio;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+             for (auto &model : m_models)
+@@ -5289,7 +5297,7 @@
+             const Vec3d &opt = m_config.opt<ConfigOptionPoint3>(opt_key)->value;
+             if (opt.x() <= 0 || opt.y() <= 0 || opt.z() <= 0) {
+                 boost::nowide::cerr << "--scale-to-fit requires a positive volume" << std::endl;
+-                record_exit_reson(outfile_dir, CLI_SCALE_TO_FIT_ERROR, 0, cli_errors[CLI_SCALE_TO_FIT_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_SCALE_TO_FIT_ERROR, 0, cli_errors().at(CLI_SCALE_TO_FIT_ERROR), sliced_info);
+                 flush_and_exit(CLI_SCALE_TO_FIT_ERROR);
+             }
+             for (auto &model : m_models)
+@@ -5394,7 +5402,7 @@
+                     }
+         } else {
+             boost::nowide::cerr << "error: option not implemented yet: " << opt_key << std::endl;
+-            record_exit_reson(outfile_dir, CLI_UNSUPPORTED_OPERATION, 0, cli_errors[CLI_UNSUPPORTED_OPERATION], sliced_info);
++            record_exit_reson(outfile_dir, CLI_UNSUPPORTED_OPERATION, 0, cli_errors().at(CLI_UNSUPPORTED_OPERATION), sliced_info);
+             flush_and_exit(CLI_UNSUPPORTED_OPERATION);
+         }
+     }
+@@ -5426,7 +5434,7 @@
+     if ((plate_to_slice < 0) || (plate_to_slice > partplate_list.get_plate_count()))
+     {
+         BOOST_LOG_TRIVIAL(error) << boost::format("invalid plate id %1%, total %2%")%plate_to_slice %partplate_list.get_plate_count();
+-        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+         flush_and_exit(CLI_INVALID_PARAMS);
+     }
+     else if (plate_to_slice > 0){
+@@ -5514,7 +5522,7 @@
+         if (plate_count != partplate_list.get_plate_count())
+         {
+             BOOST_LOG_TRIVIAL(error) << boost::format("mismatch plate count, to_assemble %1%, generated %2%") % plate_count % partplate_list.get_plate_count();
+-            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+             flush_and_exit(CLI_INVALID_PARAMS);
+         }
+ 
+@@ -5678,7 +5686,7 @@
+                     if (ap.bed_idx != i)
+                     {
+                         BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(":arrange failed: ap.name %1% ap.bed_idx %2%, plate index %3%") % ap.name % ap.bed_idx % i;
+-                        record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors[CLI_OBJECT_ARRANGE_FAILED], sliced_info);
++                        record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors().at(CLI_OBJECT_ARRANGE_FAILED), sliced_info);
+                         flush_and_exit(CLI_OBJECT_ARRANGE_FAILED);
+                     }
+                 }
+@@ -6156,7 +6164,7 @@
+                             if (ap.bed_idx != (plate_to_slice-1))
+                             {
+                                 BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(":arrange failed: ap.name %1% ap.bed_idx %2%, plate index %3%")% ap.name % ap.bed_idx % (plate_to_slice-1);
+-                                record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors[CLI_OBJECT_ARRANGE_FAILED], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors().at(CLI_OBJECT_ARRANGE_FAILED), sliced_info);
+                                 flush_and_exit(CLI_OBJECT_ARRANGE_FAILED);
+                             }
+                             bed_idx_max = std::max(ap.bed_idx, bed_idx_max);
+@@ -6257,7 +6265,7 @@
+                                     }
+                                     BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": try new count %1%, low_duplicate_count %2%, up_duplicate_count %3%")%duplicate_count %low_duplicate_count %up_duplicate_count;
+                                 }
+-                                //record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors[CLI_OBJECT_ARRANGE_FAILED], sliced_info);
++                                //record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors().at(CLI_OBJECT_ARRANGE_FAILED), sliced_info);
+                                 //flush_and_exit(CLI_OBJECT_ARRANGE_FAILED);
+                                 failed_this_time = true;
+                                 break;
+@@ -6301,7 +6309,7 @@
+                     {
+                         if (real_duplicate_count <= 1) {
+                             BOOST_LOG_TRIVIAL(warning) << boost::format("no object can be placed under single object mode, restore to the original model and plates also, orig_wipe_x %1%, orig_wipe_y %2%")%orig_wipe_x %orig_wipe_y;
+-                            //record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors[CLI_OBJECT_ARRANGE_FAILED], sliced_info);
++                            //record_exit_reson(outfile_dir, CLI_OBJECT_ARRANGE_FAILED, 0, cli_errors().at(CLI_OBJECT_ARRANGE_FAILED), sliced_info);
+                             //flush_and_exit(CLI_OBJECT_ARRANGE_FAILED);
+                             finished_arrange = true;
+                             model = original_model;
+@@ -6437,19 +6445,19 @@
+             load_slice_data_dir = m_config.opt_string(opt_key);
+             if (export_slicedata) {
+                 BOOST_LOG_TRIVIAL(error) << "should not set load_slicedata and export_slicedata together." << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+             else if (duplicate_count > 0)
+             {
+                 BOOST_LOG_TRIVIAL(error) << "should not set load_slicedata when set repetitions." << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+             else if (shrink_to_new_bed > 0)
+             {
+                 BOOST_LOG_TRIVIAL(warning) << "use load_slicedata when shrink_to_new_bed." << std::endl;
+-                //record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                //record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 //flush_and_exit(CLI_INVALID_PARAMS);
+             }
+         } else if (opt_key == "export_settings") {
+@@ -6487,7 +6495,7 @@
+ #endif
+             for (Model &m : m_models)
+                 m.remove_backup_path_if_exist();
+-            record_exit_reson(outfile_dir, CLI_SUCCESS, plate_to_slice, cli_errors[CLI_SUCCESS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_SUCCESS, plate_to_slice, cli_errors().at(CLI_SUCCESS), sliced_info);
+             boost::nowide::cerr.flush();
+             return CLI_SUCCESS;
+         } else if (opt_key == "inspect_paint") {
+@@ -6511,7 +6519,7 @@
+ #endif
+             for (Model &m : m_models)
+                 m.remove_backup_path_if_exist();
+-            record_exit_reson(outfile_dir, CLI_SUCCESS, plate_to_slice, cli_errors[CLI_SUCCESS], sliced_info);
++            record_exit_reson(outfile_dir, CLI_SUCCESS, plate_to_slice, cli_errors().at(CLI_SUCCESS), sliced_info);
+             boost::nowide::cerr.flush();
+             return CLI_SUCCESS;
+         } else if (opt_key == "uptodate") {
+@@ -6528,7 +6536,7 @@
+             for (auto &model : m_models)
+                 model.add_default_instances();
+             if (! this->export_models(IO::STL)) {
+-                record_exit_reson(outfile_dir, CLI_EXPORT_STL_ERROR, 0, cli_errors[CLI_EXPORT_STL_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_EXPORT_STL_ERROR, 0, cli_errors().at(CLI_EXPORT_STL_ERROR), sliced_info);
+                 flush_and_exit(CLI_EXPORT_STL_ERROR);
+             }
+         } else if (opt_key == "export_stls") {
+@@ -6536,14 +6544,14 @@
+             for (auto &model : m_models)
+                 model.add_default_instances();
+             if (! this->export_models(IO::STL, export_stls_dir)) {
+-                record_exit_reson(outfile_dir, CLI_EXPORT_STL_ERROR, 0, cli_errors[CLI_EXPORT_STL_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_EXPORT_STL_ERROR, 0, cli_errors().at(CLI_EXPORT_STL_ERROR), sliced_info);
+                 flush_and_exit(CLI_EXPORT_STL_ERROR);
+             }
+         } else if (opt_key == "export_obj") {
+             for (auto &model : m_models)
+                 model.add_default_instances();
+             if (! this->export_models(IO::OBJ)) {
+-                record_exit_reson(outfile_dir, CLI_EXPORT_OBJ_ERROR, 0, cli_errors[CLI_EXPORT_OBJ_ERROR], sliced_info);
++                record_exit_reson(outfile_dir, CLI_EXPORT_OBJ_ERROR, 0, cli_errors().at(CLI_EXPORT_OBJ_ERROR), sliced_info);
+                 flush_and_exit(CLI_EXPORT_OBJ_ERROR);
+             }
+         }/* else if (opt_key == "export_amf") {
+@@ -6564,7 +6572,7 @@
+             export_slice_data_dir = m_config.opt_string(opt_key);
+             if (load_slicedata) {
+                 BOOST_LOG_TRIVIAL(error) << "should not set load_slicedata and export_slicedata together." << std::endl;
+-                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                 flush_and_exit(CLI_INVALID_PARAMS);
+             }
+         } else if (opt_key == "slice") {
+@@ -6576,11 +6584,11 @@
+ 
+             /*if (opt_key == "export_gcode" && printer_technology == ptSLA) {
+                 boost::nowide::cerr << "error: cannot export G-code for an FFF configuration" << std::endl;
+-                record_exit_reson(outfile_dir, 1, 0, cli_errors[1], sliced_info);
++                record_exit_reson(outfile_dir, 1, 0, cli_errors().at(1), sliced_info);
+                 flush_and_exit(1);
+             } else if (opt_key == "export_sla" && printer_technology == ptFFF) {
+                 boost::nowide::cerr << "error: cannot export SLA slices for a SLA configuration" << std::endl;
+-                record_exit_reson(outfile_dir, 1, 0, cli_errors[1], sliced_info);
++                record_exit_reson(outfile_dir, 1, 0, cli_errors().at(1), sliced_info);
+                 flush_and_exit(1);
+             }*/
+             BOOST_LOG_TRIVIAL(info) << "Need to slice for plate "<<plate_to_slice <<", total plate count "<<partplate_list.get_plate_count()<<" partplates!" << std::endl;
+@@ -6690,7 +6698,7 @@
+ 
+                         if (count == 0) {
+                             BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": Nothing to be sliced, Either the print is empty or no object is fully inside the print volume before apply." << std::endl;
+-                            std::string no_objects_reason = cli_errors[CLI_NO_SUITABLE_OBJECTS];
++                            std::string no_objects_reason = cli_errors().at(CLI_NO_SUITABLE_OBJECTS);
+                             if (arranged_without_rotations) {
+                                 //ORCA: result.json is only written on Linux, so also print the reason to stderr.
+                                 no_objects_reason = "No object is fully inside the print volume. Arrange ran without rotations."
+@@ -6744,7 +6752,7 @@
+                                     if (i->print_volume_state == ModelInstancePVS_Partly_Outside)
+                                     {
+                                         BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": Found Object " << model_object->name <<" partly inside, can not be sliced." << std::endl;
+-                                        record_exit_reson(outfile_dir, CLI_OBJECTS_PARTLY_INSIDE, index+1, cli_errors[CLI_OBJECTS_PARTLY_INSIDE], sliced_info);
++                                        record_exit_reson(outfile_dir, CLI_OBJECTS_PARTLY_INSIDE, index+1, cli_errors().at(CLI_OBJECTS_PARTLY_INSIDE), sliced_info);
+                                         flush_and_exit(CLI_OBJECTS_PARTLY_INSIDE);
+                                     }
+                                     else if (i->print_volume_state == ModelInstancePVS_Inside)
+@@ -6766,7 +6774,7 @@
+                                                 if ((max_triangle_count_per_plate != 0) && (triangle_count > max_triangle_count_per_plate))
+                                                 {
+                                                     BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": triangle count " << triangle_count <<" exceeds the limit:" << max_triangle_count_per_plate;
+-                                                    record_exit_reson(outfile_dir, CLI_TRIANGLE_COUNT_EXCEEDS_LIMIT, index+1, cli_errors[CLI_TRIANGLE_COUNT_EXCEEDS_LIMIT], sliced_info);
++                                                    record_exit_reson(outfile_dir, CLI_TRIANGLE_COUNT_EXCEEDS_LIMIT, index+1, cli_errors().at(CLI_TRIANGLE_COUNT_EXCEEDS_LIMIT), sliced_info);
+                                                     flush_and_exit(CLI_TRIANGLE_COUNT_EXCEEDS_LIMIT);
+                                                 }
+ 
+@@ -6798,7 +6806,7 @@
+ 
+                             if (printable_instances == 0) {
+                                 BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": Nothing to be sliced, after skipping "<<skipped_count<<" objects."<< std::endl;
+-                                record_exit_reson(outfile_dir, CLI_NO_SUITABLE_OBJECTS_AFTER_SKIP, index+1, cli_errors[CLI_NO_SUITABLE_OBJECTS_AFTER_SKIP], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_NO_SUITABLE_OBJECTS_AFTER_SKIP, index+1, cli_errors().at(CLI_NO_SUITABLE_OBJECTS_AFTER_SKIP), sliced_info);
+                                 flush_and_exit(CLI_NO_SUITABLE_OBJECTS_AFTER_SKIP);
+                             }
+ 
+@@ -6816,7 +6824,7 @@
+                             bool tpu_valid = part_plate->check_tpu_printable_status(m_print_config, used_tpu_filaments);
+                             if (!tpu_valid) {
+                                 BOOST_LOG_TRIVIAL(error) << boost::format("plate %1% : Found 2 or more tpu filaments on plate ") % (index + 1);
+-                                record_exit_reson(outfile_dir, CLI_ONLY_ONE_TPU_SUPPORTED, index + 1, cli_errors[CLI_ONLY_ONE_TPU_SUPPORTED], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_ONLY_ONE_TPU_SUPPORTED, index + 1, cli_errors().at(CLI_ONLY_ONE_TPU_SUPPORTED), sliced_info);
+                                 flush_and_exit(CLI_ONLY_ONE_TPU_SUPPORTED);
+                             }
+ 
+@@ -6845,7 +6853,7 @@
+                                         continue;
+                                     BOOST_LOG_TRIVIAL(error) << boost::format("plate %1%: mixed filament %2% mixes components of different filament types")
+                                                                     % (index + 1) % (slot + 1);
+-                                    record_exit_reson(outfile_dir, CLI_MIXED_FILAMENT_INVALID, index + 1, cli_errors[CLI_MIXED_FILAMENT_INVALID], sliced_info);
++                                    record_exit_reson(outfile_dir, CLI_MIXED_FILAMENT_INVALID, index + 1, cli_errors().at(CLI_MIXED_FILAMENT_INVALID), sliced_info);
+                                     flush_and_exit(CLI_MIXED_FILAMENT_INVALID);
+                                 }
+                             }
+@@ -6890,7 +6898,7 @@
+                                     if (!conflict_filament_vector.empty())
+                                     {
+                                         BOOST_LOG_TRIVIAL(error) << boost::format("plate %1% : some filaments can not be mapped under auto mode for multi extruder printer ")% (index + 1);
+-                                        record_exit_reson(outfile_dir, CLI_FILAMENT_CAN_NOT_MAP, index + 1, cli_errors[CLI_FILAMENT_CAN_NOT_MAP], sliced_info);
++                                        record_exit_reson(outfile_dir, CLI_FILAMENT_CAN_NOT_MAP, index + 1, cli_errors().at(CLI_FILAMENT_CAN_NOT_MAP), sliced_info);
+                                         flush_and_exit(CLI_FILAMENT_CAN_NOT_MAP);
+                                     }
+                                 }
+@@ -6966,7 +6974,7 @@
+                                              !m_extra_config.has("filament_map"))) {
+                                             BOOST_LOG_TRIVIAL(error)
+                                                 << boost::format("%1%, can not find filament_volume_map/filament_nozzle_map/filament_map under Nozzle Manual mode") % __LINE__;
+-                                            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, index + 1, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                                            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, index + 1, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                                             flush_and_exit(CLI_INVALID_PARAMS);
+                                         }
+ 
+@@ -7008,7 +7016,7 @@
+                                     else if (!support_multi_nozzle && (mode == fmmNozzleManual)) {
+                                         BOOST_LOG_TRIVIAL(error)
+                                             << boost::format("%1%, Nozzle Manual mode not supported for %2%") % __LINE__ % new_printer_name;
+-                                        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, index + 1, cli_errors[CLI_INVALID_PARAMS], sliced_info);
++                                        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, index + 1, cli_errors().at(CLI_INVALID_PARAMS), sliced_info);
+                                         flush_and_exit(CLI_INVALID_PARAMS);
+                                     }
+ 
+@@ -7018,7 +7026,7 @@
+                                         if (unprintable_filament_ids[filament_extruder - 1].find(index + 1) != unprintable_filament_ids[filament_extruder - 1].end())
+                                         {
+                                             BOOST_LOG_TRIVIAL(error) << boost::format("plate %1% : some filaments can not be mapped under manual mode for multi extruder printer ") % (index + 1);
+-                                            record_exit_reson(outfile_dir, CLI_FILAMENT_CAN_NOT_MAP, index + 1, cli_errors[CLI_FILAMENT_CAN_NOT_MAP], sliced_info);
++                                            record_exit_reson(outfile_dir, CLI_FILAMENT_CAN_NOT_MAP, index + 1, cli_errors().at(CLI_FILAMENT_CAN_NOT_MAP), sliced_info);
+                                             flush_and_exit(CLI_FILAMENT_CAN_NOT_MAP);
+                                         }
+                                     }
+@@ -7040,7 +7048,7 @@
+                                                                    "plate %1% : filament %2% can not be printed on extruder %3%, under manual mode for multi extruder printer") %
+                                                                    (index + 1) % filament_type % filament_extruder;
+                                                         record_exit_reson(outfile_dir, CLI_FILAMENTS_NOT_SUPPORTED_BY_EXTRUDER, index + 1,
+-                                                                          cli_errors[CLI_FILAMENTS_NOT_SUPPORTED_BY_EXTRUDER], sliced_info);
++                                                                          cli_errors().at(CLI_FILAMENTS_NOT_SUPPORTED_BY_EXTRUDER), sliced_info);
+                                                         flush_and_exit(CLI_FILAMENTS_NOT_SUPPORTED_BY_EXTRUDER);
+                                                     }
+                                                 }
+@@ -7173,7 +7181,7 @@
+                                 if (no_check)
+                                     record_exit_reson(outfile_dir, validate_error, index+1, err.string, sliced_info);
+                                 else
+-                                    record_exit_reson(outfile_dir, validate_error, index+1, cli_errors[validate_error], sliced_info);
++                                    record_exit_reson(outfile_dir, validate_error, index+1, cli_errors().at(validate_error), sliced_info);
+                                 flush_and_exit(validate_error);
+                             }
+                         }
+@@ -7184,7 +7192,7 @@
+ 
+                         if (print->empty()) {
+                             BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": Nothing to be sliced, Either the print is empty or no object is fully inside the print volume after apply." << std::endl;
+-                            record_exit_reson(outfile_dir, CLI_NO_SUITABLE_OBJECTS, index+1, cli_errors[CLI_NO_SUITABLE_OBJECTS], sliced_info);
++                            record_exit_reson(outfile_dir, CLI_NO_SUITABLE_OBJECTS, index+1, cli_errors().at(CLI_NO_SUITABLE_OBJECTS), sliced_info);
+                             flush_and_exit(CLI_NO_SUITABLE_OBJECTS);
+                         }
+                         else {
+@@ -7272,7 +7280,7 @@
+                                     std::string conflict_result = print_fff->get_conflict_string();
+                                     if (!conflict_result.empty()) {
+                                        BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": found slicing result conflict!"<< std::endl;
+-                                       record_exit_reson(outfile_dir, CLI_GCODE_PATH_CONFLICTS, index+1, cli_errors[CLI_GCODE_PATH_CONFLICTS], sliced_info);
++                                       record_exit_reson(outfile_dir, CLI_GCODE_PATH_CONFLICTS, index+1, cli_errors().at(CLI_GCODE_PATH_CONFLICTS), sliced_info);
+                                        flush_and_exit(CLI_GCODE_PATH_CONFLICTS);
+                                     }
+ 
+@@ -7294,7 +7302,7 @@
+                                                                        nlohmann::json{{"plate_id", index+1}, {"text", status.text}});
+                                                     if (sliced_info.strict_mode) {
+                                                         sliced_info.sliced_plates.push_back(sliced_plate_info);
+-                                                        record_exit_reson(outfile_dir, CLI_SLICING_ERROR, index+1, cli_errors[CLI_SLICING_ERROR], sliced_info);
++                                                        record_exit_reson(outfile_dir, CLI_SLICING_ERROR, index+1, cli_errors().at(CLI_SLICING_ERROR), sliced_info);
+                                                         flush_and_exit(CLI_SLICING_ERROR);
+                                                     }
+                                                 }
+@@ -7306,7 +7314,7 @@
+                                                             || status.message_type == PrintStateBase::SlicingGcodeOverlap)
+                                                         {
+                                                             sliced_info.sliced_plates.push_back(sliced_plate_info);
+-                                                            record_exit_reson(outfile_dir, CLI_SLICING_ERROR, index+1, cli_errors[CLI_SLICING_ERROR], sliced_info);
++                                                            record_exit_reson(outfile_dir, CLI_SLICING_ERROR, index+1, cli_errors().at(CLI_SLICING_ERROR), sliced_info);
+                                                             flush_and_exit(CLI_SLICING_ERROR);
+                                                         }
+                                                     }
+@@ -7339,7 +7347,7 @@
+                                         else
+                                             BOOST_LOG_TRIVIAL(error) << "plate " << index + 1 << ": found gcode in unprintable area of multi extruder printers! gcode_result->gcode_check_result.error_code = "
+                                                 << gcode_result->gcode_check_result.error_code << std::endl;
+-                                        record_exit_reson(outfile_dir, CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, index + 1, cli_errors[CLI_GCODE_PATH_IN_UNPRINTABLE_AREA], sliced_info);
++                                        record_exit_reson(outfile_dir, CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, index + 1, cli_errors().at(CLI_GCODE_PATH_IN_UNPRINTABLE_AREA), sliced_info);
+                                         flush_and_exit(CLI_GCODE_PATH_IN_UNPRINTABLE_AREA);
+                                     }
+                                     // Without an output directory the G-code is a temporary file, kept only in an exported 3MF.
+@@ -7348,7 +7356,7 @@
+                                             export_gcode_statistics(*gcode_result, gcode_statistics_path(outfile));
+                                         } catch (const std::exception &ex) {
+                                             BOOST_LOG_TRIVIAL(error) << "plate " << index + 1 << ": " << ex.what();
+-                                            record_exit_reson(outfile_dir, CLI_EXPORT_STATISTICS_ERROR, index + 1, cli_errors[CLI_EXPORT_STATISTICS_ERROR], sliced_info);
++                                            record_exit_reson(outfile_dir, CLI_EXPORT_STATISTICS_ERROR, index + 1, cli_errors().at(CLI_EXPORT_STATISTICS_ERROR), sliced_info);
+                                             flush_and_exit(CLI_EXPORT_STATISTICS_ERROR);
+                                         }
+                                     }
+@@ -7365,7 +7373,7 @@
+                                 /*if (outfile != outfile_final) {
+                                     if (Slic3r::rename_file(outfile, outfile_final)) {
+                                         boost::nowide::cerr << "Renaming file " << outfile << " to " << outfile_final << " failed" << std::endl;
+-                                        record_exit_reson(outfile_dir, 1, index+1, cli_errors[1], sliced_info);
++                                        record_exit_reson(outfile_dir, 1, index+1, cli_errors().at(1), sliced_info);
+                                         flush_and_exit(1);
+                                     }
+                                     outfile = outfile_final;
+@@ -7390,7 +7398,7 @@
+                                         export_slicedata_error = true;
+                                         if (fs::exists(plate_dir))
+                                             fs::remove_all(plate_dir);
+-                                        record_exit_reson(outfile_dir, ret, index+1, cli_errors[ret], sliced_info);
++                                        record_exit_reson(outfile_dir, ret, index+1, cli_errors().at(ret), sliced_info);
+                                         flush_and_exit(ret);
+                                     }
+                                 }
+@@ -7404,7 +7412,7 @@
+                                         sliced_plate_info.warning_message = (boost::format("plate %1%'s slice time %2% exceeds the limit %3%, return error.")%(index+1) %time_cost %max_slicing_time_per_plate).str();
+                                         BOOST_LOG_TRIVIAL(error) << sliced_plate_info.warning_message;
+                                         sliced_info.sliced_plates.push_back(sliced_plate_info);
+-                                        record_exit_reson(outfile_dir, CLI_SLICING_TIME_EXCEEDS_LIMIT, index+1, cli_errors[CLI_SLICING_TIME_EXCEEDS_LIMIT], sliced_info);
++                                        record_exit_reson(outfile_dir, CLI_SLICING_TIME_EXCEEDS_LIMIT, index+1, cli_errors().at(CLI_SLICING_TIME_EXCEEDS_LIMIT), sliced_info);
+                                         flush_and_exit(CLI_SLICING_TIME_EXCEEDS_LIMIT);
+                                     }
+                                 }
+@@ -7419,7 +7427,7 @@
+                                 BOOST_LOG_TRIVIAL(error) << "found slicing or export error for partplate "<<index+1 << std::endl;
+                                 boost::nowide::cerr << ex.what() << std::endl;
+                                 //continue;
+-                                record_exit_reson(outfile_dir, CLI_SLICING_ERROR, index+1, cli_errors[CLI_SLICING_ERROR], sliced_info);
++                                record_exit_reson(outfile_dir, CLI_SLICING_ERROR, index+1, cli_errors().at(CLI_SLICING_ERROR), sliced_info);
+                                 flush_and_exit(CLI_SLICING_ERROR);
+                             }
+                         }
+@@ -7469,7 +7477,7 @@
+             }
+         } else {
+             boost::nowide::cerr << "error: option not supported yet: " << opt_key << std::endl;
+-            record_exit_reson(outfile_dir, CLI_UNSUPPORTED_OPERATION, 0, cli_errors[CLI_UNSUPPORTED_OPERATION], sliced_info);
++            record_exit_reson(outfile_dir, CLI_UNSUPPORTED_OPERATION, 0, cli_errors().at(CLI_UNSUPPORTED_OPERATION), sliced_info);
+             flush_and_exit(CLI_UNSUPPORTED_OPERATION);
+         }
+     }
+@@ -8224,7 +8232,7 @@
+                                 calibration_thumbnails, plate_bboxes, &m_print_config, minimum_save, plate_to_slice - 1))
+         {
+             release_PlateData_list(plate_data_list);
+-            record_exit_reson(outfile_dir, CLI_EXPORT_3MF_ERROR, 0, cli_errors[CLI_EXPORT_3MF_ERROR], sliced_info);
++            record_exit_reson(outfile_dir, CLI_EXPORT_3MF_ERROR, 0, cli_errors().at(CLI_EXPORT_3MF_ERROR), sliced_info);
+             flush_and_exit(CLI_EXPORT_3MF_ERROR);
+         }
+ 
+@@ -8272,16 +8280,18 @@
+     if (duplicate_count > 0)
+     {
+         record_key_values["sliced_count"] = std::to_string(duplicate_count+1);
+-        record_exit_reson(outfile_dir, 0, plate_to_slice, cli_errors[0], sliced_info, record_key_values);
++        record_exit_reson(outfile_dir, 0, plate_to_slice, cli_errors().at(0), sliced_info, record_key_values);
+     }
+     else {
+-        record_exit_reson(outfile_dir, 0, plate_to_slice, cli_errors[0], sliced_info);
++        record_exit_reson(outfile_dir, 0, plate_to_slice, cli_errors().at(0), sliced_info);
+     }
+ 
+     boost::nowide::cout.flush();
+     boost::nowide::cerr.flush();
+ 
+     return 0;
++    };
++    return run_cli_body();
+ }
+ 
+ bool CLI::setup(int argc, char **argv)
+diff -ruN a/src/libslic3r/GCode/GCodeProcessor.cpp orca/src/libslic3r/GCode/GCodeProcessor.cpp
+--- a/src/libslic3r/GCode/GCodeProcessor.cpp	2026-12-23 20:25:43
++++ b/src/libslic3r/GCode/GCodeProcessor.cpp	2026-12-25 03:20:50
+@@ -104,7 +104,10 @@
+ 
+ namespace Slic3r {
+ 
+-const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
++const std::vector<std::string>& GCodeProcessor::Reserved_Tags()
++{
++    // BORC-77: only the G-code preview parser reads this tag list; build it on first use.
++    static const std::vector<std::string> tags = {
+     " FEATURE: ",
+     " WIPE_START",
+     " WIPE_END",
+@@ -147,8 +150,13 @@
+     " OVERHANG_LINE: ",
+     " OVERHANG_LINE_APPLY"
+ };
++    return tags;
++}
+ 
+-const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
++const std::vector<std::string>& GCodeProcessor::Reserved_Tags_compatible()
++{
++    // BORC-77: only the G-code preview parser reads this tag list; build it on first use.
++    static const std::vector<std::string> tags = {
+     "TYPE:",
+     "WIPE_START",
+     "WIPE_END",
+@@ -187,6 +195,8 @@
+     "OVERHANG_LINE:",
+     "OVERHANG_LINE_APPLY"
+ };
++    return tags;
++}
+ 
+ 
+ const std::string GCodeProcessor::Flush_Start_Tag = " FLUSH_START";
+@@ -2847,7 +2857,7 @@
+     CNumericLocalesSetter locales_setter;
+ 
+     GCodeReader parser;
+-    auto& _tags = is_bbl_printer ? Reserved_Tags : Reserved_Tags_compatible;
++    const auto& _tags = is_bbl_printer ? Reserved_Tags() : Reserved_Tags_compatible();
+     parser.parse_buffer(gcode, [&ret, &found_tag, max_count, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
+         std::string comment = line.raw();
+         // Orca: an indented tag is processed as a tag too, see process_gcode_line()
+diff -ruN a/src/libslic3r/GCode/GCodeProcessor.hpp orca/src/libslic3r/GCode/GCodeProcessor.hpp
+--- a/src/libslic3r/GCode/GCodeProcessor.hpp	2026-12-23 20:25:43
++++ b/src/libslic3r/GCode/GCodeProcessor.hpp	2026-12-25 03:20:50
+@@ -695,8 +695,8 @@
+ 
+     class GCodeProcessor
+     {
+-        static const std::vector<std::string> Reserved_Tags;
+-        static const std::vector<std::string> Reserved_Tags_compatible;
++        static const std::vector<std::string>& Reserved_Tags();
++        static const std::vector<std::string>& Reserved_Tags_compatible();
+         static const std::string Flush_Start_Tag;
+         static const std::string Flush_End_Tag;
+         static const std::string VFlush_Start_Tag;
+@@ -784,7 +784,7 @@
+         // Whether one of the semicolon-separated fields of an inline comment (the text after its first ';') is the
+         // inline marker `tag` (OVERHANG_LINE_APPLY or OVERHANG_ARC_APPLY), in either tag dialect.
+         static bool has_inline_tag(std::string_view comment, ETags tag);
+-        static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
++        static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags()[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible()[static_cast<unsigned char>(tag)]; }
+         // checks the given gcode for reserved tags and returns true when finding any
+         // (the first max_count found tags are returned into found_tag)
+         static bool contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag, bool is_bbl_printer);
+diff -ruN a/src/libslic3r/PlaceholderParser.cpp orca/src/libslic3r/PlaceholderParser.cpp
+--- a/src/libslic3r/PlaceholderParser.cpp	2026-12-23 20:25:43
++++ b/src/libslic3r/PlaceholderParser.cpp	2026-12-25 03:20:50
+@@ -951,7 +951,7 @@
+         const std::set<std::string> *deferred_tags = nullptr;
+ 
+         // Table to translate symbol tag to a human readable error message.
+-        static std::map<std::string, std::string> tag_to_error_message;
++        static const std::map<std::string, std::string>& tag_to_error_message();
+ 
+         size_t get_extruder_id() const {
+             if (external_config != nullptr) {
+@@ -1923,8 +1923,8 @@
+                 // TRN Custom G-code error. %1% is the line number, %2% the reason.
+                 msg += Slic3r::format(_u8L("Parsing error at line %1%: %2%"), line_nr, Slic3r::I18N::translate(info.tag.substr(1)));
+             } else {
+-                auto it = tag_to_error_message.find(info.tag);
+-                if (it == tag_to_error_message.end()) {
++                auto it = tag_to_error_message().find(info.tag);
++                if (it == tag_to_error_message().end()) {
+                     // A generic error report based on the nonterminal or terminal symbol name.
+                     // TRN Custom G-code error. %1% is the line number, %2% the name of a grammar rule.
+                     msg += Slic3r::format(_u8L("Parsing error at line %1%. Expecting tag %2%"), line_nr, info.tag);
+@@ -2023,7 +2023,10 @@
+     }
+ 
+     // Table to translate symbol tag to a human readable error message.
+-    std::map<std::string, std::string> MyContext::tag_to_error_message = {
++    const std::map<std::string, std::string>& MyContext::tag_to_error_message()
++    {
++        // BORC-77: only parse-error reporting reads this table; build it on first use.
++        static const std::map<std::string, std::string> table = {
+         { "eoi",                        L("Unknown syntax error") },
+         { "start",                      L("Unknown syntax error") },
+         { "text",                       L("Invalid text.") },
+@@ -2049,6 +2052,8 @@
+         { "variable",                   L("Expecting a variable name.")},
+         { "regular_expression",         L("Expecting a regular expression.")}
+     };
++        return table;
++    }
+ 
+     // For debugging the boost::spirit parsers. Print out the string enclosed in it_range.
+     std::ostream& operator<<(std::ostream& os, const IteratorRange &it_range)
+@@ -2677,10 +2682,11 @@
+     };
+ }
+ 
+-static const client::macro_processor g_macro_processor_instance;
+-
+ static std::string process_macro(const std::string &templ, client::MyContext &context)
+ {
++    // BORC-77: the Spirit grammar is only needed when a placeholder macro is actually parsed; building it at
++    // static-init time costs ~40 KB of boot-executed code for a path the GUI does not hit at startup.
++    static const client::macro_processor g_macro_processor_instance;
+     std::string output;
+     phrase_parse(templ.begin(), templ.end(), g_macro_processor_instance(&context), client::skipper{}, output);
+ 	if (! context.error_message.empty()) {
+diff -ruN a/src/libslic3r/Preset.cpp orca/src/libslic3r/Preset.cpp
+--- a/src/libslic3r/Preset.cpp	2026-12-23 20:25:43
++++ b/src/libslic3r/Preset.cpp	2026-12-25 03:20:04
+@@ -1217,7 +1217,10 @@
+     return false;
+ }
+ 
+-static std::vector<std::string> s_Preset_print_options{
++static const std::vector<std::string>& s_Preset_print_options()
++{
++    // BORC-77: only the matching preset accessor reads this list; build it on first use.
++    static const std::vector<std::string> opts = {
+     "layer_height",
+     "initial_layer_print_height",
+     "wall_loops",
+@@ -1598,8 +1601,13 @@
+     "zaa_min_z",
+     "ironing_expansion",
+ };
++    return opts;
++}
+ 
+-static std::vector<std::string> s_Preset_filament_options {/*"filament_colour", */ "default_filament_colour", "required_nozzle_HRC", "filament_diameter", "pellet_flow_coefficient", "volumetric_speed_coefficients", "filament_type",
++static const std::vector<std::string>& s_Preset_filament_options()
++{
++    // BORC-77: only the matching preset accessor reads this list; build it on first use.
++    static const std::vector<std::string> opts = {/*"filament_colour", */ "default_filament_colour", "required_nozzle_HRC", "filament_diameter", "pellet_flow_coefficient", "volumetric_speed_coefficients", "filament_type",
+                                                           "filament_soluble", "filament_is_support", "filament_printable", "filament_extruder_compatibility",
+     "filament_max_volumetric_speed", "filament_max_external_volumetric_speed", "filament_adaptive_volumetric_speed",
+     "filament_flow_ratio", "filament_density", "filament_adhesiveness_category", "filament_cost", "filament_minimal_purge_on_wipe_tower",
+@@ -1664,6 +1672,8 @@
+     "filament_dev_chamber_drying_bed_temperature", "filament_dev_chamber_drying_time",
+     "filament_dev_drying_softening_temperature", "filament_dev_drying_cooling_temperature"
+     };
++    return opts;
++}
+ 
+ static std::vector<std::string> s_Preset_machine_limits_options {
+     "machine_max_acceleration_extruding", "machine_max_acceleration_retracting", "machine_max_acceleration_travel",
+@@ -1724,7 +1734,10 @@
+     "printer_plugin_config_overrides"
+     };
+ 
+-static std::vector<std::string> s_Preset_sla_print_options {
++static const std::vector<std::string>& s_Preset_sla_print_options()
++{
++    // BORC-77: only the matching preset accessor reads this list; build it on first use.
++    static const std::vector<std::string> opts = {
+     "layer_height",
+     "faded_layers",
+     "supports_enable",
+@@ -1770,8 +1783,13 @@
+     "compatible_printers_condition",
+     "inherits"
+ };
++    return opts;
++}
+ 
+-static std::vector<std::string> s_Preset_sla_material_options {
++static const std::vector<std::string>& s_Preset_sla_material_options()
++{
++    // BORC-77: only the matching preset accessor reads this list; build it on first use.
++    static const std::vector<std::string> opts = {
+     "material_colour",
+     "material_type",
+     "initial_layer_height",
+@@ -1791,8 +1809,13 @@
+     "compatible_prints", "compatible_prints_condition",
+     "compatible_printers", "compatible_printers_condition", "inherits"
+ };
++    return opts;
++}
+ 
+-static std::vector<std::string> s_Preset_sla_printer_options {
++static const std::vector<std::string>& s_Preset_sla_printer_options()
++{
++    // BORC-77: only the matching preset accessor reads this list; build it on first use.
++    static const std::vector<std::string> opts = {
+     "printer_technology",
+     "printable_area","bed_custom_texture", "bed_custom_model", "printable_height",
+     "display_width", "display_height", "display_pixels_x", "display_pixels_y",
+@@ -1811,16 +1834,18 @@
+     "min_initial_exposure_time", "max_initial_exposure_time",
+     "inherits"
+ };
++    return opts;
++}
+ 
+-const std::vector<std::string>& Preset::print_options()          { return s_Preset_print_options; }
+-const std::vector<std::string>& Preset::filament_options()       { return s_Preset_filament_options; }
++const std::vector<std::string>& Preset::print_options()          { return s_Preset_print_options(); }
++const std::vector<std::string>& Preset::filament_options()       { return s_Preset_filament_options(); }
+ const std::vector<std::string>& Preset::machine_limits_options() { return s_Preset_machine_limits_options; }
+ // The following nozzle options of a printer profile will be adjusted to match the size
+ // of the nozzle_diameter vector.
+ const std::vector<std::string>& Preset::nozzle_options()         { return print_config_def.extruder_option_keys(); }
+-const std::vector<std::string>& Preset::sla_print_options()      { return s_Preset_sla_print_options; }
+-const std::vector<std::string>& Preset::sla_material_options()   { return s_Preset_sla_material_options; }
+-const std::vector<std::string>& Preset::sla_printer_options()    { return s_Preset_sla_printer_options; }
++const std::vector<std::string>& Preset::sla_print_options()      { return s_Preset_sla_print_options(); }
++const std::vector<std::string>& Preset::sla_material_options()   { return s_Preset_sla_material_options(); }
++const std::vector<std::string>& Preset::sla_printer_options()    { return s_Preset_sla_printer_options(); }
+ 
+ const std::vector<std::string>& Preset::printer_options()
+ {
+@@ -4846,7 +4871,10 @@
+     return " * ";
+ }
+ 
+-static std::vector<std::string> s_PhysicalPrinter_opts {
++static const std::vector<std::string>& s_PhysicalPrinter_opts()
++{
++    // BORC-77: only the matching preset accessor reads this list; build it on first use.
++    static const std::vector<std::string> opts = {
+     "preset_name", // temporary option to compatibility with older Slicer
+     "preset_names",
+     "printer_technology",
+@@ -4865,10 +4893,12 @@
+     "printhost_password",
+     "printhost_ssl_ignore_revoke"
+ };
++    return opts;
++}
+ 
+ const std::vector<std::string>& PhysicalPrinter::printer_options()
+ {
+-    return s_PhysicalPrinter_opts;
++    return s_PhysicalPrinter_opts();
+ }
+ 
+ std::vector<std::string> PhysicalPrinter::presets_with_print_host_information(const PrinterPresetCollection& printer_presets)
+diff -ruN a/src/libslic3r/PrintConfig.cpp orca/src/libslic3r/PrintConfig.cpp
+--- a/src/libslic3r/PrintConfig.cpp	2026-12-23 20:25:43
++++ b/src/libslic3r/PrintConfig.cpp	2026-12-25 03:20:10
+@@ -15073,7 +15073,10 @@
+ }
+ 
+ 
+-static std::map<t_custom_gcode_key, t_config_option_keys> s_CustomGcodeSpecificPlaceholders{
++static const std::map<t_custom_gcode_key, t_config_option_keys>& s_CustomGcodeSpecificPlaceholders()
++{
++    // BORC-77: only custom_gcode_specific_placeholders() reads this table; build it on first use.
++    static const std::map<t_custom_gcode_key, t_config_option_keys> table = {
+     // Machine G-code
+     {"file_start_gcode",           {}},
+     {"machine_start_gcode",         {}},
+@@ -15127,10 +15130,12 @@
+                                       "temperature", "nozzle_temperature", "first_layer_temperature",
+                                       "nozzle_temperature_initial_layer"}},
+ };
++    return table;
++}
+ 
+ const std::map<t_custom_gcode_key, t_config_option_keys>& custom_gcode_specific_placeholders()
+ {
+-    return s_CustomGcodeSpecificPlaceholders;
++    return s_CustomGcodeSpecificPlaceholders();
+ }
+ 
+ CustomGcodeSpecificConfigDef::CustomGcodeSpecificConfigDef()
+diff -ruN a/src/slic3r/GUI/ActionRegistry.hpp orca/src/slic3r/GUI/ActionRegistry.hpp
+--- a/src/slic3r/GUI/ActionRegistry.hpp	2026-12-23 20:25:43
++++ b/src/slic3r/GUI/ActionRegistry.hpp	2026-12-25 03:18:45
+@@ -224,6 +224,7 @@
+     // on the UI thread after the plugin system is up; wires the initial list and live
+     // updates together.
+     void init();
++    bool started() const { return m_started; }
+ 
+     // Rebuilds the built-in command actions in the current UI locale. The command catalog copies
+     // translated titles/groups at construction, so after a live language switch the stored titles
+diff -ruN a/src/slic3r/GUI/CreatePresetsDialog.cpp orca/src/slic3r/GUI/CreatePresetsDialog.cpp
+--- a/src/slic3r/GUI/CreatePresetsDialog.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/CreatePresetsDialog.cpp	2026-12-25 03:19:45
+@@ -100,8 +100,10 @@
+ namespace Slic3r {
+ namespace GUI {
+ 
+-  static const std::vector<std::string> filament_vendors = 
+-    {"3Dgenius",               "3DJake",                 "3DXTECH",                "3D BEST-Q",              "3D Hero",
++static const std::vector<std::string>& filament_vendors()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::vector<std::string> table = {"3Dgenius",               "3DJake",                 "3DXTECH",                "3D BEST-Q",              "3D Hero",
+      "3D-Fuel",                "Aceaddity",              "AddNorth",               "Amazon Basics",          "AMOLEN",
+      "Ankermake",              "Anycubic",               "Atomic",                 "AzureFilm",              "BASF",
+      "Bblife",                 "BCN3D",                  "Beyond Plastic",         "California Filament",    "Capricorn",
+@@ -122,14 +124,16 @@
+      "TTYT3D",                "Tianse",                  "UltiMaker",              "Valment",                "Verbatim",               
+      "VO3D",                  "Voxelab",                 "VOXELPLA",               "YOOPAI",                 "Yousu",                  
+      "Ziro",                  "Zyltech"};
++    return table;
++}
+      
+-static const std::vector<std::string> filament_types = {"PLA",    "rPLA",  "PLA+",      "PLA Tough", "PETG",  "ABS",    "ASA",    "FLEX",   "HIPS",   "PA",     "PACF",
+-                                                        "NYLON",  "PVA",   "PVB",       "PC",        "PCABS", "PCTG",   "PCCF",   "PHA",    "PP",     "PEI",    "PET",
+-                                                        "PETGCF", "PTBA",  "PTBA90A",   "PEEK",  "TPU93A", "TPU75D", "TPU",       "TPU92A", "TPU98A", "Misc",
+-                                                        "TPE",    "GLAZE", "Nylon",     "CPE",   "METAL",  "ABST",   "Carbon Fiber", "SBS"};
++// BORC-77: filament_types was an unused static vector (its initializer still ran at boot); removed.
+ 
+-static const std::vector<std::string> printer_vendors = 
+-    {"Anker",              "Anycubic",           "Artillery",          "Bambulab",           "BIQU",
++
++static const std::vector<std::string>& printer_vendors()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::vector<std::string> table = {"Anker",              "Anycubic",           "Artillery",          "Bambulab",           "BIQU",
+      "Blocks",             "Chuanying",          "Co Print",           "Comgrow",            "CONSTRUCT3D",
+      "Creality",           "DeltaMaker",         "Dremel",             "Elegoo",             "Flashforge",
+      "FLSun",              "FlyingBear",         "Folgertech",         "Geeetech",           "Ginger Additive",
+@@ -139,9 +143,13 @@
+      "Snapmaker",          "Sovol",              "Thinker X400",       "Tronxy",             "TwoTrees",           
+      "UltiMaker",          "Vivedino",           "Volumic",            "Voron",              "Voxelab",            
+      "Vzbot",              "Wanhao",             "Z-Bolt"};
++    return table;
++}
+ 
+-static const std::unordered_map<std::string, std::vector<std::string>> printer_model_map =
+-    {{"Anker",             {"Anker M5",                   "Anker M5 All-Metal Hot End", "Anker M5C"}},
++static const std::unordered_map<std::string, std::vector<std::string>>& printer_model_map()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::unordered_map<std::string, std::vector<std::string>> table = {{"Anker",             {"Anker M5",                   "Anker M5 All-Metal Hot End", "Anker M5C"}},
+      {"Anycubic",          {"Anycubic i3 Mega S",    "Anycubic Chiron",       "Anycubic Vyper",        "Anycubic Kobra",        "Anycubic Kobra Max",
+                             "Anycubic Kobra Plus",   "Anycubic 4Max Pro",     "Anycubic 4Max Pro 2",   "Anycubic Kobra 2",      "Anycubic Kobra 2 Plus",
+                             "Anycubic Kobra 2 Max",  "Anycubic Kobra 2 Pro",  "Anycubic Kobra 2 Neo",  "Anycubic Kobra 3",      "Anycubic Kobra 3 Max", "Anycubic Kobra S1", "Anycubic Predator", }},
+@@ -222,22 +230,44 @@
+      {"Wanhao",            {"Wanhao D12-300"}},
+      {"Z-Bolt",            {"Z-Bolt S300",      "Z-Bolt S300 Dual", "Z-Bolt S400",      "Z-Bolt S400 Dual", "Z-Bolt S600",
+                             "Z-Bolt S600 Dual"}}};
++    return table;
++}
+ 
+-static std::vector<std::string>               nozzle_diameter_vec = {"0.4", "0.15", "0.2", "0.25", "0.3", "0.35", "0.5", "0.6", "0.75", "0.8", "1.0", "1.2", "1.75"};
+-static std::unordered_map<std::string, float> nozzle_diameter_map = {{"0.15", 0.15}, {"0.2", 0.2},   {"0.25", 0.25}, {"0.3", 0.3},
++static const std::vector<std::string>& nozzle_diameter_vec()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::vector<std::string> table = {"0.4", "0.15", "0.2", "0.25", "0.3", "0.35", "0.5", "0.6", "0.75", "0.8", "1.0", "1.2", "1.75"};
++    return table;
++}
++static const std::unordered_map<std::string, float>& nozzle_diameter_map()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::unordered_map<std::string, float> table = {{"0.15", 0.15}, {"0.2", 0.2},   {"0.25", 0.25}, {"0.3", 0.3},
+                                                                      {"0.35", 0.35}, {"0.4", 0.4},   {"0.5", 0.5},   {"0.6", 0.6},
+                                                                      {"0.75", 0.75}, {"0.8", 0.8},   {"1.0", 1.0},   {"1.2", 1.2}, 
+                                                                      {"1.75", 1.75}};
++    return table;
++}
+ 
+-static std::set<int> cannot_input_key = {9, 10, 13, 33, 35, 36, 37, 38, 40, 41, 42, 44, 46, 47, 59, 60, 62, 63, 64, 92, 94, 95, 124, 126};
++static const std::set<int>& cannot_input_key()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::set<int> table = {9, 10, 13, 33, 35, 36, 37, 38, 40, 41, 42, 44, 46, 47, 59, 60, 62, 63, 64, 92, 94, 95, 124, 126};
++    return table;
++}
+ 
+-static std::set<char> special_key = {'\n', '\t', '\r', '\v', '@', ';'};
++static const std::set<char>& special_key()
++{
++    // BORC-77: only the Create Preset dialog reads this table; build it on first use.
++    static const std::set<char> table = {'\n', '\t', '\r', '\v', '@', ';'};
++    return table;
++}
+ 
+ static std::string remove_special_key(const std::string &str)
+ {
+     std::string res_str;
+     for (char c : str) {
+-        if (special_key.find(c) == special_key.end()) {
++        if (special_key().find(c) == special_key().end()) {
+             res_str.push_back(c);
+         }
+     }
+@@ -858,7 +888,7 @@
+ 
+     // Convert all std::any to std::string
+     std::vector<std::string> string_vendors;
+-    for (const auto& vendor_any : filament_vendors) {
++    for (const auto& vendor_any : filament_vendors()) {
+         string_vendors.push_back(std::any_cast<std::string>(vendor_any));
+     }
+ 
+@@ -888,7 +918,7 @@
+     m_filament_custom_vendor_input->GetTextCtrl()->SetHint(_L("Input Custom Vendor"));
+     m_filament_custom_vendor_input->GetTextCtrl()->Bind(wxEVT_CHAR, [](wxKeyEvent &event) {
+         int key = event.GetKeyCode();
+-        if (cannot_input_key.find(key) != cannot_input_key.end()) {
++        if (cannot_input_key().find(key) != cannot_input_key().end()) {
+             event.Skip(false);
+             return;
+         }
+@@ -1000,7 +1030,7 @@
+     comboBoxSizer->Add(m_filament_serial_input, 0, wxEXPAND | wxALL, 0);
+     m_filament_serial_input->GetTextCtrl()->Bind(wxEVT_CHAR, [](wxKeyEvent &event) {
+         int key = event.GetKeyCode();
+-        if (cannot_input_key.find(key) != cannot_input_key.end()) {
++        if (cannot_input_key().find(key) != cannot_input_key().end()) {
+             event.Skip(false);
+             return;
+         }
+@@ -1045,7 +1075,7 @@
+ 
+         std::vector<std::pair<std::string, Preset *>> printer_name_to_filament_preset;
+         if (iter != m_filament_choice_map.end()) {
+-            std::unordered_map<std::string, float> nozzle_diameter = nozzle_diameter_map;
++            std::unordered_map<std::string, float> nozzle_diameter = nozzle_diameter_map();
+             for (Preset* preset : iter->second) {
+                 auto compatible_printers = preset->config.option<ConfigOptionStrings>("compatible_printers", true);
+                 if (!compatible_printers || compatible_printers->values.empty()) {
+@@ -1436,7 +1466,7 @@
+         type_name = into_u8(type_str);
+     }
+ 
+-    std::unordered_map<std::string, float>                 nozzle_diameter = nozzle_diameter_map;
++    std::unordered_map<std::string, float>                 nozzle_diameter = nozzle_diameter_map();
+     std::unordered_map<std::string, std::vector<Preset *>> machine_name_to_presets;
+     PresetBundle *                                         preset_bundle = wxGetApp().preset_bundle;
+     for (std::pair<std::string, Preset*> filament_preset : m_all_presets_map) {
+@@ -1607,7 +1637,7 @@
+ template<typename T>
+ void CreateFilamentPresetDialog::sort_printer_by_nozzle(std::vector<std::pair<std::string, T>> &printer_name_to_filament_preset)
+ {
+-    std::unordered_map<std::string, float> nozzle_diameter = nozzle_diameter_map;
++    std::unordered_map<std::string, float> nozzle_diameter = nozzle_diameter_map();
+     std::sort(printer_name_to_filament_preset.begin(), printer_name_to_filament_preset.end(),
+               [&nozzle_diameter](const std::pair<std::string, T> &a, const std::pair<std::string, T> &b) {
+                   size_t nozzle_index_a = a.first.find(" nozzle");
+@@ -1818,16 +1848,16 @@
+     m_select_vendor->SetValue(_L("Select Vendor"));
+     m_select_vendor->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+     wxArrayString printer_vendor;
+-    for (const std::string &vendor : printer_vendors) {
+-        assert(printer_model_map.find(vendor) != printer_model_map.end());
++    for (const std::string &vendor : printer_vendors()) {
++        assert(printer_model_map().find(vendor) != printer_model_map().end());
+         printer_vendor.Add(vendor);
+     }
+     m_select_vendor->Set(printer_vendor);
+     m_select_vendor->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) {
+         m_select_vendor->SetLabelColor(*wxBLACK);
+         std::string curr_selected_vendor = into_u8(m_select_vendor->GetStringSelection());
+-        std::unordered_map<std::string,std::vector<std::string>>::const_iterator iter  = printer_model_map.find(curr_selected_vendor);
+-        if (iter != printer_model_map.end())
++        std::unordered_map<std::string,std::vector<std::string>>::const_iterator iter  = printer_model_map().find(curr_selected_vendor);
++        if (iter != printer_model_map().end())
+         {
+             std::vector<std::string> vendor_model = iter->second;
+             wxArrayString            model_choice;
+@@ -1876,7 +1906,7 @@
+     m_custom_vendor_text_ctrl->SetHint(_L("Input Custom Vendor"));
+     m_custom_vendor_text_ctrl->Bind(wxEVT_CHAR, [](wxKeyEvent &event) {
+         int key = event.GetKeyCode();
+-        if (cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
++        if (cannot_input_key().find(key) != cannot_input_key().end()) { // "@" can not be inputed
+             event.Skip(false);
+             return;
+         }
+@@ -1888,7 +1918,7 @@
+     m_custom_model_text_ctrl->SetHint(_L("Input Custom Model"));
+     m_custom_model_text_ctrl->Bind(wxEVT_CHAR, [](wxKeyEvent &event) {
+         int key = event.GetKeyCode();
+-        if (cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
++        if (cannot_input_key().find(key) != cannot_input_key().end()) { // "@" can not be inputed
+             event.Skip(false);
+             return;
+         }
+@@ -1959,7 +1989,7 @@
+     m_nozzle_diameter         = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, OPTION_SIZE, 0, nullptr, wxCB_READONLY);
+     wxArrayString nozzle_diameters;
+     const char    dec_sep = is_decimal_separator_point() ? '.' : ',';
+-    for (const std::string& nozzle : nozzle_diameter_vec) {
++    for (const std::string& nozzle : nozzle_diameter_vec()) {
+         std::string display_nozzle = nozzle;
+         size_t pos = display_nozzle.find('.');
+         if (pos != std::string::npos) { display_nozzle.replace(pos, 1, 1, dec_sep); }
+@@ -1973,7 +2003,7 @@
+     m_custom_nozzle_diameter_ctrl->SetHint(_L("Input Custom Nozzle Diameter"));
+     m_custom_nozzle_diameter_ctrl->Bind(wxEVT_CHAR, [](wxKeyEvent &event) {
+         int key = event.GetKeyCode();
+-        if (key != 44 && key != 46 && cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
++        if (key != 44 && key != 46 && cannot_input_key().find(key) != cannot_input_key().end()) { // "@" can not be inputed
+             event.Skip(false);
+             return;
+         }
+@@ -2382,7 +2412,7 @@
+ void CreatePrinterPresetDialog::generate_process_presets_data(std::vector<Preset const *> presets, std::string nozzle)
+ {
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " entry, and nozzle is: " << nozzle;
+-    std::unordered_map<std::string, float> nozzle_diameter_map_ = nozzle_diameter_map;
++    std::unordered_map<std::string, float> nozzle_diameter_map_ = nozzle_diameter_map();
+     float                                  nozzle_dia           = my_stof(get_nozzle_diameter());
+     for (const Preset *preset : presets) {
+         auto layer_height = dynamic_cast<ConfigOptionFloat *>(const_cast<Preset *>(preset)->config.option("layer_height", true));
+@@ -3024,8 +3054,8 @@
+ 
+             auto nozzle_diameter = dynamic_cast<ConfigOptionFloats *>(m_printer_preset->config.option("nozzle_diameter", true));
+             if (nozzle_diameter) {
+-                std::unordered_map<std::string, float>::const_iterator iter = nozzle_diameter_map.find(printer_nozzle_name);
+-                if (nozzle_diameter_map.end() != iter) {
++                std::unordered_map<std::string, float>::const_iterator iter = nozzle_diameter_map().find(printer_nozzle_name);
++                if (nozzle_diameter_map().end() != iter) {
+                     std::fill(nozzle_diameter->values.begin(), nozzle_diameter->values.end(), iter->second);
+                 } else {
+                     std::fill(nozzle_diameter->values.begin(), nozzle_diameter->values.end(), my_stof(get_nozzle_diameter()));
+@@ -3142,7 +3172,8 @@
+     std::string nozzle_type = into_u8(m_nozzle_diameter->GetStringSelection());
+     size_t      index_mm    = nozzle_type.find(" mm");
+     if (std::string::npos != index_mm) { nozzle_type = nozzle_type.substr(0, index_mm); }
+-    float nozzle = nozzle_diameter_map[nozzle_type];
++    const auto nozzle_it = nozzle_diameter_map().find(nozzle_type);
++    float nozzle = nozzle_it != nozzle_diameter_map().end() ? nozzle_it->second : 0.0f;
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " entry and nozzle type is: " << nozzle_type << " and nozzle is: " << nozzle;
+ 
+     wxArrayString printer_preset_model = printer_preset_sort_with_nozzle_diameter(m_printer_preset_vendor_selected, nozzle);
+diff -ruN a/src/slic3r/GUI/GUI_App.cpp orca/src/slic3r/GUI/GUI_App.cpp
+--- a/src/slic3r/GUI/GUI_App.cpp	2026-12-24 14:19:24
++++ b/src/slic3r/GUI/GUI_App.cpp	2026-12-25 03:22:42
+@@ -3445,7 +3445,12 @@
+     // preference, or the command line's flag (--cad, --unrestricted-scripts). The CAD feature's is read here from the
+     // config and the launch parameters, since is_enable_cad_feature() is in a CAD build only.
+     const bool cad_in_force = app_config->get_bool("enable_cad_feature") || (init_params != nullptr && init_params->cad);
+-    NativeCommands::build({is_editor() && cad_in_force, is_editor()});
++    // BORC-77: the command catalog (all GUI commands + MCP tools, ~340 KB of boot-executed code) is only needed
++    // at startup when the MCP endpoint opens or a --run starts. Otherwise NativeCommands::instance() builds it
++    // lazily on first use (the Speed Dial's action registry, which is itself created on first open).
++    const bool mcp_at_boot = init_params != nullptr && (init_params->mcp.enable || app_config->get_bool("mcp_enabled") || !init_params->mcp.run_file.empty());
++    if (mcp_at_boot)
++        NativeCommands::build({is_editor() && cad_in_force, is_editor()});
+     Mcp::set_python_scripts_for_run(init_params != nullptr && init_params->unrestricted_scripts);
+     Mcp::apply_python_scripts_setting(*app_config);
+ 
+@@ -3459,6 +3464,10 @@
+             if (Mcp::AutomationRuntime* runtime = automation())
+                 Mcp::start_launch_run(*runtime, init_params->mcp);
+     }
++#ifdef OPENSSL_CERT_OVERRIDE
++    // BORC-77: CurlGlobalInit only sets a message (and can only show this dialog) under OPENSSL_CERT_OVERRIDE;
++    // without it the block was just curl_global_init()/OpenSSL init at boot. Http::priv calls tls_global_init()
++    // on the first request, so the TLS stack now initializes lazily.
+     if (is_editor()) {
+         std::string msg = Slic3r::Http::tls_global_init();
+         std::string ssl_cert_store = app_config->get("tls_accepted_cert_store_location");
+@@ -3478,6 +3487,7 @@
+                 dlg.IsCheckBoxChecked() ? Slic3r::Http::tls_system_cert_store() : "");
+         }
+     }
++#endif
+ 
+     // !!! Initialization of UI settings as a language, application color mode, fonts... have to be done before first UI action.
+     // Like here, before the show InfoDialog in check_older_app_config()
+@@ -3784,8 +3794,8 @@
+ 
+     init_plugin_gui_wiring();
+ 
+-    // Subscribe to the plugin loader and enumerate current actions (UI thread, once).
+-    m_action_registry->init();
++    // BORC-77: the action registry is only read by the Speed Dial dialog; action_registry() initializes it on
++    // first use instead of at startup (it builds the command catalog and enumerates plugin capabilities).
+ 
+     copy_network_if_available();
+     on_init_network();
+@@ -10152,6 +10162,14 @@
+         // Show() alone activates and fronts a freshly created window on every platform.
+         m_terminal_dlg->Show();
+     });
++}
++
++ActionRegistry& GUI_App::action_registry()
++{
++    // BORC-77: the registry is only read by the Speed Dial dialog; initialize it on first use.
++    if (!m_action_registry->started())
++        m_action_registry->init();
++    return *m_action_registry;
+ }
+ 
+ void GUI_App::open_speed_dial()
+diff -ruN a/src/slic3r/GUI/GUI_App.hpp orca/src/slic3r/GUI/GUI_App.hpp
+--- a/src/slic3r/GUI/GUI_App.hpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/GUI_App.hpp	2026-12-25 03:22:42
+@@ -851,7 +851,7 @@
+     void            update_plugins_dialog();
+     void            open_terminal_dialog();
+     void            open_speed_dial();
+-    ActionRegistry& action_registry() { return *m_action_registry; }
++    ActionRegistry& action_registry();
+     void            open_exportpresetbundledialog(size_t open_on_tab = 0, const std::string& highlight_option = std::string());
+     virtual bool OnExceptionInMainLoop() override;
+     // Calls wxLaunchDefaultBrowser if user confirms in dialog.
+diff -ruN a/src/slic3r/GUI/GUI_Factories.cpp orca/src/slic3r/GUI/GUI_Factories.cpp
+--- a/src/slic3r/GUI/GUI_Factories.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/GUI_Factories.cpp	2026-12-25 03:31:36
+@@ -85,8 +85,10 @@
+ //-------------------------------------
+ 
+ // pt_FFF
+-static SettingsFactory::Bundle FREQ_SETTINGS_BUNDLE_FFF =
++static const SettingsFactory::Bundle& freq_settings_bundle_fff()
+ {
++    // BORC-77: only the right-click settings menu reads this bundle; build it on first use.
++    static const SettingsFactory::Bundle bundle = {
+     //BBS
+     { L("Quality"), { "layer_height" } },
+     { L("Shell"), { "wall_loops", "top_shell_layers", "bottom_shell_layers"} },
+@@ -99,16 +101,24 @@
+     //BBS
+     { L("Flush options")         , { "flush_into_infill", "flush_into_objects", "flush_into_support"} }
+ };
++    return bundle;
++}
+ 
+ // pt_SLA
+-static SettingsFactory::Bundle FREQ_SETTINGS_BUNDLE_SLA =
++static const SettingsFactory::Bundle& freq_settings_bundle_sla()
+ {
++    // BORC-77: only the right-click settings menu reads this bundle; build it on first use.
++    static const SettingsFactory::Bundle bundle = {
+     // BBS: remove SLA freq settings
+ };
++    return bundle;
++}
+ 
+ //BBS: add setting data for table
+-std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::OBJECT_CATEGORY_SETTINGS=
++static const std::map<std::string, std::vector<SimpleSettingData>>& object_category_settings()
+ {
++    // BORC-77: only the object/part right-click settings menu reads this table; build it on first use.
++    static const std::map<std::string, std::vector<SimpleSettingData>> settings = {
+     { L("Quality"), {{"layer_height", "",1},
+                     //{"initial_layer_print_height", "",2},
+                     {"seam_position", "",2},
+@@ -130,9 +140,13 @@
+                    {"support_volumetric_flow", "",16}, {"support_interface_volumetric_flow", "",17}
+                   }}
+ };
++    return settings;
++}
+ 
+-std::map<std::string, std::vector<SimpleSettingData>> SettingsFactory::PART_CATEGORY_SETTINGS =
+-    {{L("Quality"),
++static const std::map<std::string, std::vector<SimpleSettingData>>& part_category_settings()
++{
++    // BORC-77: only the object/part right-click settings menu reads this table; build it on first use.
++    static const std::map<std::string, std::vector<SimpleSettingData>> settings = {{L("Quality"),
+       {{"ironing_type", "", 8},
+        {"ironing_flow", "", 9},
+        {"ironing_spacing", "", 10},
+@@ -223,6 +237,8 @@
+        {"internal_bridge_speed", "", 15},
+        {"internal_bridge_volumetric_flow", "", 15},
+        {"wave_bridge_speed", "", 16}}}};
++    return settings;
++}
+ 
+ std::vector<std::string> SettingsFactory::get_options(const bool is_part)
+ {
+@@ -274,18 +290,18 @@
+         "brim_type", "brim_width", "brim_object_gap", "raft_layers"
+         };*/
+     std::vector<SimpleSettingData> options;
+-    std::map<std::string, std::vector<SimpleSettingData>>::iterator it;
++    std::map<std::string, std::vector<SimpleSettingData>>::const_iterator it;
+ 
+-    it = PART_CATEGORY_SETTINGS.find(category);
+-    if (it != PART_CATEGORY_SETTINGS.end())
++    it = part_category_settings().find(category);
++    if (it != part_category_settings().end())
+     {
+-        options = PART_CATEGORY_SETTINGS[category];
++        options = it->second;
+     }
+ 
+     if (!is_part) {
+-        it = OBJECT_CATEGORY_SETTINGS.find(category);
+-        if (it != OBJECT_CATEGORY_SETTINGS.end())
+-            options.insert(options.end(), OBJECT_CATEGORY_SETTINGS[category].begin(), OBJECT_CATEGORY_SETTINGS[category].end());
++        it = object_category_settings().find(category);
++        if (it != object_category_settings().end())
++            options.insert(options.end(), it->second.begin(), it->second.end());
+     }
+ 
+     auto sort_func = [](SimpleSettingData& setting1, SimpleSettingData& setting2) {
+@@ -298,15 +314,15 @@
+ std::map<std::string, std::vector<SimpleSettingData>> SettingsFactory::get_all_visible_options(const bool is_part)
+ {
+     std::map<std::string, std::vector<SimpleSettingData>> option_maps;
+-    std::map<std::string, std::vector<SimpleSettingData>>::iterator it1, it2;
++    std::map<std::string, std::vector<SimpleSettingData>>::const_iterator it1, it2;
+ 
+-    option_maps = PART_CATEGORY_SETTINGS;
++    option_maps = part_category_settings();
+     if (!is_part) {
+-        for (it1 = OBJECT_CATEGORY_SETTINGS.begin(); it1 != OBJECT_CATEGORY_SETTINGS.end(); it1++)
++        for (it1 = object_category_settings().begin(); it1 != object_category_settings().end(); it1++)
+         {
+             std::string category = it1->first;
+-            it2 = PART_CATEGORY_SETTINGS.find(category);
+-            if (it2 != PART_CATEGORY_SETTINGS.end())
++            it2 = part_category_settings().find(category);
++            if (it2 != part_category_settings().end())
+             {
+                 std::vector<SimpleSettingData>& options = option_maps[category];
+                 options.insert(options.end(), it1->second.begin(), it1->second.end());
+@@ -538,7 +554,7 @@
+ static void create_freq_settings_popupmenu(wxMenu* menu, const bool is_object_settings, wxDataViewItem item)
+ {
+     // Add default settings bundles
+-    const SettingsFactory::Bundle& bundle = printer_technology() == ptFFF ? FREQ_SETTINGS_BUNDLE_FFF : FREQ_SETTINGS_BUNDLE_SLA;
++    const SettingsFactory::Bundle& bundle = printer_technology() == ptFFF ? freq_settings_bundle_fff() : freq_settings_bundle_sla();
+ 
+     const int filaments_cnt = filaments_count();
+ 
+@@ -882,13 +898,13 @@
+     if (settings_id != wxNOT_FOUND)
+         menu->Destroy(settings_id);
+ 
+-    for (auto& it : FREQ_SETTINGS_BUNDLE_FFF)
++    for (auto& it : freq_settings_bundle_fff())
+     {
+         settings_id = menu->FindItem(_(it.first));
+         if (settings_id != wxNOT_FOUND)
+             menu->Destroy(settings_id);
+     }
+-    for (auto& it : FREQ_SETTINGS_BUNDLE_SLA)
++    for (auto& it : freq_settings_bundle_sla())
+     {
+         settings_id = menu->FindItem(_(it.first));
+         if (settings_id != wxNOT_FOUND)
+@@ -1283,51 +1299,51 @@
+     };
+     append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into objects' infill"), "",
+         [&select_object_config, &global_config](wxCommandEvent&) {
+-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
++            const ConfigOption* option = select_object_config.option(freq_settings_bundle_fff().at("Flush options")[0]);
+             if (!option) {
+-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
++                option = global_config.option(freq_settings_bundle_fff().at("Flush options")[0]);
+             }
+-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0], new ConfigOptionBool(!option->getBool()));
++            select_object_config.set_key_value(freq_settings_bundle_fff().at("Flush options")[0], new ConfigOptionBool(!option->getBool()));
+             wxGetApp().obj_settings()->UpdateAndShow(true);
+         }, menu, can_flush,
+         [&select_object_config, &global_config]() {
+-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
++            const ConfigOption* option = select_object_config.option(freq_settings_bundle_fff().at("Flush options")[0]);
+             if (!option) {
+-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
++                option = global_config.option(freq_settings_bundle_fff().at("Flush options")[0]);
+             }
+             return option->getBool();
+         }, m_parent);
+ 
+     append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into this object"), "",
+         [&select_object_config, &global_config](wxCommandEvent&) {
+-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
++            const ConfigOption* option = select_object_config.option(freq_settings_bundle_fff().at("Flush options")[1]);
+             if (!option) {
+-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
++                option = global_config.option(freq_settings_bundle_fff().at("Flush options")[1]);
+             }
+-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1], new ConfigOptionBool(!option->getBool()));
++            select_object_config.set_key_value(freq_settings_bundle_fff().at("Flush options")[1], new ConfigOptionBool(!option->getBool()));
+             wxGetApp().obj_settings()->UpdateAndShow(true);
+         }, menu, can_flush,
+         [&select_object_config, &global_config]() {
+-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
++            const ConfigOption* option = select_object_config.option(freq_settings_bundle_fff().at("Flush options")[1]);
+             if (!option) {
+-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
++                option = global_config.option(freq_settings_bundle_fff().at("Flush options")[1]);
+             }
+             return option->getBool();
+         }, m_parent);
+ 
+     append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into objects' support"), "",
+         [&select_object_config, &global_config](wxCommandEvent&) {
+-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
++            const ConfigOption* option = select_object_config.option(freq_settings_bundle_fff().at("Flush options")[2]);
+             if (!option) {
+-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
++                option = global_config.option(freq_settings_bundle_fff().at("Flush options")[2]);
+             }
+-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2], new ConfigOptionBool(!option->getBool()));
++            select_object_config.set_key_value(freq_settings_bundle_fff().at("Flush options")[2], new ConfigOptionBool(!option->getBool()));
+             wxGetApp().obj_settings()->UpdateAndShow(true);
+         }, menu, can_flush,
+         [&select_object_config, &global_config]() {
+-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
++            const ConfigOption* option = select_object_config.option(freq_settings_bundle_fff().at("Flush options")[2]);
+             if (!option) {
+-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
++                option = global_config.option(freq_settings_bundle_fff().at("Flush options")[2]);
+             }
+             return option->getBool();
+         }, m_parent);
+diff -ruN a/src/slic3r/GUI/GUI_Factories.hpp orca/src/slic3r/GUI/GUI_Factories.hpp
+--- a/src/slic3r/GUI/GUI_Factories.hpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/GUI_Factories.hpp	2026-12-25 03:30:53
+@@ -37,8 +37,6 @@
+     static std::map<std::string, std::string>               CATEGORY_ICON;
+ 
+     //BBS: add setting data for table
+-    static std::map<std::string, std::vector<SimpleSettingData>>  OBJECT_CATEGORY_SETTINGS;
+-    static std::map<std::string, std::vector<SimpleSettingData>>  PART_CATEGORY_SETTINGS;
+ 
+     static wxBitmap                             get_category_bitmap(const std::string& category_name, bool menu_bmp = true);
+     static Bundle                               get_bundle(const DynamicPrintConfig* config, bool is_object_settings, bool is_layer_settings = false);
+diff -ruN a/src/slic3r/GUI/ObjectDataViewModel.cpp orca/src/slic3r/GUI/ObjectDataViewModel.cpp
+--- a/src/slic3r/GUI/ObjectDataViewModel.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/ObjectDataViewModel.cpp	2026-12-25 03:20:50
+@@ -93,7 +93,10 @@
+     std::string bmp_name;
+ };
+ 
+-const std::map<InfoItemType, InfoItemAtributes> INFO_ITEMS{
++static const std::map<InfoItemType, InfoItemAtributes>& info_items()
++{
++    // BORC-77: only the object list's info rows read this table; build it on first use.
++    static const std::map<InfoItemType, InfoItemAtributes> table{
+ //           info_item Type                         info_item Name              info_item BitmapName
+             { InfoItemType::CustomSupports,      {L("Support Painting"),       "toolbar_support" },     },
+             //{ InfoItemType::CustomSeam,          {L("Paint-on seam"),           "seam_" },             },
+@@ -102,6 +105,8 @@
+             { InfoItemType::CutConnectors,       {L("Cut connectors"),          "cut_connectors" },    },
+             { InfoItemType::FuzzySkin,           {L("Paint-on fuzzy skin"),     "objlist_fuzzy_skin_paint" }, },
+ };
++    return table;
++}
+ 
+ ObjectDataViewModelNode::ObjectDataViewModelNode(ObjectDataViewModelNode*   parent,
+                                                  const wxString&            sub_obj_name,
+@@ -128,7 +133,7 @@
+     m_type(itInfo),
+     m_info_item_type(info_type),
+     m_extruder(wxEmptyString),
+-    m_name(_(INFO_ITEMS.at(info_type).name))
++    m_name(_(info_items().at(info_type).name))
+ {
+ }
+ 
+@@ -495,7 +500,7 @@
+     m_warning_manifold_bmp = create_scaled_bitmap(WarningManifoldIcon);
+     m_lock_bmp = create_scaled_bitmap(LockIcon);
+ 
+-    for (auto item : INFO_ITEMS)
++    for (auto item : info_items())
+         m_info_bmps[item.first] = create_scaled_bitmap(item.second.bmp_name);
+ 
+ 
+@@ -2473,7 +2478,7 @@
+     m_warning_manifold_bmp = create_scaled_bitmap(WarningManifoldIcon);
+     m_lock_bmp = create_scaled_bitmap(LockIcon);
+ 
+-    for (auto item : INFO_ITEMS)
++    for (auto item : info_items())
+         m_info_bmps[item.first] = create_scaled_bitmap(item.second.bmp_name);
+ 
+     wxDataViewItemArray all_items;
+diff -ruN a/src/slic3r/plugin/PluginAuditManager.cpp orca/src/slic3r/plugin/PluginAuditManager.cpp
+--- a/src/slic3r/plugin/PluginAuditManager.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/plugin/PluginAuditManager.cpp	2026-12-25 03:19:55
+@@ -70,7 +70,10 @@
+ namespace Slic3r {
+ 
+ // extensive list of audit events can be found at https://docs.python.org/3/library/audit_events.html
+-static const std::unordered_map<std::string, AuditEventCategory> audit_event_categories{
++static const std::unordered_map<std::string, AuditEventCategory>& audit_event_categories()
++{
++    // BORC-77: only Python-script auditing reads this table; build it on first use.
++    static const std::unordered_map<std::string, AuditEventCategory> table = {
+     // fsread
+     {"glob.glob", AuditEventCategory::FsRead},
+     {"glob.glob/2", AuditEventCategory::FsRead},
+@@ -154,12 +157,14 @@
+     // processreplace: exec* replaces the current process image rather than spawning a child
+     {"os.exec", AuditEventCategory::ProcessReplace},
+ };
++    return table;
++}
+ 
+ // Returns the category event_name belongs to, or AuditEventCategory::None when it isn't audited.
+ static AuditEventCategory event_category(const std::string& event_name)
+ {
+-    const auto it = audit_event_categories.find(event_name);
+-    return it == audit_event_categories.end() ? AuditEventCategory::None : it->second;
++    const auto it = audit_event_categories().find(event_name);
++    return it == audit_event_categories().end() ? AuditEventCategory::None : it->second;
+ }
+ 
+ // Events the 3.12 stdlib raises with sys.audit() inside the function that performs the whole
+@@ -167,7 +172,10 @@
+ // is a primitive raised from C, whose current frame is whatever Python code called it -- possibly
+ // a library loop over many targets -- so it never marks an operation. glob.glob and glob.glob/2
+ // are raised in iglob(), which returns its lazy generator before any directory is listed.
+-static const std::unordered_set<std::string> operation_root_events{
++static const std::unordered_set<std::string>& operation_root_events()
++{
++    // BORC-77: only Python-script auditing reads this table; build it on first use.
++    static const std::unordered_set<std::string> table = {
+     "urllib.Request",      "http.client.connect",   "os.walk",          "os.fwalk",
+     "glob.glob",           "glob.glob/2",           "pathlib.Path.glob", "pathlib.Path.rglob",
+     "subprocess.Popen",    "pty.spawn",             "tempfile.mkstemp", "tempfile.mkdtemp",
+@@ -175,6 +183,8 @@
+     "shutil.chown",        "shutil.move",           "shutil.rmtree",    "shutil.make_archive",
+     "shutil.unpack_archive",
+ };
++    return table;
++}
+ 
+ // True for the categories whose targets are filesystem paths, as opposed to a network
+ // address or a process executable -- the deny-path and allowed-root checks only make sense
+@@ -1566,11 +1576,16 @@
+     held.erase(returned, held.end());
+ }
+ 
+-static const std::unordered_set<std::string> two_path_fs_events{
++static const std::unordered_set<std::string>& two_path_fs_events()
++{
++    // BORC-77: only Python-script auditing reads this table; build it on first use.
++    static const std::unordered_set<std::string> table = {
+     "os.rename",       "os.link",          "os.symlink",         "shutil.copyfile",
+     "shutil.copytree", "shutil.copymode",  "shutil.copystat",    "shutil.move",
+     "shutil.unpack_archive", "_winapi.CreateJunction",
+ };
++    return table;
++}
+ 
+ // Audit events whose path arguments are resolved against a directory file descriptor. CPython's
+ // tuple layouts (verified against 3.12):
+@@ -1636,7 +1651,7 @@
+ static bool resolve_create_delete_targets(const std::string& event_name, PyObject* args,
+                                           std::vector<std::string>& targets)
+ {
+-    const Py_ssize_t path_count = two_path_fs_events.count(event_name) ? 2 : 1;
++    const Py_ssize_t path_count = two_path_fs_events().count(event_name) ? 2 : 1;
+     std::vector<std::string> resolved;
+     resolved.reserve(targets.size());
+ 
+@@ -1686,7 +1701,10 @@
+ }
+ 
+ // Network events name their target directly: a host, an address tuple or a URL.
+-static const std::unordered_map<std::string, Py_ssize_t> network_target_arg_indices{
++static const std::unordered_map<std::string, Py_ssize_t>& network_target_arg_indices()
++{
++    // BORC-77: only Python-script auditing reads this table; build it on first use.
++    static const std::unordered_map<std::string, Py_ssize_t> table = {
+     {"http.client.connect", 1},
+     {"urllib.Request", 0},
+ 
+@@ -1701,6 +1719,8 @@
+     {"socket.sendto", 1},
+     {"socket.sendmsg", 1},
+ };
++    return table;
++}
+ 
+ // Process events each expose the executable in a different argument, and some pass the whole
+ // command line or argv. A grant normally names the tool only, so the arguments are dropped; the
+@@ -1801,7 +1821,10 @@
+ }
+ #endif
+ 
+-static const std::unordered_map<std::string, std::vector<ProcessTargetSource>> process_target_sources{
++static const std::unordered_map<std::string, std::vector<ProcessTargetSource>>& process_target_sources()
++{
++    // BORC-77: only Python-script auditing reads this table; build it on first use.
++    static const std::unordered_map<std::string, std::vector<ProcessTargetSource>> table = {
+     {"os.exec",                    {{0, ProcessTargetFormat::Path}}},
+     {"os.posix_spawn",             {{0, ProcessTargetFormat::Path}}},
+     {"os.spawn",                   {{1, ProcessTargetFormat::Path}}},
+@@ -1817,6 +1840,8 @@
+     // The first argument is argv; its first element names the program.
+     {"_posixsubprocess.fork_exec", {{0, ProcessTargetFormat::FirstToken}}},
+ };
++    return table;
++}
+ 
+ AuditEventCategory open_category(PyObject* args)
+ {
+@@ -1944,7 +1969,7 @@
+     case AuditEventCategory::FsReadWrite:
+     case AuditEventCategory::FsCreate:
+     case AuditEventCategory::FsDelete: {
+-        const Py_ssize_t path_count = two_path_fs_events.count(event_name) ? 2 : 1;
++        const Py_ssize_t path_count = two_path_fs_events().count(event_name) ? 2 : 1;
+         for (Py_ssize_t index = 0; index < path_count; ++index) {
+             const std::string path = python_path(tuple_item(args, index));
+             if (!path.empty())
+@@ -1958,8 +1983,8 @@
+         // interpreter has to be granted before the event is allowed.
+         if (event_name == "os.system")
+             return system_shell_targets();
+-        const auto it = process_target_sources.find(event_name);
+-        if (it == process_target_sources.end())
++        const auto it = process_target_sources().find(event_name);
++        if (it == process_target_sources().end())
+             return targets;
+         for (const ProcessTargetSource& source : it->second) {
+             std::string value = process_target(source, args);
+@@ -1980,8 +2005,8 @@
+         break;
+     }
+ 
+-    const auto it = network_target_arg_indices.find(event_name);
+-    if (it != network_target_arg_indices.end()) {
++    const auto it = network_target_arg_indices().find(event_name);
++    if (it != network_target_arg_indices().end()) {
+         // None is an argument left out (sendmsg without an address), not a target named "None".
+         PyObject* const item = tuple_item(args, it->second);
+         if (item != Py_None) {
+@@ -3847,7 +3872,7 @@
+     // A granted operation covers its nested events while it runs, except that a delete root does
+     // not cover a nested delete unless a subtree-scoped delete was recorded on the frame (see the
+     // coverage check above). A targetless grant names no operation, so it covers nothing else.
+-    if (result == 0 && !permission_targets.empty() && operation_root_events.count(event_name))
++    if (result == 0 && !permission_targets.empty() && operation_root_events().count(event_name))
+         mgr.record_root_frame(event_type, approved_delete_subtree);
+     return result;
+ }

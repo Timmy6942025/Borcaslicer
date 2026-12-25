@@ -1,0 +1,211 @@
+--- a/src/slic3r/GUI/WebGuideDialog.cpp
++++ b/src/slic3r/GUI/WebGuideDialog.cpp
+@@ -236,7 +236,7 @@
+     // set the frame icon
+     wxBoxSizer *topsizer = new wxBoxSizer(wxVERTICAL);
+ 
+-    // Created empty and loaded by SetStartPage(BBL_REGION) below, after the strings are added, so the
++    // Created empty and loaded by SetStartPage(BBL_WELCOME) below, after the strings are added, so the
+     // first load already has them.
+     m_browser = WebView::CreateWebView(this, wxEmptyString);
+     if (m_browser == nullptr) {
+@@ -294,7 +294,7 @@
+     // Bind(wxEVT_CLOSE_WINDOW, &GuideFrame::OnClose, this);
+ 
+     // UI
+-    SetStartPage(BBL_REGION);
++    SetStartPage(BBL_WELCOME);
+ 
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  finished");
+     wxGetApp().UpdateDlgDarkUI(this);
+@@ -621,6 +621,11 @@
+             int nModel = m_ProfileJson["model"].size();
+             for (int m = 0; m < nModel; m++) {
+                 json TmpModel = m_ProfileJson["model"][m];
++                // Keep the nozzle(s) the model already had enabled; a newly picked model starts on its
++                // default nozzle (0.4 where the model has one) instead of enabling every nozzle.
++                std::string nozzle_selected;
++                if (TmpModel.contains("nozzle_selected") && TmpModel["nozzle_selected"].is_string())
++                    nozzle_selected = TmpModel["nozzle_selected"].get<std::string>();
+                 m_ProfileJson["model"][m]["nozzle_selected"] = "";
+ 
+                 for (auto it = MSelected.begin(); it != MSelected.end(); ++it) {
+@@ -629,7 +634,21 @@
+                     wxString s1 = TmpModel["model"];
+                     wxString s2 = OneSelect["model"];
+                     if (s1.compare(s2) == 0) {
+-                        m_ProfileJson["model"][m]["nozzle_selected"] = m_ProfileJson["model"][m]["nozzle_diameter"];
++                        if (nozzle_selected.empty()) {
++                            std::string nozzle_diameter;
++                            if (TmpModel.contains("nozzle_diameter") && TmpModel["nozzle_diameter"].is_string())
++                                nozzle_diameter = TmpModel["nozzle_diameter"].get<std::string>();
++                            std::vector<std::string> nozzles;
++                            if (Slic3r::unescape_strings_cstyle(nozzle_diameter, nozzles) && !nozzles.empty()) {
++                                nozzle_selected = nozzles.front();
++                                for (const std::string& nozzle : nozzles)
++                                    if (nozzle == PresetBundle::ORCA_DEFAULT_PRINTER_VARIANT) {
++                                        nozzle_selected = nozzle;
++                                        break;
++                                    }
++                            }
++                        }
++                        m_ProfileJson["model"][m]["nozzle_selected"] = nozzle_selected;
+ 
+                         // Automatically select default materials for this printer model
+                         // This mirrors the behavior of the old ConfigWizard::select_default_materials_for_printer_model()
+--- a/src/slic3r/GUI/Operations/InstallOps.cpp
++++ b/src/slic3r/GUI/Operations/InstallOps.cpp
+@@ -898,64 +898,67 @@
+ 
+     std::string       preferred_model;
+     std::string       preferred_variant;
+-    auto get_preferred_printer_model = [preset_bundle, &enabled_vendors, &old_enabled_vendors](const std::string& bundle_name,
+-                                                                                               std::string&       variant) {
++    // The variant a newly installed printer starts on: the default nozzle where the model has one, else the
++    // model's first nozzle (in the vendor profile's order where it is loaded, else by name).
++    auto default_variant = [preset_bundle](const std::string& bundle_name, const std::string& model_name,
++                                           const std::set<std::string>& nozzles) {
++        if (nozzles.count(PresetBundle::ORCA_DEFAULT_PRINTER_VARIANT))
++            return std::string(PresetBundle::ORCA_DEFAULT_PRINTER_VARIANT);
++        const auto vendor = preset_bundle->vendors.find(bundle_name);
++        if (vendor != preset_bundle->vendors.end()) {
++            const auto model = std::find_if(vendor->second.models.begin(), vendor->second.models.end(),
++                                            [&model_name](const VendorProfile::PrinterModel& m) { return m.id == model_name; });
++            if (model != vendor->second.models.end())
++                for (const auto& vt : model->variants)
++                    if (nozzles.count(vt.name))
++                        return vt.name;
++        }
++        return *nozzles.begin();
++    };
++    // A newly added printer becomes active ahead of an existing printer whose nozzles only changed.
++    auto get_preferred_printer_model = [&](const std::string& bundle_name, std::string& variant, bool newly_added) {
+         const auto config = enabled_vendors.find(bundle_name);
+         if (config == enabled_vendors.end())
+             return std::string();
+-
+-        const VendorProfile&                                printer_profile = preset_bundle->vendors[bundle_name];
+-        const std::map<std::string, std::set<std::string>>& model_maps      = config->second;
+-        for (const auto& model_it : model_maps) {
+-            if (model_it.second.size() > 0) {
+-                variant = *model_it.second.begin();
+-                if (model_it.second.size() > 1) {
+-                    if (printer_profile.models.size() > 0) {
+-                        const auto is_model = [id = model_it.first](auto& m) { return m.id == id; };
+-                        const VendorProfile::PrinterModel& printer_model =
+-                            *std::find_if(printer_profile.models.begin(), printer_profile.models.end(), is_model);
+-                        for (auto& vt : printer_model.variants) {
+-                            if (std::find(model_it.second.begin(), model_it.second.end(), vt.name) != model_it.second.end()) {
+-                                variant = vt.name;
+-                                break;
+-                            }
+-                        }
+-                    } else if (variant != PresetBundle::ORCA_DEFAULT_PRINTER_VARIANT) {
+-                        if (std::find(model_it.second.begin(), model_it.second.end(), PresetBundle::ORCA_DEFAULT_PRINTER_VARIANT) !=
+-                            model_it.second.end())
+-                            variant = PresetBundle::ORCA_DEFAULT_PRINTER_VARIANT;
+-                    }
+-                }
+-
+-                const auto config_old = old_enabled_vendors.find(bundle_name);
+-                if (config_old == old_enabled_vendors.end())
+-                    return model_it.first;
+-                const auto model_it_old = config_old->second.find(model_it.first);
+-                if (model_it_old == config_old->second.end())
+-                    return model_it.first;
+-                else if (model_it_old->second != model_it.second) {
+-                    for (const auto& var : model_it.second)
+-                        if (model_it_old->second.find(var) == model_it_old->second.end()) {
+-                            variant = var;
+-                            return model_it.first;
+-                        }
+-                }
++        const auto config_old = old_enabled_vendors.find(bundle_name);
++        for (const auto& model_it : config->second) {
++            if (model_it.second.empty())
++                continue;
++            const bool is_new = config_old == old_enabled_vendors.end() ||
++                                config_old->second.find(model_it.first) == config_old->second.end();
++            if (newly_added) {
++                if (!is_new)
++                    continue;
++                variant = default_variant(bundle_name, model_it.first, model_it.second);
++                return model_it.first;
+             }
++            if (is_new)
++                continue;
++            const std::set<std::string>& old_nozzles = config_old->second.find(model_it.first)->second;
++            if (old_nozzles != model_it.second)
++                for (const auto& var : model_it.second)
++                    if (old_nozzles.find(var) == old_nozzles.end()) {
++                        variant = var;
++                        return model_it.first;
++                    }
+         }
+-        if (!variant.empty())
+-            variant.clear();
+         return std::string();
+     };
+     // Orca "custom" printers are considered first, then 3rd party.
+-    if (preferred_model = get_preferred_printer_model(PresetBundle::ORCA_DEFAULT_BUNDLE, preferred_variant); preferred_model.empty()) {
++    for (const bool newly_added : {true, false}) {
++        if (preferred_model = get_preferred_printer_model(PresetBundle::ORCA_DEFAULT_BUNDLE, preferred_variant, newly_added); !preferred_model.empty())
++            break;
+         for (const auto& bundle : enabled_vendors) {
+-            if (bundle.first == PresetBundle::ORCA_DEFAULT_BUNDLE) {
++            if (bundle.first == PresetBundle::ORCA_DEFAULT_BUNDLE)
+                 continue;
+-            }
+-            if (preferred_model = get_preferred_printer_model(bundle.first, preferred_variant); !preferred_model.empty())
++            if (preferred_model = get_preferred_printer_model(bundle.first, preferred_variant, newly_added); !preferred_model.empty())
+                 break;
+         }
++        if (!preferred_model.empty())
++            break;
+     }
++    if (preferred_model.empty())
++        preferred_variant.clear();
+ 
+     // Installs the bundles from the shipped profiles, writes both sections and reloads the presets. A @System filament
+     // is replaced by a vendor's own only where the vendor's profile lists default filaments, which an INI bundle does
+--- a/resources/web/guide/1/index.html
++++ b/resources/web/guide/1/index.html
+@@ -11,6 +11,7 @@
+ <script type="text/javascript" src="../../include/i18n.js"></script>	
+ <script type="text/javascript" src="../js/globalapi.js"></script>	
+ <script type="text/javascript" src="../js/common.js"></script>
++<script type="text/javascript" src="1.js"></script>
+ </head>
+ <body onLoad="TranslatePage()">
+ 	<div id="SlicerIcon" style="text-align: center;">
+@@ -19,7 +20,7 @@
+ 	<div id="Title" data-i18n="welcome">Welcome to Orca Slicer</div>
+ 	<div id="STip" data-i18n="setup_intro">Orca Slicer will be set up in several steps. Let's start!</div>
+ 	<div id="BtnArea">
+-	    <a id="StartBtn" class="ButtonStyleConfirm ButtonTypeChoice" href="../11/index.html" data-i18n="get_started">Get Started</a>
++	    <div id="StartBtn" class="ButtonStyleConfirm ButtonTypeChoice" onclick="GotoRegionPage()" data-i18n="get_started">Get Started</div>
+ 	</div>
+ </body>
+ </html>
+--- a/resources/web/guide/1/1.css
++++ b/resources/web/guide/1/1.css
+@@ -42,4 +42,5 @@
+ {
+ 	display: inline-block;
+     text-decoration:none;	
++	cursor: pointer;
+ }
+--- a/resources/web/guide/1/1.js
++++ b/resources/web/guide/1/1.js
+@@ -2,4 +2,9 @@
+ function OnStart()
+ {
+ 	window.location.href="../2/index.html"+"?"+GetGetStr();
+-}
+\ No newline at end of file
++}
++
++function GotoRegionPage()
++{
++	window.open('../11/index.html','_self');
++}

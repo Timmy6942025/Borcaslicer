@@ -1,0 +1,296 @@
+diff --git a/src/libslic3r/orca_slicer_abi.h b/src/libslic3r/orca_slicer_abi.h
+--- a/src/libslic3r/orca_slicer_abi.h
++++ b/src/libslic3r/orca_slicer_abi.h
+@@ -45,6 +45,9 @@
+ #define ORCA_EVT_WIPE_TOWER 0x0007u
+ #define ORCA_EVT_ERROR 0x0008u
+ #define ORCA_EVT_DONE 0x0009u
++#define ORCA_EVT_PREVIEW_STATS 0x000Au
++#define ORCA_EVT_PREVIEW_MOVES 0x000Bu
++#define ORCA_EXPORT_FLAG_PREVIEW 0x0001u
+ #define ORCA_SEC_STATS 1u
+ #define ORCA_SEC_OBJECTS 2u
+ #define ORCA_SEC_FILAMENTS 3u
+diff --git a/src/libslic3r/PrintBlood.cpp b/src/libslic3r/PrintBlood.cpp
+--- a/src/libslic3r/PrintBlood.cpp
++++ b/src/libslic3r/PrintBlood.cpp
+@@ -162,6 +162,11 @@
+     int               obj_step_object = -1;
+     uint32_t          print_started_mask = 0;
+     std::vector<uint32_t> obj_started_mask;
++    // BORC-56: preview data streamed by Blood during export (EVT_PREVIEW_STATS / EVT_PREVIEW_MOVES).
++    bool              preview_stats_seen = false;
++    std::vector<uint8_t> preview_stats;
++    std::vector<GCodeProcessorResult::MoveVertex> preview_moves;
++    std::vector<size_t> lines_ends;
+ };
+ 
+ thread_local BloodJobContext *t_job = nullptr;
+@@ -863,8 +868,137 @@
+     (void)out_json;
+     return false;
+ #endif
++}
++
++// ---------------------------------------------------------------------------------------------------
++// BORC-56: preview data streamed by Blood during export (EVT_PREVIEW_STATS / EVT_PREVIEW_MOVES).
++// The shim fills GCodeProcessorResult directly instead of re-parsing the G-code text.
++// ---------------------------------------------------------------------------------------------------
++struct BloodPreviewStats {
++    uint32_t move_count = 0;
++    uint32_t filaments_count = 0;
++    uint32_t role_count = 0;
++    double time_normal = 0.0, prepare_time = 0.0, first_layer_time = 0.0, total_travel_distance = 0.0;
++    uint64_t total_travel_moves = 0;
++    double z_offset = 0.0, first_layer_height = 0.0;
++    uint64_t total_filament_changes = 0, total_extruder_changes = 0;
++    double load_time = 0.0, unload_time = 0.0, tool_change_time = 0.0, seam_gap = 0.0, seam_scarf = 0.0;
++    struct Filament { double total = 0, model = 0, support = 0, wipe = 0, flush = 0, load = 0, unload = 0; };
++    std::vector<Filament> filaments;
++    struct Role { uint32_t role = 0; double first = 0, second = 0; };
++    std::vector<Role> roles;
++    bool valid = false;
++};
++
++bool parse_preview_stats(const std::vector<uint8_t> &blob, BloodPreviewStats &st) {
++    if (blob.size() < 192) return false;
++    auto u32 = [&](size_t off) { uint32_t v = 0; std::memcpy(&v, blob.data() + off, 4); return v; };
++    auto u64 = [&](size_t off) { uint64_t v = 0; std::memcpy(&v, blob.data() + off, 8); return v; };
++    auto f64 = [&](size_t off) { double v = 0; std::memcpy(&v, blob.data() + off, 8); return v; };
++    if (u32(0) != 0x50525657u || u32(4) != 1u) return false;
++    st.move_count = u32(8);
++    st.filaments_count = u32(12);
++    st.role_count = u32(16);
++    if (st.filaments_count > 64 || st.role_count > 64) return false;
++    if (blob.size() < 192 + static_cast<size_t>(st.role_count) * 24) return false;
++    st.time_normal = f64(24);
++    st.prepare_time = f64(32);
++    st.first_layer_time = f64(40);
++    st.total_travel_distance = f64(48);
++    st.total_travel_moves = u64(56);
++    st.z_offset = f64(64);
++    st.first_layer_height = f64(72);
++    st.total_filament_changes = u64(80);
++    st.total_extruder_changes = u64(88);
++    st.load_time = f64(96);
++    st.unload_time = f64(104);
++    st.tool_change_time = f64(112);
++    st.seam_gap = f64(120);
++    st.seam_scarf = f64(128);
++    st.filaments.resize(st.filaments_count);
++    for (uint32_t i = 0; i < st.filaments_count; ++i) {
++        const size_t o = 136 + static_cast<size_t>(i) * 56;
++        st.filaments[i] = { f64(o), f64(o + 8), f64(o + 16), f64(o + 24), f64(o + 32), f64(o + 40), f64(o + 48) };
++    }
++    st.roles.resize(st.role_count);
++    for (uint32_t i = 0; i < st.role_count; ++i) {
++        const size_t o = 192 + static_cast<size_t>(i) * 24;
++        st.roles[i] = { u32(o), f64(o + 8), f64(o + 16) };
++    }
++    st.valid = true;
++    return true;
++}
++
++// One packed preview move record: 20 f32 (x,y,z,delta_e,feedrate,actual_feedrate,width,height,mm3_per_mm,
++// travel_dist,fan_speed,temperature,pressure_advance,acceleration,jerk,time_normal,time_stealth,print_z,
++// overhang_pct,overhang_width_ratio), u32 gcode_id, u32 layer_id, i32 object_label_id, u8 type, u8 role,
++// u8 extruder_id, u8 cp_color_id, u8 flags (bit0 internal_only), 3 pad bytes.
++void append_preview_moves(std::vector<GCodeProcessorResult::MoveVertex> &out, const uint8_t *payload, uint32_t len) {
++    if (payload == nullptr || len < 8) return;
++    uint32_t count = 0;
++    std::memcpy(&count, payload, 4);
++    const uint32_t avail = (len - 8) / 100;
++    if (count > avail) count = avail;
++    if (count == 0) return;
++    const size_t base = out.size();
++    out.resize(base + count);
++    const uint8_t *p = payload + 8;
++    for (uint32_t i = 0; i < count; ++i, p += 100) {
++        GCodeProcessorResult::MoveVertex &mv = out[base + i];
++        float f[20];
++        std::memcpy(f, p, 80);
++        mv.position = Vec3f(f[0], f[1], f[2]);
++        mv.delta_extruder = f[3];
++        mv.feedrate = f[4];
++        mv.actual_feedrate = f[5];
++        mv.width = f[6];
++        mv.height = f[7];
++        mv.mm3_per_mm = f[8];
++        mv.travel_dist = f[9];
++        mv.fan_speed = f[10];
++        mv.temperature = f[11];
++        mv.pressure_advance = f[12];
++        mv.acceleration = f[13];
++        mv.jerk = f[14];
++        mv.time[0] = f[15];
++        mv.time[1] = f[16];
++        mv.print_z = f[17];
++        mv.overhang_percentage = f[18];
++        mv.overhang_width_ratio = f[19];
++        uint32_t gid = 0, lid = 0;
++        int32_t oid = -1;
++        std::memcpy(&gid, p + 80, 4);
++        std::memcpy(&lid, p + 84, 4);
++        std::memcpy(&oid, p + 88, 4);
++        mv.gcode_id = gid;
++        mv.layer_id = lid;
++        mv.object_label_id = oid;
++        mv.type = static_cast<EMoveType>(p[92]);
++        mv.extrusion_role = static_cast<ExtrusionRole>(p[93]);
++        mv.extruder_id = p[94];
++        mv.cp_color_id = p[95];
++        mv.internal_only = (p[96] & 1u) != 0;
++        mv.layer_duration = static_cast<float>(lid + 1);
++        mv.overhang_profile_id = 0;
++    }
+ }
+ 
++// Preview extraction is only requested for single-filament Marlin configs without features the
++// Blood extractor does not model; anything else (or an old wasm without preview events) falls
++// back to GCodeProcessor::process_buffer on the written text.
++bool preview_config_supported(const Print &print) {
++    const PrintConfig &cfg = print.config();
++    if (cfg.gcode_flavor.value != gcfMarlinFirmware && cfg.gcode_flavor.value != gcfMarlinLegacy) return false;
++    if (print.is_BBL_printer()) return false;
++    if (!cfg.disable_m73.value) return false;
++    if (cfg.enable_arc_fitting.value != ArcFittingMode::Disabled) return false;
++    if (cfg.filament_diameter.values.size() != 1) return false;
++    if (cfg.enable_pre_heating.value) return false;
++    if (cfg.is_imex.value) return false;
++    if (cfg.use_firmware_retraction.value) return false;
++    return true;
++}
++
+ // ---------------------------------------------------------------------------------------------------
+ // Exported callbacks called by orca_blood_bridge.js.
+ // ---------------------------------------------------------------------------------------------------
+@@ -965,13 +1099,16 @@
+             const uint32_t bytes = std::min<uint32_t>(ev.bytes, len - static_cast<uint32_t>(sizeof(ev)));
+             const char *text = reinterpret_cast<const char *>(payload + sizeof(ev));
+             if (job != nullptr) {
++                const uint64_t chunk_start = job->gcode_bytes;
+                 job->gcode_chunks++;
+                 job->gcode_bytes += bytes;
+                 if (job->out_file != nullptr) {
+                     if (std::fwrite(text, 1, bytes, job->out_file) != bytes)
+                         job->write_error = true;
+                 }
+-                if (job->processor != nullptr)
++                for (uint32_t i = 0; i < bytes; ++i)
++                    if (text[i] == '\n') job->lines_ends.push_back(static_cast<size_t>(chunk_start + i + 1));
++                if (job->processor != nullptr && !job->preview_stats_seen)
+                     job->processor->process_buffer(std::string(text, bytes));
+             }
+             BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_GCODE_CHUNK offset=" << ev.offset << " bytes=" << bytes;
+@@ -1014,6 +1151,18 @@
+             }
+             BOOST_LOG_TRIVIAL(error) << "[orca-blood] EVT_ERROR code=" << ev.code << ": " << msg;
+         }
++        break;
++    }
++    case ORCA_EVT_PREVIEW_STATS: {
++        if (job != nullptr && payload != nullptr && len > 0) {
++            job->preview_stats.assign(payload, payload + len);
++            job->preview_stats_seen = true;
++        }
++        break;
++    }
++    case ORCA_EVT_PREVIEW_MOVES: {
++        if (job != nullptr && payload != nullptr && len >= 8)
++            append_preview_moves(job->preview_moves, payload, len);
+         break;
+     }
+     case ORCA_EVT_DONE:
+@@ -1271,7 +1420,7 @@
+     ByteWriter opts;
+     OrcaExportOptions eo{};
+     eo.size = static_cast<uint16_t>(sizeof(OrcaExportOptions));
+-    eo.flags = 0;
++    eo.flags = preview_config_supported(*this) ? ORCA_EXPORT_FLAG_PREVIEW : 0;
+     eo.chunk_hint = 65536;
+     eo.output_path_len = static_cast<uint32_t>(path.size());
+     eo.thumbnails_len = 0;
+@@ -1373,6 +1522,63 @@
+         apply_warnings_section(*sv, *this, m_objects, &job);
+ 
+     pr.nozzle_group_result = this->get_layered_nozzle_group_result();
++    bool preview_applied = false;
++    if (job.preview_stats_seen && !job.preview_moves.empty()) {
++        BloodPreviewStats ps;
++        if (parse_preview_stats(job.preview_stats, ps)) {
++            pr.moves = std::move(job.preview_moves);
++            for (GCodeProcessorResult::MoveVertex &mv : pr.moves) {
++                if (mv.type == EMoveType::Wipe) {
++                    mv.width = GCodeProcessor::Wipe_Width;
++                    mv.height = GCodeProcessor::Wipe_Height;
++                }
++            }
++            PrintEstimatedStatistics &st = pr.print_statistics;
++            st.reset();
++            st.modes[0].time = ps.time_normal;
++            st.modes[0].prepare_time = static_cast<float>(ps.prepare_time);
++            st.modes[1].reset();
++            for (uint32_t i = 0; i < ps.filaments_count; ++i) {
++                const size_t id = i;
++                st.total_volumes_per_extruder[id] = ps.filaments[i].total;
++                st.model_volumes_per_extruder[id] = ps.filaments[i].model;
++                st.support_volumes_per_extruder[id] = ps.filaments[i].support;
++                st.wipe_tower_volumes_per_extruder[id] = ps.filaments[i].wipe;
++                st.flush_per_filament[id] = ps.filaments[i].flush;
++                st.load_time_per_filament[id] = ps.filaments[i].load;
++                st.unload_time_per_filament[id] = ps.filaments[i].unload;
++            }
++            for (const BloodPreviewStats::Role &role : ps.roles)
++                st.used_filaments_per_role[static_cast<ExtrusionRole>(role.role)] = { role.first, role.second };
++            st.total_filament_changes = static_cast<unsigned int>(ps.total_filament_changes);
++            st.total_extruder_changes = static_cast<unsigned int>(ps.total_extruder_changes);
++            st.total_filament_load_time = static_cast<float>(ps.load_time);
++            st.total_filament_unload_time = static_cast<float>(ps.unload_time);
++            st.total_tool_change_time = static_cast<float>(ps.tool_change_time);
++            st.total_travel_distance = static_cast<float>(ps.total_travel_distance);
++            st.total_travel_moves = static_cast<unsigned int>(ps.total_travel_moves);
++            st.total_seam_gap_distance = static_cast<float>(ps.seam_gap);
++            st.total_seam_scarf_distance = static_cast<float>(ps.seam_scarf);
++            pr.z_offset = static_cast<float>(ps.z_offset);
++            pr.initial_layer_time = static_cast<float>(ps.first_layer_time);
++            pr.has_overhang_metadata = false;
++            pr.lines_ends = std::move(job.lines_ends);
++            preview_applied = true;
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] preview result: moves=" << pr.moves.size()
++                                    << " time_s=" << st.modes[0].time << " prepare_s=" << st.modes[0].prepare_time
++                                    << " lines=" << pr.lines_ends.size();
++        } else {
++            BOOST_LOG_TRIVIAL(warning) << "[orca-blood] preview stats blob malformed; C++ GCodeProcessor fallback";
++            if (FILE *rf = boost::nowide::fopen(path_tmp.c_str(), "rb")) {
++                std::string text;
++                char buf[65536];
++                size_t n = 0;
++                while ((n = std::fread(buf, 1, sizeof(buf), rf)) > 0) text.append(buf, n);
++                std::fclose(rf);
++                processor.process_buffer(text);
++            }
++        }
++    }
+     {
+         const int extruder_size = static_cast<int>(this->config().nozzle_diameter.values.size());
+         std::vector<Polygons> extruder_unprintable_polys = this->get_extruder_unprintable_polygons();
+@@ -1383,7 +1589,8 @@
+                                                    this->get_extruder_printable_height(), this->get_filament_maps(),
+                                                    this->get_physical_unprintable_filaments(this->get_slice_used_filaments(false)));
+     }
+-    processor.finalize(true);
++    if (!preview_applied)
++        processor.finalize(true);
+ 
+     std::vector<Extruder> extruders;
+     {
+@@ -1425,7 +1632,8 @@
+     out_path = path;
+     BOOST_LOG_TRIVIAL(info) << "[orca-blood] export_gcode_blood: Blood G-code exported to " << path
+                             << " (" << job.gcode_bytes << " bytes, " << job.gcode_chunks << " chunks, moves=" << moves
+-                            << ", time_s=" << print_time << ", events=" << job.events << ") -> no C++ fallback";
++                            << ", time_s=" << print_time << ", events=" << job.events
++                            << ", preview=" << (preview_applied ? "blood" : "gcode-processor") << ") -> no C++ fallback";
+     return true;
+ }
+ 

@@ -1,0 +1,54 @@
+--- a/shared/js/orca_blood_bridge.js
++++ b/shared/js/orca_blood_bridge.js
+@@ -540,5 +540,36 @@
+     B.release(pptr, n);
+     b.free(optr, cap);
+     return res | 0;
++  },
++
++  // Convex hull in Blood (BORC-72): ptsPtr holds ptCount floats (3 per point), outPtr receives the
++  // packed hull blob [u32 nv][u32 ni][f32 verts 3*nv][u32 indices ni]. Returns the required blob
++  // byte count (the caller retries with a larger buffer when it exceeds outCap; at most outCap
++  // bytes are copied into outPtr), or a negative ORCA_E_* code.
++  orca_blood_convex_hull__deps: ['$orcaBloodBridge'],
++  orca_blood_convex_hull: function (ptsPtr, ptCount, outPtr, outCap) {
++    var B = orcaBloodBridge, b = B.api();
++    if (!b) return B.E_UNSUPPORTED;
++    var e = b.exports();
++    if (!e || typeof e.orca_convex_hull !== "function") return B.E_UNSUPPORTED;
++    var n = ptCount >>> 0;
++    var pptr = B.upload(ptsPtr, n * 4);
++    if (!pptr) return B.E_OOM;
++    var cap = Math.max(outCap >>> 0, 4096);
++    var optr = b.alloc(cap, 16);
++    if (!optr) { B.release(pptr, n * 4); return B.E_OOM; }
++    var res = 0;
++    try { res = e.orca_convex_hull(pptr, n, optr, cap) >>> 0; }
++    catch (err) {
++      b.state.lastTrap = String((err && err.stack) || err);
++      console.error("[orca-blood] trap in orca_convex_hull: " + b.state.lastTrap);
++      B.release(pptr, n * 4); b.free(optr, cap);
++      return B.E_TRAP;
++    }
++    if (res === 0xFFFFFFFF) { B.release(pptr, n * 4); b.free(optr, cap); return B.E_BAD_MODEL; }
++    if (outPtr && res && res <= (outCap >>> 0)) HEAPU8.set(new Uint8Array(e.memory.buffer, optr, res), outPtr >>> 0);
++    B.release(pptr, n * 4);
++    b.free(optr, cap);
++    return res | 0;
+   }
+ });
+--- a/browser-build/CMakeLists.txt
++++ b/browser-build/CMakeLists.txt
+@@ -707,7 +707,11 @@
+ # backend rebuilds of build/orca_slicer.wasm cannot change the GUI payload) embedded
+ # as base64 in a generated pre-js snippet; orca_blood_loader.js decodes and instantiates it lazily in
+ # each realm (the slicing pthread gets its own instance), orca_blood_bridge.js is the C-callable glue.
+-set(ORCA_BLOOD_WASM "/Users/Timothy/Borcasclier/build/orca_slicer_gui.wasm" CACHE FILEPATH "Blood wasm module embedded into the GUI build" FORCE)
++# BORC-72: allow -DORCA_BLOOD_WASM=<path> to embed a candidate Blood wasm without overwriting the
++# canonical build/orca_slicer_gui.wasm; the default stays the canonical payload.
++if (NOT DEFINED ORCA_BLOOD_WASM)
++    set(ORCA_BLOOD_WASM "/Users/Timothy/Borcasclier/build/orca_slicer_gui.wasm" CACHE FILEPATH "Blood wasm module embedded into the GUI build")
++endif ()
+ set(ORCA_BLOOD_B64_JS "${CMAKE_BINARY_DIR}/orca_blood_wasm_b64.js")
+ add_custom_command(OUTPUT "${ORCA_BLOOD_B64_JS}"
+     COMMAND node "${CMAKE_CURRENT_SOURCE_DIR}/gen-blood-wasm-b64.mjs" "${ORCA_BLOOD_WASM}" "${ORCA_BLOOD_B64_JS}"

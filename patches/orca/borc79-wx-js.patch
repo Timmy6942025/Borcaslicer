@@ -1,0 +1,82 @@
+--- a/w/owx/build/wasm/wx.js
++++ b/w/owx/build/wasm/wx.js
+@@ -287,16 +287,41 @@
+   var wxFontSet = function () {
+     return (typeof document !== 'undefined' && document.fonts) ? document.fonts : self.fonts;
+   };
+-  // the families of the fonts the page registered (app-fonts.js): wxFontEnumerator::EnumerateFacenames
++  // the families of the fonts the page registered (app-fonts.js): wxFontEnumerator::EnumerateFacenames.
++  // BORC-79: the bundled CJK/Korean/Thai faces are listed before their FontFaces load (app-fonts.js
++  // Module.wxLazyFontFamilies): the emboss font list and wxFont::SetFaceName see them; their FontFace loads on demand.
+   var wxFontFamilies = function () {
+     var fontSet = wxFontSet(), out = [], seen = {};
+     try {
+       fontSet.forEach(function (x) {
+         var f = String(x.family).replace(/^["']|["']$/g, '');
++        if (f && !seen[f]) { seen[f] = 1; out.push(f); }
++      });
++    } catch (e) {}
++    try {
++      (Module.wxLazyFontFamilies || []).forEach(function (f) {
+         if (f && !seen[f]) { seen[f] = 1; out.push(f); }
+       });
+     } catch (e) {}
+     return out;
++  };
++  // BORC-79: the bundled CJK/Korean/Thai faces are fallbacks for every wx font string, so a CJK glyph in text
++  // naming Noto Sans (or another face) draws with them once loaded instead of the browser's system fallback.
++  var wxFontFallback = function (font) {
++    if (typeof font !== 'string') return font;
++    var extra = '';
++    if (font.indexOf('HarmonyOS Sans SC') < 0) extra += ', "HarmonyOS Sans SC"';
++    if (font.indexOf('NanumGothic') < 0) extra += ', "NanumGothic"';
++    if (font.indexOf('Sarabun') < 0) extra += ', "Sarabun"';
++    if (!extra) return font;
++    var m = /^(.*?)(,\s*(?:sans-serif|serif|monospace|cursive)\s*)$/.exec(font);
++    return m ? m[1] + extra + m[2] : font + extra;
++  };
++  // BORC-79: a CJK/Korean/Thai glyph in the text asks app-fonts.js for its face (loaded on demand; a relayout repaints)
++  var wxTextFonts = function (text) {
++    if (typeof Module !== 'undefined' && Module.wxEnsureFontsForText) {
++      try { Module.wxEnsureFontsForText(text); } catch (e) {}
++    }
+   };
+   var wxFontSetHas = function (fontSet, family, weight, style) {
+     var want = String(family).replace(/^["']|["']$/g, ''), found = false;
+@@ -890,7 +915,7 @@
+ 
+   var setFont = function (id, font) {
+     var ctx = getContext(id);
+-    ctx.font = font;
++    ctx.font = wxFontFallback(font);
+   };
+ 
+   var createPattern = function (contextId, bitmapId) {
+@@ -1271,7 +1296,7 @@
+   var drawText = function (id, text, x, y, textColor) {
+     var ctx = getContext(id);
+     //console.log('drawText: ' + text + ' ' + id + ' ' + ctx.width + ' ' + ctx.height);
+-    
++    wxTextFonts(text);
+     var fillStyle = ctx.fillStyle;
+ 
+     ctx.fillStyle = makeColorString(textColor);
+@@ -1285,7 +1310,7 @@
+   var wxFontMetric = function (font, which) {
+     var m = fontMetricCache.get(font);
+     if (m === undefined) {
+-      offscreenContext.font = font;
++      offscreenContext.font = wxFontFallback(font);
+       var t = offscreenContext.measureText('Mg');
+       m = [t.fontBoundingBoxAscent !== undefined ? t.fontBoundingBoxAscent : t.actualBoundingBoxAscent,
+            t.fontBoundingBoxDescent !== undefined ? t.fontBoundingBoxDescent : t.actualBoundingBoxDescent];
+@@ -1295,7 +1320,8 @@
+   };
+ 
+   var measureText = function (text, font) {
+-    offscreenContext.font = font;
++    wxTextFonts(text);
++    offscreenContext.font = wxFontFallback(font);
+ 
+     var textMetrics = offscreenContext.measureText(text);
+     return Math.round(textMetrics.width);

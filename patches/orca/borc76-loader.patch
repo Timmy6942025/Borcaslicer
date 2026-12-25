@@ -1,0 +1,15 @@
+--- a/web/loader.js
++++ b/web/loader.js
+@@ -142,8 +142,10 @@
+   function brotliDecompress(B, compressed, rawSize, onProgress) {
+     var out = new Uint8Array(rawSize);
+     var stream = new B.BrotliDecStream();
+-    var IN = 2 * 1024 * 1024;
+-    var OUT = 8 * 1024 * 1024;
++    // BORC-76: smaller decoder buffers: the decoder's wasm memory never shrinks, so its high-water is the
++    // ring buffer + the input and output buffers allocated inside it (8 MB OUT + 2 MB IN grew it to 26.8 MB).
++    var IN = 512 * 1024;
++    var OUT = 1024 * 1024;
+     var ip = 0, op = 0;
+     try {
+       while (true) {

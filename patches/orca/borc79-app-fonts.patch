@@ -1,0 +1,204 @@
+--- a/browser-port/shared/js/app-fonts.js
++++ b/browser-port/shared/js/app-fonts.js
+@@ -11,28 +11,144 @@
+ // program's thread as { wx: 'fonts', faces: [{ family, weight, style, data: ArrayBuffer }] } (transferred); the
+ // worker-side inbox (wx.js) makes its FontFaces and resolves the promise the C++ side awaits before the first paint.
+ // The page keeps its own FontFaces as before (document.fonts: web views, the page's own text).
+-// The lazy (non-start) fonts of package/install-and-lazy-load.js are page-only FontFaces by URL and are NOT posted yet (not in this build).
++// BORC-79: only the Latin/default faces (Noto Sans) load at boot. The CJK/Korean/Thai faces (HarmonyOS Sans SC,
++// NanumGothic, Sarabun) are registered on demand: at boot when the app's language is one of theirs (OrcaSlicer.conf
++// or navigator.language), on a language switch (GUI_App::load_language -> Module.wxEnsureLanguageFonts), or when a
++// CJK glyph is drawn/measured (wx.js/graphics-context.js -> Module.wxEnsureFontsForText). Their families are still
++// listed by wxFontEnumerator (Module.wxLazyFontFamilies) so the emboss font list and wxFont::SetFaceName see them;
++// text naming one falls back to Noto Sans until its FontFace arrives, then a relayout repaints it.
+ (function () {
++  // filename -> [family, weight, style, group]
+   var FACES = {
+-    'HarmonyOS_Sans_SC_Regular.ttf': ['HarmonyOS Sans SC', '400'],
+-    'HarmonyOS_Sans_SC_Bold.ttf': ['HarmonyOS Sans SC', '700'],
+-    'NanumGothic-Regular.ttf': ['NanumGothic', '400'],
+-    'NanumGothic-Bold.ttf': ['NanumGothic', '700'],
+-    'SourceHanSansJP-Normal.otf': ['Source Han Sans JP Normal', '400'],
+-    'SourceHanSansJP-Bold.otf': ['Source Han Sans JP Normal', '700'],
+-    'NotoSansKR-Regular.ttf': ['Noto Sans KR', '400'],
+-    'NotoSansKR-Bold.ttf': ['Noto Sans KR', '700'],
+-    'Symbola.ttf': ['Symbola', '400'],
+-    'NotoSans-Regular.ttf': ['Noto Sans', '400'],
+-    'NotoSans-Bold.ttf': ['Noto Sans', '700'],
+-    'NotoSans-Italic.ttf': ['Noto Sans', '400', 'italic'],
+-    'NotoSans-BoldItalic.ttf': ['Noto Sans', '700', 'italic'],
+-    'Sarabun-Medium.ttf': ['Sarabun', '500'],
+-    'Sarabun-SemiBold.ttf': ['Sarabun', '600']
++    'HarmonyOS_Sans_SC_Regular.ttf': ['HarmonyOS Sans SC', '400', 'normal', 'cjk'],
++    'HarmonyOS_Sans_SC_Bold.ttf': ['HarmonyOS Sans SC', '700', 'normal', 'cjk'],
++    'NanumGothic-Regular.ttf': ['NanumGothic', '400', 'normal', 'korean'],
++    'NanumGothic-Bold.ttf': ['NanumGothic', '700', 'normal', 'korean'],
++    'SourceHanSansJP-Normal.otf': ['Source Han Sans JP Normal', '400', 'normal', 'japanese'],
++    'SourceHanSansJP-Bold.otf': ['Source Han Sans JP Normal', '700', 'normal', 'japanese'],
++    'NotoSansKR-Regular.ttf': ['Noto Sans KR', '400', 'normal', 'korean'],
++    'NotoSansKR-Bold.ttf': ['Noto Sans KR', '700', 'normal', 'korean'],
++    'Symbola.ttf': ['Symbola', '400', 'normal', 'symbol'],
++    'NotoSans-Regular.ttf': ['Noto Sans', '400', 'normal', 'latin'],
++    'NotoSans-Bold.ttf': ['Noto Sans', '700', 'normal', 'latin'],
++    'NotoSans-Italic.ttf': ['Noto Sans', '400', 'italic', 'latin'],
++    'NotoSans-BoldItalic.ttf': ['Noto Sans', '700', 'italic', 'latin'],
++    'Sarabun-Medium.ttf': ['Sarabun', '500', 'normal', 'thai'],
++    'Sarabun-SemiBold.ttf': ['Sarabun', '600', 'normal', 'thai']
+   };
++  // the groups a language code needs (zh/ja: HarmonyOS Sans SC, ko: NanumGothic, th: Sarabun)
++  function languageGroups(lang) {
++    var l = String(lang || '').toLowerCase();
++    if (l.indexOf('_') >= 0) l = l.slice(0, l.indexOf('_'));
++    if (l === 'zh' || l === 'ja') return ['cjk'];
++    if (l === 'ko') return ['korean'];
++    if (l === 'th') return ['thai'];
++    return [];
++  }
++  // the groups a text needs: Noto Sans has no CJK/Korean/Thai glyphs, so any such codepoint asks for its face
++  function textGroups(text) {
++    var s = String(text || ''), g = null;
++    for (var i = 0; i < s.length; i++) {
++      var c = s.charCodeAt(i);
++      if (c < 0x0E00) continue;
++      if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) {
++        if (!g) g = {}; g.korean = 1;
++      } else if (c >= 0x0E00 && c <= 0x0E7F) {
++        if (!g) g = {}; g.thai = 1;
++      } else if ((c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF) ||
++                 (c >= 0xD800 && c <= 0xDBFF)) {
++        if (!g) g = {}; g.cjk = 1;
++      }
++    }
++    return g ? Object.keys(g) : [];
++  }
+   if (typeof document === 'undefined' || typeof FontFace === 'undefined') return;   // workers
++  var isSt = function () { return typeof PThread === 'undefined'; };
+   Module.wxFontFaces = [];   // [{ family, weight, style, data: Uint8Array }], filled before main runs
++  Module.wxLazyFontFamilies = [];   // families of the bundled faces not loaded at boot (wx.js wxFontFamilies)
++  var files = [];   // { name, path, family, weight, style, group }
++  var faceState = {};   // family|weight|style -> { state: 'loading'|'loaded'|'error', promise }
++  var loadedBytes = 0, loadedCount = 0, posted = false;
++
++  function readBytes(path) {
++    if (isSt()) {
++      // single-threaded: FontFace copies the bytes in its constructor, so hand it the MEMFS node's own view (no
++      // JS copy of the font bytes) and keep no bytes in wxFontFaces (wxPostFonts posts only family/weight/style in ST).
++      var stream = FS.open(path, 0);
++      try { return FS.lookupPath(path, { follow: true }).node.contents; } finally { FS.close(stream); }
++    }
++    return FS.readFile(path);   // a fresh Uint8Array (not a heap view): safe to keep
++  }
++
++  function relayout() {
++    if (typeof Module.wxRunning === 'function' && !Module.wxRunning()) return;
++    try {
++      if (typeof window !== 'undefined' && window.dispatchEvent) window.dispatchEvent(new Event('resize'));
++    } catch (e) {}
++  }
++
++  function addFace(f) {
++    var key = f.family + '|' + f.weight + '|' + f.style;
++    var st = faceState[key];
++    if (st) return st.promise;
++    var entry = { state: 'loading' };
++    faceState[key] = entry;
++    var t0 = performance.now();
++    entry.promise = new Promise(function (resolve) {
++      try {
++        var bytes = readBytes(f.path);
++        var face = new FontFace(f.family, bytes, { weight: f.weight, style: f.style });
++        document.fonts.add(face);
++        if (!isSt()) Module.wxFontFaces.push({ family: f.family, weight: f.weight, style: f.style, data: bytes });
++        else if (!posted) Module.wxFontFaces.push({ family: f.family, weight: f.weight, style: f.style });
++        face.load().then(function () {
++          entry.state = 'loaded';
++          loadedBytes += bytes.length; loadedCount++;
++          console.log('[borca] lazy font ' + f.family + ' ' + f.weight + ' ' + f.style + ' loaded (' + bytes.length + ' B in ' + Math.round(performance.now() - t0) + ' ms)');
++          resolve(1);
++        }).catch(function (e) {
++          entry.state = 'error';
++          console.error('font ' + f.name + ': ' + e);
++          resolve(0);
++        });
++      } catch (e) {
++        entry.state = 'error';
++        console.error('font ' + f.name + ': ' + e);
++        resolve(0);
++      }
++    });
++    return entry.promise;
++  }
++
++  function ensureGroups(groups) {
++    var want = [];
++    (groups || []).forEach(function (g) { if (g && want.indexOf(g) < 0) want.push(g); });
++    if (!want.length) return Promise.resolve(0);
++    var jobs = [];
++    files.forEach(function (f) { if (want.indexOf(f.group) >= 0) jobs.push(addFace(f)); });
++    if (!jobs.length) return Promise.resolve(0);
++    return Promise.all(jobs).then(function (res) {
++      var n = 0;
++      res.forEach(function (r) { if (r) n++; });
++      if (n) relayout();
++      return n;
++    });
++  }
++
++  Module.wxEnsureFonts = ensureGroups;
++  Module.wxEnsureLanguageFonts = function (lang) { return ensureGroups(languageGroups(lang)); };
++  Module.wxEnsureFontsForText = function (text) {
++    var g = textGroups(text);
++    return g.length ? ensureGroups(g) : null;
++  };
++  Module.wxFontStatus = function () {
++    var out = { loaded: [], pending: [], lazyFamilies: Module.wxLazyFontFamilies.slice(), bytes: loadedBytes, count: loadedCount };
++    Object.keys(faceState).forEach(function (k) { (faceState[k].state === 'loaded' ? out.loaded : out.pending).push(k); });
++    return out;
++  };
++
+   Module.wxPostFonts = function () {
++    posted = true;
+     var faces = [], buffers = [];
+     // single-threaded: document.fonts already holds these faces (wx.js wxFontsFromPage skips them), so no byte copies are needed
+     var st = !!(Module.wxPage && Module.wxPage.st && Module.wxPage.st());
+@@ -56,7 +172,6 @@
+     var start = function () {
+       if (started) return;
+       started = true;
+-      var jobs = [];
+       var dirs = ['/wx-fonts'];
+       FS.readdir('/').forEach(function (top) { dirs.push('/' + top + '/resources/fonts'); });
+       dirs.forEach(function (dir) {
+@@ -65,15 +180,25 @@
+         names.forEach(function (n) {
+           var f = FACES[n];
+           if (!f) return;
+-          try {
+-            var bytes = FS.readFile(dir + '/' + n);   // a fresh Uint8Array (not a heap view): safe to keep
+-            var face = new FontFace(f[0], bytes, { weight: f[1], style: f[2] || 'normal' });
+-            document.fonts.add(face);
+-            Module.wxFontFaces.push({ family: f[0], weight: f[1], style: f[2] || 'normal', data: bytes });
+-            jobs.push(face.load().catch(function (e) { console.error('font ' + n + ': ' + e); }));
+-          } catch (e) { console.error('font ' + n + ': ' + e); }
++          files.push({ name: n, path: dir + '/' + n, family: f[0], weight: f[1], style: f[2], group: f[3] });
+         });
+       });
++      var seen = {};
++      files.forEach(function (f) {
++        if (f.group !== 'latin' && !seen[f.family]) { seen[f.family] = 1; Module.wxLazyFontFamilies.push(f.family); }
++      });
++      // boot faces: the Latin/default font always; the language's CJK/Korean/Thai font when the app boots in one
++      // (OrcaSlicer.conf's language, else navigator.language as wxLocale::GetSystemLanguage reads it)
++      var bootLang = '';
++      try {
++        var conf = FS.readFile('/home/web_user/.OrcaSlicer/OrcaSlicer.conf', { encoding: 'utf8' });
++        var m = /"language"\s*:\s*"([^"]*)"/.exec(conf);
++        if (m && m[1]) bootLang = m[1];
++      } catch (e) {}
++      if (!bootLang && typeof navigator !== 'undefined' && navigator.language) bootLang = navigator.language.replace('-', '_');
++      var bootGroups = ['latin'].concat(languageGroups(bootLang));
++      var jobs = [];
++      files.forEach(function (f) { if (bootGroups.indexOf(f.group) >= 0) jobs.push(addFace(f)); });
+       Promise.all(jobs).then(function () { removeRunDependency('app-fonts'); });
+     };
+     // the preloaded data is in the file system once only this dependency is left

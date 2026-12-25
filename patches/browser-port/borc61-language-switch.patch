@@ -1,0 +1,141 @@
+# BORC-61: language switch (Preferences -> Deutsch -> OK -> recreate_GUI) crash fixes in the wx port.
+# All edits are already in the shared tree; rebuild prefix6-st (browser-port/browser-build/build-wxwidgets-st.sh)
+# and the GUI (bgui-st) to pick them up.
+#
+# 1) browser-port/wxwidgets-opengl/src/wasm/glcanvas.cpp (build-wxwidgets-st.sh copies it to owx/src/wasm/glcanvas.cpp):
+#    wxGLContext::PlaceOver dereferenced wxGetTopLevelParent(&win) without a null check. During the old
+#    MainFrame's destruction (recreate_GUI), ~GLCanvas3D makes its context current; the frame is already in
+#    its base-class destructor, so IsTopLevel() is false and wxGetTopLevelParent() returns NULL -> trap
+#    "null function" at the tlw->GetScreenPosition() call_indirect.
+diff --git a/browser-port/wxwidgets-opengl/src/wasm/glcanvas.cpp b/browser-port/wxwidgets-opengl/src/wasm/glcanvas.cpp
+--- a/browser-port/wxwidgets-opengl/src/wasm/glcanvas.cpp
++++ b/browser-port/wxwidgets-opengl/src/wasm/glcanvas.cpp
+@@ -237,7 +237,12 @@ void wxGLContext::PlaceOver(const wxGLCanvas& win, bool sizeBitmap) const
+         m_lastHost = host;
+     }
+ 
++    // A top-level window being destroyed destroys its children from its base-class destructor, where
++    // IsTopLevel() is already false and wxGetTopLevelParent() returns NULL (Orca's GLCanvas3D destructor
++    // makes its context current to free GL resources): there is no frame to place the element in then.
+     wxWindow *tlw = wxGetTopLevelParent(const_cast<wxGLCanvas*>(&win));
++    if (!tlw)
++        return;
+     wxPoint origin = win.ClientToScreen(wxPoint(0, 0)) - tlw->GetScreenPosition();
+     wxRect rect(origin, win.GetClientSize());
+     bool shown = win.IsShownOnScreen();
+#
+# 2) owx/src/univ/menu.cpp:
+#    a) wxPopupMenuWindow::ClickItem sent the menu event synchronously from inside the popup's mouse event.
+#       Orca's File menu Preferences item opens the Preferences dialog modally; switching language there runs
+#       recreate_GUI, which destroys the old MainFrame and its menu bar / top bar while the popup window
+#       (DismissAndNotify) and BBLTopbar::PopupToolMenu (SetToolSticky) are still on the stack -> use-after-free
+#       ("memory access out of bounds"). Dismiss the menu first, as the desktop ports do.
+#    b) The command must not run while the handler that opened the menu is still on the stack either: the top
+#       bar's File menu is opened from wxAuiToolBar::OnLeftDown -> ProcessEvent -> BBLTopbar::OnFileToolItem ->
+#       PopupToolMenu -> popup_menu -> wxWindow::DoPopupMenu, which runs a nested modal loop (ms_evtLoopPopup).
+#       Running the command from that loop (CallAfter inside the popup's mouse event) destroyed the top bar
+#       under OnLeftDown, which then called ScreenToClient on the freed toolbar -> "null function" at
+#       wasm-function[16984] right after recreate_GUI. ClickItem now queues the command while a popup loop is
+#       active, and DoPopupMenu posts it to the event loop (wxTheApp->CallAfter) after the loop has returned,
+#       so it runs after OnLeftDown / OnMouseLeftDown have returned, as wxMSW posts the menu command after the
+#       menu loop returns. Menus without a DoPopupMenu loop (wxMenuBar) keep the CallAfter dispatch.
+diff --git a/owx/src/univ/menu.cpp b/owx/src/univ/menu.cpp
+--- a/owx/src/univ/menu.cpp
++++ b/owx/src/univ/menu.cpp
+@@ -37,6 +37,7 @@
+ 
+ #include "wx/popupwin.h"
+ #include "wx/evtloop.h"
++#include "wx/app.h"
+ 
+ #include "wx/univ/renderer.h"
+ 
+@@ -48,7 +49,35 @@
+ #define OVERFLOW_INITIAL_TIMEOUT 100
+ #define OVERFLOW_REPEAT_TIMEOUT 10
+ 
++#include <vector>
++
+ typedef wxMenuItemList::compatibility_iterator wxMenuItemIter;
++
++namespace
++{
++    // A menu command chosen in a popup menu runs from the event loop, after the handler that opened the menu
++    // has returned: the command may destroy the window that popped the menu up (Orca's recreate_GUI destroys
++    // the main frame and its top bar from the File menu's Preferences item), as wxMSW posts the menu command
++    // after the menu loop has returned. A menu shown by DoPopupMenu runs its own loop inside the handler that
++    // opened it (wxAuiToolBar::OnLeftDown -> ProcessEvent -> PopupToolMenu), so the command waits until that
++    // loop has returned and DoPopupMenu posts it.
++    struct PendingMenuCommand
++    {
++        wxMenu *menu;
++        wxMenuItem *item;
++    };
++
++    std::vector<PendingMenuCommand> s_pendingMenuCommands;
++    int s_popupLoopDepth = 0;
++
++    void wxPostMenuCommand(wxMenu *menu, wxMenuItem *item)
++    {
++        if ( wxTheApp )
++            wxTheApp->CallAfter([menu, item]() { menu->ClickItem(item); });
++        else
++            menu->ClickItem(item);
++    }
++}
+ 
+ // ----------------------------------------------------------------------------
+ // wxMenuInfo contains all extra information about top level menus we need
+@@ -760,10 +789,24 @@
+     wxASSERT_MSG( !item->IsSeparator() && !item->IsSubMenu(),
+                   wxT("can't click this item") );
+ 
+-    m_menu->ClickItem(item);
+-
+-    // close all menus
++    // Close all menus before running the item's handler: the handler may destroy the menu and this
++    // popup window with it (Orca's Preferences -> Language -> recreate_GUI rebuilds the main frame
++    // and its menu bar from the File menu's Preferences item), as the desktop ports dismiss the
++    // native menu before sending the command event.
++    wxMenu *menu = m_menu;
+     DismissAndNotify();
++
++    // Dispatch the command from the event loop, not from inside the popup's mouse event: the handler
++    // may destroy the window that popped the menu up (Orca's recreate_GUI destroys the main frame and
++    // its top bar while BBLTopbar::PopupToolMenu is still on the stack), as wxMSW posts the menu
++    // command after the menu loop has returned.
++    if ( s_popupLoopDepth > 0 )
++    {
++        s_pendingMenuCommands.push_back({ menu, item });
++        return;
++    }
++
++    wxPostMenuCommand(menu, item);
+ }
+ 
+ void wxPopupMenuWindow::OpenSubmenu(wxMenuItem *item, InputMethod how)
+@@ -2945,12 +2988,24 @@
+ 
+     // enter the local modal loop
+     ms_evtLoopPopup = new wxEventLoop;
++    ++s_popupLoopDepth;
+     ms_evtLoopPopup->Run();
++    --s_popupLoopDepth;
+ 
+     wxDELETE(ms_evtLoopPopup);
+ 
+     // remove the handler
+     PopEventHandler(true /* delete it */);
++
++    // the command chosen in the menu runs from the event loop, after the handler that opened the menu has
++    // returned: it may destroy the window that popped the menu up (Orca's recreate_GUI)
++    if ( !s_pendingMenuCommands.empty() )
++    {
++        const std::vector<PendingMenuCommand> pending = std::move(s_pendingMenuCommands);
++        s_pendingMenuCommands.clear();
++        for ( const PendingMenuCommand& cmd : pending )
++            wxPostMenuCommand(cmd.menu, cmd.item);
++    }
+ 
+ #ifdef __WXMSW__
+     SetCursor(cursorOld);

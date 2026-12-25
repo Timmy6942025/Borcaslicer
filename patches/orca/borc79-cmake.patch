@@ -1,0 +1,41 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -460,7 +460,37 @@
+     if (app_config->get_network_plugin_version().empty())
+         app_config->set(SETTING_NETWORK_PLUGIN_VERSION, get_latest_network_version());
+ #endif // __EMSCRIPTEN__
+-    auto should_load_networking_plugin = app_config->get_bool(\"installed_networking\");")
++    auto should_load_networking_plugin = app_config->get_bool(\"installed_networking\");"
++    FIND "#include \"CloudProvider.hpp\""
++    REPLACE "#include \"CloudProvider.hpp\"
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++// BORC-79: the CJK/Korean/Thai font faces load on demand (app-fonts.js): await this language's faces so the
++// recreated GUI paints with the right font from its first frame (a no-op for Latin languages / already loaded).
++EM_ASYNC_JS(void, wxWasmEnsureLanguageFonts, (const char *lang), {
++    if (typeof Module !== 'undefined' && Module.wxEnsureLanguageFonts) await Module.wxEnsureLanguageFonts(UTF8ToString(lang));
++});
++#endif"
++    FIND "    m_active_language_code = requested_language_code;
++    m_imgui->set_language(into_u8(requested_language_code));"
++    REPLACE "    m_active_language_code = requested_language_code;
++#ifdef __EMSCRIPTEN__
++    wxWasmEnsureLanguageFonts(into_u8(requested_language_code).c_str());
++#endif
++    m_imgui->set_language(into_u8(requested_language_code));")
++# BORC-79: lazy CJK/Korean/Thai fonts. app-fonts.js loads only the Latin/default faces (Noto Sans) at boot; the
++# CJK/Korean/Thai faces load on demand (language switch or a CJK glyph). WxFontUtils' unknown/empty face fallback
++# uses Noto Sans instead of HarmonyOS Sans SC so the emboss default styles validated at boot do not read it.
++orca_gui_patch(libslic3r_gui slic3r/Utils/WxFontUtils.cpp
++    FIND "    else
++        font_path = fonts_dir + \"HarmonyOS_Sans_SC_Regular.ttf\";
++    return Emboss::create_font_file(font_path.c_str());"
++    REPLACE "    else
++        // BORC-79: an unknown/empty face uses the Latin/default font (Noto Sans), not the CJK font: the emboss
++        // default styles validate at boot and must not load HarmonyOS Sans SC there.
++        font_path = std::string(\"/wx-fonts/\") + (bold ? (italic ? \"NotoSans-BoldItalic.ttf\" : \"NotoSans-Bold.ttf\")
++                                                       : (italic ? \"NotoSans-Italic.ttf\" : \"NotoSans-Regular.ttf\"));
++    return Emboss::create_font_file(font_path.c_str());")
+ # The printer link: Boolean3d's own LAN agent, the same one browser Bambu Studio uses
+ # (agent/ = Bambu Studio's browser-build/printer-link): it answers the network library's look-ups for the LAN path only
+ # (LAN Only + Developer Mode printer, through the Boolean3d helper on the home network); the link sends

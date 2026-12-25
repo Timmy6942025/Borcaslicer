@@ -531,3 +531,9 @@ repository; the repository holds the Borcaslicer project folder itself (`src/`, 
 - Architecture spec: `~/.capy/drive/captain-borcaslicer/specs/orcaslicer-blood-architecture.md`;
   C ABI spec: `specs/gui-bloodslicer-c-abi.md`; nightly rebase spec:
   `specs/orcaslicer-gui-nightly-rebase.md`.
+
+## License
+
+AGPL-3.0 — see `LICENSE` and `NOTICE`. Borcaslicer bundles a compiled build of
+[OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (AGPL-3.0, nightly 2.6.0-dev `c7358b6`)
+with the patches in `patches/`; the Blood backend sources are in `src/`.

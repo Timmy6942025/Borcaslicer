@@ -1,0 +1,134 @@
+--- a/src/libslic3r/TriangleMesh.hpp
++++ b/src/libslic3r/TriangleMesh.hpp
+@@ -377,6 +377,10 @@
+ 
+ indexed_triangle_set        its_convex_hull(const std::vector<Vec3f> &pts);
+ inline indexed_triangle_set its_convex_hull(const indexed_triangle_set &its) { return its_convex_hull(its.vertices); }
++#ifdef ORCA_BLOOD_ONLY
++// BORC-72: convex hull computed in the Blood wasm module (src/geom/hull.blood) instead of qhull.
++indexed_triangle_set        its_convex_hull_blood(const std::vector<Vec3f> &pts);
++#endif
+ 
+ inline TriangleMesh     make_cube(double x, double y, double z)                 { return TriangleMesh(its_make_cube(x, y, z)); }
+ inline TriangleMesh     make_prism(float width, float length, float height)     { return TriangleMesh(its_make_prism(width, length, height)); }
+--- a/src/libslic3r/TriangleMesh.cpp
++++ b/src/libslic3r/TriangleMesh.cpp
+@@ -19,14 +19,18 @@
+ #include <tbb/blocked_range.h>
+ #include <tbb/parallel_for.h>
+ #include <Eigen/Geometry>
++#ifndef ORCA_BLOOD_ONLY
+ #include <libqhull_r/libqhull_r.h>
++#endif
+ #include <cstdio>
+ #include <cstring>
++#ifndef ORCA_BLOOD_ONLY
+ #include <libqhullcpp/Qhull.h>
+ #include <libqhullcpp/QhullFacetList.h>
+ #include <libqhullcpp/QhullVertex.h>
+ #include <libqhullcpp/QhullPoint.h>
+ #include <libqhullcpp/QhullVertexSet.h>
++#endif
+ 
+ #include <cmath>
+ #include <deque>
+@@ -1357,6 +1361,9 @@
+ 
+ indexed_triangle_set its_convex_hull(const std::vector<Vec3f> &pts)
+ {
++#ifdef ORCA_BLOOD_ONLY
++    return its_convex_hull_blood(pts);
++#else
+     std::vector<Vec3f>  dst_vertices;
+     std::vector<Vec3i32>  dst_facets;
+ 
+@@ -1437,6 +1444,7 @@
+     }
+ 
+     return { std::move(dst_facets), std::move(dst_vertices) };
++#endif
+ }
+ 
+ void its_reverse_all_facets(indexed_triangle_set &its)
+--- a/src/libslic3r/PrintBlood.cpp
++++ b/src/libslic3r/PrintBlood.cpp
+@@ -17,6 +17,7 @@
+ #include "orca_slicer_abi.h"
+ 
+ #include "Print.hpp"
++#include "TriangleMesh.hpp"
+ #include "Model.hpp"
+ #include "Config.hpp"
+ #include "GCode.hpp"
+@@ -108,6 +109,7 @@
+ uint32_t orca_blood_support_preview_last_need();
+ int      orca_blood_preset_index_available();
+ int      orca_blood_preset_index_build(const uint8_t *payload, uint32_t payload_len, uint8_t *out, uint32_t out_cap);
++int      orca_blood_convex_hull(const float *pts, uint32_t pt_count, uint8_t *out, uint32_t out_cap);
+ }
+ #else
+ static int      orca_blood_available() { return 0; }
+@@ -140,6 +142,7 @@
+ static uint32_t orca_blood_support_preview_last_need() { return 0; }
+ static int      orca_blood_preset_index_available() { return 0; }
+ static int      orca_blood_preset_index_build(const uint8_t *, uint32_t, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_convex_hull(const float *, uint32_t, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
+ #endif
+ 
+ // ---------------------------------------------------------------------------------------------------
+@@ -867,6 +870,45 @@
+     (void)payload;
+     (void)out_json;
+     return false;
++#endif
++}
++
++// BORC-72: convex hull in Blood (src/geom/hull.blood) replacing qhull. The bridge packs the hull
++// as [u32 nv][u32 ni][f32 verts 3*nv][u32 indices ni] and returns the required byte count, so the
++// caller retries with a larger buffer when the output exceeds the initial capacity.
++indexed_triangle_set its_convex_hull_blood(const std::vector<Vec3f> &pts) {
++#ifdef __EMSCRIPTEN__
++    if (pts.empty() || !orca_blood_enabled())
++        return {};
++    std::vector<uint8_t> buf(4096);
++    int n = 0;
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        n = orca_blood_convex_hull(reinterpret_cast<const float *>(pts.data()), static_cast<uint32_t>(pts.size() * 3),
++                                   buf.data(), static_cast<uint32_t>(buf.size()));
++        if (n < 0) {
++            BOOST_LOG_TRIVIAL(warning) << "its_convex_hull_blood: Blood failed with " << n;
++            return {};
++        }
++        if (static_cast<uint32_t>(n) <= buf.size())
++            break;
++        buf.assign(static_cast<size_t>(n), 0);
++    }
++    if (n < 8 || static_cast<uint32_t>(n) > buf.size())
++        return {};
++    uint32_t nv = 0, ni = 0;
++    std::memcpy(&nv, buf.data(), 4);
++    std::memcpy(&ni, buf.data() + 4, 4);
++    if (static_cast<uint64_t>(8) + static_cast<uint64_t>(nv) * 12 + static_cast<uint64_t>(ni) * 4 > static_cast<uint64_t>(n) || ni % 3 != 0)
++        return {};
++    indexed_triangle_set out;
++    out.vertices.resize(nv);
++    if (nv) std::memcpy(out.vertices.data(), buf.data() + 8, static_cast<size_t>(nv) * 12);
++    out.indices.resize(ni / 3);
++    if (ni) std::memcpy(out.indices.data(), buf.data() + 8 + static_cast<size_t>(nv) * 12, static_cast<size_t>(ni) * 4);
++    return out;
++#else
++    (void)pts;
++    return {};
+ #endif
+ }
+ 
+--- a/src/libslic3r/orca_slicer_abi.h
++++ b/src/libslic3r/orca_slicer_abi.h
+@@ -441,6 +441,7 @@
+ int32_t orca_support_preview(const uint8_t *config_json, uint32_t config_json_len, const uint8_t *runtime, uint32_t runtime_len, const uint8_t *object_desc, uint32_t object_desc_len, const float *verts, uint32_t verts_len, const uint32_t *idx, uint32_t idx_len, const uint8_t *paint, uint32_t paint_len, uint8_t *out, uint32_t out_len);
+ uint32_t orca_support_preview_last_need(void);
+ uint32_t orca_preset_index_build(const uint8_t *payload, uint32_t payload_len, uint8_t *out, uint32_t out_len);
++uint32_t orca_convex_hull(const float *pts, uint32_t pts_len, uint8_t *out, uint32_t out_len);
+ int32_t orca_probe_add(int32_t a, int32_t b);
+ int32_t orca_probe_report(int32_t layers, uint8_t *out, uint32_t out_len);
+ int32_t orca_probe_checksum(int32_t iterations);

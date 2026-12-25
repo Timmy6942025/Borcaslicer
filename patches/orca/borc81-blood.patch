@@ -1,0 +1,9 @@
+--- a/src/gcode/package.blood
++++ b/src/gcode/package.blood
+@@ -4,5 +4,6 @@
+     deps: [
+         Dep { name: "orca_core" }
+         Dep { name: "orca_config" }
++        Dep { name: "orca_geom" }
+     ]
+ }

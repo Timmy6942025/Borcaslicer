@@ -1,0 +1,1103 @@
+--- a/src/libslic3r/PresetBundle.cpp
++++ b/src/libslic3r/PresetBundle.cpp
+@@ -105,6 +105,13 @@
+ //#define SLIC3R_PROFILE_USE_PRESETS_SUBDIR
+ 
+ using json = nlohmann::json;
++
++#ifdef __EMSCRIPTEN__
++// BORC-76: heap profiling (dlmalloc mallinfo) at the preset load milestones.
++extern "C" struct mallinfo { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
++extern "C" struct mallinfo mallinfo(void);
++static void borc76_heap(const char* tag) { struct mallinfo mi = mallinfo(); BOOST_LOG_TRIVIAL(info) << "BORC76 heap " << tag << " uordblks=" << (unsigned long)mi.uordblks << " fordblks=" << (unsigned long)mi.fordblks << " arena=" << (unsigned long)mi.arena; }
++#endif
+ 
+ namespace Slic3r {
+ 
+@@ -1037,6 +1044,9 @@
+ {
+     // Clear the existing presets, delete their respective files.
+     this->vendors.clear();
++#ifdef __EMSCRIPTEN__
++    this->m_deferred_presets.clear();
++#endif
+     this->prints       .reset(delete_files);
+     this->sla_prints   .reset(delete_files);
+     this->filaments    .reset(delete_files);
+@@ -1134,9 +1144,18 @@
+     //BBS: add config related logs
+     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" enter, substitution_rule %1%, preferred printer_model_id %2%")%substitution_rule%preferred_selection.printer_model_id;
+     const auto startup_t0 = std::chrono::steady_clock::now();
++#ifdef __EMSCRIPTEN__
++    borc76_heap("load_presets:start");
++    // BORC-76: lazy preset loading — defer presets incompatible with the selected printer; loaded on demand.
++    m_app_config = &config;
++    m_defer_presets = !config.get_bool("show_unsupported_presets");
++#endif
+ 
+     //BBS: change system config to json
+     std::tie(substitutions, errors_cummulative) = this->load_system_presets_from_json(substitution_rule, !read_only);
++#ifdef __EMSCRIPTEN__
++    borc76_heap("load_presets:after_system");
++#endif
+     if (errors != nullptr)
+         *errors = errors_cummulative;
+ 
+@@ -1167,6 +1186,10 @@
+     {
+         const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - startup_t0).count();
++#ifdef __EMSCRIPTEN__
++        borc76_heap("load_presets:end");
++        m_defer_presets = false;
++#endif
+         BOOST_LOG_TRIVIAL(info) << "PresetBundle: all presets loaded in " << total_ms << " ms";
+     }
+ 
+@@ -3610,7 +3633,13 @@
+     // The vendors below are loaded whole and against each other — the filament
+     // library first, then every other vendor with it as the base — so each parse
+     // is complete enough to be worth caching.
++#ifdef __EMSCRIPTEN__
++    // BORC-76: the browser build's data folder is MEMFS (lost on reload), so the per-vendor .opc caches
++    // written at boot are never read again: skip writing them.
++    m_generate_vendor_caches = false;
++#else
+     m_generate_vendor_caches = write_caches && (m_generate_vendor_caches || !validation_mode);
++#endif
+ 
+     // Sorted, so any duplicate-preset warning comes out in the same order on every run.
+     std::vector<VendorSource> vendors;
+@@ -3636,6 +3665,10 @@
+     PresetsConfigSubstitutions  substitutions;
+     std::string                 errors_cummulative;
+     bool first = true;
++#ifdef __EMSCRIPTEN__
++    if (m_defer_presets && m_app_config != nullptr)
++        m_defer_target_printer = this->find_selected_printer_name(vendors);
++#endif
+     // Other vendors inherit from nothing but the library, and only installing them
+     // looks it up, so each is read while it loads and installed once both are done.
+     const VendorSource*              orca_lib = nullptr;
+@@ -3717,6 +3750,11 @@
+                             auto bundle = std::make_unique<PresetBundle>();
+                             bundle->set_is_validation_mode(validation_mode);
+                             bundle->set_generate_vendor_caches(m_generate_vendor_caches);
++#ifdef __EMSCRIPTEN__
++                            bundle->m_defer_presets = m_defer_presets;
++                            bundle->m_defer_target_printer = m_defer_target_printer;
++                            bundle->m_app_config = m_app_config;
++#endif
+                             load.read   = bundle->read_vendor(load.source->dir.string(), load.source->name,
+                                                               PresetBundle::LoadSystem, compatibility_rule, allow_cache);
+                             load.bundle = std::move(bundle);
+@@ -3760,6 +3798,12 @@
+         if (load.bundle)
+             bundles.push_back(load.bundle.get());
+     const std::vector<std::vector<std::string>> duplicates = this->merge_presets(bundles);
++#ifdef __EMSCRIPTEN__
++    for (VendorLoad& load : loads)
++        if (load.bundle)
++            for (DeferredPreset& d : load.bundle->m_deferred_presets)
++                this->m_deferred_presets.push_back(std::move(d));
++#endif
+     size_t merged = 0;
+     for (VendorLoad& load : loads) {
+         if (! load.error.empty()) {
+@@ -3906,8 +3950,16 @@
+ 
+ std::vector<std::vector<std::string>> PresetBundle::merge_presets(const std::vector<PresetBundle*> &others)
+ {
+-    for (PresetBundle *other : others)
++    for (PresetBundle *other : others) {
+         this->vendors.insert(other->vendors.begin(), other->vendors.end());
++#ifdef __EMSCRIPTEN__
++        // BORC-76: keep the vendor's templates so presets deferred to ensure_all_presets_loaded() resolve.
++        for (auto& kv : other->m_config_maps)
++            this->m_config_maps.emplace(kv.first, std::move(kv.second));
++        for (auto& kv : other->m_filament_id_maps)
++            this->m_filament_id_maps.emplace(kv.first, std::move(kv.second));
++#endif
++    }
+     std::vector<std::vector<std::string>> duplicates(others.size());
+     auto merge = [&](auto collection) {
+         std::vector<PresetCollection*> other_collections;
+@@ -4198,6 +4250,9 @@
+     std::string initial_print_profile_name        = config.get_printer_setting(initial_printer_profile_name, PRESET_PRINT_NAME);
+     std::string initial_filament_profile_name     = config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
+ 
++#ifdef __EMSCRIPTEN__
++    this->ensure_selected_presets_loaded(initial_print_profile_name, keep ? this->filament_presets.front() : initial_filament_profile_name);
++#endif
+     // Selects the profiles, which were selected at the last application close.
+     prints.select_preset_by_name_strict(initial_print_profile_name);
+     filaments.select_preset_by_name_strict(keep ? this->filament_presets.front() : initial_filament_profile_name);
+@@ -4353,6 +4408,9 @@
+     std::string initial_print_profile_name        = config.get_printer_setting(initial_printer_profile_name, PRESET_PRINT_NAME);
+     std::string initial_filament_profile_name     = config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
+ 
++#ifdef __EMSCRIPTEN__
++    this->ensure_selected_presets_loaded(initial_print_profile_name, initial_filament_profile_name);
++#endif
+     //BBS: set default print/filament profiles to BBL's default setting
+     if (preferred_printer)
+     {
+@@ -6562,6 +6620,10 @@
+ // is_external == false on if called from ConfigWizard
+ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version, bool selected, PublishedConfig *published_config)
+ {
++#ifdef __EMSCRIPTEN__
++    // BORC-76: a project or config file may name presets that were deferred at boot.
++    this->ensure_all_presets_loaded();
++#endif
+     PrinterTechnology printer_technology = Preset::printer_technology(config);
+ 
+     // A "published" 3MF project keeps the user's currently-selected presets and overlays only
+@@ -8216,7 +8278,14 @@
+     const VendorProfile&      current_vendor_profile = *install.vendor_profile;
+     const std::string&        preset_name = entry.name;
+     const DynamicPrintConfig* default_config = nullptr;
++#ifdef __EMSCRIPTEN__
++    // BORC-76: keep every template (bases for other vendors and for presets deferred to
++    // ensure_all_presets_loaded()) and only the instantiated presets something inherits from; other
++    // parents are found in the collection below.
++    const bool                retain = entry.instantiation == "false" || install.inherited.count(preset_name) != 0;
++#else
+     const bool                retain = install.is_from_lib || install.inherited.count(preset_name) != 0;
++#endif
+ 
+     PresetInstall out;
+     out.filament_id  = entry.filament_id;
+@@ -8231,7 +8300,26 @@
+             auto base_it2 = base_bundle->m_config_maps.find(entry.inherits);
+             if (base_it2 != base_bundle->m_config_maps.end())
+                 default_config = &(base_it2->second);
++        }
++#ifdef __EMSCRIPTEN__
++        // BORC-76: a parent that is an installed preset (not a retained template) is found in the collection.
++        // The collection is locked and unsorted while entries install, so scan it instead of find_preset().
++        if (default_config == nullptr && base_bundle != nullptr) {
++            const PresetCollection* parent_coll = presets_collection.type() == Preset::TYPE_FILAMENT ? &base_bundle->filaments
++                                                : presets_collection.type() == Preset::TYPE_PRINT ? &base_bundle->prints
++                                                : presets_collection.type() == Preset::TYPE_PRINTER ? &base_bundle->printers : nullptr;
++            if (parent_coll != nullptr) {
++                for (const Preset& parent : parent_coll->m_presets) {
++                    if (parent.name == entry.inherits) {
++                        default_config = &parent.config;
++                        if (out.filament_id.empty() && presets_collection.type() == Preset::TYPE_FILAMENT)
++                            out.filament_id = parent.filament_id;
++                        break;
++                    }
++                }
++            }
+         }
++#endif
+         if (default_config != nullptr) {
+             if (out.filament_id.empty() && (presets_collection.type() == Preset::TYPE_FILAMENT)) {
+                 auto filament_id_map_iter = install.filament_id_maps.find(entry.inherits);
+@@ -8538,14 +8626,27 @@
+         count += install.count;
+         return install;
+     };
+-    install_collection(entries.process_entries, parsed ? &parsed->process_entries : nullptr, &this->prints, false);
++    VendorInstall processes = install_collection(entries.process_entries, parsed ? &parsed->process_entries : nullptr, &this->prints, false);
+     VendorInstall filaments = install_collection(entries.filament_entries, parsed ? &parsed->filament_entries : nullptr,
+                                                  &this->filaments, is_orca_lib);
+     if (is_orca_lib && complete) {
+         m_config_maps      = std::move(filaments.config_maps);
+         m_filament_id_maps = std::move(filaments.filament_id_maps);
+     }
+-    install_collection(entries.machine_entries, parsed ? &parsed->machine_entries : nullptr, &this->printers, false);
++    VendorInstall machines = install_collection(entries.machine_entries, parsed ? &parsed->machine_entries : nullptr, &this->printers, false);
++#ifdef __EMSCRIPTEN__
++    if (!is_orca_lib && complete) {
++        // BORC-76: keep the vendor's templates so presets deferred to ensure_all_presets_loaded() resolve.
++        for (auto& kv : processes.config_maps)
++            m_config_maps.emplace(kv.first, std::move(kv.second));
++        for (auto& kv : filaments.config_maps)
++            m_config_maps.emplace(kv.first, std::move(kv.second));
++        for (auto& kv : machines.config_maps)
++            m_config_maps.emplace(kv.first, std::move(kv.second));
++        for (auto& kv : filaments.filament_id_maps)
++            m_filament_id_maps.emplace(kv.first, std::move(kv.second));
++    }
++#endif
+     return count;
+ }
+ 
+@@ -8604,7 +8705,246 @@
+     }
+     this->parse_vendor_json(read);
+     return read;
++}
++
++std::string PresetBundle::parse_vendor_subfile(const std::string& dir, const std::string& vendor_name,
++    ConfigSubstitutionContext& substitution_context,
++    const std::pair<std::string, std::string>& subfile_iter,
++    CachedPreset& entry, std::vector<std::string>& errors, std::vector<std::string>& warnings)
++{
++
++    std::string subfile = dir + "/" + vendor_name + "/" + subfile_iter.second;
++    std::string reason;
++    try {
++        std::map<std::string, std::string> key_values;
++        substitution_context.substitutions.clear();
++
++        //parse the json elements
++        entry.sub_path = subfile_iter.second;
++        entry.config_src.load_from_json(subfile, substitution_context, false, key_values, reason);
++        if (!reason.empty()) {
++            errors.push_back(std::string(__FUNCTION__) + ": load config file " + subfile + " Failed!");
++            return reason;
++        }
++        entry.name        = key_values[BBL_JSON_KEY_NAME];
++        entry.description = key_values[BBL_JSON_KEY_DESCRIPTION];
++        // A file that states no instantiation and is named as G-code, or has no
++        // name, is a template that is only there to be included. A nameless one
++        // goes by its name in the vendor index.
++        if (auto it = key_values.find(BBL_JSON_KEY_INSTANTIATION);
++            (it == key_values.end() || it->second.empty()) && (entry.name.empty() || entry.name.find("gcode") != std::string::npos)) {
++            key_values[BBL_JSON_KEY_INSTANTIATION] = "false";
++            if (entry.name.empty())
++                entry.name = subfile_iter.first;
++        }
++        if(key_values.find(BBL_JSON_KEY_INSTANTIATION) == key_values.end())
++            errors.push_back(std::string(__FUNCTION__) + ": Missing instantiation attribute for " + entry.name);
++        entry.instantiation = key_values[BBL_JSON_KEY_INSTANTIATION];
++        if(entry.instantiation != "false" && entry.instantiation != "true")
++            errors.push_back(std::string(__FUNCTION__) + ": Missing instantiation attribute for " + entry.name);
++        auto setting_it = key_values.find(BBL_JSON_KEY_SETTING_ID);
++        if (setting_it != key_values.end())
++            entry.setting_id = setting_it->second;
++        auto filament_it = key_values.find(BBL_JSON_KEY_FILAMENT_ID);
++        if (filament_it != key_values.end())
++            entry.filament_id = filament_it->second;
++        auto it1 = key_values.find(BBL_JSON_KEY_INHERITS);
++        if (it1 != key_values.end()) {
++            entry.inherits = it1->second;
++            // An `inherits` key naming nothing can never resolve; fail it
++            // here so install can key off the empty string as "no inherits".
++            if (entry.inherits.empty()) {
++                errors.push_back(std::string(__FUNCTION__) + ": can not find inherits " + entry.inherits + " for " + entry.name);
++                reason = "Can not find inherits: " + entry.inherits;
++                return reason;
++            }
++        }
++        if (auto it = key_values.find(BBL_JSON_KEY_INCLUDES); it != key_values.end()) {
++            // An array of names, or one bare name; load_from_json kept the JSON text.
++            nlohmann::json includes = nlohmann::json::parse(it->second);
++            if (!includes.is_array())
++                includes = nlohmann::json::array({std::move(includes)});
++            for (const auto& name : includes) {
++                if (name.is_string())
++                    entry.includes.push_back(name.get<std::string>());
++                else
++                    errors.push_back(std::string(__FUNCTION__) + ": invalid include " + name.dump() + " for " + entry.name);
++            }
++        }
++        if (key_values.find(ORCA_JSON_KEY_RENAMED_FROM) != key_values.end()) {
++            if (!unescape_strings_cstyle(key_values[ORCA_JSON_KEY_RENAMED_FROM], entry.renamed_from))
++                warnings.push_back("Error in a Config \"" + dir + "\": The preset \"" + entry.name +
++                                   "\" contains invalid \"renamed_from\" key, which is being ignored.");
++        }
++    }
++    catch(nlohmann::detail::parse_error &err) {
++        errors.push_back(std::string(__FUNCTION__) + ": parse " + subfile + " got a nlohmann::detail::parse_error, reason = " + err.what());
++        reason = std::string("json parse error") + err.what();
++        return reason;
++    }
++    return reason;
++}
++
++#ifdef __EMSCRIPTEN__
++// BORC-76: the printer preset selected by the app config (vendor/model/variant enabled in its "models" section).
++std::string PresetBundle::find_selected_printer_name(const std::vector<VendorSource>& vendors) const
++{
++    if (m_app_config == nullptr)
++        return std::string();
++    for (const VendorSource& vendor : vendors) {
++        if (vendor.name == ORCA_FILAMENT_LIBRARY)
++            continue;
++        const std::string root_file = vendor.dir.string() + "/" + vendor.name + ".json";
++        try {
++            boost::nowide::ifstream ifs(root_file);
++            json j;
++            ifs >> j;
++            auto it = j.find(BBL_JSON_KEY_MACHINE_LIST);
++            if (it == j.end() || !it->is_array())
++                continue;
++            for (const auto& e : *it) {
++                if (!e.is_object())
++                    continue;
++                auto sit = e.find(BBL_JSON_KEY_SUB_PATH);
++                if (sit == e.end() || !sit->is_string())
++                    continue;
++                const std::string sub = sit->get<std::string>();
++                if (sub.empty())
++                    continue;
++                boost::nowide::ifstream mfs(vendor.dir.string() + "/" + vendor.name + "/" + sub);
++                json mj;
++                mfs >> mj;
++                if (!mj.is_object())
++                    continue;
++                auto ms = mj.find("printer_model");
++                auto vs = mj.find("printer_variant");
++                if (ms == mj.end() || vs == mj.end() || !ms->is_string() || !vs->is_string())
++                    continue;
++                if (m_app_config->get_variant(vendor.name, ms->get<std::string>(), vs->get<std::string>())) {
++                    auto ns = mj.find(BBL_JSON_KEY_NAME);
++                    if (ns != mj.end() && ns->is_string())
++                        return ns->get<std::string>();
++                }
++            }
++        } catch (...) {
++        }
++    }
++    return std::string();
++}
++
++void PresetBundle::ensure_selected_presets_loaded(const std::string& print_name, const std::string& filament_name)
++{
++    if (m_deferred_presets.empty())
++        return;
++    const bool print_missing    = !print_name.empty() && prints.find_preset(print_name, false) == nullptr;
++    const bool filament_missing = !filament_name.empty() && filaments.find_preset(filament_name, false) == nullptr;
++    if (print_missing || filament_missing)
++        ensure_all_presets_loaded();
++}
++
++bool PresetBundle::ensure_all_presets_loaded()
++{
++    if (m_deferred_presets.empty())
++        return false;
++    const auto t0 = std::chrono::steady_clock::now();
++    std::vector<DeferredPreset> deferred = std::move(m_deferred_presets);
++    m_deferred_presets.clear();
++    std::vector<std::string> vendor_order;
++    std::map<std::string, std::vector<DeferredPreset>> by_vendor;
++    for (DeferredPreset& d : deferred) {
++        if (by_vendor.find(d.vendor) == by_vendor.end())
++            vendor_order.push_back(d.vendor);
++        by_vendor[d.vendor].push_back(std::move(d));
++    }
++    const std::string dir = (boost::filesystem::path(data_dir()) / PRESET_SYSTEM_DIR).make_preferred().string();
++    ConfigSubstitutionContext substitution_context { ForwardCompatibilitySubstitutionRule::EnableSilent };
++    CNumericLocalesSetter locales_setter;
++    // Installing sorts the collections, which moves the selected presets: remember them (and any unsaved
++    // edits) and restore them once the installs are done.
++    struct SavedSelection {
++        PresetCollection* coll;
++        std::string       name;
++        bool              dirty;
++        DynamicPrintConfig edited;
++    };
++    std::vector<SavedSelection> saved_selections;
++    PresetCollection* const collections[] = { &this->prints, &this->filaments, &this->printers, &this->sla_prints, &this->sla_materials };
++    for (PresetCollection* coll : collections) {
++        SavedSelection s { coll, coll->get_selected_preset_name(), coll->current_is_dirty(), DynamicPrintConfig() };
++        if (s.dirty)
++            s.edited = coll->get_edited_preset().config;
++        saved_selections.push_back(std::move(s));
++    }
++    size_t installed = 0;
++    for (const std::string& vendor_name : vendor_order) {
++        auto vit = this->vendors.find(vendor_name);
++        if (vit == this->vendors.end())
++            continue;
++        const VendorProfile* vendor_profile = &vit->second;
++        const bool is_orca_lib = vendor_name == ORCA_FILAMENT_LIBRARY;
++        VendorCacheData data;
++        VendorParse parsed;
++        for (const DeferredPreset& d : by_vendor[vendor_name]) {
++            CachedPreset entry;
++            std::vector<std::string> errors, warnings;
++            const std::string reason = parse_vendor_subfile(dir, vendor_name, substitution_context,
++                                                            std::make_pair(d.name, d.sub_path), entry, errors, warnings);
++            if (!reason.empty()) {
++                log_errors(errors);
++                ++m_errors;
++                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": can not load deferred preset " << d.name << " from " << d.sub_path << ": " << reason;
++                continue;
++            }
++            auto& entries     = d.kind == 0 ? data.process_entries : d.kind == 1 ? data.filament_entries : data.machine_entries;
++            auto& parsed_list = d.kind == 0 ? parsed.process_entries : d.kind == 1 ? parsed.filament_entries : parsed.machine_entries;
++            entries.push_back(std::move(entry));
++            parsed_list.push_back({ std::move(substitution_context.substitutions), std::move(errors), std::move(warnings) });
++        }
++        PresetsConfigSubstitutions substitutions;
++        auto install_collection = [&](const std::vector<CachedPreset>& list, std::vector<EntryParse>* list_parsed,
++                                      PresetCollection* presets, bool is_from_lib) {
++            if (list.empty())
++                return;
++            VendorInstall install { dir, vendor_name, vendor_profile, this, PresetBundle::LoadSystem,
++                                    presets, is_from_lib, &substitutions };
++            try {
++                install_vendor_entries(install, list, list_parsed);
++            } catch (const std::exception& e) {
++                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed installing deferred presets of " << vendor_name << ": " << e.what();
++            }
++            installed += install.count;
++            for (auto& kv : install.config_maps)
++                m_config_maps.emplace(kv.first, std::move(kv.second));
++            for (auto& kv : install.filament_id_maps)
++                m_filament_id_maps.emplace(kv.first, std::move(kv.second));
++        };
++        install_collection(data.process_entries, &parsed.process_entries, &this->prints, false);
++        install_collection(data.filament_entries, &parsed.filament_entries, &this->filaments, is_orca_lib);
++        install_collection(data.machine_entries, &parsed.machine_entries, &this->printers, false);
++    }
++    this->update_system_maps();
++    if (m_app_config != nullptr) {
++        for (Preset& p : this->printers) p.set_visible_from_appconfig(*m_app_config);
++        for (Preset& p : this->filaments) p.set_visible_from_appconfig(*m_app_config);
++        for (Preset& p : this->sla_materials) p.set_visible_from_appconfig(*m_app_config);
++    }
++    this->normalize_compatible_presets();
++    for (SavedSelection& s : saved_selections) {
++        if (s.name.empty())
++            continue;
++        s.coll->select_preset_by_name(s.name, true);
++        if (s.dirty) {
++            s.coll->get_edited_preset().config = std::move(s.edited);
++            s.coll->get_edited_preset().is_dirty = true;
++        }
++    }
++    this->update_multi_material_filament_presets();
++    this->update_compatible(PresetSelectCompatibleType::Never);
++    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++    BOOST_LOG_TRIVIAL(info) << "BORC76 ensure_all_presets_loaded: installed " << installed << " deferred presets in " << ms << " ms";
++    return installed > 0;
+ }
++#endif
+ 
+ void PresetBundle::parse_vendor_json(VendorRead& read)
+ {
+@@ -8847,82 +9187,166 @@
+     // nothing resolved. Installing the entries (install_vendor) is the
+     // same code whether they were parsed just now or deserialized from the
+     // vendor's cache.
+-    auto parse_subfile = [&dir, &vendor_name](
++    auto parse_subfile = [this, &dir, &vendor_name](
+         ConfigSubstitutionContext& substitution_context,
+         const std::pair<std::string, std::string>& subfile_iter,
+         CachedPreset& entry, std::vector<std::string>& errors, std::vector<std::string>& warnings) -> std::string {
+-
+-        std::string subfile = dir + "/" + vendor_name + "/" + subfile_iter.second;
+-        std::string reason;
+-        try {
+-            std::map<std::string, std::string> key_values;
+-            substitution_context.substitutions.clear();
+-
+-            //parse the json elements
+-            entry.sub_path = subfile_iter.second;
+-            entry.config_src.load_from_json(subfile, substitution_context, false, key_values, reason);
+-            if (!reason.empty()) {
+-                errors.push_back(std::string(__FUNCTION__) + ": load config file " + subfile + " Failed!");
+-                return reason;
++        return this->parse_vendor_subfile(dir, vendor_name, substitution_context, subfile_iter, entry, errors, warnings);
++    };
++
++#ifdef __EMSCRIPTEN__
++    // BORC-76: lazy preset loading. Defer the instantiated process/filament presets that cannot be
++    // compatible with the selected printer (their compatible_printers list does not name it); they are
++    // parsed and installed on demand by ensure_all_presets_loaded(). Machines and templates always load.
++    if (m_defer_presets && !m_defer_target_printer.empty() && !flags.has(LoadConfigBundleAttribute::LoadFilamentOnly)
++        && vendor_name != PRESET_CUSTOM_VENDOR) {
++        struct PresetMeta {
++            std::string name, inherits, condition;
++            std::vector<std::string> includes, compatible_printers;
++            bool instantiation = true;
++            bool has_compat = false;
++        };
++        auto read_meta = [&](const std::pair<std::string, std::string>& subfile, PresetMeta& meta) -> bool {
++            const std::string path = dir + "/" + vendor_name + "/" + subfile.second;
++            try {
++                boost::nowide::ifstream ifs(path);
++                json j;
++                ifs >> j;
++                if (!j.is_object())
++                    return false;
++                auto get_str = [&](const char* key) -> std::string {
++                    auto it = j.find(key);
++                    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
++                };
++                auto get_strs = [&](const char* key, std::vector<std::string>& out) {
++                    auto it = j.find(key);
++                    if (it == j.end())
++                        return;
++                    if (it->is_array()) {
++                        for (const auto& v : *it)
++                            if (v.is_string())
++                                out.push_back(v.get<std::string>());
++                    } else if (it->is_string()) {
++                        const std::string s = it->get<std::string>();
++                        if (!s.empty())
++                            out.push_back(s);
++                    }
++                };
++                const std::string json_name = get_str(BBL_JSON_KEY_NAME);
++                meta.name = json_name.empty() ? subfile.first : json_name;
++                meta.inherits = get_str(BBL_JSON_KEY_INHERITS);
++                meta.condition = get_str("compatible_printers_condition");
++                get_strs(BBL_JSON_KEY_INCLUDES, meta.includes);
++                get_strs("compatible_printers", meta.compatible_printers);
++                meta.has_compat = j.find("compatible_printers") != j.end();
++                std::string inst = get_str(BBL_JSON_KEY_INSTANTIATION);
++                if (inst.empty() && (json_name.empty() || json_name.find("gcode") != std::string::npos))
++                    inst = "false";
++                meta.instantiation = inst != "false";
++                return true;
++            } catch (...) {
++                return false;
+             }
+-            entry.name        = key_values[BBL_JSON_KEY_NAME];
+-            entry.description = key_values[BBL_JSON_KEY_DESCRIPTION];
+-            // A file that states no instantiation and is named as G-code, or has no
+-            // name, is a template that is only there to be included. A nameless one
+-            // goes by its name in the vendor index.
+-            if (auto it = key_values.find(BBL_JSON_KEY_INSTANTIATION);
+-                (it == key_values.end() || it->second.empty()) && (entry.name.empty() || entry.name.find("gcode") != std::string::npos)) {
+-                key_values[BBL_JSON_KEY_INSTANTIATION] = "false";
+-                if (entry.name.empty())
+-                    entry.name = subfile_iter.first;
++        };
++        std::map<std::string, PresetMeta> meta_map;
++        struct SubfileMeta { PresetMeta meta; bool ok = false; };
++        auto read_list = [&](const std::vector<std::pair<std::string, std::string>>& subfiles, std::vector<SubfileMeta>& out) {
++            out.reserve(subfiles.size());
++            for (const auto& sf : subfiles) {
++                SubfileMeta sm;
++                sm.ok = read_meta(sf, sm.meta);
++                if (sm.ok)
++                    meta_map[sm.meta.name] = sm.meta;
++                out.push_back(std::move(sm));
+             }
+-            if(key_values.find(BBL_JSON_KEY_INSTANTIATION) == key_values.end())
+-                errors.push_back(std::string(__FUNCTION__) + ": Missing instantiation attribute for " + entry.name);
+-            entry.instantiation = key_values[BBL_JSON_KEY_INSTANTIATION];
+-            if(entry.instantiation != "false" && entry.instantiation != "true")
+-                errors.push_back(std::string(__FUNCTION__) + ": Missing instantiation attribute for " + entry.name);
+-            auto setting_it = key_values.find(BBL_JSON_KEY_SETTING_ID);
+-            if (setting_it != key_values.end())
+-                entry.setting_id = setting_it->second;
+-            auto filament_it = key_values.find(BBL_JSON_KEY_FILAMENT_ID);
+-            if (filament_it != key_values.end())
+-                entry.filament_id = filament_it->second;
+-            auto it1 = key_values.find(BBL_JSON_KEY_INHERITS);
+-            if (it1 != key_values.end()) {
+-                entry.inherits = it1->second;
+-                // An `inherits` key naming nothing can never resolve; fail it
+-                // here so install can key off the empty string as "no inherits".
+-                if (entry.inherits.empty()) {
+-                    errors.push_back(std::string(__FUNCTION__) + ": can not find inherits " + entry.inherits + " for " + entry.name);
+-                    reason = "Can not find inherits: " + entry.inherits;
+-                    return reason;
+-                }
++        };
++        std::vector<SubfileMeta> process_meta, filament_meta;
++        read_list(process_subfiles, process_meta);
++        read_list(filament_subfiles, filament_meta);
++        // Resolve compatible_printers / compatible_printers_condition through inherits/includes.
++        std::map<std::string, std::pair<std::vector<std::string>, std::string>> resolved;
++        auto resolve = [&](auto&& self, const std::string& name, int depth) -> void {
++            if (resolved.count(name) || depth > 16)
++                return;
++            auto mit = meta_map.find(name);
++            if (mit == meta_map.end())
++                return;
++            const PresetMeta& m = mit->second;
++            std::vector<std::string> cp;
++            std::string cond;
++            if (!m.inherits.empty()) {
++                self(self, m.inherits, depth + 1);
++                auto pit = resolved.find(m.inherits);
++                if (pit != resolved.end()) { cp = pit->second.first; cond = pit->second.second; }
+             }
+-            if (auto it = key_values.find(BBL_JSON_KEY_INCLUDES); it != key_values.end()) {
+-                // An array of names, or one bare name; load_from_json kept the JSON text.
+-                nlohmann::json includes = nlohmann::json::parse(it->second);
+-                if (!includes.is_array())
+-                    includes = nlohmann::json::array({std::move(includes)});
+-                for (const auto& name : includes) {
+-                    if (name.is_string())
+-                        entry.includes.push_back(name.get<std::string>());
+-                    else
+-                        errors.push_back(std::string(__FUNCTION__) + ": invalid include " + name.dump() + " for " + entry.name);
++            for (const std::string& inc : m.includes) {
++                self(self, inc, depth + 1);
++                auto pit = resolved.find(inc);
++                if (pit != resolved.end()) {
++                    cp.insert(cp.end(), pit->second.first.begin(), pit->second.first.end());
++                    if (!pit->second.second.empty()) cond = pit->second.second;
+                 }
+             }
+-            if (key_values.find(ORCA_JSON_KEY_RENAMED_FROM) != key_values.end()) {
+-                if (!unescape_strings_cstyle(key_values[ORCA_JSON_KEY_RENAMED_FROM], entry.renamed_from))
+-                    warnings.push_back("Error in a Config \"" + dir + "\": The preset \"" + entry.name +
+-                                       "\" contains invalid \"renamed_from\" key, which is being ignored.");
++            if (m.has_compat) cp = m.compatible_printers;
++            if (!m.condition.empty()) cond = m.condition;
++            resolved[name] = { std::move(cp), std::move(cond) };
++        };
++        for (const auto& kv : meta_map)
++            resolve(resolve, kv.first, 0);
++        // Keep every template, every compatible instantiated preset, and everything they inherit or include.
++        std::set<std::string> needed;
++        for (const auto& kv : meta_map) {
++            const PresetMeta& m = kv.second;
++            if (!m.instantiation) {
++                needed.insert(kv.first);
++                continue;
+             }
++            auto rit = resolved.find(kv.first);
++            if (rit == resolved.end() || rit->second.first.empty()
++                || std::find(rit->second.first.begin(), rit->second.first.end(), m_defer_target_printer) != rit->second.first.end())
++                needed.insert(kv.first);
+         }
+-        catch(nlohmann::detail::parse_error &err) {
+-            errors.push_back(std::string(__FUNCTION__) + ": parse " + subfile + " got a nlohmann::detail::parse_error, reason = " + err.what());
+-            reason = std::string("json parse error") + err.what();
+-            return reason;
++        std::vector<std::string> pending(needed.begin(), needed.end());
++        while (!pending.empty()) {
++            const std::string name = std::move(pending.back());
++            pending.pop_back();
++            auto mit = meta_map.find(name);
++            if (mit == meta_map.end())
++                continue;
++            auto add_parent = [&](const std::string& parent) {
++                if (!parent.empty() && meta_map.count(parent) && needed.insert(parent).second)
++                    pending.push_back(parent);
++            };
++            add_parent(mit->second.inherits);
++            for (const std::string& inc : mit->second.includes)
++                add_parent(inc);
+         }
+-        return reason;
+-    };
++        auto filter_list = [&](std::vector<std::pair<std::string, std::string>>& subfiles, const std::vector<SubfileMeta>& metas, int kind) {
++            std::vector<std::pair<std::string, std::string>> kept;
++            kept.reserve(subfiles.size());
++            for (size_t i = 0; i < subfiles.size(); ++i) {
++                const SubfileMeta& sm = metas[i];
++                const bool keep = !sm.ok || needed.count(sm.meta.name) != 0;
++                if (keep)
++                    kept.push_back(subfiles[i]);
++                else {
++                    DeferredPreset d;
++                    d.vendor   = vendor_name;
++                    d.name     = sm.meta.name;
++                    d.sub_path = subfiles[i].second;
++                    d.kind     = kind;
++                    read.deferred.push_back(std::move(d));
++                }
++            }
++            subfiles = std::move(kept);
++        };
++        filter_list(process_subfiles, process_meta, 0);
++        filter_list(filament_subfiles, filament_meta, 1);
++        BOOST_LOG_TRIVIAL(info) << "BORC76 defer " << vendor_name << ": process " << process_subfiles.size() << "/" << process_meta.size()
++                                << " filament " << filament_subfiles.size() << "/" << filament_meta.size()
++                                << " deferred " << read.deferred.size();
++    }
++#endif
+ 
+     // Orca: whether to (re)write the vendor's cache after this parse, leaving it
+     // in step with the profile so the next run reads it instead. It is written
+@@ -8986,8 +9410,16 @@
+         for (const EntryParse& entry_parsed : *list)
+             parse_errors += int(entry_parsed.errors.size());
+     const int    errors_before_install = m_errors;
++#ifdef __EMSCRIPTEN__
++    borc76_heap("install_vendor:before");
++#endif
+     const size_t presets_loaded = install_vendor(dir, vendor_name, base_bundle, read.flags, read.data, &read.parsed,
+                                                  read.reason.empty(), substitutions);
++#ifdef __EMSCRIPTEN__
++    borc76_heap("install_vendor:after");
++    for (DeferredPreset& d : read.deferred)
++        this->m_deferred_presets.push_back(std::move(d));
++#endif
+     // Errors added by install are counted apart: a cache load runs install again,
+     // so the parse_errors stamped into the cache must hold only what a cache load
+     // will not recount.
+--- a/src/libslic3r/PresetBundle.hpp
++++ b/src/libslic3r/PresetBundle.hpp
+@@ -239,6 +239,14 @@
+     // the deliberate generators (load_system_presets_from_json, the cache build
+     // tool) write files, not every incidental load a dialog performs.
+     void set_generate_vendor_caches(bool enable) { m_generate_vendor_caches = enable; }
++
++#ifdef __EMSCRIPTEN__
++    // BORC-76: lazy preset loading. When enabled, a vendor's instantiated process/filament presets that
++    // cannot be compatible with the selected printer are recorded and installed on demand by
++    // ensure_all_presets_loaded(). Returns true when any deferred preset was installed.
++    bool ensure_all_presets_loaded();
++    bool has_deferred_presets() const { return !m_deferred_presets.empty(); }
++#endif
+ 
+     static DynamicPrintConfig construct_full_config(Preset                         &in_printer_preset,
+                                                     Preset                         &in_print_preset,
+@@ -807,6 +815,17 @@
+         std::vector<EntryParse> machine_entries;
+     };
+ 
++#ifdef __EMSCRIPTEN__
++    // BORC-76: a preset parse_vendor_json left out, to install on demand.
++    struct DeferredPreset
++    {
++        std::string vendor;
++        std::string name;
++        std::string sub_path;
++        int         kind { 0 }; // 0 = process, 1 = filament, 2 = printer
++    };
++#endif
++
+     // One vendor read from its cache or its JSONs by read_vendor, for
+     // install_vendor_read to install.
+     struct VendorRead
+@@ -835,6 +854,10 @@
+         std::string                          failed_subfile;
+         const char*                          failed_kind { nullptr };
+         std::vector<std::string>             failed_errors;
++#ifdef __EMSCRIPTEN__
++        // BORC-76: presets parse_vendor_json left out, to install on demand.
++        std::vector<DeferredPreset>          deferred;
++#endif
+     };
+ 
+     // Read a vendor into this bundle's vendor profiles and `data`, from its cache
+@@ -846,6 +869,19 @@
+     // Parse the vendor's JSONs into `read`, up to the first sub-file that fails.
+     void parse_vendor_json(VendorRead& read);
+ 
++#ifdef __EMSCRIPTEN__
++    // BORC-76: parse one sub-file into a source-form entry (shared by parse_vendor_json and
++    // ensure_all_presets_loaded).
++    std::string parse_vendor_subfile(const std::string& dir, const std::string& vendor_name,
++                                     ConfigSubstitutionContext& substitution_context,
++                                     const std::pair<std::string, std::string>& subfile_iter,
++                                     CachedPreset& entry, std::vector<std::string>& errors, std::vector<std::string>& warnings);
++    // The printer preset the app config selects among `vendors`' machines, or empty.
++    std::string find_selected_printer_name(const std::vector<VendorSource>& vendors) const;
++    // Install the deferred presets when a named print/filament preset is not loaded yet.
++    void ensure_selected_presets_loaded(const std::string& print_name, const std::string& filament_name);
++#endif
++
+     // Install what read_vendor read, against base_bundle's filament library. A cache
+     // that cannot be installed is replaced by a parse of the JSONs. Throws
+     // ConfigurationError at the first entry that cannot be installed, or after
+@@ -946,6 +982,13 @@
+     // Whether to (re)write a per-vendor cache after a JSON parse.
+     bool m_generate_vendor_caches { false };
+     bool m_preserve_vendor_source_paths { false };
++#ifdef __EMSCRIPTEN__
++    // BORC-76: lazy preset loading state.
++    std::vector<DeferredPreset> m_deferred_presets;
++    bool                        m_defer_presets { false };
++    std::string                 m_defer_target_printer;
++    const AppConfig*            m_app_config { nullptr };
++#endif
+ 
+     // Vendor trees loaded by resolve_preset_config's manifest path, so every preset
+     // resolved through this bundle shares one load per source root and vendor. The
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -369,6 +369,12 @@
+     static void reset();
+     static void release();
+ };
++#ifdef __EMSCRIPTEN__
++// BORC-76: heap profiling (dlmalloc mallinfo) at the boot milestones.
++extern "C" struct mallinfo { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
++extern "C" struct mallinfo mallinfo(void);
++static void borc76_heap(const char* tag) { struct mallinfo mi = mallinfo(); BOOST_LOG_TRIVIAL(info) << "BORC76 heap " << tag << " uordblks=" << (unsigned long)mi.uordblks << " fordblks=" << (unsigned long)mi.fordblks << " arena=" << (unsigned long)mi.arena; }
++#endif
+ 
+ namespace Slic3r {
+ namespace GUI {
+@@ -3591,6 +3597,9 @@
+     }
+ 
+     BOOST_LOG_TRIVIAL(info) << "loading systen presets...";
++#ifdef __EMSCRIPTEN__
++    borc76_heap("gui:before_presets");
++#endif
+     preset_bundle = new PresetBundle();
+ 
+     // just checking for existence of Slic3r::data_dir is not enough : it may be an empty directory
+@@ -3872,6 +3881,9 @@
+             // installation of a compatible system preset, thus nullifying the system preset substitutions.
+             if (scrn) { scrn->SetText(_L("Loading printer & filament profiles") + dots, 30); wxYield(); }
+             init_params->preset_substitutions = preset_bundle->load_presets(*app_config, ForwardCompatibilitySubstitutionRule::EnableSystemSilent);
++#ifdef __EMSCRIPTEN__
++            borc76_heap("gui:after_presets");
++#endif
+         }
+         catch (const std::exception& ex) {
+             show_error(nullptr, ex.what());
+@@ -3903,8 +3915,14 @@
+     }
+     // b3d: the 3D view's text atlas (~0.6 s) is built on a helper thread while the main window is made (ImGuiWrapper::prebuild_font_atlas)
+     m_imgui->prebuild_font_atlas(em_unit() * 1.5f);
++#ifdef __EMSCRIPTEN__
++    borc76_heap("gui:after_atlas");
++#endif
+     BOOST_LOG_TRIVIAL(info) << "create the main window";
+     mainframe = new MainFrame();
++#ifdef __EMSCRIPTEN__
++    borc76_heap("gui:after_mainframe");
++#endif
+     // The first render can happen as soon as the frame is shown, before the queued
+     // new_project() sets the same view.
+     plater_->get_camera().select_view("topfront");
+@@ -3936,6 +3954,9 @@
+     else {
+         if (scrn) { scrn->SetText(_L("Loading current preset") + dots, 85); wxYield(); }
+         load_current_presets();
++#ifdef __EMSCRIPTEN__
++        borc76_heap("gui:after_load_current_presets");
++#endif
+     }
+ 
+     if (plater_ != nullptr) {
+@@ -3959,6 +3980,9 @@
+ #endif
+     if (scrn) { scrn->SetText(_L("Showing main window") + dots, 95); wxYield(); }
+     mainframe->Show(true);
++#ifdef __EMSCRIPTEN__
++    borc76_heap("gui:after_show");
++#endif
+     // Close the splash now that the main UI is visible.
+     if (scrn) { scrn->SetText(_L("Showing main window") + dots, 100); scrn->Destroy(); scrn = nullptr; }
+     BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
+@@ -11010,6 +11034,11 @@
+ bool GUI_App::run_wizard(RunReason reason, StartPage start_page)
+ {
+     wxCHECK_MSG(mainframe != nullptr, false, "Internal error: Main frame not created / null");
++#ifdef __EMSCRIPTEN__
++    // BORC-76: the wizard lists every vendor's presets, so install the ones deferred at boot.
++    if (preset_bundle != nullptr)
++        preset_bundle->ensure_all_presets_loaded();
++#endif
+ 
+ #ifdef __APPLE__
+      if (is_adding_script_handler()) {
+--- a/src/slic3r/GUI/PresetComboBoxes.cpp
++++ b/src/slic3r/GUI/PresetComboBoxes.cpp
+@@ -194,6 +194,15 @@
+ {
+ }
+ 
++void PresetComboBox::on_before_popup()
++{
++#ifdef __EMSCRIPTEN__
++    // BORC-76: presets deferred at boot are installed the first time a dropdown opens.
++    if (m_preset_bundle != nullptr && m_preset_bundle->ensure_all_presets_loaded())
++        update();
++#endif
++}
++
+ BitmapCache& PresetComboBox::bitmap_cache()
+ {
+     static BitmapCache bmps;
+--- a/src/slic3r/GUI/PresetComboBoxes.hpp
++++ b/src/slic3r/GUI/PresetComboBoxes.hpp
+@@ -145,6 +145,7 @@
+     virtual void msw_rescale();
+     virtual void sys_color_changed();
+     virtual void OnSelect(wxCommandEvent& evt);
++    void on_before_popup() override;
+ 
+ protected:
+     typedef std::size_t Marker;
+--- a/src/slic3r/GUI/Widgets/ComboBox.cpp
++++ b/src/slic3r/GUI/Widgets/ComboBox.cpp
+@@ -291,6 +291,9 @@
+         return;
+ 
+     if (!drop_down) {
++        on_before_popup();
++        if (items.empty())
++            return;
+         drop.need_sync = true;
+         drop.messureSize();
+         drop.autoPosition();
+@@ -398,12 +401,15 @@
+     SetFocus();
+     if (drop_down) {
+         drop.Hide();
+-    } else if (!items.empty() && drop.HasDismissLongTime()) { // DropDown paints nothing for an empty list
+-        drop.autoPosition();
+-        drop_down = true;
+-        drop.Popup(&drop);
+-        wxCommandEvent e(wxEVT_COMBOBOX_DROPDOWN);
+-        GetEventHandler()->ProcessEvent(e);
++    } else if (drop.HasDismissLongTime()) { // DropDown paints nothing for an empty list
++        on_before_popup();
++        if (!items.empty()) {
++            drop.autoPosition();
++            drop_down = true;
++            drop.Popup(&drop);
++            wxCommandEvent e(wxEVT_COMBOBOX_DROPDOWN);
++            GetEventHandler()->ProcessEvent(e);
++        }
+     }
+ }
+ 
+@@ -426,12 +432,15 @@
+         case WXK_SPACE:
+             if (drop_down) {
+                 drop.DismissAndNotify();
+-            } else if (!items.empty() && drop.HasDismissLongTime()) {
+-                drop.autoPosition();
+-                drop_down = true;
+-                drop.Popup();
+-                wxCommandEvent e(wxEVT_COMBOBOX_DROPDOWN);
+-                GetEventHandler()->ProcessEvent(e);
++            } else if (drop.HasDismissLongTime()) {
++                on_before_popup();
++                if (!items.empty()) {
++                    drop.autoPosition();
++                    drop_down = true;
++                    drop.Popup();
++                    wxCommandEvent e(wxEVT_COMBOBOX_DROPDOWN);
++                    GetEventHandler()->ProcessEvent(e);
++                }
+             }
+             break;
+         case WXK_UP:
+--- a/src/slic3r/GUI/Widgets/ComboBox.hpp
++++ b/src/slic3r/GUI/Widgets/ComboBox.hpp
+@@ -119,6 +119,9 @@
+ 
+     void sendComboBoxEvent();
+ 
++    // BORC-76: called before the dropdown opens, so a subclass can refresh its items.
++    virtual void on_before_popup() {}
++
+ #ifdef __WIN32__
+     WXLRESULT MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam) override;
+ #endif
+--- a/src/slic3r/GUI/Operations/PreferenceOps.cpp
++++ b/src/slic3r/GUI/Operations/PreferenceOps.cpp
+@@ -956,6 +956,11 @@
+         if (config.get("internal_developer_mode") == "true")
+             app.mainframe->show_log_window();
+     } else if (key == "show_unsupported_presets" || key == "group_filament_presets") {
++#ifdef __EMSCRIPTEN__
++        // BORC-76: showing unsupported presets needs the ones deferred at boot.
++        if (key == "show_unsupported_presets" && app.preset_bundle != nullptr)
++            app.preset_bundle->ensure_all_presets_loaded();
++#endif
+         app.plater()->sidebar().update_presets(Preset::TYPE_FILAMENT);
+     } else if (key == "use_printer_agents") {
+         // Rebuild the Device tab so the native/web-UI choice reflects the new flag
+--- a/src/slic3r/GUI/CreatePresetsDialog.cpp
++++ b/src/slic3r/GUI/CreatePresetsDialog.cpp
+@@ -741,6 +741,10 @@
+ CreateFilamentPresetDialog::CreateFilamentPresetDialog(wxWindow *parent)
+ 	: DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Create Filament"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxCENTRE | wxRESIZE_BORDER)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     m_create_type.base_filament = _L("Create Based on Current Filament");
+     m_create_type.base_filament_preset = _L("Copy Current Filament Preset ");
+     get_all_filament_presets();
+@@ -1658,6 +1662,10 @@
+ CreatePrinterPresetDialog::CreatePrinterPresetDialog(wxWindow *parent)
+ : DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Create Printer/Nozzle"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxCENTER)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     m_create_type.create_printer    = _L("Create Printer");
+     m_create_type.create_nozzle     = _L("Create Nozzle for Existing Printer");
+     m_create_type.base_template     = _L("Create from Template");
+@@ -3627,6 +3635,10 @@
+     : DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Export Preset Bundle"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
+     , m_export_dir(export_dir)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     m_exprot_type.preset_bundle   = _L("Printer config bundle(.orca_printer)");
+     m_exprot_type.filament_bundle = _L("Filament bundle(.orca_filament)");
+     m_exprot_type.printer_preset  = _L("Printer presets(.zip)");
+@@ -4520,6 +4532,10 @@
+     , m_filament_type("")
+     , m_filament_serial("")
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     m_preset_tree_creater = new PresetTree(this);
+ 
+     this->SetBackgroundColour(*wxWHITE);
+@@ -4919,6 +4935,10 @@
+     , m_filament_vendor(filament_vendor)
+     , m_filament_type(filament_type)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     m_preset_bundle = std::make_shared<PresetBundle>(*(wxGetApp().preset_bundle));
+     get_visible_printer_and_compatible_filament_presets();
+ 
+--- a/src/slic3r/GUI/UnsavedChangesDialog.cpp
++++ b/src/slic3r/GUI/UnsavedChangesDialog.cpp
+@@ -2409,6 +2409,11 @@
+ 
+ void DiffPresetDialog::show(Preset::Type type /* = Preset::TYPE_INVALID*/)
+ {
++#ifdef __EMSCRIPTEN__
++    // BORC-76: comparing presets needs the ones deferred at boot.
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     this->SetTitle(_L("Compare presets"));
+     m_view_type = type;
+ 
+@@ -2428,6 +2433,10 @@
+ 
+ void DiffPresetDialog::update_presets(Preset::Type type)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     update_bundles_from_app();
+     update_controls_visibility(type);
+ 
+--- a/src/slic3r/GUI/PresetBundleDialog.cpp
++++ b/src/slic3r/GUI/PresetBundleDialog.cpp
+@@ -41,6 +41,10 @@
+     wxWindow* parent, wxWindowID id, const wxString& title, const wxPoint& pos, const wxSize& size, long style)
+     : WebViewHostDialog(parent, id, _L("PresetBundle"), pos, size, style)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     wxGetApp().preset_bundle->bundles.PauseRead(); // for the entirety of the preset bundle dialog, we want the update thread to yield.
+     create();
+     wxGetApp().UpdateDlgDarkUI(this);
+--- a/src/slic3r/GUI/ExportPresetBundleDialog.cpp
++++ b/src/slic3r/GUI/ExportPresetBundleDialog.cpp
+@@ -43,6 +43,10 @@
+     wxWindow* parent, wxWindowID id, const wxString& title, const wxPoint& pos, const wxSize& size, long style)
+     : WebViewHostDialog(parent, id, _L("ExportPresetBundle"), pos, size, style)
+ {
++#ifdef __EMSCRIPTEN__
++    if (wxGetApp().preset_bundle != nullptr)
++        wxGetApp().preset_bundle->ensure_all_presets_loaded();
++#endif
+     Init();
+     wxGetApp().UpdateDlgDarkUI(this);
+ }

@@ -1,0 +1,19 @@
+Borcaslicer
+===========
+
+Borcaslicer bundles a compiled build of OrcaSlicer (https://github.com/OrcaSlicer/OrcaSlicer),
+the open-source 3D printer slicer, licensed under the GNU Affero General Public License v3.0
+(see LICENSE). The GUI in index.html is OrcaSlicer nightly 2.6.0-dev (commit c7358b6) built
+with Emscripten after applying the patches in patches/; upstream OrcaSlicer plus those
+patches is the corresponding source of the GUI. OrcaSlicer is derived from Bambu Studio and
+PrusaSlicer, also AGPL-3.0.
+
+The libslic3r slicing backend is ported to the Blood language (https://blood-lang.org) in
+src/ and compiled to WebAssembly (build/orca_slicer.wasm); the C ABI is in
+include/orca_slicer_abi.h. The single-file loader is web/loader.js + tools/embed.mjs.
+
+Fonts and icons bundled in index.html come from OrcaSlicer's resources and remain under
+their original licenses.
+
+Everything in this repository is licensed under the GNU Affero General Public License v3.0
+unless noted otherwise.

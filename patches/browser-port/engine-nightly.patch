@@ -1,0 +1,88 @@
+diff -ruN --exclude=.git /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/Dependencies.cmake eng-orca/engine/cmake/Dependencies.cmake
+--- /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/Dependencies.cmake	2026-12-23 19:33:37
++++ eng-orca/engine/cmake/Dependencies.cmake	2026-12-23 20:34:22
+@@ -114,13 +114,11 @@
+ set(SLIC3R_STATIC ON)
+ 
+ set(ENGINE_DEPS_SRC_HEADER_ONLY agg ankerl earcut fast_float nanosvg nlohmann libigl)
+-set(ENGINE_DEPS_SRC_LIBRARIES admesh clipper clipper2 expat glu-libtess libnest2d mcut miniz qhull qoi semver)
++set(ENGINE_DEPS_SRC_LIBRARIES admesh clipper2 glu-libtess libnest2d mcut miniz qhull qoi semver)
+ foreach (dir IN LISTS ENGINE_DEPS_SRC_HEADER_ONLY ENGINE_DEPS_SRC_LIBRARIES)
+     add_subdirectory("${ORCA_SRC}/deps_src/${dir}" "${CMAKE_BINARY_DIR}/deps_src/${dir}")
+ endforeach ()
+-engine_silence_warnings(admesh clipper Clipper2 expat glu-libtess libnest2d mcut miniz_static qoi semver)
+-engine_without_tbbmalloc(clipper)
++engine_silence_warnings(admesh Clipper2 glu-libtess libnest2d mcut miniz_static qoi semver)
+ 
+-# Orca's top-level CMakeLists falls back to the bundled expat the same way when no system expat exists.
+-set(EXPAT_INCLUDE_DIRS "${ORCA_SRC}/deps_src/expat")
+-set(EXPAT_LIBRARIES expat)
++# Nightly pins expat 2.10.0 (deps/EXPAT) and no longer bundles deps_src/expat: the prefix has it (libexpat.a).
++find_package(EXPAT 2.10.0 REQUIRED)
+diff -ruN --exclude=.git /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/Libslic3r.cmake eng-orca/engine/cmake/Libslic3r.cmake
+--- /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/Libslic3r.cmake	2026-12-23 19:33:37
++++ eng-orca/engine/cmake/Libslic3r.cmake	2026-12-23 21:06:13
+@@ -79,6 +79,7 @@
+     "${LIBSLIC3R_DIR}/CutSurface.cpp"
+     "${LIBSLIC3R_DIR}/IntersectionPoints.cpp"
+     "${LIBSLIC3R_DIR}/MeshBoolean.cpp"
++    "${LIBSLIC3R_DIR}/MeshRepair.cpp"
+     "${LIBSLIC3R_DIR}/TryCatchSignal.cpp"
+     "${LIBSLIC3R_DIR}/Triangulation.cpp"
+ )
+@@ -116,6 +117,12 @@
+     PRIVATE "${LIBSLIC3R_DIR}" "${LIBSLIC3R_DIR}/TextureToColor"
+     PUBLIC "${LIBSLIC3R_GEN_DIR}")
+ target_include_directories(libslic3r SYSTEM PUBLIC ${EXPAT_INCLUDE_DIRS})
++# Nightly's TextureToColor/ColorUtils.cpp includes CGAL headers directly; Orca links libslic3r_cgal, whose
++# CGAL include dirs are PRIVATE, so hand the same headers to libslic3r.
++get_target_property(_cgal_incs ${_cgal_tgt} INTERFACE_INCLUDE_DIRECTORIES)
++if (_cgal_incs)
++    target_include_directories(libslic3r SYSTEM PRIVATE ${_cgal_incs})
++endif ()
+ # Orca puts src/ on every target's include path (a directory property); consumers of the library (the
+ # bridge, tests) get it from the target here as well, for <libslic3r/...> includes.
+ target_include_directories(libslic3r SYSTEM PUBLIC "${ORCA_SRC}/src")
+@@ -134,7 +141,6 @@
+         ${EXPAT_LIBRARIES}
+         boost_libs
+         cereal::cereal
+-        clipper
+         Clipper2
+         glu-libtess
+         JPEG::JPEG
+diff -ruN --exclude=.git /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/OrcaSourcePatches.cmake eng-orca/engine/cmake/OrcaSourcePatches.cmake
+--- /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/OrcaSourcePatches.cmake	2026-12-23 19:33:37
++++ eng-orca/engine/cmake/OrcaSourcePatches.cmake	2026-12-23 20:38:11
+@@ -72,3 +72,14 @@
+     FIND    "for (next_inset_idx = left.toolpath_locations.size() - 1; next_inset_idx >= 0; next_inset_idx--)"
+     REPLACE "for (next_inset_idx = coord_t(left.toolpath_locations.size()) - 1; next_inset_idx >= 0; next_inset_idx--)")
+ list(APPEND ORCA_LIBSLIC3R_PATCHED "Arachne/SkeletalTrapezoidation.cpp=${patched}")
++
++# 2. Geometry/VoronoiUtilsCgal.cpp: CGAL 6.2's Algebraic_kernel_d_1.h includes boost/numeric/interval.hpp,
++#    whose hw_rounding.hpp refuses to compile when Boost's wasm config defines BOOST_NO_FENV_H. Emscripten's
++#    musl does have <fenv.h> (fegetround/fesetround, no-ops in wasm); undefine the macro after boost/config.hpp
++#    so the C99 rounding control is used (CGAL_ALWAYS_ROUND_TO_NEAREST keeps CGAL's own arithmetic exact).
++orca_patch_source(Geometry/VoronoiUtilsCgal.cpp patched
++    FIND    "#include <CGAL/Simple_cartesian.h>"
++    REPLACE "#include <boost/config.hpp>
++#undef BOOST_NO_FENV_H
++#include <CGAL/Simple_cartesian.h>")
++list(APPEND ORCA_LIBSLIC3R_PATCHED "Geometry/VoronoiUtilsCgal.cpp=${patched}")
+diff -ruN --exclude=.git /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/OrcaSources.cmake eng-orca/engine/cmake/OrcaSources.cmake
+--- /Users/Timothy/.capy/work/orcaslicer-gui/w/eng-orca/engine/cmake/OrcaSources.cmake	2026-12-23 19:33:37
++++ eng-orca/engine/cmake/OrcaSources.cmake	2026-12-23 21:06:13
+@@ -37,11 +37,9 @@
+     # assimp / draco.
+     Format/AssimpImport.cpp            # stub: load_assimp_textured_model throws
+     Format/DRC.cpp                     # stub: load_drc throws
+-    # OpenCV: texture-to-colour tools (GUI only).
++    # OpenCV: texture-to-colour tools. Nightly's GUI (TextureImportDialog, Plater) calls TexturePainting and
++    # TextureToColor, so those compile; ObjColorUtils stays out (unreferenced).
+     ObjColorUtils.cpp                  # unreferenced
+-    TexturePainting.cpp                # unreferenced
+-    TextureToColor/TextureToColor.cpp  # unreferenced
+-    TextureToColor/ColorUtils.cpp      # unreferenced
+     # OpenVDB: SLA hollowing, and the SLA print pipeline built on it.
+     SLA/Hollowing.cpp                  # stub: sla::DrainHole members, generated from Orca's own file
+     SLAPrint.cpp                       # unreferenced by FFF

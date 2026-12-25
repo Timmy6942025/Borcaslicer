@@ -1,0 +1,2226 @@
+diff --git a/src/libslic3r/GCode.cpp b/src/libslic3r/GCode.cpp
+index e86f84e1..4b99a16a 100644
+--- a/src/libslic3r/GCode.cpp
++++ b/src/libslic3r/GCode.cpp
+@@ -12435,4 +12435,18 @@ void GCode::ObjectByExtruder::Island::Region::append(const Type type, const Extr
+ // a single object, or for possibly multiple objects with multiple instances.
+ 
+ 
++
++// Free wrappers for the Blood export shim (PrintBlood.cpp): DoExport's helpers are file-local to GCode.cpp.
++void gcode_init_processor_for_export(GCodeProcessor &processor, const Print &print, bool &silent_time_estimator_enabled)
++{
++    (void) silent_time_estimator_enabled;
++    DoExport::init_gcode_processor(print.config(), processor, print.get_layered_nozzle_group_result());
++    set_mass_locator(processor, print);
++}
++
++void gcode_update_print_estimated_stats(const GCodeProcessor &processor, const std::vector<Extruder> &extruders, PrintStatistics &stats, const PrintConfig &config)
++{
++    DoExport::update_print_estimated_stats(processor, extruders, stats, config);
++}
++
+ } // namespace Slic3r
+diff --git a/src/libslic3r/Print.cpp b/src/libslic3r/Print.cpp
+index 9e592158..c1629ff3 100644
+--- a/src/libslic3r/Print.cpp
++++ b/src/libslic3r/Print.cpp
+@@ -59,6 +59,7 @@
+ #include "IMEXHelpers.hpp"
+ #include "IMEXZones.hpp"
+ #include "Print.hpp"
++#include "PrintBlood.hpp"
+ #include "BoundingBox.hpp"
+ #include "Brim.hpp"
+ #include "ClipperUtils.hpp"
+@@ -3640,6 +3641,10 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
+ // Slicing process, running at a background thread.
+ void Print::process(long long *time_cost_with_cache, bool use_cache)
+ {
++#ifdef __EMSCRIPTEN__
++    if (orca_blood_enabled() && this->process_blood(time_cost_with_cache, use_cache))
++        return;
++#endif
+     long long start_time = 0, end_time = 0;
+     if (time_cost_with_cache)
+         *time_cost_with_cache = 0;
+@@ -4383,6 +4388,13 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
+ // It is up to the caller to show an error message.
+ std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
+ {
++#ifdef __EMSCRIPTEN__
++    if (orca_blood_enabled()) {
++        std::string blood_path;
++        if (this->export_gcode_blood(path_template, result, thumbnail_cb, blood_path))
++            return blood_path;
++    }
++#endif
+     // output everything to a G-code file
+     // The following call may die if the filename_format template substitution fails.
+     std::string path = this->output_filepath(path_template);
+diff --git a/src/libslic3r/Print.hpp b/src/libslic3r/Print.hpp
+index 17404bdd..af12ee31 100644
+--- a/src/libslic3r/Print.hpp
++++ b/src/libslic3r/Print.hpp
+@@ -420,6 +420,13 @@ public:
+ 
+     // BBS
+     void generate_support_preview();
++    bool generate_support_preview_blood();
++    // Blood shim (PrintBlood.cpp): step-state transitions driven by EVT_STEP events.
++    bool blood_step_started(PrintObjectStep step) { return this->set_started(step); }
++    PrintStateBase::TimeStamp blood_step_done(PrintObjectStep step) { return this->set_done(step); }
++    void blood_step_add_warning(PrintStateBase::WarningLevel level, const std::string &message, PrintStateBase::SlicingNotificationType message_id) {
++        this->active_step_add_warning(level, message, message_id);
++    }
+     const std::vector<VolumeSlices>& firstLayerObjSlice() const { return firstLayerObjSliceByVolume; }
+     std::vector<VolumeSlices>& firstLayerObjSliceMod() { return firstLayerObjSliceByVolume; }
+     const std::vector<groupedVolumeSlices>& firstLayerObjGroups() const { return firstLayerObjSliceByGroups; }
+@@ -1097,9 +1104,15 @@ public:
+     ApplyStatus         apply(const Model &model, DynamicPrintConfig config, bool extruder_applied = false) override;
+ 
+     void                process(long long *time_cost_with_cache = nullptr, bool use_cache = false) override;
++    // Orca Blood backend (PrintBlood.cpp): returns true when Blood handled the call; false runs the C++ path.
++    bool                process_blood(long long *time_cost_with_cache = nullptr, bool use_cache = false);
++    // Blood shim (PrintBlood.cpp): step-state transitions driven by EVT_STEP events.
++    bool                blood_step_started(PrintStep step) { return this->set_started(step); }
++    PrintStateBase::TimeStamp blood_step_done(PrintStep step) { return this->set_done(step); }
+     // Exports G-code into a file name based on the path_template, returns the file path of the generated G-code file.
+     // If preview_data is not null, the preview_data is filled in for the G-code visualization (not used by the command line Slic3r).
+     std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
++    bool                export_gcode_blood(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb, std::string& out_path);
+     //return 0 means successful
+     int                 export_cached_data(const std::string& dir_path, bool with_space=false) override;
+     int                 load_cached_data(const std::string& directory) override;
+diff --git a/src/libslic3r/PrintBlood.cpp b/src/libslic3r/PrintBlood.cpp
+new file mode 100644
+index 00000000..1a857afe
+--- /dev/null
++++ b/src/libslic3r/PrintBlood.cpp
+@@ -0,0 +1,1577 @@
++// Blood backend shim: the three patched OrcaSlicer entry points (Print::process_blood,
++// Print::export_gcode_blood, PrintObject::generate_support_preview_blood), the C ABI payload
++// serialization (config JSON, runtime blob, scene descriptors, paint blobs, mesh chunks), the
++// TLV event decoder and the exported callbacks the JS glue calls back into.
++//
++// Phase 1/2 (BORC-21): the Blood wasm (orca_slicer.wasm, BORC-20 real slicing pipeline) runs the
++// slice on the calling pthread (the slicing pthread), the shim decodes the sectioned result blob
++// (STATS, OBJECTS, WARNINGS) into Print/PrintObject layers and statistics and returns true so the
++// C++ slicing pipeline is not run. The session stays alive on this pthread for export_gcode_blood,
++// which streams EVT_GCODE_CHUNK bytes to the output file and through GCodeProcessor::process_buffer,
++// then finalizes the processor and extracts the preview/stats result. generate_support_preview_blood
++// calls orca_support_preview and fills the support layers. The C++ path is kept only as a fallback
++// when the Blood session errors (a warning is logged).
++
++#include "PrintBlood.hpp"
++
++#include "orca_slicer_abi.h"
++
++#include "Print.hpp"
++#include "Model.hpp"
++#include "Config.hpp"
++#include "GCode.hpp"
++#include "GCode/GCodeProcessor.hpp"
++#include "GCode/ThumbnailData.hpp"
++#include "Exception.hpp"
++#include "Utils.hpp"
++#include "Extruder.hpp"
++#include "Layer.hpp"
++#include "Polyline.hpp"
++#include "ExtrusionEntity.hpp"
++#include "ExtrusionEntityCollection.hpp"
++#include "Point.hpp"
++#include "Polygon.hpp"
++
++#include <boost/log/trivial.hpp>
++#include <boost/format.hpp>
++#include <boost/filesystem.hpp>
++#include <boost/nowide/cstdio.hpp>
++#include <nlohmann/json.hpp>
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <set>
++#include <sstream>
++#include <vector>
++
++#ifdef __EMSCRIPTEN__
++#include <emscripten/emscripten.h>
++#include <thread>
++#else
++#ifndef EMSCRIPTEN_KEEPALIVE
++#define EMSCRIPTEN_KEEPALIVE
++#endif
++#endif
++
++// Blood applies OrcaVolumeDesc::transform and OrcaInstanceDesc::transform itself (BORC-25), so the
++// shim uploads raw vertices and sends the real descriptor transforms. The support-preview path
++// (orca_support_preview) has no transform descriptors and always bakes the matrix in.
++#ifndef ORCA_BLOOD_BAKE_VOLUME_TRANSFORM
++#define ORCA_BLOOD_BAKE_VOLUME_TRANSFORM 0
++#endif
++
++namespace Slic3r {
++
++namespace {
++
++// Local helper struct for the paint blob's per-triangle bitmap (not in orca_slicer_abi.h).
++struct OrcaTriangleBitMap {
++    uint32_t triangle_idx;
++    uint32_t bitstream_start_idx;
++};
++
++// ---------------------------------------------------------------------------------------------------
++// JS bridge (orca_blood_bridge.js, --js-library) and loader (orca_blood_loader.js, --pre-js).
++// ---------------------------------------------------------------------------------------------------
++#ifdef __EMSCRIPTEN__
++extern "C" {
++int      orca_blood_available();
++int      orca_blood_probe_run(char *out, int out_cap);
++int      orca_blood_abi_version();
++uint32_t orca_blood_abi_sizeof(uint32_t kind);
++int      orca_blood_session_create(const uint8_t *config, uint32_t config_len, const uint8_t *runtime, uint32_t runtime_len);
++int      orca_blood_session_set_runtime(int sid, const uint8_t *runtime, uint32_t runtime_len);
++int      orca_blood_begin_object(int sid, const uint8_t *desc, uint32_t desc_len);
++int      orca_blood_begin_volume(int sid, const uint8_t *desc, uint32_t desc_len);
++int      orca_blood_volume_vertices(int sid, const float *xyz, uint32_t float_count);
++int      orca_blood_volume_indices(int sid, const uint32_t *idx, uint32_t index_count);
++int      orca_blood_volume_paint(int sid, uint32_t kind, const uint8_t *data, uint32_t len);
++int      orca_blood_end_volume(int sid);
++int      orca_blood_add_instance(int sid, const uint8_t *desc, uint32_t desc_len);
++int      orca_blood_end_object(int sid);
++int      orca_blood_prepare(int sid);
++int      orca_blood_step(int sid);
++int      orca_blood_result(int sid, uint8_t *out, uint32_t out_cap);
++int      orca_blood_export_begin(int sid, const uint8_t *opts, uint32_t opts_len);
++void     orca_blood_destroy(int sid);
++void     orca_blood_cancel(int sid);
++int      orca_blood_progress(int sid);
++uint64_t orca_blood_progress64(int sid);
++uint32_t orca_blood_last_need(int sid);
++int      orca_blood_memory_stats(int sid, uint8_t *out, uint32_t out_len);
++int      orca_blood_support_preview(const uint8_t *config, uint32_t config_len, const uint8_t *runtime, uint32_t runtime_len,
++                                    const uint8_t *desc, uint32_t desc_len, const float *verts, uint32_t float_count,
++                                    const uint32_t *idx, uint32_t index_count, const uint8_t *paint, uint32_t paint_len,
++                                    uint8_t *out, uint32_t out_cap);
++uint32_t orca_blood_support_preview_last_need();
++}
++#else
++static int      orca_blood_available() { return 0; }
++static int      orca_blood_probe_run(char *, int) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_abi_version() { return ORCA_E_UNSUPPORTED; }
++static uint32_t orca_blood_abi_sizeof(uint32_t) { return 0; }
++static int      orca_blood_session_create(const uint8_t *, uint32_t, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_session_set_runtime(int, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_begin_object(int, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_begin_volume(int, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_volume_vertices(int, const float *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_volume_indices(int, const uint32_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_volume_paint(int, uint32_t, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_end_volume(int) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_add_instance(int, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_end_object(int) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_prepare(int) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_step(int) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_result(int, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_export_begin(int, const uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static void     orca_blood_destroy(int) {}
++static void     orca_blood_cancel(int) {}
++static int      orca_blood_progress(int) { return ORCA_E_UNSUPPORTED; }
++static uint64_t orca_blood_progress64(int) { return 0; }
++static uint32_t orca_blood_last_need(int) { return 0; }
++static int      orca_blood_memory_stats(int, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_support_preview(const uint8_t *, uint32_t, const uint8_t *, uint32_t, const uint8_t *, uint32_t,
++                                           const float *, uint32_t, const uint32_t *, uint32_t, const uint8_t *, uint32_t,
++                                           uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static uint32_t orca_blood_support_preview_last_need() { return 0; }
++#endif
++
++// ---------------------------------------------------------------------------------------------------
++// Active job context (one per pthread; the shim is single-threaded per Blood session).
++// ---------------------------------------------------------------------------------------------------
++struct BloodJobContext {
++    Print            *print = nullptr;
++    GCodeProcessor   *processor = nullptr;
++    FILE             *out_file = nullptr;
++    bool              done = false;
++    bool              write_error = false;
++    bool              canceled = false;
++    int               error_code = 0;
++    std::string       error_message;
++    uint32_t          events = 0;
++    uint64_t          gcode_bytes = 0;
++    uint32_t          gcode_chunks = 0;
++    int               print_step_active = -1;
++    int               obj_step_active = -1;
++    int               obj_step_object = -1;
++    uint32_t          print_started_mask = 0;
++    std::vector<uint32_t> obj_started_mask;
++};
++
++thread_local BloodJobContext *t_job = nullptr;
++
++// The Blood session kept alive between Print::process_blood and Print::export_gcode_blood on the
++// slicing pthread (both run on the same thread in the CLI and in BackgroundSlicingProcess).
++thread_local int      t_blood_session = 0;
++thread_local Print   *t_blood_session_print = nullptr;
++
++void destroy_blood_session() {
++    if (t_blood_session > 0) {
++        orca_blood_destroy(t_blood_session);
++        t_blood_session = 0;
++    }
++    t_blood_session_print = nullptr;
++}
++
++// ---------------------------------------------------------------------------------------------------
++// Serialization helpers (§4.4), using the canonical structs from orca_slicer_abi.h.
++// ---------------------------------------------------------------------------------------------------
++struct ByteWriter {
++    std::vector<uint8_t> buf;
++
++    void bytes(const void *data, size_t len) {
++        if (len == 0) return;
++        const uint8_t *p = static_cast<const uint8_t *>(data);
++        buf.insert(buf.end(), p, p + len);
++    }
++    template<typename T> void pod(const T &v) { bytes(&v, sizeof(T)); }
++    void u32(uint32_t v) { pod(v); }
++    void f64(double v) { pod(v); }
++    void str(const std::string &s) { bytes(s.data(), s.size()); }
++};
++
++// Same flattened preset JSON that ConfigBase::save_to_json writes to a file (Config.cpp:1464),
++// but into a string so the shim does not touch MEMFS.
++std::string config_to_json_string(const ConfigBase &config, const std::string &name, const std::string &from, const std::string &version) {
++    nlohmann::json j;
++    j["version"] = version;
++    j["name"]    = name;
++    j["from"]    = from;
++    for (const std::string &opt_key : config.keys()) {
++        const ConfigOption *opt = config.option(opt_key);
++        if (opt == nullptr) continue;
++        if (opt->is_scalar()) {
++            if (opt->type() == coString && opt_key != "bed_custom_texture" && opt_key != "bed_custom_model")
++                j[opt_key] = dynamic_cast<const ConfigOptionString *>(opt)->value;
++            else
++                j[opt_key] = opt->serialize();
++        } else {
++            const ConfigOptionVectorBase *vec = static_cast<const ConfigOptionVectorBase *>(opt);
++            j[opt_key] = vec->vserialize();
++        }
++    }
++    return j.dump();
++}
++
++std::vector<uint8_t> serialize_runtime(const Print &print) {
++    OrcaRuntime rt{};
++    rt.size        = static_cast<uint16_t>(sizeof(OrcaRuntime));
++    rt.flags       = 0;
++    rt.plate_index = static_cast<uint32_t>(print.get_plate_index());
++    const Vec3d origin = print.get_plate_origin();
++    rt.plate_origin[0] = origin(0);
++    rt.plate_origin[1] = origin(1);
++    rt.plate_origin[2] = origin(2);
++    rt.curr_plate_index = static_cast<uint32_t>(print.model().curr_plate_index);
++    // Optional trailing JSON blobs (calib params, filament info, custom gcodes, wipe tower) are
++    // filled in Phase 1; their lengths stay 0 here.
++    ByteWriter w;
++    w.pod(rt);
++    return w.buf;
++}
++
++std::vector<uint8_t> serialize_paint_blob(const FacetsAnnotation &fa) {
++    const TriangleSelector::TriangleSplittingData &data = fa.get_data();
++    const uint32_t triangle_count  = static_cast<uint32_t>(data.triangles_to_split.size());
++    const uint32_t bitstream_bits  = static_cast<uint32_t>(data.bitstream.size());
++    const uint32_t bitstream_bytes = (bitstream_bits + 7u) / 8u;
++    ByteWriter w;
++    OrcaPaintBlob h{};
++    h.triangle_count  = triangle_count;
++    h.bitstream_bits  = bitstream_bits;
++    h.bitstream_bytes = bitstream_bytes;
++    w.pod(h);
++    for (const auto &m : data.triangles_to_split) {
++        OrcaTriangleBitMap bm{static_cast<uint32_t>(m.triangle_idx), static_cast<uint32_t>(m.bitstream_start_idx)};
++        w.pod(bm);
++    }
++    std::vector<uint8_t> bits(bitstream_bytes, 0);
++    for (uint32_t i = 0; i < bitstream_bits; ++i)
++        if (data.bitstream[i]) bits[i / 8u] |= static_cast<uint8_t>(1u << (i % 8u));
++    w.bytes(bits.data(), bits.size());
++    return w.buf;
++}
++
++std::vector<uint8_t> serialize_object_desc(const PrintObject &po) {
++    const ModelObject &mo = *po.model_object();
++    const std::string name = mo.name;
++    const std::string input_file = mo.input_file;
++    const std::string config_json = config_to_json_string(mo.config.get(), "object", "system", "");
++
++    ByteWriter ranges;
++    for (const auto &range : mo.layer_config_ranges) {
++        const std::string rcfg = config_to_json_string(range.second.get(), "layer_range", "system", "");
++        OrcaLayerRange lr{};
++        lr.min_z = range.first.first;
++        lr.max_z = range.first.second;
++        lr.config_json_len = static_cast<uint32_t>(rcfg.size());
++        ranges.pod(lr);
++        ranges.str(rcfg);
++    }
++    const std::vector<coordf_t> profile = mo.layer_height_profile.get();
++    ByteWriter profile_w;
++    for (coordf_t z : profile) profile_w.f64(z);
++
++    OrcaObjectDesc d{};
++    d.size              = static_cast<uint16_t>(sizeof(OrcaObjectDesc));
++    d.flags             = (mo.printable ? 0x1u : 0u) | (!mo.layer_config_ranges.empty() ? 0x2u : 0u) |
++                          (!profile.empty() ? 0x4u : 0u) | (!mo.brim_points.empty() ? 0x8u : 0u);
++    d.object_id         = static_cast<uint32_t>(mo.id().id);
++    d.name_len          = static_cast<uint32_t>(name.size());
++    d.input_file_len    = static_cast<uint32_t>(input_file.size());
++    d.config_json_len   = static_cast<uint32_t>(config_json.size());
++    d.layer_ranges_len  = static_cast<uint32_t>(ranges.buf.size());
++    d.layer_profile_len = static_cast<uint32_t>(profile_w.buf.size());
++    d.volume_count      = static_cast<uint32_t>(mo.volumes.size());
++
++    ByteWriter w;
++    w.pod(d);
++    w.str(name);
++    w.str(input_file);
++    w.str(config_json);
++    w.bytes(ranges.buf.data(), ranges.buf.size());
++    w.bytes(profile_w.buf.data(), profile_w.buf.size());
++    return w.buf;
++}
++
++std::vector<uint8_t> serialize_volume_desc(const ModelVolume &mv, uint32_t &paint_mask) {
++    const std::string name = mv.name;
++    const std::string config_json = config_to_json_string(mv.config.get(), "volume", "system", "");
++    const indexed_triangle_set &its = mv.mesh().its;
++
++    OrcaVolumeDesc d{};
++    d.size          = static_cast<uint16_t>(sizeof(OrcaVolumeDesc));
++    d.flags         = (mv.is_model_part() ? 0x1u : 0u) | (mv.is_negative_volume() ? 0x2u : 0u) |
++                      (mv.is_modifier() ? 0x4u : 0u) | (mv.is_support_enforcer() ? 0x8u : 0u) |
++                      (mv.is_support_blocker() ? 0x10u : 0u);
++    d.volume_id     = static_cast<uint32_t>(mv.id().id);
++    d.volume_type   = static_cast<int32_t>(mv.type());
++    d.name_len      = static_cast<uint32_t>(name.size());
++    d.config_json_len = static_cast<uint32_t>(config_json.size());
++    paint_mask = 0;
++    if (!mv.supported_facets.get_data().triangles_to_split.empty())        paint_mask |= 1u << ORCA_PAINT_SUPPORTS;
++    if (!mv.seam_facets.get_data().triangles_to_split.empty())             paint_mask |= 1u << ORCA_PAINT_SEAM;
++    if (!mv.fuzzy_skin_facets.get_data().triangles_to_split.empty())       paint_mask |= 1u << ORCA_PAINT_FUZZY_SKIN;
++    if (!mv.mmu_segmentation_facets.get_data().triangles_to_split.empty()) paint_mask |= 1u << ORCA_PAINT_FILAMENTS;
++    d.paint_mask    = paint_mask;
++    d.vertex_count  = static_cast<uint32_t>(its.vertices.size());
++    d.triangle_count = static_cast<uint32_t>(its.indices.size());
++    const Transform3d m = mv.get_matrix();
++    for (int r = 0; r < 4; ++r)
++        for (int c = 0; c < 4; ++c)
++#if ORCA_BLOOD_BAKE_VOLUME_TRANSFORM
++            d.transform[r * 4 + c] = (r == c) ? 1.0 : 0.0;
++#else
++            d.transform[r * 4 + c] = m(r, c);
++#endif
++
++    ByteWriter w;
++    w.pod(d);
++    w.str(name);
++    w.str(config_json);
++    return w.buf;
++}
++
++std::vector<uint8_t> serialize_instance_desc(const ModelInstance &mi) {
++    OrcaInstanceDesc d{};
++    d.size               = static_cast<uint16_t>(sizeof(OrcaInstanceDesc));
++    d.flags              = (mi.printable ? 0x1u : 0u) | (mi.use_loaded_id_for_label ? 0x2u : 0u);
++    d.instance_id        = static_cast<uint32_t>(mi.id().id);
++    d.loaded_id          = static_cast<uint32_t>(mi.loaded_id);
++    d.print_volume_state = static_cast<uint32_t>(mi.print_volume_state);
++    d.arrange_order      = static_cast<uint32_t>(mi.arrange_order);
++    const Transform3d m = mi.get_transformation().get_matrix();
++    for (int r = 0; r < 4; ++r)
++        for (int c = 0; c < 4; ++c)
++            d.transform[r * 4 + c] = m(r, c);
++    ByteWriter w;
++    w.pod(d);
++    return w.buf;
++}
++
++// Streams a volume's mesh in bounded chunks (64k floats / 64k indices per call, §6.2 item 5).
++int upload_volume_mesh(int sid, const ModelVolume &mv, const Transform3d &inst_m) {
++    (void) inst_m;
++    const indexed_triangle_set &its = mv.mesh().its;
++#if ORCA_BLOOD_BAKE_VOLUME_TRANSFORM
++    const Transform3d m = inst_m * mv.get_matrix();
++#endif
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] upload_volume_mesh: vertices=" << its.vertices.size()
++                            << " triangles=" << its.indices.size()
++#if ORCA_BLOOD_BAKE_VOLUME_TRANSFORM
++                            << " matrix_t=" << m(0, 3) << "," << m(1, 3) << "," << m(2, 3)
++#endif
++                            ;
++    constexpr size_t VERT_CHUNK = 65536; // floats (3 per vertex)
++    constexpr size_t IDX_CHUNK  = 65536; // indices (3 per triangle)
++    std::vector<float> vbuf;
++    vbuf.reserve(VERT_CHUNK);
++    size_t vi = 0;
++    while (vi < its.vertices.size()) {
++        vbuf.clear();
++        size_t n = 0;
++        for (; vi < its.vertices.size() && n + 3 <= VERT_CHUNK; ++vi, n += 3) {
++            const Vec3f &v = its.vertices[vi];
++#if ORCA_BLOOD_BAKE_VOLUME_TRANSFORM
++            const Vec3d p = m * v.cast<double>();
++            vbuf.push_back(static_cast<float>(p(0)));
++            vbuf.push_back(static_cast<float>(p(1)));
++            vbuf.push_back(static_cast<float>(p(2)));
++#else
++            vbuf.push_back(v(0)); vbuf.push_back(v(1)); vbuf.push_back(v(2));
++#endif
++        }
++        int r = orca_blood_volume_vertices(sid, vbuf.data(), static_cast<uint32_t>(vbuf.size()));
++        if (r < 0) return r;
++    }
++    std::vector<uint32_t> ibuf;
++    ibuf.reserve(IDX_CHUNK);
++    size_t ii = 0;
++    while (ii < its.indices.size()) {
++        ibuf.clear();
++        size_t n = 0;
++        for (; ii < its.indices.size() && n + 3 <= IDX_CHUNK; ++ii, n += 3) {
++            const auto &t = its.indices[ii];
++            ibuf.push_back(static_cast<uint32_t>(t(0)));
++            ibuf.push_back(static_cast<uint32_t>(t(1)));
++            ibuf.push_back(static_cast<uint32_t>(t(2)));
++        }
++        int r = orca_blood_volume_indices(sid, ibuf.data(), static_cast<uint32_t>(ibuf.size()));
++        if (r < 0) return r;
++    }
++    return ORCA_E_OK;
++}
++
++// Uploads the whole scene (objects, volumes, paint, mesh chunks, instances) to a session.
++int upload_scene(int sid, const Print &print) {
++    for (const PrintObject *po : print.objects()) {
++        const ModelObject &mo = *po->model_object();
++        const Transform3d inst_m = mo.instances.empty() ? Transform3d::Identity()
++                                                        : mo.instances.front()->get_transformation().get_matrix();
++        std::vector<uint8_t> odesc = serialize_object_desc(*po);
++        int r = orca_blood_begin_object(sid, odesc.data(), static_cast<uint32_t>(odesc.size()));
++        if (r < 0) return r;
++        for (const ModelVolume *mv : mo.volumes) {
++            uint32_t paint_mask = 0;
++            std::vector<uint8_t> vdesc = serialize_volume_desc(*mv, paint_mask);
++            r = orca_blood_begin_volume(sid, vdesc.data(), static_cast<uint32_t>(vdesc.size()));
++            if (r < 0) return r;
++            r = upload_volume_mesh(sid, *mv, inst_m);
++            if (r < 0) return r;
++            if (paint_mask & (1u << ORCA_PAINT_SUPPORTS)) {
++                std::vector<uint8_t> blob = serialize_paint_blob(mv->supported_facets);
++                r = orca_blood_volume_paint(sid, ORCA_PAINT_SUPPORTS, blob.data(), static_cast<uint32_t>(blob.size()));
++                if (r < 0) return r;
++            }
++            if (paint_mask & (1u << ORCA_PAINT_SEAM)) {
++                std::vector<uint8_t> blob = serialize_paint_blob(mv->seam_facets);
++                r = orca_blood_volume_paint(sid, ORCA_PAINT_SEAM, blob.data(), static_cast<uint32_t>(blob.size()));
++                if (r < 0) return r;
++            }
++            if (paint_mask & (1u << ORCA_PAINT_FUZZY_SKIN)) {
++                std::vector<uint8_t> blob = serialize_paint_blob(mv->fuzzy_skin_facets);
++                r = orca_blood_volume_paint(sid, ORCA_PAINT_FUZZY_SKIN, blob.data(), static_cast<uint32_t>(blob.size()));
++                if (r < 0) return r;
++            }
++            if (paint_mask & (1u << ORCA_PAINT_FILAMENTS)) {
++                std::vector<uint8_t> blob = serialize_paint_blob(mv->mmu_segmentation_facets);
++                r = orca_blood_volume_paint(sid, ORCA_PAINT_FILAMENTS, blob.data(), static_cast<uint32_t>(blob.size()));
++                if (r < 0) return r;
++            }
++            r = orca_blood_end_volume(sid);
++            if (r < 0) return r;
++        }
++        for (const ModelInstance *mi : mo.instances) {
++            std::vector<uint8_t> idesc = serialize_instance_desc(*mi);
++            r = orca_blood_add_instance(sid, idesc.data(), static_cast<uint32_t>(idesc.size()));
++            if (r < 0) return r;
++        }
++        r = orca_blood_end_object(sid);
++        if (r < 0) return r;
++    }
++    return ORCA_E_OK;
++}
++
++// ---------------------------------------------------------------------------------------------------
++// Result blob decoding (§4.6).
++// ---------------------------------------------------------------------------------------------------
++struct SectionView {
++    uint16_t id = 0;
++    const uint8_t *data = nullptr;
++    uint32_t len = 0;
++};
++
++uint16_t rd_u16(const uint8_t *p) { uint16_t v; std::memcpy(&v, p, sizeof(v)); return v; }
++uint32_t rd_u32(const uint8_t *p) { uint32_t v; std::memcpy(&v, p, sizeof(v)); return v; }
++int32_t  rd_i32(const uint8_t *p) { int32_t v; std::memcpy(&v, p, sizeof(v)); return v; }
++float    rd_f32(const uint8_t *p) { float v; std::memcpy(&v, p, sizeof(v)); return v; }
++double   rd_f64(const uint8_t *p) { double v; std::memcpy(&v, p, sizeof(v)); return v; }
++
++struct SectionCursor {
++    const uint8_t *base = nullptr;
++    size_t len = 0;
++    size_t off = 0;
++    bool ok = true;
++
++    bool need(size_t n) {
++        if (!ok || off + n > len) { ok = false; return false; }
++        return true;
++    }
++    uint8_t  u8()  { if (!need(1)) return 0; uint8_t v = base[off]; off += 1; return v; }
++    uint16_t u16() { if (!need(2)) return 0; uint16_t v = rd_u16(base + off); off += 2; return v; }
++    uint32_t u32() { if (!need(4)) return 0; uint32_t v = rd_u32(base + off); off += 4; return v; }
++    int32_t  i32() { if (!need(4)) return 0; int32_t v = rd_i32(base + off); off += 4; return v; }
++    float    f32() { if (!need(4)) return 0; float v = rd_f32(base + off); off += 4; return v; }
++    double   f64() { if (!need(8)) return 0; double v = rd_f64(base + off); off += 8; return v; }
++    const uint8_t *bytes(size_t n) { if (!need(n)) return nullptr; const uint8_t *p = base + off; off += n; return p; }
++};
++
++bool parse_result_blob(const std::vector<uint8_t> &blob, OrcaResultHeader &hdr, std::vector<SectionView> &sections) {
++    sections.clear();
++    if (blob.size() < sizeof(OrcaResultHeader)) return false;
++    std::memcpy(&hdr, blob.data(), sizeof(hdr));
++    if (hdr.magic != ORCA_RESULT_MAGIC || hdr.version != ORCA_RESULT_VERSION) return false;
++    size_t off = sizeof(OrcaResultHeader);
++    for (uint32_t i = 0; i < hdr.section_count; ++i) {
++        if (off + sizeof(OrcaSectionHeader) > blob.size()) return false;
++        OrcaSectionHeader sh;
++        std::memcpy(&sh, blob.data() + off, sizeof(sh));
++        off += sizeof(sh);
++        if (off + sh.length > blob.size()) return false;
++        SectionView sv;
++        sv.id = sh.id;
++        sv.data = blob.data() + off;
++        sv.len = sh.length;
++        sections.push_back(sv);
++        off += sh.length;
++        while (off % 4 != 0 && off < blob.size()) ++off;
++    }
++    return true;
++}
++
++const SectionView *find_section(const std::vector<SectionView> &sections, uint16_t id) {
++    for (const SectionView &s : sections)
++        if (s.id == id) return &s;
++    return nullptr;
++}
++
++struct BloodStats {
++    uint32_t object_count = 0;
++    uint32_t filament_count = 0;
++    std::vector<double> total_volumes, model_volumes, wipe_tower_volumes, support_volumes, flush, load_time, unload_time;
++    double modes[2][3] = {};
++    uint32_t total_filament_changes = 0, total_flush_filament_changes = 0, total_extruder_changes = 0;
++    double total_filament_load_time = 0, total_filament_unload_time = 0, total_tool_change_time = 0, total_travel_distance = 0;
++    uint32_t total_travel_moves = 0;
++    double total_seam_gap_distance = 0, total_seam_scarf_distance = 0;
++    bool valid = false;
++};
++
++bool parse_stats_section(const SectionView &sv, BloodStats &st) {
++    SectionCursor c{sv.data, sv.len, 0, true};
++    st.object_count = c.u32();
++    st.filament_count = c.u32();
++    if (!c.ok || st.filament_count > 64) return false;
++    const uint32_t f = st.filament_count;
++    st.total_volumes.resize(f); st.model_volumes.resize(f); st.wipe_tower_volumes.resize(f);
++    st.support_volumes.resize(f); st.flush.resize(f); st.load_time.resize(f); st.unload_time.resize(f);
++    for (uint32_t i = 0; i < f; ++i) {
++        st.total_volumes[i] = c.f64();
++        st.model_volumes[i] = c.f64();
++        st.wipe_tower_volumes[i] = c.f64();
++        st.support_volumes[i] = c.f64();
++        st.flush[i] = c.f64();
++        st.load_time[i] = c.f64();
++        st.unload_time[i] = c.f64();
++    }
++    for (int m = 0; m < 2; ++m)
++        for (int k = 0; k < 3; ++k)
++            st.modes[m][k] = c.f64();
++    st.total_filament_changes = c.u32();
++    st.total_flush_filament_changes = c.u32();
++    st.total_extruder_changes = c.u32();
++    c.u32(); // reserved
++    st.total_filament_load_time = c.f64();
++    st.total_filament_unload_time = c.f64();
++    st.total_tool_change_time = c.f64();
++    st.total_travel_distance = c.f64();
++    st.total_travel_moves = c.u32();
++    c.u32(); // reserved
++    st.total_seam_gap_distance = c.f64();
++    st.total_seam_scarf_distance = c.f64();
++    st.valid = c.ok;
++    return c.ok;
++}
++
++void apply_stats_to_print_statistics(const BloodStats &st, PrintStatistics &ps, const PrintConfig &cfg) {
++    ps.clear();
++    const double normal_time = st.modes[0][0];
++    const double stealth_time = st.modes[1][0];
++    ps.estimated_normal_print_time = get_time_dhms(static_cast<float>(normal_time));
++    ps.estimated_silent_print_time = stealth_time > 0.0 ? get_time_dhms(static_cast<float>(stealth_time)) : "N/A";
++    double total_volume = 0.0, total_filament = 0.0, total_weight = 0.0, total_cost = 0.0;
++    for (uint32_t i = 0; i < st.filament_count; ++i) {
++        const double vol = i < st.total_volumes.size() ? st.total_volumes[i] : 0.0;
++        total_volume += vol;
++        const double dia = i < cfg.filament_diameter.size() ? cfg.filament_diameter.values[i] : 1.75;
++        const double density = i < cfg.filament_density.size() ? cfg.filament_density.values[i] : 1.24;
++        const double cost = i < cfg.filament_cost.size() ? cfg.filament_cost.values[i] : 0.0;
++        const double s = PI * (0.5 * dia) * (0.5 * dia);
++        const double weight = vol * density * 0.001;
++        total_filament += s > 0.0 ? vol / s : 0.0;
++        total_weight += weight;
++        total_cost += weight * cost * 0.001;
++        const double mv = i < st.model_volumes.size() ? st.model_volumes[i] : 0.0;
++        ps.filament_stats[static_cast<size_t>(i)] = mv;
++    }
++    total_cost += cfg.time_cost.getFloat() * (normal_time / 3600.0);
++    ps.total_extruded_volume = total_volume;
++    ps.total_used_filament = total_filament;
++    ps.total_weight = total_weight;
++    ps.total_cost = total_cost;
++    ps.total_toolchanges = static_cast<int>(st.total_filament_changes);
++    ps.total_wipe_tower_filament = 0.0;
++    ps.total_wipe_tower_cost = 0.0;
++    for (uint32_t i = 0; i < st.wipe_tower_volumes.size(); ++i)
++        ps.total_wipe_tower_filament += st.wipe_tower_volumes[i];
++}
++
++void copy_stats_to_processor_result(const BloodStats &st, PrintEstimatedStatistics &ps) {
++    for (uint32_t i = 0; i < st.filament_count; ++i) {
++        const size_t id = i;
++        if (i < st.total_volumes.size()) ps.total_volumes_per_extruder[id] = st.total_volumes[i];
++        if (i < st.model_volumes.size()) ps.model_volumes_per_extruder[id] = st.model_volumes[i];
++        if (i < st.wipe_tower_volumes.size()) ps.wipe_tower_volumes_per_extruder[id] = st.wipe_tower_volumes[i];
++        if (i < st.support_volumes.size()) ps.support_volumes_per_extruder[id] = st.support_volumes[i];
++        if (i < st.flush.size()) ps.flush_per_filament[id] = st.flush[i];
++        if (i < st.load_time.size()) ps.load_time_per_filament[id] = st.load_time[i];
++        if (i < st.unload_time.size()) ps.unload_time_per_filament[id] = st.unload_time[i];
++    }
++    ps.modes[0].time = st.modes[0][0];
++    ps.modes[0].prepare_time = static_cast<float>(st.modes[0][1]);
++    ps.modes[1].time = st.modes[1][0];
++    ps.modes[1].prepare_time = static_cast<float>(st.modes[1][1]);
++    ps.total_filament_changes = st.total_filament_changes;
++    ps.total_flush_filament_changes = st.total_flush_filament_changes;
++    ps.total_extruder_changes = st.total_extruder_changes;
++    ps.total_filament_load_time = static_cast<float>(st.total_filament_load_time);
++    ps.total_filament_unload_time = static_cast<float>(st.total_filament_unload_time);
++    ps.total_tool_change_time = static_cast<float>(st.total_tool_change_time);
++    ps.total_travel_distance = static_cast<float>(st.total_travel_distance);
++    ps.total_travel_moves = st.total_travel_moves;
++    ps.total_seam_gap_distance = static_cast<float>(st.total_seam_gap_distance);
++    ps.total_seam_scarf_distance = static_cast<float>(st.total_seam_scarf_distance);
++}
++
++struct BloodLayerZ {
++    double print_z = 0.0;
++    double slice_z = 0.0;
++    double height = 0.0;
++};
++
++bool parse_packed_expolygons(const uint8_t *data, uint32_t len, ExPolygons &out) {
++    SectionCursor pc{data, len, 0, true};
++    const uint32_t poly_count = pc.u32();
++    if (!pc.ok || poly_count > 1000000) return false;
++    for (uint32_t pi = 0; pi < poly_count; ++pi) {
++        const uint32_t pt_count = pc.u32();
++        if (!pc.ok || pt_count > 1000000) return false;
++        Polygon poly;
++        poly.points.reserve(pt_count);
++        for (uint32_t k = 0; k < pt_count; ++k) {
++            const double x = pc.f64();
++            const double y = pc.f64();
++            if (!pc.ok) return false;
++            poly.points.emplace_back(scaled(x), scaled(y));
++        }
++        ExPolygon ep;
++        ep.contour = std::move(poly);
++        out.emplace_back(std::move(ep));
++    }
++    return pc.ok;
++}
++
++bool apply_objects_section(const SectionView &sv, PrintObjectPtrs &objects, std::string &summary) {
++    SectionCursor c{sv.data, sv.len, 0, true};
++    std::ostringstream oss;
++    for (size_t oi = 0; oi < objects.size(); ++oi) {
++        PrintObject *po = objects[oi];
++        const uint32_t layer_count = c.u32();
++        const uint32_t support_count = c.u32();
++        const double layer_height = c.f64();
++        const double first_layer_height = c.f64();
++        const double print_z_max = c.f64();
++        const uint32_t raft_layers = c.u32();
++        const uint32_t total_layer_count = c.u32();
++        if (!c.ok || layer_count > 100000 || support_count > 100000) return false;
++        std::vector<BloodLayerZ> layers(layer_count), supports(support_count);
++        for (uint32_t i = 0; i < layer_count; ++i) {
++            layers[i].print_z = c.f64();
++            layers[i].slice_z = c.f64();
++            layers[i].height = c.f64();
++        }
++        for (uint32_t i = 0; i < support_count; ++i) {
++            supports[i].print_z = c.f64();
++            supports[i].slice_z = c.f64();
++            supports[i].height = c.f64();
++        }
++        if (!c.ok) return false;
++        std::vector<ExPolygons> lslices(layer_count);
++        for (uint32_t i = 0; i < layer_count; ++i) {
++            const uint32_t n = c.u32();
++            if (!c.ok) return false;
++            if (n > 0) {
++                const uint8_t *p = c.bytes(n);
++                if (p == nullptr) return false;
++                if (!parse_packed_expolygons(p, n, lslices[i])) return false;
++            }
++        }
++        if (!c.ok) return false;
++        po->clear_layers();
++        po->clear_support_layers();
++        for (uint32_t i = 0; i < layer_count; ++i) {
++            Layer *l = po->add_layer(static_cast<int>(i), layers[i].height, layers[i].print_z, layers[i].slice_z);
++            if (!lslices[i].empty()) l->lslices = std::move(lslices[i]);
++        }
++        for (uint32_t i = 0; i < support_count; ++i) {
++            SupportLayer *sl = po->add_support_layer(static_cast<int>(i), 0, supports[i].height, supports[i].print_z);
++            sl->slice_z = supports[i].slice_z;
++        }
++        oss << " object[" << oi << "]: layers=" << layer_count << " support_layers=" << support_count
++            << " print_z_max=" << print_z_max << " layer_height=" << layer_height
++            << " first_layer_height=" << first_layer_height << " raft_layers=" << raft_layers
++            << " total_layer_count=" << total_layer_count;
++    }
++    summary = oss.str();
++    return c.ok;
++}
++
++void emit_blood_warning(Print &print, PrintObjectPtrs &objects, BloodJobContext *job, uint16_t level, uint16_t mtype, const std::string &text) {
++    if (text.empty()) return;
++    const PrintStateBase::WarningLevel wlevel = level == 0 ? PrintStateBase::WarningLevel::NON_CRITICAL : PrintStateBase::WarningLevel::CRITICAL;
++    const PrintStateBase::SlicingNotificationType msg_type = static_cast<PrintStateBase::SlicingNotificationType>(mtype);
++    if (job != nullptr && job->print_step_active >= 0) {
++        print.active_step_add_warning(wlevel, text, msg_type);
++        return;
++    }
++    if (job != nullptr && job->obj_step_active >= 0 && job->obj_step_object >= 0 &&
++        static_cast<size_t>(job->obj_step_object) < objects.size()) {
++        PrintObject *po = objects[static_cast<size_t>(job->obj_step_object)];
++        if (po != nullptr) {
++            po->blood_step_add_warning(wlevel, text, msg_type);
++            return;
++        }
++    }
++    print.set_status(100, text, PrintBase::SlicingStatus::UPDATE_PRINT_STEP_WARNINGS, static_cast<int>(psSkirtBrim));
++}
++
++void apply_warnings_section(const SectionView &sv, Print &print, PrintObjectPtrs &objects, BloodJobContext *job) {
++    SectionCursor c{sv.data, sv.len, 0, true};
++    while (c.ok && c.off + 16 <= c.len) {
++        const uint16_t level = c.u16();
++        const uint16_t mtype = c.u16();
++        const uint32_t wstep = c.u32();
++        const uint32_t obj = c.u32();
++        const uint32_t tlen = c.u32();
++        const uint8_t *tp = c.bytes(tlen);
++        if (!c.ok || tp == nullptr) break;
++        const std::string text(reinterpret_cast<const char *>(tp), tlen);
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] WARNING level=" << level << " type=" << mtype << " step=" << wstep
++                                   << " object=" << obj << ": " << text;
++        emit_blood_warning(print, objects, job, level, mtype, text);
++    }
++}
++
++struct BloodExportStats {
++    uint32_t total_toolchanges = 0;
++    uint32_t initial_tool = 0;
++    uint32_t initial_no_support_tool = 0;
++    double total_wipe_tower_cost = 0.0;
++    double total_wipe_tower_filament = 0.0;
++    std::string printing_filament_types;
++    std::map<size_t, double> filament_stats;
++    std::vector<uint32_t> used_extruders;
++    bool valid = false;
++};
++
++bool parse_export_stats_section(const SectionView &sv, BloodExportStats &es) {
++    SectionCursor c{sv.data, sv.len, 0, true};
++    es.total_toolchanges = c.u32();
++    es.initial_tool = c.u32();
++    es.initial_no_support_tool = c.u32();
++    const uint32_t types_len = c.u32();
++    es.total_wipe_tower_cost = c.f64();
++    es.total_wipe_tower_filament = c.f64();
++    const uint32_t stats_count = c.u32();
++    const uint32_t used_count = c.u32();
++    c.u32(); c.u32(); // reserved
++    if (!c.ok || types_len > sv.len || stats_count > 10000 || used_count > 10000) return false;
++    const uint8_t *tp = c.bytes(types_len);
++    if (!c.ok || (types_len > 0 && tp == nullptr)) return false;
++    if (types_len > 0) es.printing_filament_types.assign(reinterpret_cast<const char *>(tp), types_len);
++    for (uint32_t i = 0; i < stats_count; ++i) {
++        const uint32_t extruder_id = c.u32();
++        const double volume = c.f64();
++        if (!c.ok) return false;
++        es.filament_stats[static_cast<size_t>(extruder_id)] = volume;
++    }
++    for (uint32_t i = 0; i < used_count; ++i) {
++        const uint32_t id = c.u32();
++        if (!c.ok) return false;
++        es.used_extruders.push_back(id);
++    }
++    es.valid = c.ok;
++    return c.ok;
++}
++
++bool read_result_blob(int sid, std::vector<uint8_t> &result, int &rlen) {
++    result.assign(1u << 20, 0);
++    rlen = orca_blood_result(sid, result.data(), static_cast<uint32_t>(result.size()));
++    if (rlen > static_cast<int>(result.size())) {
++        result.resize(static_cast<size_t>(rlen));
++        rlen = orca_blood_result(sid, result.data(), static_cast<uint32_t>(result.size()));
++    }
++    if (rlen < static_cast<int>(sizeof(OrcaResultHeader))) return false;
++    result.resize(static_cast<size_t>(rlen));
++    return true;
++}
++
++} // namespace
++
++// ---------------------------------------------------------------------------------------------------
++// Public shim API.
++// ---------------------------------------------------------------------------------------------------
++bool orca_blood_enabled() {
++#ifdef __EMSCRIPTEN__
++    static const bool enabled = []() {
++        const char *v = std::getenv("ORCA_BLOOD");
++        if (v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'))
++            return false;
++        return true;
++    }();
++    return enabled;
++#else
++    return false;
++#endif
++}
++
++int orca_blood_probe(std::string *report) {
++#ifdef __EMSCRIPTEN__
++    char buf[1024];
++    std::memset(buf, 0, sizeof(buf));
++    const int rc = orca_blood_probe_run(buf, static_cast<int>(sizeof(buf)));
++    buf[sizeof(buf) - 1] = 0;
++    if (report != nullptr) *report = buf;
++    return rc;
++#else
++    if (report != nullptr) *report = "blood backend not compiled (non-Emscripten build)";
++    return ORCA_E_UNSUPPORTED;
++#endif
++}
++
++// ---------------------------------------------------------------------------------------------------
++// Exported callbacks called by orca_blood_bridge.js.
++// ---------------------------------------------------------------------------------------------------
++extern "C" EMSCRIPTEN_KEEPALIVE void orca_shim_on_event(uint32_t type, const uint8_t *payload, uint32_t len) {
++    BloodJobContext *job = t_job;
++    if (job != nullptr) job->events++;
++    switch (type) {
++    case ORCA_EVT_STATUS: {
++        if (payload != nullptr && len >= sizeof(OrcaStatusEvent)) {
++            OrcaStatusEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            const uint32_t text_len = std::min<uint32_t>(ev.text_len, len - static_cast<uint32_t>(sizeof(ev)));
++            const std::string text(reinterpret_cast<const char *>(payload + sizeof(ev)), text_len);
++            if (job != nullptr && job->print != nullptr)
++                job->print->set_status(ev.percent, text, ev.flags, static_cast<int>(ev.warning_step));
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_STATUS " << ev.percent << "% " << text;
++        }
++        break;
++    }
++    case ORCA_EVT_STEP: {
++        if (payload != nullptr && len >= sizeof(OrcaStepEvent)) {
++            OrcaStepEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_STEP kind=" << int(ev.step_kind) << " state=" << int(ev.state)
++                                    << " step=" << ev.step_id << " object=" << ev.object_index;
++            if (job != nullptr && job->print != nullptr) {
++                try {
++                    if (ev.step_kind == 0) {
++                        const int step_id = static_cast<int>(ev.step_id);
++                        if (step_id >= 0 && step_id < static_cast<int>(psCount)) {
++                            const PrintStep step = static_cast<PrintStep>(step_id);
++                            if (ev.state == 0) {
++                                if (job->print->blood_step_started(step)) {
++                                    job->print_started_mask |= (1u << step_id);
++                                    job->print_step_active = step_id;
++                                }
++                            } else if (job->print_started_mask & (1u << step_id)) {
++                                job->print->blood_step_done(step);
++                                job->print_started_mask &= ~(1u << step_id);
++                                if (job->print_step_active == step_id) job->print_step_active = -1;
++                            }
++                        }
++                    } else if (ev.step_kind == 1) {
++                        const int step_id = static_cast<int>(ev.step_id);
++                        const size_t object_count = job->print->objects().size();
++                        if (step_id >= 0 && step_id < static_cast<int>(posCount) && ev.object_index < object_count) {
++                            PrintObject *po = const_cast<PrintObject *>(job->print->objects()[ev.object_index]);
++                            if (po != nullptr) {
++                                if (job->obj_started_mask.size() < object_count)
++                                    job->obj_started_mask.resize(object_count, 0);
++                                uint32_t &mask = job->obj_started_mask[ev.object_index];
++                                const PrintObjectStep step = static_cast<PrintObjectStep>(step_id);
++                                if (ev.state == 0) {
++                                    if (po->blood_step_started(step)) {
++                                        mask |= (1u << step_id);
++                                        job->obj_step_active = step_id;
++                                        job->obj_step_object = static_cast<int>(ev.object_index);
++                                    }
++                                } else if (mask & (1u << step_id)) {
++                                    po->blood_step_done(step);
++                                    mask &= ~(1u << step_id);
++                                    if (job->obj_step_active == step_id && job->obj_step_object == static_cast<int>(ev.object_index)) {
++                                        job->obj_step_active = -1;
++                                        job->obj_step_object = -1;
++                                    }
++                                }
++                            }
++                        }
++                    }
++                } catch (const CanceledException &) {
++                    job->canceled = true;
++                } catch (const std::exception &ex) {
++                    BOOST_LOG_TRIVIAL(warning) << "[orca-blood] EVT_STEP state update failed: " << ex.what();
++                }
++            }
++        }
++        break;
++    }
++    case ORCA_EVT_WARNING: {
++        if (payload != nullptr && len >= sizeof(OrcaWarningEvent)) {
++            OrcaWarningEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            const uint32_t text_len = std::min<uint32_t>(ev.text_len, len - static_cast<uint32_t>(sizeof(ev)));
++            const std::string text(reinterpret_cast<const char *>(payload + sizeof(ev)), text_len);
++            BOOST_LOG_TRIVIAL(warning) << "[orca-blood] EVT_WARNING level=" << ev.level << " step=" << ev.warning_step
++                                       << " object=" << ev.object_index << ": " << text;
++            if (job != nullptr && job->print != nullptr) {
++                PrintObjectPtrs objects(job->print->objects().begin(), job->print->objects().end());
++                emit_blood_warning(*job->print, objects, job, ev.level, ev.message_type, text);
++            }
++        }
++        break;
++    }
++    case ORCA_EVT_GCODE_CHUNK: {
++        if (payload != nullptr && len >= sizeof(OrcaGcodeChunk)) {
++            OrcaGcodeChunk ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            const uint32_t bytes = std::min<uint32_t>(ev.bytes, len - static_cast<uint32_t>(sizeof(ev)));
++            const char *text = reinterpret_cast<const char *>(payload + sizeof(ev));
++            if (job != nullptr) {
++                job->gcode_chunks++;
++                job->gcode_bytes += bytes;
++                if (job->out_file != nullptr) {
++                    if (std::fwrite(text, 1, bytes, job->out_file) != bytes)
++                        job->write_error = true;
++                }
++                if (job->processor != nullptr)
++                    job->processor->process_buffer(std::string(text, bytes));
++            }
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_GCODE_CHUNK offset=" << ev.offset << " bytes=" << bytes;
++        }
++        break;
++    }
++    case ORCA_EVT_LAYER:
++        if (payload != nullptr && len >= sizeof(OrcaLayerEvent)) {
++            OrcaLayerEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_LAYER object=" << ev.object_index << " layer=" << ev.layer_index
++                                    << " print_z=" << ev.print_z << " height=" << ev.height;
++        }
++        break;
++    case ORCA_EVT_SUPPORT_LAYER:
++        if (payload != nullptr && len >= sizeof(OrcaSupportLayerEvent)) {
++            OrcaSupportLayerEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_SUPPORT_LAYER object=" << ev.object_index << " layer=" << ev.layer_index
++                                    << " print_z=" << ev.print_z;
++        }
++        break;
++    case ORCA_EVT_WIPE_TOWER:
++        if (payload != nullptr && len >= sizeof(OrcaWipeTowerEvent)) {
++            OrcaWipeTowerEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_WIPE_TOWER tool_changes=" << ev.tool_changes << " depth=" << ev.depth;
++        }
++        break;
++    case ORCA_EVT_ERROR: {
++        if (payload != nullptr && len >= sizeof(OrcaErrorEvent)) {
++            OrcaErrorEvent ev;
++            std::memcpy(&ev, payload, sizeof(ev));
++            const uint32_t msg_len = std::min<uint32_t>(ev.message_len, len - static_cast<uint32_t>(sizeof(ev)));
++            const std::string msg(reinterpret_cast<const char *>(payload + sizeof(ev)), msg_len);
++            if (job != nullptr) {
++                job->error_code = ev.code;
++                job->error_message = msg;
++                if (ev.code == ORCA_E_CANCELLED) job->canceled = true;
++            }
++            BOOST_LOG_TRIVIAL(error) << "[orca-blood] EVT_ERROR code=" << ev.code << ": " << msg;
++        }
++        break;
++    }
++    case ORCA_EVT_DONE:
++        if (job != nullptr) job->done = true;
++        BOOST_LOG_TRIVIAL(info) << "[orca-blood] EVT_DONE";
++        break;
++    default:
++        BOOST_LOG_TRIVIAL(info) << "[orca-blood] event type=0x" << std::hex << type << std::dec << " payload=" << len << " bytes";
++        break;
++    }
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE int orca_shim_cancel_requested() {
++    return (t_job != nullptr && t_job->print != nullptr && t_job->print->canceled()) ? 1 : 0;
++}
++
++// Debug hook for headless verification: runs the probe on a fresh pthread (the same kind of
++// worker realm as BackgroundSlicingProcess::m_thread) and, when the session ABI is present,
++// creates and destroys a tiny session there. Returns 1 when the session ABI is present, 0 when
++// only the probe exports exist (old probe wasm), < 0 on failure. The report text is available
++// through orca_blood_selftest_report().
++static std::string g_selftest_report;
++
++extern "C" EMSCRIPTEN_KEEPALIVE int orca_blood_selftest() {
++#ifdef __EMSCRIPTEN__
++    std::string report;
++    int rc = -1;
++    std::thread worker([&report, &rc]() {
++        std::string r;
++        const int probe = orca_blood_probe(&r);
++        r += " abi_version=" + std::to_string(orca_blood_abi_version());
++        r += " sizeof_runtime=" + std::to_string(orca_blood_abi_sizeof(ORCA_STRUCT_RUNTIME));
++        r += " sizeof_instance=" + std::to_string(orca_blood_abi_sizeof(ORCA_STRUCT_INSTANCE_DESC));
++        if (probe == 1) {
++            const char cfg[] = "{\"name\":\"print\",\"from\":\"system\",\"version\":\"\"}";
++            OrcaRuntime rt{};
++            rt.size = static_cast<uint16_t>(sizeof(OrcaRuntime));
++            const int sid = orca_blood_session_create(reinterpret_cast<const uint8_t *>(cfg),
++                                                      static_cast<uint32_t>(sizeof(cfg) - 1),
++                                                      reinterpret_cast<const uint8_t *>(&rt), static_cast<uint32_t>(sizeof(rt)));
++            r += " session_create=" + std::to_string(sid);
++            if (sid > 0) {
++                r += " progress=0x" + std::to_string(orca_blood_progress64(sid));
++                orca_blood_destroy(sid);
++                rc = 1;
++            } else {
++                rc = -1;
++            }
++        } else if (probe == 0) {
++            const char cfg[] = "{\"name\":\"print\",\"from\":\"system\",\"version\":\"\"}";
++            const uint8_t rt[8] = {0};
++            const int sid = orca_blood_session_create(reinterpret_cast<const uint8_t *>(cfg),
++                                                      static_cast<uint32_t>(sizeof(cfg) - 1), rt, 0);
++            r += " session_create=" + std::to_string(sid);
++            rc = (sid == ORCA_E_UNSUPPORTED) ? 0 : -1;
++        } else {
++            rc = -1;
++        }
++        report = r;
++    });
++    worker.join();
++    g_selftest_report = report;
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] selftest (pthread): " << report << " rc=" << rc;
++    return rc;
++#else
++    return ORCA_E_UNSUPPORTED;
++#endif
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE const char *orca_blood_selftest_report() {
++    return g_selftest_report.c_str();
++}
++
++// ---------------------------------------------------------------------------------------------------
++// Patched entry points.
++// ---------------------------------------------------------------------------------------------------
++
++// Print::process -> process_blood. Returns true when Blood handled the slice; false lets
++// Print::process run the original C++ pipeline (only when the Blood session errors).
++bool Print::process_blood(long long *time_cost_with_cache, bool use_cache) {
++    (void) use_cache;
++    if (time_cost_with_cache != nullptr) *time_cost_with_cache = 0;
++    if (m_objects.empty()) return false;
++
++    destroy_blood_session();
++
++    std::string report;
++    const int probe = orca_blood_probe(&report);
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] process_blood: " << report;
++    if (probe < 0) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] probe failed (" << probe << "); C++ slicing fallback";
++        return false;
++    }
++
++    const std::string config_json = config_to_json_string(this->full_print_config(), "print", "system", "");
++    {
++        boost::filesystem::create_directories("/tmp/orca-blood-out");
++        FILE *cf = boost::nowide::fopen("/tmp/orca-blood-out/config.json", "wb");
++        if (cf != nullptr) { std::fwrite(config_json.data(), 1, config_json.size(), cf); std::fclose(cf); }
++    }
++    const std::vector<uint8_t> runtime = serialize_runtime(*this);
++    const int sid = orca_blood_session_create(reinterpret_cast<const uint8_t *>(config_json.data()),
++                                              static_cast<uint32_t>(config_json.size()),
++                                              runtime.data(), static_cast<uint32_t>(runtime.size()));
++    if (sid < 0) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] orca_session_create returned " << sid
++                                   << " (config " << config_json.size() << " bytes, runtime " << runtime.size()
++                                   << " bytes) -> C++ slicing fallback";
++        return false;
++    }
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] session " << sid << " created on this pthread (config " << config_json.size()
++                            << " bytes, runtime " << runtime.size() << " bytes)";
++
++    BloodJobContext job;
++    job.print = this;
++    job.obj_started_mask.assign(m_objects.size(), 0);
++    BloodJobContext *prev_job = t_job;
++    t_job = &job;
++    struct JobGuard { BloodJobContext *prev; ~JobGuard() { t_job = prev; } } guard{prev_job};
++
++    int r = upload_scene(sid, *this);
++    if (r >= 0) r = orca_blood_prepare(sid);
++    if (r >= 0) {
++        for (;;) {
++            if (orca_shim_cancel_requested()) orca_blood_cancel(sid);
++            const int step = orca_blood_step(sid);
++            if (step < 0) { r = step; break; }
++            if (step == 0) break;
++        }
++    }
++    const uint64_t progress = orca_blood_progress64(sid);
++    if (r < 0 || job.canceled) {
++        orca_blood_destroy(sid);
++        if (r == ORCA_E_CANCELLED || job.canceled) {
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] session " << sid << " cancelled";
++            throw CanceledException();
++        }
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] session " << sid << " failed (" << r << "): " << job.error_message
++                                   << "; C++ slicing fallback";
++        return false;
++    }
++
++    std::vector<uint8_t> result;
++    int rlen = 0;
++    if (!read_result_blob(sid, result, rlen)) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] orca_session_result returned " << rlen << "; C++ slicing fallback";
++        orca_blood_destroy(sid);
++        return false;
++    }
++    OrcaResultHeader hdr;
++    std::vector<SectionView> sections;
++    if (!parse_result_blob(result, hdr, sections) || hdr.phase != ORCA_RESULT_PHASE_SLICE) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] bad slice result blob (" << rlen << " bytes); C++ slicing fallback";
++        orca_blood_destroy(sid);
++        return false;
++    }
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] slice result " << rlen << " bytes: magic=0x" << std::hex << hdr.magic
++                            << std::dec << " version=" << hdr.version << " phase=" << hdr.phase
++                            << " sections=" << hdr.section_count << " total=" << hdr.total_bytes;
++
++    BloodStats stats;
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_STATS)) {
++        if (!parse_stats_section(*sv, stats)) {
++            BOOST_LOG_TRIVIAL(warning) << "[orca-blood] STATS section malformed; C++ slicing fallback";
++            orca_blood_destroy(sid);
++            return false;
++        }
++        BOOST_LOG_TRIVIAL(info) << "[orca-blood] STATS objects=" << stats.object_count << " filaments=" << stats.filament_count
++                                << " total_volume=" << (stats.total_volumes.empty() ? 0.0 : stats.total_volumes[0])
++                                << " model_volume=" << (stats.model_volumes.empty() ? 0.0 : stats.model_volumes[0])
++                                << " support_volume=" << (stats.support_volumes.empty() ? 0.0 : stats.support_volumes[0])
++                                << " time_s=" << stats.modes[0][0] << " travel_moves=" << stats.total_travel_moves;
++        apply_stats_to_print_statistics(stats, this->m_print_statistics, this->config());
++    }
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_OBJECTS)) {
++        std::string summary;
++        if (!apply_objects_section(*sv, m_objects, summary)) {
++            BOOST_LOG_TRIVIAL(warning) << "[orca-blood] OBJECTS section malformed; C++ slicing fallback";
++            orca_blood_destroy(sid);
++            return false;
++        }
++        BOOST_LOG_TRIVIAL(info) << "[orca-blood] OBJECTS" << summary;
++    } else {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] OBJECTS section missing; C++ slicing fallback";
++        orca_blood_destroy(sid);
++        return false;
++    }
++    for (PrintObject *po : m_objects)
++        po->update_slicing_parameters();
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_WARNINGS))
++        apply_warnings_section(*sv, *this, m_objects, &job);
++
++    t_blood_session = sid;
++    t_blood_session_print = this;
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] process_blood: Blood slice applied (events=" << job.events
++                            << " progress=0x" << std::hex << progress << std::dec
++                            << " error=" << job.error_code << ") -> no C++ fallback";
++    return true;
++}
++
++// Print::export_gcode -> export_gcode_blood. Returns true when Blood handled the export and
++// out_path holds the final path; false lets Print::export_gcode run the original C++ export.
++bool Print::export_gcode_blood(const std::string &path_template, GCodeProcessorResult *result,
++                               ThumbnailsGeneratorCallback thumbnail_cb, std::string &out_path) {
++    (void) thumbnail_cb;
++    if (t_blood_session <= 0 || t_blood_session_print != this) {
++        BOOST_LOG_TRIVIAL(info) << "[orca-blood] export_gcode_blood: no live Blood session -> C++ export fallback";
++        return false;
++    }
++    const int sid = t_blood_session;
++    const std::string path = this->output_filepath(path_template);
++    if (path.empty()) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] export_gcode_blood: empty output path; C++ export fallback";
++        destroy_blood_session();
++        return false;
++    }
++    if (this->is_step_done(psGCodeExport) && boost::filesystem::exists(boost::filesystem::path(path))) {
++        out_path = path;
++        return true;
++    }
++    std::string path_tmp = path;
++    path_tmp += ".tmp";
++    {
++        boost::filesystem::path file_path(path);
++        boost::filesystem::path folder = file_path.parent_path();
++        if (!folder.empty() && !boost::filesystem::exists(folder))
++            boost::filesystem::create_directories(folder);
++    }
++    boost::nowide::remove(path.c_str());
++
++    GCodeProcessor processor;
++    processor.set_machine(this->machine());
++    processor.initialize(path_tmp);
++    processor.set_print(this);
++    bool silent_time_estimator_enabled = false;
++    gcode_init_processor_for_export(processor, *this, silent_time_estimator_enabled);
++    {
++        const Vec3d origin = this->get_plate_origin();
++        processor.set_xy_offset(origin(0), origin(1));
++    }
++
++    FILE *f = boost::nowide::fopen(path_tmp.c_str(), "wb");
++    if (f == nullptr) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] export_gcode_blood: cannot open " << path_tmp << "; C++ export fallback";
++        destroy_blood_session();
++        return false;
++    }
++
++    ByteWriter opts;
++    OrcaExportOptions eo{};
++    eo.size = static_cast<uint16_t>(sizeof(OrcaExportOptions));
++    eo.flags = 0;
++    eo.chunk_hint = 65536;
++    eo.output_path_len = static_cast<uint32_t>(path.size());
++    eo.thumbnails_len = 0;
++    opts.pod(eo);
++    opts.str(path);
++
++    int r = orca_blood_export_begin(sid, opts.buf.data(), static_cast<uint32_t>(opts.buf.size()));
++
++    BloodJobContext job;
++    job.print = this;
++    job.processor = &processor;
++    job.out_file = f;
++    job.obj_started_mask.assign(m_objects.size(), 0);
++    BloodJobContext *prev_job = t_job;
++    t_job = &job;
++    struct JobGuard { BloodJobContext *prev; ~JobGuard() { t_job = prev; } } guard{prev_job};
++
++    if (r >= 0) {
++        for (;;) {
++            if (orca_shim_cancel_requested()) orca_blood_cancel(sid);
++            const int step = orca_blood_step(sid);
++            if (step < 0) { r = step; break; }
++            if (step == 0) break;
++        }
++    }
++    std::fflush(f);
++    const bool write_err = std::ferror(f) != 0 || job.write_error;
++    std::fclose(f);
++
++    if (r < 0 || write_err || job.canceled) {
++        boost::nowide::remove(path_tmp.c_str());
++        destroy_blood_session();
++        if (r == ORCA_E_CANCELLED || job.canceled) {
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] export_gcode_blood: cancelled";
++            throw CanceledException();
++        }
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] export_gcode_blood: Blood export failed (r=" << r
++                                   << ", write_error=" << write_err << ", " << job.error_message << "); C++ export fallback";
++        return false;
++    }
++
++    std::vector<uint8_t> result_blob;
++    int rlen = 0;
++    if (!read_result_blob(sid, result_blob, rlen)) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] export_gcode_blood: orca_session_result returned " << rlen
++                                   << "; C++ export fallback";
++        boost::nowide::remove(path_tmp.c_str());
++        destroy_blood_session();
++        return false;
++    }
++    OrcaResultHeader hdr;
++    std::vector<SectionView> sections;
++    if (!parse_result_blob(result_blob, hdr, sections) || hdr.phase != ORCA_RESULT_PHASE_EXPORT) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] export_gcode_blood: bad export result blob; C++ export fallback";
++        boost::nowide::remove(path_tmp.c_str());
++        destroy_blood_session();
++        return false;
++    }
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] export result " << rlen << " bytes: magic=0x" << std::hex << hdr.magic
++                            << std::dec << " version=" << hdr.version << " phase=" << hdr.phase
++                            << " sections=" << hdr.section_count << " total=" << hdr.total_bytes;
++
++    GCodeProcessorResult &pr = processor.result();
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_GCODE_CHECK)) {
++        if (sv->len >= 16) {
++            const uint8_t *d = sv->data;
++            pr.label_object_enabled = d[0] != 0;
++            pr.support_traditional_timelapse = d[1] != 0;
++            pr.long_retraction_when_cut = d[2] != 0;
++            pr.spiral_vase_mode = d[3] != 0;
++            pr.timelapse_warning_code = rd_i32(d + 4);
++            pr.initial_layer_time = rd_f32(d + 8);
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] GCODE_CHECK label_object=" << pr.label_object_enabled
++                                    << " spiral_vase=" << pr.spiral_vase_mode << " timelapse_warning=" << pr.timelapse_warning_code
++                                    << " initial_layer_time=" << pr.initial_layer_time;
++        }
++    }
++    BloodStats stats;
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_STATS)) {
++        if (parse_stats_section(*sv, stats))
++            copy_stats_to_processor_result(stats, pr.print_statistics);
++    }
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_EXPORT_STATS)) {
++        BloodExportStats es;
++        if (parse_export_stats_section(*sv, es)) {
++            this->m_print_statistics.total_toolchanges = static_cast<int>(es.total_toolchanges);
++            this->m_print_statistics.initial_tool = es.initial_tool;
++            this->m_print_statistics.initial_no_support_tool = es.initial_no_support_tool;
++            this->m_print_statistics.printing_filament_types = es.printing_filament_types;
++            this->m_print_statistics.total_wipe_tower_cost = es.total_wipe_tower_cost;
++            this->m_print_statistics.total_wipe_tower_filament = es.total_wipe_tower_filament;
++            this->m_print_statistics.filament_stats = es.filament_stats;
++            BOOST_LOG_TRIVIAL(info) << "[orca-blood] EXPORT_STATS toolchanges=" << es.total_toolchanges
++                                    << " initial_tool=" << es.initial_tool << " used_extruders=" << es.used_extruders.size()
++                                    << " filament_stats=" << es.filament_stats.size();
++        }
++    }
++    if (const SectionView *sv = find_section(sections, ORCA_SEC_WARNINGS))
++        apply_warnings_section(*sv, *this, m_objects, &job);
++
++    pr.nozzle_group_result = this->get_layered_nozzle_group_result();
++    {
++        const int extruder_size = static_cast<int>(this->config().nozzle_diameter.values.size());
++        std::vector<Polygons> extruder_unprintable_polys = this->get_extruder_unprintable_polygons();
++        Pointfs plate_printable_area = this->config().printable_area.values;
++        Pointfs wrapping_exclude_area_points = this->config().wrapping_exclude_area.values;
++        processor.check_multi_extruder_gcode_valid(extruder_size, plate_printable_area, this->config().printable_height.value,
++                                                   wrapping_exclude_area_points, extruder_unprintable_polys,
++                                                   this->get_extruder_printable_height(), this->get_filament_maps(),
++                                                   this->get_physical_unprintable_filaments(this->get_slice_used_filaments(false)));
++    }
++    processor.finalize(true);
++
++    std::vector<Extruder> extruders;
++    {
++        std::vector<unsigned int> ids = this->extruders();
++        if (ids.empty()) ids.push_back(0);
++        for (unsigned int id : ids)
++            extruders.emplace_back(id, const_cast<PrintConfig *>(&this->config()), this->config().single_extruder_multi_material.value);
++    }
++    gcode_update_print_estimated_stats(processor, extruders, this->m_print_statistics, this->config());
++    if (this->config().machine_max_printed_mass.value > EPSILON) {
++        double mass_on_bed_total = this->m_print_statistics.total_weight;
++        for (const auto &volume : processor.get_result().print_statistics.flush_per_filament) {
++            const size_t extruder_id = volume.first;
++            auto it = std::find_if(extruders.begin(), extruders.end(), [extruder_id](const Extruder &e) { return e.id() == extruder_id; });
++            if (it == extruders.end()) continue;
++            mass_on_bed_total -= volume.second * it->filament_density() * 0.001;
++        }
++        if (mass_on_bed_total > this->config().machine_max_printed_mass.value)
++            processor.result().gcode_check_result.error_code |= (1 << 11);
++    }
++
++    const size_t moves = processor.get_result().moves.size();
++    const double print_time = processor.get_result().print_statistics.modes[0].time;
++    if (result != nullptr) {
++        *result = std::move(processor.extract_result());
++        result->filename = path;
++        result->conflict_result = m_conflict_result;
++        result->nozzle_group_result = this->get_layered_nozzle_group_result();
++    }
++    std::error_code ec = rename_file(path_tmp, path);
++    if (ec) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] export_gcode_blood: rename " << path_tmp << " -> " << path
++                                   << " failed: " << ec.message() << "; C++ export fallback";
++        boost::nowide::remove(path_tmp.c_str());
++        destroy_blood_session();
++        return false;
++    }
++    destroy_blood_session();
++    out_path = path;
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] export_gcode_blood: Blood G-code exported to " << path
++                            << " (" << job.gcode_bytes << " bytes, " << job.gcode_chunks << " chunks, moves=" << moves
++                            << ", time_s=" << print_time << ", events=" << job.events << ") -> no C++ fallback";
++    return true;
++}
++
++// Packed extrusion entities (spec §4.6.10): u8 type (0 = ExtrusionPath,
++// 1 = ExtrusionLoop, 2 = ExtrusionEntityCollection), u8 role, u16 reserved,
++// f32 width/height/mm3_per_mm, u32 point_count + f32 x,y pairs, u32 child_count.
++static bool parse_support_entities(SectionCursor &c, ExtrusionEntitiesPtr &out, uint32_t count, uint32_t &total) {
++    for (uint32_t ei = 0; ei < count; ++ei) {
++        if (!c.ok) return false;
++        const uint8_t etype = c.u8();
++        const uint8_t role_ord = c.u8();
++        c.u16(); // reserved
++        const float width = c.f32();
++        const float height = c.f32();
++        const float mm3 = c.f32();
++        const uint32_t pt_count = c.u32();
++        if (!c.ok || pt_count > 1000000) return false;
++        Points pts;
++        pts.reserve(pt_count + 1);
++        for (uint32_t k = 0; k < pt_count; ++k) {
++            const float x = c.f32();
++            const float y = c.f32();
++            if (!c.ok) return false;
++            pts.emplace_back(scaled(static_cast<double>(x)), scaled(static_cast<double>(y)));
++        }
++        const uint32_t child_count = c.u32();
++        if (!c.ok) return false;
++        const ExtrusionRole role = static_cast<ExtrusionRole>(role_ord);
++        if (etype == 0) {
++            if (pts.size() < 2) continue;
++            Polyline poly;
++            poly.points = std::move(pts);
++            ExtrusionPath path(role, mm3, width, height);
++            path.polyline = Polyline3(poly);
++            out.push_back(new ExtrusionPath(std::move(path)));
++            total++;
++        } else if (etype == 1) {
++            if (pts.size() < 3) continue;
++            Polygon poly;
++            poly.points = std::move(pts);
++            ExtrusionPath path(role, mm3, width, height);
++            path.polyline = Polyline3(Polyline(poly.points));
++            out.push_back(new ExtrusionLoop(std::move(path)));
++            total++;
++        } else if (etype == 2) {
++            auto *coll = new ExtrusionEntityCollection();
++            if (!parse_support_entities(c, coll->entities, child_count, total)) {
++                delete coll;
++                return false;
++            }
++            out.push_back(coll);
++            total++;
++        } else {
++            return false;
++        }
++    }
++    return true;
++}
++
++// PrintObject::generate_support_preview -> generate_support_preview_blood. Returns true when
++// Blood handled the preview; false lets the original C++ slice+support path run.
++bool PrintObject::generate_support_preview_blood() {
++    std::string report;
++    const int probe = orca_blood_probe(&report);
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] generate_support_preview_blood: " << report;
++    if (probe < 0) return false;
++    Print *p = this->print();
++    if (p == nullptr) return false;
++    const ModelObject &mo = *this->model_object();
++    // orca_support_preview takes a single mesh with no transform descriptors, so always bake
++    // first_instance_matrix * volume_matrix into the uploaded vertices.
++    const Transform3d inst_m = mo.instances.empty() ? Transform3d::Identity()
++                                                    : mo.instances.front()->get_transformation().get_matrix();
++
++    std::vector<float> verts;
++    std::vector<uint32_t> idx;
++    uint32_t base_vertex = 0;
++    const ModelVolume *paint_volume = nullptr;
++    for (const ModelVolume *mv : mo.volumes) {
++        if (!mv->is_model_part()) continue;
++        const indexed_triangle_set &its = mv->mesh().its;
++        if (its.vertices.empty() || its.indices.empty()) continue;
++        if (paint_volume == nullptr) paint_volume = mv;
++        verts.reserve(verts.size() + its.vertices.size() * 3);
++        const Transform3d m = inst_m * mv->get_matrix();
++        for (const Vec3f &v : its.vertices) {
++            const Vec3d p = m * v.cast<double>();
++            verts.push_back(static_cast<float>(p(0)));
++            verts.push_back(static_cast<float>(p(1)));
++            verts.push_back(static_cast<float>(p(2)));
++        }
++        idx.reserve(idx.size() + its.indices.size() * 3);
++        for (const auto &t : its.indices) {
++            idx.push_back(base_vertex + static_cast<uint32_t>(t(0)));
++            idx.push_back(base_vertex + static_cast<uint32_t>(t(1)));
++            idx.push_back(base_vertex + static_cast<uint32_t>(t(2)));
++        }
++        base_vertex += static_cast<uint32_t>(its.vertices.size());
++    }
++    if (verts.empty() || idx.empty()) return false;
++
++    const std::string config_json = config_to_json_string(p->full_print_config(), "print", "system", "");
++    const std::vector<uint8_t> runtime = serialize_runtime(*p);
++    const std::vector<uint8_t> odesc = serialize_object_desc(*this);
++    std::vector<uint8_t> paint;
++    if (paint_volume != nullptr && !paint_volume->supported_facets.get_data().triangles_to_split.empty())
++        paint = serialize_paint_blob(paint_volume->supported_facets);
++
++    std::vector<uint8_t> out(1u << 20);
++    int rlen = -1;
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        rlen = orca_blood_support_preview(
++            reinterpret_cast<const uint8_t *>(config_json.data()), static_cast<uint32_t>(config_json.size()),
++            runtime.data(), static_cast<uint32_t>(runtime.size()),
++            odesc.data(), static_cast<uint32_t>(odesc.size()),
++            verts.data(), static_cast<uint32_t>(verts.size()),
++            idx.data(), static_cast<uint32_t>(idx.size()),
++            paint.empty() ? nullptr : paint.data(), static_cast<uint32_t>(paint.size()),
++            out.data(), static_cast<uint32_t>(out.size()));
++        const uint32_t uret = static_cast<uint32_t>(rlen);
++        if (uret == ORCA_NEED_SPACE || rlen == ORCA_E_NEED_SPACE) {
++            const uint32_t need = orca_blood_support_preview_last_need();
++            if (need == 0) break;
++            out.resize(std::max<uint32_t>(need, static_cast<uint32_t>(out.size()) * 2));
++            continue;
++        }
++        break;
++    }
++    if (rlen < static_cast<int>(sizeof(OrcaResultHeader))) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] generate_support_preview_blood: orca_support_preview returned " << rlen
++                                   << "; C++ support preview fallback";
++        return false;
++    }
++    out.resize(static_cast<size_t>(rlen));
++    OrcaResultHeader hdr;
++    std::vector<SectionView> sections;
++    if (!parse_result_blob(out, hdr, sections) || hdr.phase != ORCA_RESULT_PHASE_SUPPORT_PREVIEW) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] generate_support_preview_blood: bad result blob; C++ support preview fallback";
++        return false;
++    }
++    const SectionView *sl = find_section(sections, ORCA_SEC_SUPPORT_LAYERS);
++    if (sl == nullptr) {
++        BOOST_LOG_TRIVIAL(warning) << "[orca-blood] generate_support_preview_blood: SUPPORT_LAYERS missing; C++ support preview fallback";
++        return false;
++    }
++    SectionCursor c{sl->data, sl->len, 0, true};
++    const uint32_t layer_count = c.u32();
++    if (!c.ok || layer_count > 100000) return false;
++    this->clear_support_layers();
++    uint32_t total_entities = 0;
++    for (uint32_t li = 0; li < layer_count; ++li) {
++        const double print_z = c.f64();
++        const double height = c.f64();
++        c.u32(); // kind
++        const uint32_t fills_bytes = c.u32();
++        if (!c.ok) return false;
++        SupportLayer *layer = this->add_support_layer(static_cast<int>(li), 0, height, print_z);
++        layer->slice_z = print_z - height * 0.5;
++        const size_t fstart = c.off;
++        const uint32_t entity_count = c.u32();
++        if (!c.ok || entity_count > 1000000) return false;
++        if (!parse_support_entities(c, layer->support_fills.entities, entity_count, total_entities)) return false;
++        if (c.off - fstart != fills_bytes) {
++            BOOST_LOG_TRIVIAL(warning) << "[orca-blood] generate_support_preview_blood: layer " << li
++                                       << " fills_bytes mismatch (" << (c.off - fstart) << " != " << fills_bytes << ")";
++            return false;
++        }
++    }
++    if (const SectionView *wv = find_section(sections, ORCA_SEC_WARNINGS)) {
++        SectionCursor wc{wv->data, wv->len, 0, true};
++        while (wc.ok && wc.off + 16 <= wc.len) {
++            const uint16_t level = wc.u16();
++            const uint16_t mtype = wc.u16();
++            const uint32_t wstep = wc.u32();
++            const uint32_t obj = wc.u32();
++            const uint32_t tlen = wc.u32();
++            const uint8_t *tp = wc.bytes(tlen);
++            if (!wc.ok || tp == nullptr) break;
++            BOOST_LOG_TRIVIAL(warning) << "[orca-blood] support preview WARNING level=" << level << " type=" << mtype
++                                       << " step=" << wstep << " object=" << obj << ": "
++                                       << std::string(reinterpret_cast<const char *>(tp), tlen);
++        }
++    }
++    BOOST_LOG_TRIVIAL(info) << "[orca-blood] generate_support_preview_blood: Blood support preview applied: layers="
++                            << layer_count << " entities=" << total_entities;
++    return true;
++}
++
++} // namespace Slic3r
+diff --git a/src/libslic3r/PrintBlood.hpp b/src/libslic3r/PrintBlood.hpp
+new file mode 100644
+index 00000000..9a49a970
+--- /dev/null
++++ b/src/libslic3r/PrintBlood.hpp
+@@ -0,0 +1,37 @@
++#ifndef slic3r_PrintBlood_hpp_
++#define slic3r_PrintBlood_hpp_
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "libslic3r.h"
++
++namespace Slic3r {
++
++class Print;
++class PrintObject;
++class GCodeProcessor;
++class PrintConfig;
++class Extruder;
++struct PrintStatistics;
++
++// True when the Blood backend is compiled in and not disabled (ORCA_BLOOD=0 in the environment
++// disables it for A/B testing against the C++ path).
++bool orca_blood_enabled();
++
++// Phase 0 probe: instantiate the Blood wasm in the calling pthread, call orca_abi_version /
++// orca_probe_add / orca_probe_checksum / orca_probe_report (scratch-buffer protocol) and check
++// whether the session ABI is present. Returns 0 = probe ok, session ABI not implemented (C++
++// fallback); 1 = probe ok, session ABI available; < 0 = unavailable/error. Fills *report with
++// the human-readable probe summary when non-null.
++int orca_blood_probe(std::string *report = nullptr);
++
++// Wrappers added to GCode.cpp for the Blood export path (Phase 2+): the shim cannot call the
++// file-local DoExport helpers from GCode.cpp directly.
++void gcode_init_processor_for_export(GCodeProcessor &processor, const Print &print, bool &silent_time_estimator_enabled);
++void gcode_update_print_estimated_stats(const GCodeProcessor &processor, const std::vector<Extruder> &extruders, PrintStatistics &stats, const PrintConfig &config);
++
++} // namespace Slic3r
++
++#endif // slic3r_PrintBlood_hpp_
+diff --git a/src/libslic3r/PrintObject.cpp b/src/libslic3r/PrintObject.cpp
+index edadff3d..78308054 100644
+--- a/src/libslic3r/PrintObject.cpp
++++ b/src/libslic3r/PrintObject.cpp
+@@ -8,6 +8,7 @@
+ #include "Polygon.hpp"
+ #include "Polyline.hpp"
+ #include "Print.hpp"
++#include "PrintBlood.hpp"
+ #include "BeltTransform.hpp"
+ 
+ #include "BoundingBox.hpp"
+@@ -4652,6 +4653,10 @@ struct POProfiler
+ 
+ void PrintObject::generate_support_preview()
+ {
++#ifdef __EMSCRIPTEN__
++    if (orca_blood_enabled() && this->generate_support_preview_blood())
++        return;
++#endif
+     POProfiler profiler;
+ 
+     boost::posix_time::ptime ts1 = boost::posix_time::microsec_clock::local_time();
+diff --git a/src/libslic3r/orca_slicer_abi.h b/src/libslic3r/orca_slicer_abi.h
+new file mode 100644
+index 00000000..d38fe3ad
+--- /dev/null
++++ b/src/libslic3r/orca_slicer_abi.h
+@@ -0,0 +1,452 @@
++/* Generated by tools/gen_abi_header.mjs from src/bridge/abi.blood and
++ * src/wasm/wasm.blood. Do not edit by hand; regenerate after changing the ABI. */
++#ifndef ORCA_SLICER_ABI_H
++#define ORCA_SLICER_ABI_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ---- Constants ---------------------------------------------------------- */
++#define ORCA_ABI_VERSION 1u
++#define ORCA_RESULT_MAGIC 0x4143524Fu
++#define ORCA_RESULT_VERSION 1u
++#define ORCA_NEED_SPACE 0xFFFFFFFEu
++#define ORCA_MEMORY_BUDGET_BYTES 268435456ULL
++#define ORCA_E_OK 0
++#define ORCA_E_INVALID_ARG (-1)
++#define ORCA_E_OOM_BUDGET (-2)
++#define ORCA_E_CANCELLED (-3)
++#define ORCA_E_BAD_CONFIG (-4)
++#define ORCA_E_BAD_MODEL (-5)
++#define ORCA_E_BAD_STATE (-6)
++#define ORCA_E_NEED_SPACE (-7)
++#define ORCA_E_SLICE_FAILED (-8)
++#define ORCA_E_EXPORT_FAILED (-9)
++#define ORCA_E_UNSUPPORTED (-10)
++#define ORCA_E_TRAP (-11)
++#define ORCA_PHASE_IDLE 0u
++#define ORCA_PHASE_PREPARE 1u
++#define ORCA_PHASE_SLICE 2u
++#define ORCA_PHASE_EXPORT 3u
++#define ORCA_PHASE_DONE 4u
++#define ORCA_RESULT_PHASE_SLICE 1u
++#define ORCA_RESULT_PHASE_EXPORT 2u
++#define ORCA_RESULT_PHASE_SUPPORT_PREVIEW 3u
++#define ORCA_EVT_STATUS 0x0001u
++#define ORCA_EVT_STEP 0x0002u
++#define ORCA_EVT_WARNING 0x0003u
++#define ORCA_EVT_GCODE_CHUNK 0x0004u
++#define ORCA_EVT_LAYER 0x0005u
++#define ORCA_EVT_SUPPORT_LAYER 0x0006u
++#define ORCA_EVT_WIPE_TOWER 0x0007u
++#define ORCA_EVT_ERROR 0x0008u
++#define ORCA_EVT_DONE 0x0009u
++#define ORCA_SEC_STATS 1u
++#define ORCA_SEC_OBJECTS 2u
++#define ORCA_SEC_FILAMENTS 3u
++#define ORCA_SEC_WIPE_TOWER 4u
++#define ORCA_SEC_EXPORT_STATS 5u
++#define ORCA_SEC_CONFLICT 6u
++#define ORCA_SEC_GCODE_CHECK 7u
++#define ORCA_SEC_WARNINGS 8u
++#define ORCA_SEC_SKIRT 9u
++#define ORCA_SEC_SUPPORT_LAYERS 10u
++#define ORCA_SEC_ERRORS 11u
++#define ORCA_PAINT_SUPPORTS 0u
++#define ORCA_PAINT_SEAM 1u
++#define ORCA_PAINT_FUZZY_SKIN 2u
++#define ORCA_PAINT_FILAMENTS 3u
++#define ORCA_PAINT_PAINTED_MODIFIER 4u
++#define ORCA_PS_WIPE_TOWER 0u
++#define ORCA_PS_SKIRT_BRIM 1u
++#define ORCA_PS_GCODE_EXPORT 2u
++#define ORCA_PS_CONFLICT_CHECK 3u
++#define ORCA_POS_SLICE 0u
++#define ORCA_POS_PERIMETERS 1u
++#define ORCA_POS_INFILL 4u
++#define ORCA_POS_SUPPORT_MATERIAL 7u
++#define ORCA_VOLUME_TYPE_INVALID (-1)
++#define ORCA_VOLUME_TYPE_MODEL_PART 0
++#define ORCA_VOLUME_TYPE_NEGATIVE 1
++#define ORCA_VOLUME_TYPE_PARAMETER_MODIFIER 2
++#define ORCA_VOLUME_TYPE_SUPPORT_BLOCKER 3
++#define ORCA_VOLUME_TYPE_SUPPORT_ENFORCER 4
++#define ORCA_VOLUME_TYPE_PAINTED_MODIFIER 11
++#define ORCA_STRUCT_RUNTIME 1u
++#define ORCA_STRUCT_OBJECT_DESC 2u
++#define ORCA_STRUCT_LAYER_RANGE 3u
++#define ORCA_STRUCT_VOLUME_DESC 4u
++#define ORCA_STRUCT_INSTANCE_DESC 5u
++#define ORCA_STRUCT_PAINT_BLOB 6u
++#define ORCA_STRUCT_EXPORT_OPTIONS 7u
++#define ORCA_STRUCT_EVENT_HEADER 8u
++#define ORCA_STRUCT_STATUS_EVENT 9u
++#define ORCA_STRUCT_STEP_EVENT 10u
++#define ORCA_STRUCT_WARNING_EVENT 11u
++#define ORCA_STRUCT_GCODE_CHUNK 12u
++#define ORCA_STRUCT_LAYER_EVENT 13u
++#define ORCA_STRUCT_SUPPORT_LAYER_EVENT 14u
++#define ORCA_STRUCT_WIPE_TOWER_EVENT 15u
++#define ORCA_STRUCT_ERROR_EVENT 16u
++#define ORCA_STRUCT_ERROR_OBJECT 17u
++#define ORCA_STRUCT_RESULT_HEADER 18u
++#define ORCA_STRUCT_SECTION_HEADER 19u
++#define ORCA_STRUCT_STATS_SECTION 20u
++#define ORCA_STRUCT_EXPORT_STATS 21u
++#define ORCA_STRUCT_MEMORY_STATS 22u
++#define ORCA_STRUCT_WARNING_RECORD 23u
++
++/* ---- Packed payload structs (little-endian, natural C alignment) -------- */
++typedef struct OrcaRuntime {
++    uint16_t size;
++    uint16_t flags;
++    uint32_t plate_index;
++    double plate_origin[3];
++    uint32_t calib_params_len;
++    uint32_t extruder_filament_info_len;
++    uint32_t nozzle_loaded_info_len;
++    uint32_t reported_capabilities_len;
++    uint32_t geometric_unprintable_len;
++    uint32_t curr_plate_index;
++    uint32_t custom_gcodes_len;
++    uint32_t wipe_tower_len;
++    uint32_t reserved[4];
++} OrcaRuntime;
++
++typedef struct OrcaObjectDesc {
++    uint16_t size;
++    uint16_t flags;
++    uint32_t object_id;
++    uint32_t name_len;
++    uint32_t input_file_len;
++    uint32_t config_json_len;
++    uint32_t layer_ranges_len;
++    uint32_t layer_profile_len;
++    uint32_t volume_count;
++    uint32_t reserved[3];
++} OrcaObjectDesc;
++
++typedef struct OrcaLayerRange {
++    double min_z;
++    double max_z;
++    uint32_t config_json_len;
++    uint32_t reserved;
++} OrcaLayerRange;
++
++typedef struct OrcaVolumeDesc {
++    uint16_t size;
++    uint16_t flags;
++    uint32_t volume_id;
++    int32_t volume_type;
++    uint32_t name_len;
++    uint32_t config_json_len;
++    uint32_t paint_mask;
++    uint32_t vertex_count;
++    uint32_t triangle_count;
++    double transform[16];
++    uint32_t reserved[2];
++} OrcaVolumeDesc;
++
++typedef struct OrcaInstanceDesc {
++    uint16_t size;
++    uint16_t flags;
++    uint32_t instance_id;
++    uint32_t loaded_id;
++    uint32_t print_volume_state;
++    uint32_t arrange_order;
++    double transform[16];
++    uint32_t reserved[2];
++} OrcaInstanceDesc;
++
++typedef struct OrcaPaintBlob {
++    uint32_t triangle_count;
++    uint32_t bitstream_bits;
++    uint32_t bitstream_bytes;
++    uint32_t reserved;
++} OrcaPaintBlob;
++
++typedef struct OrcaExportOptions {
++    uint16_t size;
++    uint16_t flags;
++    uint32_t chunk_hint;
++    uint32_t output_path_len;
++    uint32_t thumbnails_len;
++    uint32_t reserved[2];
++} OrcaExportOptions;
++
++typedef struct OrcaEventHeader {
++    uint16_t typ;
++    uint16_t flags;
++    uint32_t length;
++} OrcaEventHeader;
++
++typedef struct OrcaStatusEvent {
++    uint16_t percent;
++    uint16_t flags;
++    uint32_t warning_step;
++    uint32_t message_type;
++    uint32_t warning_level;
++    uint32_t object_index;
++    uint32_t text_len;
++} OrcaStatusEvent;
++
++typedef struct OrcaStepEvent {
++    uint8_t step_kind;
++    uint8_t state;
++    uint16_t reserved;
++    uint32_t step_id;
++    uint32_t object_index;
++} OrcaStepEvent;
++
++typedef struct OrcaWarningEvent {
++    uint16_t level;
++    uint16_t message_type;
++    uint32_t warning_step;
++    uint32_t object_index;
++    uint32_t text_len;
++    uint32_t reserved;
++} OrcaWarningEvent;
++
++typedef struct OrcaGcodeChunk {
++    uint64_t offset;
++    uint32_t bytes;
++    uint32_t reserved;
++} OrcaGcodeChunk;
++
++typedef struct OrcaLayerEvent {
++    uint32_t object_index;
++    uint32_t layer_index;
++    double print_z;
++    double slice_z;
++    double height;
++    uint32_t lslices_bytes;
++    uint32_t reserved;
++} OrcaLayerEvent;
++
++typedef struct OrcaSupportLayerEvent {
++    uint32_t object_index;
++    uint32_t layer_index;
++    double print_z;
++    double height;
++    uint32_t fills_bytes;
++    uint32_t reserved;
++} OrcaSupportLayerEvent;
++
++typedef struct OrcaWipeTowerEvent {
++    uint32_t mesh_bytes;
++    uint32_t brim_mesh_bytes;
++    uint32_t tool_changes;
++    uint32_t reserved;
++    double depth;
++    double width;
++    double brim_width;
++    double height;
++    double bbx[4];
++    double rib_offset;
++} OrcaWipeTowerEvent;
++
++typedef struct OrcaErrorEvent {
++    int32_t code;
++    uint32_t message_len;
++    uint32_t object_count;
++    uint32_t reserved;
++} OrcaErrorEvent;
++
++typedef struct OrcaErrorObject {
++    uint32_t object_id;
++    uint32_t volume_id;
++    uint32_t instance_id;
++    uint32_t typ;
++    uint32_t opt_key_len;
++    uint32_t msg_len;
++} OrcaErrorObject;
++
++typedef struct OrcaResultHeader {
++    uint32_t magic;
++    uint16_t version;
++    uint16_t phase;
++    uint32_t section_count;
++    uint32_t total_bytes;
++    uint32_t reserved;
++} OrcaResultHeader;
++
++typedef struct OrcaSectionHeader {
++    uint16_t id;
++    uint16_t flags;
++    uint32_t length;
++} OrcaSectionHeader;
++
++typedef struct OrcaStatsSection {
++    uint32_t object_count;
++    uint32_t filament_count;
++} OrcaStatsSection;
++
++typedef struct OrcaExportStats {
++    uint32_t total_toolchanges;
++    uint32_t initial_tool;
++    uint32_t initial_no_support_tool;
++    uint32_t printing_filament_types_len;
++    double total_wipe_tower_cost;
++    double total_wipe_tower_filament;
++    uint32_t filament_stats_count;
++    uint32_t used_extruder_count;
++    uint32_t reserved[2];
++} OrcaExportStats;
++
++typedef struct OrcaMemoryStats {
++    uint64_t live_bytes;
++    uint64_t peak_bytes;
++    uint64_t budget_bytes;
++    uint64_t reserved;
++} OrcaMemoryStats;
++
++typedef struct OrcaWarningRecord {
++    uint16_t level;
++    uint16_t message_type;
++    uint32_t warning_step;
++    uint32_t object_index;
++    uint32_t text_len;
++} OrcaWarningRecord;
++
++/* ---- Variable-length section layouts ------------------------------------
++ *
++ * Result blob: OrcaResultHeader, then section_count x (OrcaSectionHeader +
++ * payload), each section padded to 4-byte alignment. Unknown section ids are
++ * skipped by length.
++ *
++ * ORCA_SEC_STATS payload:
++ *   OrcaStatsSection header (object_count, filament_count), then
++ *   f64 total_volumes_per_extruder[filament_count],
++ *   f64 model_volumes_per_extruder[filament_count],
++ *   f64 wipe_tower_volumes_per_extruder[filament_count],
++ *   f64 support_volumes_per_extruder[filament_count],
++ *   f64 flush_per_filament[filament_count],
++ *   f64 load_time_per_filament[filament_count],
++ *   f64 unload_time_per_filament[filament_count],
++ *   f64 used_filaments_per_role[role_count] (role_count = 0 in Phase 0),
++ *   f64 modes[6] ([Normal, Stealth][time, prepare_time, custom_gcode_time]),
++ *   u32 total_filament_changes, u32 total_flush_filament_changes,
++ *   u32 total_extruder_changes, u32 reserved0,
++ *   f64 total_filament_load_time, f64 total_filament_unload_time,
++ *   f64 total_tool_change_time, f64 total_travel_distance,
++ *   u32 total_travel_moves, u32 reserved1,
++ *   f64 total_seam_gap_distance, f64 total_seam_scarf_distance.
++ *
++ * ORCA_SEC_OBJECTS payload: per object:
++ *   u32 layer_count, u32 support_layer_count,
++ *   f64 layer_height, f64 first_layer_height, f64 print_z_max,
++ *   u32 raft_layers, u32 total_layer_count,
++ *   layer_count x (f64 print_z, f64 slice_z, f64 height),
++ *   support_layer_count x (f64 print_z, f64 height),
++ *   layer_count x (u32 lslices_bytes + packed ExPolygons bytes).
++ *   Packed ExPolygons: u32 polygon_count, then per polygon
++ *   u32 point_count + f64 x,y pairs[point_count].
++ *
++ * ORCA_SEC_FILAMENTS payload:
++ *   u32 filament_map_count, i32 filament_maps[filament_map_count],
++ *   u32 limit_filament_maps, u32 filament_map_mode,
++ *   u32 slice_used_filaments_count, u32 slice_used_filaments[...],
++ *   u32 slice_used_filaments_first_layer_count, u32 ...[...],
++ *   u32 slice_used_mixed_filaments_count, u32 ...[...],
++ *   u32 layer_filaments_count, per layer (u32 extruder_count, u32 extruders[...]),
++ *   u32 filament_change_sequence_count, u32 ...[...],
++ *   u32 nozzle_change_sequence_count, u32 ...[...],
++ *   u32 optimal_assignment_count, i32 ...[...],
++ *   u32 used_mixed_filaments_count, u32 ...[...],
++ *   u32 filament_change_count_map_count, per entry (i32 from, i32 to, i32 count),
++ *   u32 support_used, u32 has_spiral_mode, u32 spiral_vase_mode,
++ *   u32 precise_z_height_overridden, u32 is_dynamic_group_reorder,
++ *   u32 sequential_dynamic_orderings_count, per ordering
++ *     (u32 object_index, u32 layer_count, per layer (u32 extruder_count, u32 extruders[...])).
++ *
++ * ORCA_SEC_WIPE_TOWER payload (slice, only when has_wipe_tower):
++ *   f64 depth, f64 width, f64 brim_width, f64 height, f64 bbx[4], f64 rib_offset,
++ *   u32 number_of_toolchanges, u32 used_filament,
++ *   u32 z_and_depth_count, per pair (f64 z, f64 depth),
++ *   packed real_wipe_tower_mesh, packed real_brim_mesh;
++ *   packed mesh: u32 vertex_count, u32 triangle_count,
++ *     f32 vertices[vertex_count * 3], u32 indices[triangle_count * 3].
++ *
++ * ORCA_SEC_CONFLICT payload:
++ *   u32 conflict_count, per conflict:
++ *     u32 name1_len + UTF-8 bytes, u32 name2_len + UTF-8 bytes,
++ *     f64 height, u32 layer,
++ *     u32 obj1_kind, u32 obj1_object_id, u32 obj1_instance_id,
++ *     u32 obj2_kind, u32 obj2_object_id, u32 obj2_instance_id.
++ *
++ * ORCA_SEC_SKIRT payload:
++ *   u32 entity_count, packed extrusion entities (skirt + brim loops),
++ *   u32 hull_point_count, f64 x,y pairs[hull_point_count] (first-layer convex hull).
++ *
++ * Packed extrusion entity (SKIRT / SUPPORT_LAYERS):
++ *   u8 type (0 = ExtrusionPath, 1 = ExtrusionLoop, 2 = ExtrusionEntityCollection),
++ *   u8 role (ExtrusionRole ordinal), u16 reserved,
++ *   f32 width, f32 height, f32 mm3_per_mm,
++ *   u32 point_count, f32 x,y pairs[point_count],
++ *   u32 child_count (collections: child entities follow recursively).
++ *
++ * ORCA_SEC_EXPORT_STATS payload: OrcaExportStats, then
++ *   printing_filament_types string (printing_filament_types_len bytes),
++ *   filament_stats_count x (u32 extruder_id, f64 volume),
++ *   used_extruder_count x u32 extruder ids.
++ *
++ * ORCA_SEC_GCODE_CHECK payload: empty in Phase 0 (Phase 4 fills it).
++ * ORCA_SEC_WARNINGS payload: OrcaWarningRecord[] with trailing UTF-8 text.
++ * ORCA_SEC_SUPPORT_LAYERS payload:
++ *   u32 layer_count, per layer:
++ *     f64 print_z, f64 height, u32 kind, u32 fills_bytes,
++ *     fills_bytes bytes: u32 entity_count + packed extrusion entities.
++ *
++ * Event stream: OrcaEventHeader + payload, concatenated. Unknown event types
++ * are skipped by length. EVT_GCODE_CHUNK payload is OrcaGcodeChunk followed
++ * by `bytes` UTF-8 G-code bytes.
++ *
++ * NEED_SPACE contract: orca_session_step / orca_session_result /
++ * orca_support_preview return ORCA_NEED_SPACE (0xFFFFFFFE) when the output
++ * buffer is too small; read the required size with orca_session_last_need /
++ * orca_support_preview_last_need and retry. No partial writes are guaranteed.
++ * ORCA_NEED_SPACE shares its bit pattern with (uint32_t)ORCA_E_OOM_BUDGET (-2);
++ * callers distinguish them by last_need > 0 (NEED_SPACE) vs 0 (OOM).
++ */
++
++/* ---- Exported functions (zero host imports) ----------------------------- */
++uint32_t orca_abi_version(void);
++uint32_t orca_abi_sizeof(uint32_t kind);
++int32_t orca_session_create(const uint8_t *config_json, uint32_t config_json_len, const uint8_t *runtime, uint32_t runtime_len);
++int32_t orca_session_set_runtime(int32_t sid, const uint8_t *runtime, uint32_t runtime_len);
++int32_t orca_session_begin_object(int32_t sid, const uint8_t *desc, uint32_t desc_len);
++int32_t orca_session_begin_volume(int32_t sid, const uint8_t *desc, uint32_t desc_len);
++int32_t orca_session_volume_vertices(int32_t sid, const float *xyz, uint32_t xyz_len);
++int32_t orca_session_volume_indices(int32_t sid, const uint32_t *idx, uint32_t idx_len);
++int32_t orca_session_volume_paint(int32_t sid, uint32_t kind, const uint8_t *data, uint32_t data_len);
++int32_t orca_session_end_volume(int32_t sid);
++int32_t orca_session_add_instance(int32_t sid, const uint8_t *desc, uint32_t desc_len);
++int32_t orca_session_end_object(int32_t sid);
++int32_t orca_session_prepare(int32_t sid);
++uint32_t orca_session_step(int32_t sid, uint8_t *out, uint32_t out_len);
++uint32_t orca_session_last_need(int32_t sid);
++uint64_t orca_session_progress(int32_t sid);
++void orca_session_cancel(int32_t sid);
++void orca_session_destroy(int32_t sid);
++uint32_t orca_session_result(int32_t sid, uint8_t *out, uint32_t out_len);
++int32_t orca_session_export_begin(int32_t sid, const uint8_t *opts, uint32_t opts_len);
++uint32_t orca_session_memory_stats(int32_t sid, uint32_t *out, uint32_t out_len);
++int32_t orca_support_preview(const uint8_t *config_json, uint32_t config_json_len, const uint8_t *runtime, uint32_t runtime_len, const uint8_t *object_desc, uint32_t object_desc_len, const float *verts, uint32_t verts_len, const uint32_t *idx, uint32_t idx_len, const uint8_t *paint, uint32_t paint_len, uint8_t *out, uint32_t out_len);
++uint32_t orca_support_preview_last_need(void);
++int32_t orca_probe_add(int32_t a, int32_t b);
++int32_t orca_probe_report(int32_t layers, uint8_t *out, uint32_t out_len);
++int32_t orca_probe_checksum(int32_t iterations);
++
++/* Blood runtime scratch exports (used by the JS glue). */
++uint32_t blood_alloc(uint32_t size, uint32_t align);
++void blood_free(uint32_t ptr, uint32_t size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ORCA_SLICER_ABI_H */
+diff --git a/src/slic3r/GUI/PostProcessor.cpp b/src/slic3r/GUI/PostProcessor.cpp
+index f304fe52..a4e0e88e 100644
+--- a/src/slic3r/GUI/PostProcessor.cpp
++++ b/src/slic3r/GUI/PostProcessor.cpp
+@@ -522,6 +522,20 @@ static bool run_post_process_scripts_impl(
+ bool run_post_process_scripts(
+     std::string& src_path, bool make_copy, const std::string& host, std::string& output_name, const DynamicPrintConfig& config)
+ {
++#ifdef __EMSCRIPTEN__
++    // No subprocesses or Python plugins in the browser build: report the configured scripts and skip them.
++    {
++        const auto *post_process_scripts = config.opt<ConfigOptionStrings>("post_process");
++        if (post_process_scripts != nullptr)
++            for (const std::string &script : post_process_scripts->values)
++                BOOST_LOG_TRIVIAL(warning) << "Post-processing scripts are not supported in the browser build; skipping: " << script;
++        const auto *pipeline_plugins = config.opt<ConfigOptionStrings>("slicing_pipeline_plugin");
++        if (pipeline_plugins != nullptr)
++            for (const std::string &plugin : pipeline_plugins->values)
++                BOOST_LOG_TRIVIAL(warning) << "Post-processing plugins are not supported in the browser build; skipping: " << plugin;
++        return false;
++    }
++#endif
+     try {
+         return run_post_process_scripts_impl(src_path, make_copy, host, output_name, config);
+     } catch (const CanceledException&) {

@@ -1,0 +1,16 @@
+--- a/browser-build/CMakeLists.txt
++++ b/browser-build/CMakeLists.txt
+@@ -526,8 +526,11 @@
+ {
+ #ifdef __EMSCRIPTEN__
+     // The browser build asks no app-version server: the tab always runs the version Boolean3d hosts and a desktop
+-    // installer means nothing there. Help > Check for update says it is current.
+-    if (by_user) no_new_version();
++    // installer means nothing there. Help > Check for update says the check is unavailable offline.
++    if (by_user) {
++        InfoDialog dlg(mainframe, _L(\"Info\"), _L(\"Update check is unavailable in the browser build.\"));
++        dlg.ShowModal();
++    }
+     return;
+ #endif // __EMSCRIPTEN__"
+     FIND "    auto should_load_networking_plugin = app_config->get_bool(\"installed_networking\");"

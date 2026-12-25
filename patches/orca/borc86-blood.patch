@@ -1,0 +1,106 @@
+--- a/src/infill/crosshatch.blood
++++ b/src/infill/crosshatch.blood
+@@ -124,12 +124,13 @@
+             mut_repeat_ratio = if r < 0.2 { 0.2 } else if r > 1.0 { 1.0 } else { r }
+         }
+         let polylines = ch_infill_layers(job.z, mut_repeat_ratio, mut_line_spacing, bb.width(), bb.height())
++        let pattern: Vec<Polyline> = []
+         for pl in move polylines {
+             let mut_pl = move pl
+             mut_pl.translate(bb.min.x, bb.min.y)
+-            out.push(move mut_pl)
++            pattern.push(move mut_pl)
+         }
+-        let multi = multiline_fill(out, job)
++        let multi = multiline_fill(pattern, job)
+         let clipped = clip_polylines_to_expolygon(multi, rot_ex)
+         let joined = join_cut_outlines(clipped, job)
+         let minlength = 0.8 * job.spacing
+@@ -167,3 +168,27 @@
+     for l in lines { total += l.length() }
+     assert total > 50.0
+ }
++
++test "crosshatch stays inside the surface" {
++    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
++    let job = FillJob {
++        pattern: IP_CROSS_HATCH
++        density: 0.15
++        spacing: 0.45
++        angle: 0.7853981633974483
++        z: 1.0
++        dont_adjust: true
++        anchor_length: 0.0
++        anchor_length_max: 0.0
++        layer_id: 5
++        has_layer_id: true
++    }
++    let lines = fill_surface(IP_CROSS_HATCH, ex, job)
++    assert lines.len() > 0
++    for l in lines {
++        for p in l.points {
++            assert p.x >= -0.01 && p.x <= 20.01
++            assert p.y >= -0.01 && p.y <= 20.01
++        }
++    }
++}
+--- a/src/infill/gyroid.blood
++++ b/src/infill/gyroid.blood
+@@ -245,9 +245,8 @@
+             current += 1
+         }
+     }
+-    let base_len = wave.len()
+     let c: u64 = 1
+-    while c < base_len && wave[wave.len() - 1].0 < mut_max_u {
++    while c < wave.len() && wave[wave.len() - 1].0 < mut_max_u {
+         let p = wave[c]
+         wave.push((p.0 + 2.0 * PI, p.1))
+         c += 1
+@@ -292,12 +291,13 @@
+         let width = std.f64.ceil(bb.width() / distance) + 1.0
+         let height = std.f64.ceil(bb.height() / distance) + 1.0
+         let waves = tpmsd_make_waves(job.z, density_adjusted, job.spacing, width, height)
++        let pattern: Vec<Polyline> = []
+         for pl in move waves {
+             let mut_pl = move pl
+             mut_pl.translate(bb.min.x, bb.min.y)
+-            out.push(move mut_pl)
++            pattern.push(move mut_pl)
+         }
+-        let multi = multiline_fill(out, job)
++        let multi = multiline_fill(pattern, job)
+         let clipped = clip_polylines_to_expolygon(multi, rot_ex)
+         let joined = join_close_ends(clipped, 1e-6, true)
+         let minlength = 0.8 * job.spacing
+@@ -563,6 +563,30 @@
+     let total = 0.0
+     for l in lines { total += l.length() }
+     assert total > 100.0
++}
++
++test "tpms d stays inside the surface" {
++    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
++    let job = FillJob {
++        pattern: IP_TPMS_D
++        density: 0.15
++        spacing: 0.45
++        angle: 0.7853981633974483
++        z: 1.0
++        dont_adjust: true
++        anchor_length: 0.0
++        anchor_length_max: 0.0
++        layer_id: 5
++        has_layer_id: true
++    }
++    let lines = fill_surface(IP_TPMS_D, ex, job)
++    assert lines.len() > 0
++    for l in lines {
++        for p in l.points {
++            assert p.x >= -0.01 && p.x <= 20.01
++            assert p.y >= -0.01 && p.y <= 20.01
++        }
++    }
+ }
+ 
+ test "tpms fk fills a square" {

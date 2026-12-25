@@ -1,0 +1,26 @@
+# Patches — OrcaSlicer GUI build
+
+The GUI compiled into `index.html` is **OrcaSlicer nightly 2.6.0-dev (commit `c7358b6`)**,
+built with Emscripten (single-threaded, JSPI) after applying the patches in this folder to
+the upstream tree (<https://github.com/OrcaSlicer/OrcaSlicer>, AGPL-3.0). Upstream OrcaSlicer
+plus these patches is the corresponding source of the GUI binary embedded in `index.html`.
+
+- `browser-port/` — the browser port patches applied to the OrcaSlicer tree and its build
+  system: `orcaslicer-nightly.patch`, `orcaslicer-st.patch` (single-threaded build),
+  `blood-shim-nightly.patch` (libslic3r → Blood C ABI shim), `orcaslicer-presets-blood.patch`,
+  `orcaslicer-preview-blood.patch`, `tbb-serial-st.patch` (serial oneTBB shim),
+  `borc61-language-switch.patch`, `engine-nightly.patch`, `muon3d-engine.patch`,
+  `orcaslicer.patch`; and `wxwidgets.patch` (applies to wxWidgets 3.1.5 ST).
+- `orca/` — the per-task patches applied on top for the final build: BORC-70
+  (`borc70-browser-port.patch`), BORC-71 (`borc71-gui.patch`), BORC-72 (`borc72-orca.patch`,
+  `borc72-browser-port.patch`), BORC-74 (`handoff-cmake-borc74-only.patch`), BORC-75
+  (`handoff-wx-canvas.patch`), BORC-76 (`borc76-orca.patch`, `borc76-app-fonts.patch`,
+  `borc76-loader.patch`), BORC-77 (`borc77-orca.patch`), BORC-81 (`borc81-blood.patch`, the
+  `orca_geom` dep in `src/gcode/package.blood`, already applied in this repo's `src/`),
+  BORC-84 (`borc84-orca.patch`, `borc84-browser-port.patch`), BORC-85 (`borc85-orca.patch`),
+  BORC-86 (`borc86-orca.patch`, `borc86-browser-port.patch`, `borc86-blood.patch`).
+  `borc79-*.patch` are the optional lazy-font patches, **not** included in the final build.
+
+The Blood backend (the libslic3r port) lives in this repo under `src/`, with the C ABI header
+in `include/orca_slicer_abi.h` and the build scripts in `tools/`. The single-file loader and
+embedding code are in `web/` and `tools/embed.mjs`.

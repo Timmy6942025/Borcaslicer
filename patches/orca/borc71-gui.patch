@@ -1,0 +1,933 @@
+diff -ruN a/browser-build/CMakeLists.txt b/browser-build/CMakeLists.txt
+--- a/browser-build/CMakeLists.txt	2026-12-25 03:08:57
++++ b/browser-build/CMakeLists.txt	2026-12-25 03:08:57
+@@ -98,6 +98,60 @@
+ option(ORCA_BLOOD_ONLY "drop the C++ slicing/export/support-preview fallbacks (Blood owns them)" OFF)
+ if (ORCA_BLOOD_ONLY)
+     target_compile_definitions(libslic3r PRIVATE ORCA_BLOOD_ONLY)
++    # BORC-71: calibration model generation and wipe-tower helpers are Blood's (gcode/calib.blood,
++    # gcode/wipe_tower.blood). Drop the C++ implementations and compile the thin proxies that call
++    # the Blood exports orca_calib_call / orca_wipe_tower_call.
++    get_target_property(_blood_src libslic3r SOURCES)
++    list(FILTER _blood_src EXCLUDE REGEX "libslic3r/calib\\.cpp$")
++    list(FILTER _blood_src EXCLUDE REGEX "libslic3r/GCode/WipeTower\\.cpp$")
++    list(FILTER _blood_src EXCLUDE REGEX "libslic3r/GCode/WipeTower2\\.cpp$")
++    list(FILTER _blood_src EXCLUDE REGEX "libslic3r/GCode/WipeTowerEstimate\\.cpp$")
++    list(APPEND _blood_src "${CMAKE_CURRENT_SOURCE_DIR}/blood/calib_blood.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/blood/wipe_tower_blood.cpp")
++    set_property(TARGET libslic3r PROPERTY SOURCES ${_blood_src})
++    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/blood/calib_blood.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/blood/wipe_tower_blood.cpp"
++        TARGET_DIRECTORY libslic3r PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/blood")
++    # BORC-71: PrintBlood.cpp carries the calib-params and custom-gcode JSON blobs in the runtime
++    # descriptor and declares the two new bridge exports.
++    orca_gui_patch(libslic3r libslic3r/PrintBlood.cpp
++        FIND "#include \"PrintBlood.hpp\"
++
++#include \"orca_slicer_abi.h\""
++        REPLACE "#include \"PrintBlood.hpp\"
++
++#include \"orca_slicer_abi.h\"
++
++#include \"blood_bridge.hpp\""
++        FIND "int      orca_blood_preset_index_build(const uint8_t *payload, uint32_t payload_len, uint8_t *out, uint32_t out_cap);"
++        REPLACE "int      orca_blood_preset_index_build(const uint8_t *payload, uint32_t payload_len, uint8_t *out, uint32_t out_cap);
++int      orca_blood_calib_call(int op, const uint8_t *payload, uint32_t payload_len, const uint8_t *config, uint32_t config_len, uint8_t *out, uint32_t out_cap);
++int      orca_blood_wipe_tower_call(int op, const uint8_t *payload, uint32_t payload_len, const uint8_t *config, uint32_t config_len, uint8_t *out, uint32_t out_cap);"
++        FIND "static int      orca_blood_preset_index_build(const uint8_t *, uint32_t, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }"
++        REPLACE "static int      orca_blood_preset_index_build(const uint8_t *, uint32_t, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_calib_call(int, const uint8_t *, uint32_t, const uint8_t *, uint32_t, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }
++static int      orca_blood_wipe_tower_call(int, const uint8_t *, uint32_t, const uint8_t *, uint32_t, uint8_t *, uint32_t) { return ORCA_E_UNSUPPORTED; }"
++        FIND "    rt.curr_plate_index = static_cast<uint32_t>(print.model().curr_plate_index);
++    // Optional trailing JSON blobs (calib params, filament info, custom gcodes, wipe tower) are
++    // filled in Phase 1; their lengths stay 0 here.
++    ByteWriter w;
++    w.pod(rt);
++    return w.buf;
++}"
++        REPLACE "    rt.curr_plate_index = static_cast<uint32_t>(print.model().curr_plate_index);
++    // BORC-71: trailing JSON blobs, in the order the Blood runtime reader expects: calib params,
++    // extruder filament info, nozzle loaded info, reported capabilities, geometric unprintable,
++    // custom gcodes, wipe tower. Only calib params and custom gcodes are filled in.
++    const std::string calib_json  = blood_bridge::calib_params_to_json(print.calib_params());
++    const std::string custom_json = blood_bridge::custom_gcodes_to_json(print.model().get_curr_plate_custom_gcodes());
++    rt.calib_params_len  = static_cast<uint32_t>(calib_json.size());
++    rt.custom_gcodes_len = static_cast<uint32_t>(custom_json.size());
++    ByteWriter w;
++    w.pod(rt);
++    w.str(calib_json);
++    w.str(custom_json);
++    return w.buf;
++}")
++    set_source_files_properties("${CMAKE_BINARY_DIR}/gui-patched/libslic3r/PrintBlood.cpp"
++        TARGET_DIRECTORY libslic3r PROPERTIES INCLUDE_DIRECTORIES "${ORCA_SRC}/src/libslic3r;${CMAKE_CURRENT_SOURCE_DIR}/blood")
+     # The same edits are in patches/orcaslicer-st.patch for a tree that applies it to src/libslic3r; skip the
+     # generated copies when the source already carries them.
+     file(READ "${ORCA_SRC}/src/libslic3r/Print.cpp" _blood_print_src)
+diff -ruN a/browser-build/blood/blood_bridge.hpp b/browser-build/blood/blood_bridge.hpp
+--- a/browser-build/blood/blood_bridge.hpp	1970-01-01 01:00:00
++++ b/browser-build/blood/blood_bridge.hpp	2026-12-25 03:08:57
+@@ -0,0 +1,127 @@
++// BORC-71: shared helpers for the C++ proxies that call the Blood calibration and wipe-tower
++// exports (orca_calib_call / orca_wipe_tower_call). JSON in, JSON/string out.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include <nlohmann/json.hpp>
++
++#include "Config.hpp"
++#include "CustomGCode.hpp"
++#include "calib.hpp"
++
++namespace Slic3r {
++namespace blood_bridge {
++
++// The flattened preset JSON ConfigBase::save_to_json writes (Config.cpp), into a string: scalar
++// options as their serialized string, vector options as arrays of strings. Blood's config cursor
++// reads both (pipeline/config.blood).
++inline std::string config_to_json(const ConfigBase &config) {
++    nlohmann::json j;
++    j["version"] = "";
++    j["name"]    = "config";
++    j["from"]    = "system";
++    for (const std::string &opt_key : config.keys()) {
++        const ConfigOption *opt = config.option(opt_key);
++        if (opt == nullptr) continue;
++        if (opt->is_scalar()) {
++            if (opt->type() == coString && opt_key != "bed_custom_texture" && opt_key != "bed_custom_model")
++                j[opt_key] = dynamic_cast<const ConfigOptionString *>(opt)->value;
++            else
++                j[opt_key] = opt->serialize();
++        } else {
++            const ConfigOptionVectorBase *vec = static_cast<const ConfigOptionVectorBase *>(opt);
++            j[opt_key] = vec->vserialize();
++        }
++    }
++    return j.dump();
++}
++
++// Calib_Params wire shape read by CalibParams.from_json (gcode/calib.blood).
++inline std::string calib_params_to_json(const Calib_Params &p) {
++    nlohmann::json j;
++    j["mode"]               = static_cast<int>(p.mode);
++    j["filament_id"]        = p.filament_id;
++    j["extruder_id"]        = p.extruder_id;
++    j["start"]              = p.start;
++    j["end"]                = p.end;
++    j["step"]               = p.step;
++    j["print_numbers"]      = p.print_numbers;
++    j["freqStartX"]         = p.freqStartX;
++    j["freqEndX"]           = p.freqEndX;
++    j["freqStartY"]         = p.freqStartY;
++    j["freqEndY"]           = p.freqEndY;
++    j["test_model"]         = p.test_model;
++    j["shaper_type"]        = p.shaper_type;
++    j["accelerations"]      = p.accelerations;
++    j["speeds"]             = p.speeds;
++    j["vfa_layer_height"]   = p.vfa_layer_height;
++    j["nozzle_based_resize"] = p.nozzle_based_resize;
++    return j.dump();
++}
++
++inline Calib_Params calib_params_from_json(const std::string &s) {
++    Calib_Params p;
++    if (s.empty()) return p;
++    try {
++        const nlohmann::json j = nlohmann::json::parse(s);
++        p.mode               = static_cast<CalibMode>(j.value("mode", 0));
++        p.filament_id        = j.value("filament_id", 0);
++        p.extruder_id        = j.value("extruder_id", 0);
++        p.start              = j.value("start", 0.0);
++        p.end                = j.value("end", 1.0);
++        p.step               = j.value("step", 0.1);
++        p.print_numbers      = j.value("print_numbers", false);
++        p.freqStartX         = j.value("freqStartX", 0.0);
++        p.freqEndX           = j.value("freqEndX", 1.0);
++        p.freqStartY         = j.value("freqStartY", 0.0);
++        p.freqEndY           = j.value("freqEndY", 1.0);
++        p.test_model         = j.value("test_model", 0);
++        p.shaper_type        = j.value("shaper_type", std::string());
++        p.accelerations      = j.value("accelerations", std::vector<double>());
++        p.speeds             = j.value("speeds", std::vector<double>());
++        p.vfa_layer_height   = j.value("vfa_layer_height", 0.0);
++        p.nozzle_based_resize = j.value("nozzle_based_resize", true);
++    } catch (...) {
++    }
++    return p;
++}
++
++// CustomGCode::Info wire shape read by CustomGCodeInfo.from_json_strict (gcode/custom.blood).
++inline std::string custom_gcodes_to_json(const CustomGCode::Info &info) {
++    nlohmann::json j;
++    const char *mode = "Undef";
++    switch (info.mode) {
++        case CustomGCode::SingleExtruder: mode = "SingleExtruder"; break;
++        case CustomGCode::MultiAsSingle:  mode = "MultiAsSingle"; break;
++        case CustomGCode::MultiExtruder:  mode = "MultiExtruder"; break;
++        default: break;
++    }
++    j["mode"] = mode;
++    nlohmann::json gcodes = nlohmann::json::array();
++    for (const CustomGCode::Item &item : info.gcodes) {
++        const char *type = "Unknown";
++        switch (item.type) {
++            case CustomGCode::ColorChange: type = "ColorChange"; break;
++            case CustomGCode::PausePrint:  type = "PausePrint"; break;
++            case CustomGCode::ToolChange:  type = "ToolChange"; break;
++            case CustomGCode::Template:    type = "Template"; break;
++            case CustomGCode::Custom:      type = "Custom"; break;
++            default: break;
++        }
++        nlohmann::json g;
++        g["type"]     = type;
++        g["print_z"]  = item.print_z;
++        g["color"]    = item.color;
++        g["extruder"] = item.extruder;
++        g["extra"]    = item.extra;
++        gcodes.push_back(std::move(g));
++    }
++    j["gcodes"] = std::move(gcodes);
++    return j.dump();
++}
++
++} // namespace blood_bridge
++} // namespace Slic3r
+diff -ruN a/browser-build/blood/calib_blood.cpp b/browser-build/blood/calib_blood.cpp
+--- a/browser-build/blood/calib_blood.cpp	1970-01-01 01:00:00
++++ b/browser-build/blood/calib_blood.cpp	2026-12-25 03:08:57
+@@ -0,0 +1,336 @@
++// BORC-71: calibration model generation and calibration dialog rules are Blood's (gcode/calib.blood).
++// Under ORCA_BLOOD_ONLY libslic3r/calib.cpp is excluded and this proxy implements the same C++ API
++// on top of the Blood export orca_calib_call (bridge/calib_bridge.blood).
++#include "calib.hpp"
++
++#include "BoundingBox.hpp"
++#include "Config.hpp"
++#include "CustomGCode.hpp"
++#include "Exception.hpp"
++#include "Flow.hpp"
++#include "Model.hpp"
++#include "Preset.hpp"
++#include "PrintConfig.hpp"
++#include "Utils.hpp"
++
++#include "blood_bridge.hpp"
++
++#include <nlohmann/json.hpp>
++
++#include <cmath>
++#include <string>
++#include <vector>
++
++#ifdef __EMSCRIPTEN__
++extern "C" {
++int orca_blood_calib_call(int op, const uint8_t *payload, uint32_t payload_len, const uint8_t *config, uint32_t config_len,
++                          uint8_t *out, uint32_t out_cap);
++}
++#else
++static int orca_blood_calib_call(int, const uint8_t *, uint32_t, const uint8_t *, uint32_t, uint8_t *, uint32_t) { return -10; }
++#endif
++
++namespace Slic3r {
++
++namespace {
++
++constexpr int CALIB_OP_FIND_OPTIMAL_PA_SPEED = 1;
++constexpr int CALIB_OP_HAS_JUNCTION_DEVIATION = 2;
++constexpr int CALIB_OP_DEFAULT_PARAMS = 3;
++constexpr int CALIB_OP_CORNERING_END_LIMITS = 4;
++constexpr int CALIB_OP_CLAMP_TEMP = 5;
++constexpr int CALIB_OP_ROUND_TEMP = 6;
++constexpr int CALIB_OP_CHECK_PARAMS = 7;
++constexpr int CALIB_OP_BELT_TEMP_TOWER_ASSET = 8;
++constexpr int CALIB_OP_VFA_CANDIDATE_LAYER_HEIGHTS = 9;
++constexpr int CALIB_OP_FIT_VFA_SPEED = 10;
++constexpr int CALIB_OP_PA_PATTERN_EVAL = 11;
++constexpr int CALIB_OP_PA_LINE_PRINT_EXTENTS = 12;
++
++std::string calib_call(int op, const std::string &payload, const std::string &config) {
++    std::vector<uint8_t> out(64 * 1024);
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        const int r = orca_blood_calib_call(op, reinterpret_cast<const uint8_t *>(payload.data()), static_cast<uint32_t>(payload.size()),
++                                            reinterpret_cast<const uint8_t *>(config.data()), static_cast<uint32_t>(config.size()),
++                                            out.data(), static_cast<uint32_t>(out.size()));
++        if (r < 0)
++            throw Slic3r::RuntimeError("Blood calib_call failed (op " + std::to_string(op) + ", error " + std::to_string(r) + ")");
++        if (static_cast<size_t>(r) <= out.size())
++            return std::string(reinterpret_cast<const char *>(out.data()), static_cast<size_t>(r));
++        out.resize(static_cast<size_t>(r));
++    }
++    throw Slic3r::RuntimeError("Blood calib_call output did not fit (op " + std::to_string(op) + ")");
++}
++
++nlohmann::json parse_json(const std::string &s, int op) {
++    try {
++        return nlohmann::json::parse(s);
++    } catch (...) {
++        throw Slic3r::RuntimeError("Blood calib_call returned invalid JSON (op " + std::to_string(op) + ")");
++    }
++}
++
++std::string pa_pattern_query_json(const Calib_Params &params, const DynamicPrintConfig &config, const Vec3d &starting_point) {
++    nlohmann::json st;
++    st["params"]         = nlohmann::json::parse(blood_bridge::calib_params_to_json(params));
++    st["config"]         = nlohmann::json::parse(blood_bridge::config_to_json(config));
++    st["starting_point"] = {starting_point(0), starting_point(1)};
++    st["start_fixed"]    = true;
++    st["generate"]       = false;
++    return st.dump();
++}
++
++std::string pa_pattern_state_json(const Calib_Params &params, const DynamicPrintConfig &config, bool is_bbl, const Vec3d &origin,
++                                  const BoundingBoxf3 &bbox, int volume_extruder_id, const Vec3d &starting_point, bool start_fixed,
++                                  bool generate) {
++    nlohmann::json st;
++    st["params"]             = nlohmann::json::parse(blood_bridge::calib_params_to_json(params));
++    st["config"]             = nlohmann::json::parse(blood_bridge::config_to_json(config));
++    st["is_bbl"]             = is_bbl;
++    st["origin"]             = {origin(0), origin(1)};
++    st["bbox_min"]           = {bbox.min.x(), bbox.min.y()};
++    st["bbox_max"]           = {bbox.max.x(), bbox.max.y()};
++    st["volume_extruder_id"] = volume_extruder_id;
++    st["starting_point"]     = {starting_point(0), starting_point(1)};
++    st["start_fixed"]        = start_fixed;
++    st["generate"]           = generate;
++    return st.dump();
++}
++
++nlohmann::json pa_pattern_eval(const Calib_Params &params, const DynamicPrintConfig &config, const Vec3d &starting_point) {
++    return parse_json(calib_call(CALIB_OP_PA_PATTERN_EVAL, pa_pattern_query_json(params, config, starting_point), "{}"),
++                      CALIB_OP_PA_PATTERN_EVAL);
++}
++
++} // namespace
++
++// ---- calibration dialog rules (calib.cpp free functions) --------------------------------------
++
++bool has_junction_deviation(const DynamicPrintConfig &printer) {
++    return calib_call(CALIB_OP_HAS_JUNCTION_DEVIATION, "{}", blood_bridge::config_to_json(printer)) == "1";
++}
++
++Calib_Params calib_default_params(CalibMode mode, const DynamicPrintConfig &printer, bool bowden) {
++    nlohmann::json p;
++    p["mode"]   = static_cast<int>(mode);
++    p["bowden"] = bowden;
++    Calib_Params out = blood_bridge::calib_params_from_json(
++        calib_call(CALIB_OP_DEFAULT_PARAMS, p.dump(), blood_bridge::config_to_json(printer)));
++    out.mode = mode;
++    return out;
++}
++
++std::pair<double, double> cornering_end_limits(const DynamicPrintConfig &printer) {
++    const nlohmann::json j = parse_json(calib_call(CALIB_OP_CORNERING_END_LIMITS, "{}", blood_bridge::config_to_json(printer)),
++                                        CALIB_OP_CORNERING_END_LIMITS);
++    if (!j.is_array() || j.size() < 2) return {0.0, 0.0};
++    return {j[0].get<double>(), j[1].get<double>()};
++}
++
++double clamp_calib_temp(double temperature) {
++    nlohmann::json p;
++    p["value"] = temperature;
++    return std::stod(calib_call(CALIB_OP_CLAMP_TEMP, p.dump(), "{}"));
++}
++
++double round_calib_temp(double temperature) {
++    nlohmann::json p;
++    p["value"] = temperature;
++    return std::stod(calib_call(CALIB_OP_ROUND_TEMP, p.dump(), "{}"));
++}
++
++CalibParamsError check_calib_params(const Calib_Params &params, const DynamicPrintConfig &printer) {
++    nlohmann::json p;
++    p["params"]  = nlohmann::json::parse(blood_bridge::calib_params_to_json(params));
++    p["printer"] = nlohmann::json::parse(blood_bridge::config_to_json(printer));
++    const int e = std::stoi(calib_call(CALIB_OP_CHECK_PARAMS, p.dump(), "{}"));
++    switch (e) {
++        case 1: return CalibParamsError::Range;
++        case 2: return CalibParamsError::Damping;
++        case 3: return CalibParamsError::AccelBelowSpeed;
++        case 4: return CalibParamsError::BeltMethod;
++        default: return CalibParamsError::None;
++    }
++}
++
++std::string belt_temp_tower_asset(const Calib_Params &params) {
++    nlohmann::json p;
++    p["params"] = nlohmann::json::parse(blood_bridge::calib_params_to_json(params));
++    const std::string file = calib_call(CALIB_OP_BELT_TEMP_TOWER_ASSET, p.dump(), "{}");
++    return Slic3r::resources_dir() + "/calib/temperature_tower/" + file;
++}
++
++std::vector<double> vfa_candidate_layer_heights(const PresetCollection &prints, const DynamicPrintConfig &printer, int extruder_id) {
++    nlohmann::json presets = nlohmann::json::array();
++    for (const Preset &preset : prints.get_presets()) {
++        nlohmann::json pj;
++        pj["compatible"] = preset.is_compatible;
++        pj["is_default"] = preset.is_default;
++        const auto *lh_opt = preset.config.option<ConfigOptionFloat>("layer_height");
++        pj["layer_height"] = lh_opt != nullptr ? lh_opt->value : 0.0;
++        presets.push_back(std::move(pj));
++    }
++    nlohmann::json p;
++    p["presets"]     = std::move(presets);
++    p["printer"]     = nlohmann::json::parse(blood_bridge::config_to_json(printer));
++    p["extruder_id"] = extruder_id;
++    const nlohmann::json j = parse_json(calib_call(CALIB_OP_VFA_CANDIDATE_LAYER_HEIGHTS, p.dump(), "{}"),
++                                        CALIB_OP_VFA_CANDIDATE_LAYER_HEIGHTS);
++    std::vector<double> out;
++    if (j.is_array())
++        for (const auto &v : j) out.push_back(v.get<double>());
++    return out;
++}
++
++VfaSpeedFit fit_vfa_speed(const Calib_Params &params, const DynamicPrintConfig &printer, const DynamicPrintConfig &print,
++                          const DynamicPrintConfig &filament, bool auto_adjust, const std::vector<double> &candidate_layer_heights) {
++    nlohmann::json p;
++    p["params"]      = nlohmann::json::parse(blood_bridge::calib_params_to_json(params));
++    p["printer"]     = nlohmann::json::parse(blood_bridge::config_to_json(printer));
++    p["print"]       = nlohmann::json::parse(blood_bridge::config_to_json(print));
++    p["filament"]    = nlohmann::json::parse(blood_bridge::config_to_json(filament));
++    p["auto_adjust"] = auto_adjust;
++    p["candidates"]  = candidate_layer_heights;
++    const nlohmann::json j = parse_json(calib_call(CALIB_OP_FIT_VFA_SPEED, p.dump(), "{}"), CALIB_OP_FIT_VFA_SPEED);
++    VfaSpeedFit fit;
++    fit.kind          = static_cast<VfaSpeedFit::Kind>(j.value("kind", 0));
++    fit.max_vol_speed = j.value("max_vol_speed", 0.0);
++    fit.default_lh    = j.value("default_lh", 0.0);
++    fit.speed_limit   = j.value("speed_limit", 0.0);
++    fit.layer_height  = j.value("layer_height", 0.0);
++    fit.end           = j.value("end", 0.0);
++    return fit;
++}
++
++// ---- CalibPressureAdvance ----------------------------------------------------------------------
++
++float CalibPressureAdvance::find_optimal_PA_speed(const DynamicPrintConfig &config, double line_width, double layer_height,
++                                                  int extruder_id, int filament_idx) {
++    nlohmann::json p;
++    p["line_width"]   = line_width;
++    p["layer_height"] = layer_height;
++    p["extruder_id"]  = extruder_id;
++    p["filament_idx"] = filament_idx;
++    return static_cast<float>(std::stod(calib_call(CALIB_OP_FIND_OPTIMAL_PA_SPEED, p.dump(), blood_bridge::config_to_json(config))));
++}
++
++// ---- CalibPressureAdvancePattern ---------------------------------------------------------------
++
++CalibPressureAdvancePattern::CalibPressureAdvancePattern(const Calib_Params &params, const DynamicPrintConfig &config, bool is_bbl_machine,
++                                                         const ModelObject &object, const Vec3d &origin)
++    : m_params(params), CalibPressureAdvance(config) {
++    this->m_draw_digit_mode = DrawDigitMode::Bottom_To_Top;
++    m_filament_idx          = params.filament_id;
++    m_extruder_idx          = params.extruder_id;
++
++    m_config = config;
++    m_config.apply(object.config.get(), true);
++    m_config.apply(object.volumes.front()->config.get(), true);
++
++    const BoundingBoxf3 bbox = object.instance_bounding_box(*object.instances.front(), false);
++    const nlohmann::json j = parse_json(calib_call(CALIB_OP_PA_PATTERN_EVAL,
++                                                   pa_pattern_state_json(m_params, m_config, is_bbl_machine, origin, bbox,
++                                                                         object.volumes.front()->extruder_id(), m_starting_point,
++                                                                         m_is_start_point_fixed, false),
++                                                   "{}"),
++                                        CALIB_OP_PA_PATTERN_EVAL);
++    const auto sp = j.at("starting_point");
++    m_starting_point = Vec3d(sp[0].get<double>(), sp[1].get<double>(), 0.0);
++}
++
++Vec3d CalibPressureAdvancePattern::handle_pos_offset() const {
++    const nlohmann::json j = pa_pattern_eval(m_params, m_config, m_starting_point);
++    const auto h = j.at("handle_pos_offset");
++    return Vec3d(h[0].get<double>(), h[1].get<double>(), h[2].get<double>());
++}
++
++double CalibPressureAdvancePattern::flow_val() const {
++    return pa_pattern_eval(m_params, m_config, m_starting_point).at("flow_val").get<double>();
++}
++
++CustomGCode::Info CalibPressureAdvancePattern::generate_custom_gcodes(const DynamicPrintConfig &config, bool is_bbl_machine,
++                                                                      const ModelObject &object, const Vec3d &origin) {
++    m_config = config;
++    m_config.apply(object.config.get(), true);
++    m_config.apply(object.volumes.front()->config.get(), true);
++
++    const BoundingBoxf3 bbox = object.instance_bounding_box(*object.instances.front(), false);
++    const nlohmann::json j = parse_json(calib_call(CALIB_OP_PA_PATTERN_EVAL,
++                                                   pa_pattern_state_json(m_params, m_config, is_bbl_machine, origin, bbox,
++                                                                         object.volumes.front()->extruder_id(), m_starting_point,
++                                                                         m_is_start_point_fixed, true),
++                                                   "{}"),
++                                        CALIB_OP_PA_PATTERN_EVAL);
++    if (!m_is_start_point_fixed) {
++        const auto sp = j.at("starting_point");
++        m_starting_point = Vec3d(sp[0].get<double>(), sp[1].get<double>(), 0.0);
++    }
++
++    CustomGCode::Info info;
++    const std::string mode = j.value("mode", std::string("SingleExtruder"));
++    if (mode == "SingleExtruder") info.mode = CustomGCode::SingleExtruder;
++    else if (mode == "MultiAsSingle") info.mode = CustomGCode::MultiAsSingle;
++    else if (mode == "MultiExtruder") info.mode = CustomGCode::MultiExtruder;
++    else info.mode = CustomGCode::Undef;
++
++    const auto gcodes = j.find("gcodes");
++    if (gcodes != j.end() && gcodes->is_array()) {
++        for (const auto &g : *gcodes) {
++            CustomGCode::Item item;
++            item.print_z = g.value("print_z", 0.0);
++            const std::string t = g.value("type", std::string("Custom"));
++            if (t == "ColorChange") item.type = CustomGCode::ColorChange;
++            else if (t == "PausePrint") item.type = CustomGCode::PausePrint;
++            else if (t == "ToolChange") item.type = CustomGCode::ToolChange;
++            else if (t == "Template") item.type = CustomGCode::Template;
++            else if (t == "Custom") item.type = CustomGCode::Custom;
++            else item.type = CustomGCode::Unknown;
++            item.color    = g.value("color", std::string());
++            item.extruder = g.value("extruder", 0);
++            item.extra    = g.value("extra", std::string());
++            info.gcodes.push_back(std::move(item));
++        }
++    }
++    return info;
++}
++
++void CalibPressureAdvancePattern::set_start_offset(const Vec3d &offset) {
++    m_starting_point       = offset;
++    m_is_start_point_fixed = true;
++}
++
++Vec3d CalibPressureAdvancePattern::get_start_offset() {
++    return m_starting_point;
++}
++
++double CalibPressureAdvancePattern::line_width_first_layer() const {
++    const double nozzle_diameter = m_config.opt_float("nozzle_diameter", m_extruder_idx);
++    const double width           = m_config.get_abs_value("initial_layer_line_width", nozzle_diameter);
++    if (width <= 0.)
++        return Flow::auto_extrusion_width(frExternalPerimeter, nozzle_diameter);
++    return width;
++}
++
++double CalibPressureAdvancePattern::line_width() const {
++    const double nozzle_diameter = m_config.opt_float("nozzle_diameter", m_extruder_idx);
++    const double width           = m_config.get_abs_value("line_width", nozzle_diameter);
++    if (width <= 0.)
++        return Flow::auto_extrusion_width(frExternalPerimeter, nozzle_diameter);
++    return width;
++}
++
++// print_size_x() is inline in calib.hpp as object_size_x() + pattern_shift(); Blood returns the
++// whole print_size_x, so object_size_x carries it and pattern_shift stays zero.
++double CalibPressureAdvancePattern::object_size_x() const {
++    return pa_pattern_eval(m_params, m_config, m_starting_point).at("print_size_x").get<double>();
++}
++
++double CalibPressureAdvancePattern::pattern_shift() const {
++    return 0.0;
++}
++
++double CalibPressureAdvancePattern::object_size_y() const {
++    return pa_pattern_eval(m_params, m_config, m_starting_point).at("print_size_y").get<double>();
++}
++
++} // namespace Slic3r
+diff -ruN a/browser-build/blood/wipe_tower_blood.cpp b/browser-build/blood/wipe_tower_blood.cpp
+--- a/browser-build/blood/wipe_tower_blood.cpp	1970-01-01 01:00:00
++++ b/browser-build/blood/wipe_tower_blood.cpp	2026-12-25 03:08:57
+@@ -0,0 +1,294 @@
++// BORC-71: wipe-tower footprint estimation and placement helpers are Blood's (gcode/wipe_tower.blood).
++// Under ORCA_BLOOD_ONLY libslic3r/GCode/WipeTower.cpp, WipeTower2.cpp and WipeTowerEstimate.cpp are
++// excluded and this proxy implements the helpers the GUI and validation call on top of the Blood
++// export orca_wipe_tower_call (bridge/calib_bridge.blood).
++#include "GCode/WipeTowerEstimate.hpp"
++
++#include "BoundingBox.hpp"
++#include "Config.hpp"
++#include "Exception.hpp"
++#include "FilamentMixer.hpp"
++#include "GCode/WipeTower.hpp"
++#include "GCode/WipeTower2.hpp"
++#include "Point.hpp"
++#include "Polygon.hpp"
++#include "PrintConfig.hpp"
++#include "TriangleMesh.hpp"
++
++#include "blood_bridge.hpp"
++
++#include <nlohmann/json.hpp>
++
++#include <cmath>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#ifdef __EMSCRIPTEN__
++extern "C" {
++int orca_blood_wipe_tower_call(int op, const uint8_t *payload, uint32_t payload_len, const uint8_t *config, uint32_t config_len,
++                               uint8_t *out, uint32_t out_cap);
++}
++#else
++static int orca_blood_wipe_tower_call(int, const uint8_t *, uint32_t, const uint8_t *, uint32_t, uint8_t *, uint32_t) { return -10; }
++#endif
++
++namespace Slic3r {
++
++namespace {
++
++constexpr int WT_OP_ESTIMATE_FOOTPRINT = 1;
++constexpr int WT_OP_FIRST_LAYER_OUTLINE = 2;
++constexpr int WT_OP_MOVE_BOX_INSIDE_POLYGON = 3;
++constexpr int WT_OP_CONE_BASE = 4;
++constexpr int WT_OP_CONE_BASE_POLYGON = 5;
++constexpr int WT_OP_EXTRACT_WIPE_VOLUMES = 6;
++constexpr int WT_OP_NEAREST_CLEAR_ANCHOR = 7;
++constexpr int WT_OP_AUTO_BRIM_BY_HEIGHT = 8;
++constexpr int WT_OP_LIMIT_DEPTH_BY_HEIGHT = 9;
++constexpr int WT_OP_RESOLVE_WIPE_TOWER_TYPE = 10;
++constexpr int WT_OP_PRIME_TOWER_IS_PRINTED = 11;
++constexpr int WT_OP_SPARSE_LAYERS_SKIPPED = 12;
++constexpr int WT_OP_SIDE_SCRAPE_MARGIN = 13;
++constexpr int WT_OP_WAIT_FOR_TEMP_ENABLED = 14;
++constexpr int WT_OP_MAKE_RIB_BRIM = 15;
++
++std::string wipe_call(int op, const std::string &payload, const std::string &config) {
++    std::vector<uint8_t> out(64 * 1024);
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        const int r = orca_blood_wipe_tower_call(op, reinterpret_cast<const uint8_t *>(payload.data()),
++                                                 static_cast<uint32_t>(payload.size()),
++                                                 reinterpret_cast<const uint8_t *>(config.data()),
++                                                 static_cast<uint32_t>(config.size()), out.data(),
++                                                 static_cast<uint32_t>(out.size()));
++        if (r < 0)
++            throw Slic3r::RuntimeError("Blood wipe_tower_call failed (op " + std::to_string(op) + ", error " + std::to_string(r) + ")");
++        if (static_cast<size_t>(r) <= out.size())
++            return std::string(reinterpret_cast<const char *>(out.data()), static_cast<size_t>(r));
++        out.resize(static_cast<size_t>(r));
++    }
++    throw Slic3r::RuntimeError("Blood wipe_tower_call output did not fit (op " + std::to_string(op) + ")");
++}
++
++nlohmann::json parse_json(const std::string &s, int op) {
++    try {
++        return nlohmann::json::parse(s);
++    } catch (...) {
++        throw Slic3r::RuntimeError("Blood wipe_tower_call returned invalid JSON (op " + std::to_string(op) + ")");
++    }
++}
++
++const ConfigOption *option_of(const ConfigBase &config, const char *key) {
++    if (const ConfigOption *opt = config.option(key); opt != nullptr)
++        return opt;
++    if (const ConfigDef *def = config.def(); def != nullptr)
++        if (const ConfigOptionDef *opt_def = def->get(key); opt_def != nullptr)
++            return opt_def->default_value.get();
++    return nullptr;
++}
++
++nlohmann::json polygon_to_json_mm(const Polygon &poly) {
++    nlohmann::json arr = nlohmann::json::array();
++    for (const Point &pt : poly.points)
++        arr.push_back({unscaled<double>(pt.x()), unscaled<double>(pt.y())});
++    return arr;
++}
++
++nlohmann::json polygons_to_json_mm(const Polygons &polys) {
++    nlohmann::json arr = nlohmann::json::array();
++    for (const Polygon &poly : polys)
++        arr.push_back(polygon_to_json_mm(poly));
++    return arr;
++}
++
++Polygon polygon_from_json_mm(const nlohmann::json &j) {
++    Polygon poly;
++    if (j.is_array()) {
++        poly.points.reserve(j.size());
++        for (const auto &pt : j) {
++            if (!pt.is_array() || pt.size() < 2) continue;
++            poly.points.emplace_back(Point::new_scale(pt[0].get<double>(), pt[1].get<double>()));
++        }
++    }
++    return poly;
++}
++
++} // namespace
++
++// ---- WipeTowerEstimate.cpp ---------------------------------------------------------------------
++
++bool prime_tower_is_printed(const ConfigBase &config, PrintSequence print_sequence, int used_filaments, int num_instances,
++                            bool has_mixed_filament) {
++    nlohmann::json p;
++    p["used_filaments"]           = used_filaments;
++    p["num_instances"]            = num_instances;
++    p["has_mixed_filament"]       = has_mixed_filament;
++    p["print_sequence_by_object"] = print_sequence == PrintSequence::ByObject;
++    return wipe_call(WT_OP_PRIME_TOWER_IS_PRINTED, p.dump(), blood_bridge::config_to_json(config)) == "1";
++}
++
++WipeTowerType resolve_wipe_tower_type(const ConfigBase &config) {
++    const std::string r = wipe_call(WT_OP_RESOLVE_WIPE_TOWER_TYPE, "{}", blood_bridge::config_to_json(config));
++    return r == "0" ? WipeTowerType::Type1 : WipeTowerType::Type2;
++}
++
++Polygon estimate_wipe_tower_first_layer_outline(const ConfigBase &config, WipeTowerType tower_type, double width, double depth,
++                                                double height) {
++    nlohmann::json p;
++    p["tower_type"] = static_cast<int>(tower_type);
++    p["width"]      = width;
++    p["depth"]      = depth;
++    p["height"]     = height;
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_FIRST_LAYER_OUTLINE, p.dump(), blood_bridge::config_to_json(config)),
++                                        WT_OP_FIRST_LAYER_OUTLINE);
++    return polygon_from_json_mm(j);
++}
++
++WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeTowerType tower_type,
++                                                 const std::vector<unsigned int> &filament_slots, double layer_height,
++                                                 double max_object_height) {
++    WipeTowerFootprint footprint;
++    footprint.height = max_object_height;
++
++    // A mixed slot is virtual: the tool ordering resolves it to one of its physical components on
++    // every layer, so the tower only ever purges those (WipeTowerEstimate.cpp).
++    std::vector<unsigned int> filament_ids = filament_slots;
++    const auto *is_mixed_opt   = dynamic_cast<const ConfigOptionBools *>(option_of(config, "filament_is_mixed"));
++    const auto *components_opt = dynamic_cast<const ConfigOptionStrings *>(option_of(config, "filament_mixed_components"));
++    if (is_mixed_opt != nullptr && components_opt != nullptr && has_any_mixed_filament(is_mixed_opt->values))
++        filament_ids = expand_mixed_filaments(filament_slots, is_mixed_opt->values, components_opt->values);
++
++    nlohmann::json p;
++    p["tower_type"]        = static_cast<int>(tower_type);
++    p["filament_ids"]      = filament_ids;
++    p["layer_height"]      = layer_height;
++    p["max_object_height"] = max_object_height;
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_ESTIMATE_FOOTPRINT, p.dump(), blood_bridge::config_to_json(config)),
++                                        WT_OP_ESTIMATE_FOOTPRINT);
++    footprint.width      = j.value("width", 0.0);
++    footprint.depth      = j.value("depth", 0.0);
++    footprint.height     = j.value("height", max_object_height);
++    footprint.brim_width = j.value("brim_width", 0.0);
++    return footprint;
++}
++
++std::optional<Point> nearest_clear_wipe_tower_anchor(const BoundingBox &anchor_bounds, const Polygon &footprint,
++                                                     const Polygons &obstacles, const Point &target) {
++    nlohmann::json p;
++    p["anchor"]    = {unscaled<double>(anchor_bounds.min.x()), unscaled<double>(anchor_bounds.min.y()),
++                      unscaled<double>(anchor_bounds.max.x()), unscaled<double>(anchor_bounds.max.y())};
++    p["footprint"] = polygon_to_json_mm(footprint);
++    p["obstacles"] = polygons_to_json_mm(obstacles);
++    p["target"]    = {unscaled<double>(target.x()), unscaled<double>(target.y())};
++    const std::string r = wipe_call(WT_OP_NEAREST_CLEAR_ANCHOR, p.dump(), "{}");
++    if (r.empty() || r == "null") return std::nullopt;
++    const nlohmann::json j = parse_json(r, WT_OP_NEAREST_CLEAR_ANCHOR);
++    if (!j.is_array() || j.size() < 2) return std::nullopt;
++    return Point(coord_t(std::llround(scale_(j[0].get<double>()))), coord_t(std::llround(scale_(j[1].get<double>()))));
++}
++
++// ---- WipeTower.cpp -----------------------------------------------------------------------------
++
++bool wipe_tower_sparse_layers_skipped(const PrintConfig &config) {
++    return wipe_call(WT_OP_SPARSE_LAYERS_SKIPPED, "{}", blood_bridge::config_to_json(config)) == "1";
++}
++
++double prime_tower_side_scrape_margin(const PrintConfig &config) {
++    return std::stod(wipe_call(WT_OP_SIDE_SCRAPE_MARGIN, "{}", blood_bridge::config_to_json(config)));
++}
++
++float WipeTower::get_limit_depth_by_height(float max_height) {
++    nlohmann::json p;
++    p["height"] = max_height;
++    return static_cast<float>(std::stod(wipe_call(WT_OP_LIMIT_DEPTH_BY_HEIGHT, p.dump(), "{}")));
++}
++
++float WipeTower::get_auto_brim_by_height(float max_height) {
++    nlohmann::json p;
++    p["height"] = max_height;
++    return static_cast<float>(std::stod(wipe_call(WT_OP_AUTO_BRIM_BY_HEIGHT, p.dump(), "{}")));
++}
++
++Vec2f WipeTower::move_box_inside_polygon(const BoundingBox &box, const Polygons &polygons, coord_t offset) {
++    nlohmann::json p;
++    p["box"]      = {unscaled<double>(box.min.x()), unscaled<double>(box.min.y()), unscaled<double>(box.max.x()),
++                     unscaled<double>(box.max.y())};
++    p["offset"]   = unscaled<double>(offset);
++    p["polygons"] = polygons_to_json_mm(polygons);
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_MOVE_BOX_INSIDE_POLYGON, p.dump(), "{}"), WT_OP_MOVE_BOX_INSIDE_POLYGON);
++    if (!j.is_array() || j.size() < 2) return Vec2f(0.f, 0.f);
++    return Vec2f(j[0].get<float>(), j[1].get<float>());
++}
++
++TriangleMesh WipeTower::its_make_rib_brim(const Polygon &brim, float layer_height) {
++    TriangleMesh res;
++    nlohmann::json p;
++    p["polygon"]      = polygon_to_json_mm(brim);
++    p["layer_height"] = layer_height;
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_MAKE_RIB_BRIM, p.dump(), "{}"), WT_OP_MAKE_RIB_BRIM);
++    const auto verts = j.find("vertices");
++    if (verts != j.end() && verts->is_array()) {
++        res.its.vertices.reserve(verts->size());
++        for (const auto &v : *verts) {
++            if (!v.is_array() || v.size() < 3) continue;
++            res.its.vertices.push_back({v[0].get<float>(), v[1].get<float>(), v[2].get<float>()});
++        }
++    }
++    const auto idx = j.find("indices");
++    if (idx != j.end() && idx->is_array()) {
++        res.its.indices.reserve(idx->size());
++        for (const auto &t : *idx) {
++            if (!t.is_array() || t.size() < 3) continue;
++            res.its.indices.push_back({t[0].get<int>(), t[1].get<int>(), t[2].get<int>()});
++        }
++    }
++    return res;
++}
++
++// ---- WipeTower2.cpp ----------------------------------------------------------------------------
++
++bool WipeTower2::wait_for_temp_enabled(const PrintConfig &config) {
++    return wipe_call(WT_OP_WAIT_FOR_TEMP_ENABLED, "{}", blood_bridge::config_to_json(config)) == "1";
++}
++
++std::pair<double, double> WipeTower2::get_wipe_tower_cone_base(double width, double height, double depth, double angle_deg) {
++    nlohmann::json p;
++    p["width"]  = width;
++    p["height"] = height;
++    p["depth"]  = depth;
++    p["angle"]  = angle_deg;
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_CONE_BASE, p.dump(), "{}"), WT_OP_CONE_BASE);
++    if (!j.is_array() || j.size() < 2) return {0.0, 1.0};
++    return {j[0].get<double>(), j[1].get<double>()};
++}
++
++Polygon WipeTower2::cone_base_polygon(double width, double depth, double height, double angle_deg) {
++    nlohmann::json p;
++    p["width"]  = width;
++    p["depth"]  = depth;
++    p["height"] = height;
++    p["angle"]  = angle_deg;
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_CONE_BASE_POLYGON, p.dump(), "{}"), WT_OP_CONE_BASE_POLYGON);
++    return polygon_from_json_mm(j);
++}
++
++std::vector<std::vector<float>> WipeTower2::extract_wipe_volumes(const ConfigBase &config) {
++    const nlohmann::json j = parse_json(wipe_call(WT_OP_EXTRACT_WIPE_VOLUMES, "{}", blood_bridge::config_to_json(config)),
++                                        WT_OP_EXTRACT_WIPE_VOLUMES);
++    std::vector<std::vector<float>> out;
++    if (j.is_array()) {
++        out.reserve(j.size());
++        for (const auto &row : j) {
++            std::vector<float> r;
++            if (row.is_array()) {
++                r.reserve(row.size());
++                for (const auto &v : row) r.push_back(v.get<float>());
++            }
++            out.push_back(std::move(r));
++        }
++    }
++    return out;
++}
++
++} // namespace Slic3r
+diff -ruN a/shared/js/orca_blood_bridge.js b/shared/js/orca_blood_bridge.js
+--- a/shared/js/orca_blood_bridge.js	2026-12-25 03:08:57
++++ b/shared/js/orca_blood_bridge.js	2026-12-25 03:08:57
+@@ -137,6 +137,40 @@
+         if (!ptr) return { res: this.E_OOM, ptr: 0, cap: 0 };
+       }
+       return { res: res, ptr: ptr, cap: cap };
++    },
++    // Call a Blood export with the (op, payload, config, out) shape used by the calibration and
++    // wipe-tower proxies (BORC-71): copies payload and config into Blood scratch, calls
++    // fn(op, payloadPtr, payloadLen, configPtr, configLen, outPtr, outCap), and copies the result
++    // into GUI memory at outPtr when it fits outCap. A larger result is returned as the required
++    // size so the C++ caller can resize and retry (never write past outCap). Returns the output
++    // length or a negative ORCA_E_* code.
++    callOp: function (name, op, payloadPtr, payloadLen, configPtr, configLen, outPtr, outCap) {
++      var b = this.api();
++      if (!b) return this.E_UNSUPPORTED;
++      var e = b.exports();
++      if (!e || typeof e[name] !== "function") return this.E_UNSUPPORTED;
++      var pn = payloadLen >>> 0, cn = configLen >>> 0;
++      var pptr = this.upload(payloadPtr, pn);
++      if (!pptr) return this.E_OOM;
++      var cptr = this.upload(configPtr, cn);
++      if (!cptr) { this.release(pptr, pn); return this.E_OOM; }
++      var oc = outCap >>> 0;
++      var cap = Math.max(oc, 4096);
++      var optr = b.alloc(cap, 16);
++      if (!optr) { this.release(pptr, pn); this.release(cptr, cn); return this.E_OOM; }
++      var res = 0;
++      try { res = e[name](op >>> 0, pptr, pn, cptr, cn, optr, cap) >>> 0; }
++      catch (err) {
++        b.state.lastTrap = String((err && err.stack) || err);
++        console.error("[orca-blood] trap in " + name + ": " + b.state.lastTrap);
++        this.release(pptr, pn); this.release(cptr, cn); b.free(optr, cap);
++        return this.E_TRAP;
++      }
++      if (res === 0xFFFFFFFF) { this.release(pptr, pn); this.release(cptr, cn); b.free(optr, cap); return this.E_BAD_CONFIG; }
++      if (outPtr && res && res <= oc) HEAPU8.set(new Uint8Array(e.memory.buffer, optr, res), outPtr >>> 0);
++      this.release(pptr, pn); this.release(cptr, cn);
++      b.free(optr, cap);
++      return res | 0;
+     }
+   },
+ 
+@@ -516,27 +550,20 @@
+     var n = payloadLen >>> 0;
+     var pptr = B.upload(payloadPtr, n);
+     if (!pptr) return B.E_OOM;
+-    var cap = Math.max(outCap >>> 0, 4096);
++    var oc = outCap >>> 0;
++    var cap = Math.max(oc, 4096);
+     var optr = b.alloc(cap, 16);
+     if (!optr) { B.release(pptr, n); return B.E_OOM; }
+     var res = 0;
+-    for (var attempt = 0; attempt < 4; attempt++) {
+-      try { res = e.orca_preset_index_build(pptr, n, optr, cap) >>> 0; }
+-      catch (err) {
+-        b.state.lastTrap = String((err && err.stack) || err);
+-        console.error("[orca-blood] trap in orca_preset_index_build: " + b.state.lastTrap);
+-        B.release(pptr, n); b.free(optr, cap);
+-        return B.E_TRAP;
+-      }
+-      if (res === 0xFFFFFFFF) { B.release(pptr, n); b.free(optr, cap); return B.E_BAD_CONFIG; }
+-      if (res <= cap) break;
+-      b.free(optr, cap);
+-      cap = res;
+-      optr = b.alloc(cap, 16);
+-      if (!optr) { B.release(pptr, n); return B.E_OOM; }
++    try { res = e.orca_preset_index_build(pptr, n, optr, cap) >>> 0; }
++    catch (err) {
++      b.state.lastTrap = String((err && err.stack) || err);
++      console.error("[orca-blood] trap in orca_preset_index_build: " + b.state.lastTrap);
++      B.release(pptr, n); b.free(optr, cap);
++      return B.E_TRAP;
+     }
+-    if (res > cap) { B.release(pptr, n); b.free(optr, cap); return B.E_OOM; }
+-    if (outPtr && res) HEAPU8.set(new Uint8Array(e.memory.buffer, optr, res), outPtr >>> 0);
++    if (res === 0xFFFFFFFF) { B.release(pptr, n); b.free(optr, cap); return B.E_BAD_CONFIG; }
++    if (outPtr && res && res <= oc) HEAPU8.set(new Uint8Array(e.memory.buffer, optr, res), outPtr >>> 0);
+     B.release(pptr, n);
+     b.free(optr, cap);
+     return res | 0;
+@@ -571,5 +598,17 @@
+     B.release(pptr, n * 4);
+     b.free(optr, cap);
+     return res | 0;
++  },
++
++  // BORC-71: calibration helper dispatcher (calib_blood.cpp -> orca_calib_call).
++  orca_blood_calib_call__deps: ['$orcaBloodBridge'],
++  orca_blood_calib_call: function (op, payloadPtr, payloadLen, configPtr, configLen, outPtr, outCap) {
++    return orcaBloodBridge.callOp("orca_calib_call", op, payloadPtr, payloadLen, configPtr, configLen, outPtr, outCap);
++  },
++
++  // BORC-71: wipe-tower helper dispatcher (wipe_tower_blood.cpp -> orca_wipe_tower_call).
++  orca_blood_wipe_tower_call__deps: ['$orcaBloodBridge'],
++  orca_blood_wipe_tower_call: function (op, payloadPtr, payloadLen, configPtr, configLen, outPtr, outCap) {
++    return orcaBloodBridge.callOp("orca_wipe_tower_call", op, payloadPtr, payloadLen, configPtr, configLen, outPtr, outCap);
+   }
+ });
