@@ -1,0 +1,194 @@
+/// CrossHatch infill (FillCrossHatch.cpp).
+namespace orca.infill
+
+pub fn ch_one_cycle(progress: f64, period: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let offset = progress / 8.0 * period
+    out.push((0.25 * period - offset, offset))
+    out.push((0.25 * period + offset, offset))
+    out.push((0.75 * period - offset, -offset))
+    out.push((0.75 * period + offset, -offset))
+    out
+}
+
+pub fn ch_transform_pattern(inprogress: f64, direction: i64, grid_size_in: f64, inwidth: f64, inheight: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let mut_width = inwidth
+    let mut_height = inheight
+    let grid_size = grid_size_in * 2.0
+    let progress = inprogress
+    let one_cycle = ch_one_cycle(progress, grid_size)
+    if direction < 0 {
+        mut_width = inheight
+        mut_height = inwidth
+    }
+    let num_of_cycle = (mut_width / grid_size).to_i64() + 2
+    let odd_poly = Polyline.new()
+    for i in 0..num_of_cycle {
+        for p in one_cycle {
+            odd_poly.points.push(pt(p.0 + i.to_f64() * grid_size, p.1))
+        }
+    }
+    let num_of_lines = (mut_height / grid_size).to_i64() + 2
+    let odd_polylines: Vec<Polyline> = []
+    for i in 0..num_of_lines {
+        let poly = odd_poly.clone()
+        poly.translate(0.0, grid_size * i.to_f64())
+        odd_polylines.push(poly)
+    }
+    for p in odd_polylines {
+        out.push(p.clone())
+    }
+    let m = odd_polylines.len()
+    for i in 0..m {
+        let even = odd_poly.clone()
+        even.translate(-0.5 * grid_size, (i.to_f64() + 0.5) * grid_size)
+        out.push(even)
+    }
+    if direction < 0 {
+        for p in mut out {
+            for q in mut p.points {
+                let t = q.x
+                q.x = q.y
+                q.y = t
+            }
+        }
+    }
+    out
+}
+
+pub fn ch_repeat_pattern(direction: i64, grid_size: f64, inwidth: f64, inheight: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let mut_width = inwidth
+    let mut_height = inheight
+    if direction < 0 {
+        mut_width = inheight
+        mut_height = inwidth
+    }
+    let num_of_lines = (mut_height / grid_size).to_i64() + 1
+    for i in 0..num_of_lines {
+        let poly = Polyline.from_points([pt(0.0, grid_size * i.to_f64()), pt(mut_width, grid_size * i.to_f64())])
+        out.push(poly)
+    }
+    if direction < 0 {
+        for p in mut out {
+            for q in mut p.points {
+                let t = q.x
+                q.x = q.y
+                q.y = t
+            }
+        }
+    }
+    out
+}
+
+pub fn ch_infill_layers(z_height_in: f64, repeat_ratio: f64, grid_size: f64, width: f64, height: f64) -> Vec<Polyline> {
+    let trans_layer_size = grid_size * 0.4
+    let repeat_layer_size = grid_size * repeat_ratio
+    let z_height = z_height_in + repeat_layer_size * 0.5 + trans_layer_size
+    let period = trans_layer_size + repeat_layer_size
+    let remains = z_height - std.f64.floor(z_height / period) * period
+    let trans_z = remains - repeat_layer_size
+    let phase = (z_height % (period * 2.0)) - (period - 1.0)
+    let direction: i64 = if phase <= 0.0 { -1 } else { 1 }
+    if trans_z < 0.0 {
+        ch_repeat_pattern(direction, grid_size, width, height)
+    } else {
+        let progress = (trans_z % trans_layer_size) / trans_layer_size
+        if progress < 0.5 {
+            ch_transform_pattern((progress + 0.1) * 2.0, direction, grid_size, width, height)
+        } else {
+            ch_transform_pattern((1.1 - progress) * 2.0, -direction, grid_size, width, height)
+        }
+    }
+}
+
+pub fn fill_cross_hatch(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let infill_angle = job.angle
+    for e in expp {
+        let rot_ex = e.clone()
+        if std.f64.abs(infill_angle) >= 1e-9 { rot_ex.rotate(-infill_angle) }
+        let bb0 = rot_ex.bbox()
+        let density_adjusted = job.density / job.multiline.to_f64()
+        if density_adjusted <= 0.0 { continue }
+        let mut_line_spacing = job.spacing / density_adjusted
+        if job.density < 0.999 { mut_line_spacing *= 1.08 }
+        let aligned = align_point_to_grid(bb0.min, pt(mut_line_spacing * 4.0, mut_line_spacing * 4.0), pt(0.0, 0.0))
+        let bb = bbox_merge_point(bb0, aligned)
+        let mut_repeat_ratio = 1.0
+        if job.density < 0.3 {
+            let r = 1.0 - std.f64.exp(-5.0 * job.density)
+            mut_repeat_ratio = if r < 0.2 { 0.2 } else if r > 1.0 { 1.0 } else { r }
+        }
+        let polylines = ch_infill_layers(job.z, mut_repeat_ratio, mut_line_spacing, bb.width(), bb.height())
+        let pattern: Vec<Polyline> = []
+        for pl in move polylines {
+            let mut_pl = move pl
+            mut_pl.translate(bb.min.x, bb.min.y)
+            pattern.push(move mut_pl)
+        }
+        let multi = multiline_fill(pattern, job)
+        let clipped = clip_polylines_to_expolygon(multi, rot_ex)
+        let joined = join_cut_outlines(clipped, job)
+        let minlength = 0.8 * job.spacing
+        let kept: Vec<Polyline> = []
+        for pl in move joined {
+            if pl.length() >= minlength { kept.push(move pl) }
+        }
+        let connected = chain_or_connect_infill(kept, rot_ex, job)
+        for pl in move connected {
+            let mut_pl = move pl
+            if std.f64.abs(infill_angle) >= 1e-9 { mut_pl.rotate(infill_angle) }
+            out.push(move mut_pl)
+        }
+    }
+    out
+}
+
+test "crosshatch fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_CROSS_HATCH
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_CROSS_HATCH, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 50.0
+}
+
+test "crosshatch stays inside the surface" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_CROSS_HATCH
+        density: 0.15
+        spacing: 0.45
+        angle: 0.7853981633974483
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_CROSS_HATCH, ex, job)
+    assert lines.len() > 0
+    for l in lines {
+        for p in l.points {
+            assert p.x >= -0.01 && p.x <= 20.01
+            assert p.y >= -0.01 && p.y <= 20.01
+        }
+    }
+}

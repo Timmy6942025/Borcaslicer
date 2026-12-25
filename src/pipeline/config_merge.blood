@@ -1,0 +1,202 @@
+/// Merge per-object and per-volume config override JSON over the session print
+/// config. Precedence: volume > object > print. The shim serializes each
+/// ModelObject/ModelVolume config as a flat preset JSON object containing only
+/// the keys overridden on that object/volume (plus version/name/from metadata).
+namespace orca.pipeline
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+fn is_meta_key(k: str) -> bool {
+    k == "version" || k == "name" || k == "from"
+}
+
+fn push_json_escaped(mut out: Vec<u8>, s: str) {
+    out.push('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push('\\')
+            out.push(b)
+        } else if b == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else if b == '\r' {
+            out.push('\\')
+            out.push('r')
+        } else if b == '\t' {
+            out.push('\\')
+            out.push('t')
+        } else if b < 0x20 {
+            out.push('\\')
+            out.push('u')
+            out.push('0')
+            out.push('0')
+            out.push(HEX_DIGITS.byte((b >> 4).to_u64()))
+            out.push(HEX_DIGITS.byte((b & 0x0F).to_u64()))
+        } else {
+            out.push(b)
+        }
+    }
+    out.push('"')
+}
+
+fn is_json_object(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == '\t') { i += 1 }
+    i < raw.len() && raw[i] == '{'
+}
+
+fn emit_object(entries: Map<str, Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    out.push('{')
+    let ks = entries.keys_view()
+    let vs = entries.values_view()
+    for i in 0..ks.len() {
+        if i > 0 { out.push(',') }
+        push_json_escaped(mut out, ks[i])
+        out.push(':')
+        let v = vs[i].view_of()
+        for j in 0..v.len() { out.push(v[j]) }
+    }
+    out.push('}')
+    out
+}
+
+/// Insert every member of the JSON object `src` into `entries`: an existing
+/// scalar/array value is replaced in place (insertion order is kept), and when
+/// both the existing value and the override are JSON objects they are merged
+/// recursively. Invalid or non-object input is ignored. Override objects skip
+/// the preset metadata keys at the top level.
+fn apply_entries(mut entries: Map<str, Vec<u8>>, src: [u8], skip_meta: bool) {
+    if src.len() == 0 { return }
+    let c = std.json.Cursor.new(src)
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return }
+    if !(k is .Object) { return }
+    let it = c
+    loop {
+        let f = try { it.next_field()? } catch { std.json.Bad { .. } => return }
+        match f {
+            .None => return,
+            .Some(field) => {
+                let key = try { field.key_str()? } catch { std.json.Bad { .. } => return }
+                let raw = try { field.value.raw()? } catch { std.json.Bad { .. } => return }
+                if skip_meta && is_meta_key(key) { continue }
+                let vb: Vec<u8> = Vec.with_capacity(raw.len())
+                for i in 0..raw.len() { vb.push(raw[i]) }
+                let merged: Vec<u8> = if is_json_object(raw) {
+                    match entries.lookup(key.clone()) {
+                        .Some(existing) => {
+                            if is_json_object(existing.view_of()) {
+                                let sub: Map<str, Vec<u8>> = Map.new()
+                                apply_entries(mut sub, existing.view_of(), false)
+                                apply_entries(mut sub, raw, false)
+                                emit_object(sub)
+                            } else {
+                                vb
+                            }
+                        },
+                        .None => vb,
+                    }
+                } else {
+                    vb
+                }
+                entries.insert(key, merged)
+            }
+        }
+    }
+}
+
+/// Merge flat or nested JSON config objects: `base` with each override in
+/// `overrides` applied in order (later overrides win). Scalar and array values
+/// replace the base value; nested JSON objects merge recursively. Metadata keys
+/// (version/name/from) in overrides are ignored; invalid or non-object
+/// overrides are skipped. The result is always a JSON object.
+pub fn merge_config_chain(base: [u8], overrides: [[u8]]) -> Vec<u8> {
+    let entries: Map<str, Vec<u8>> = Map.new()
+    apply_entries(mut entries, base, false)
+    for i in 0..overrides.len() {
+        apply_entries(mut entries, overrides[i], true)
+    }
+    emit_object(entries)
+}
+
+/// Merge one override JSON object over `base` (override replaces base keys;
+/// nested objects merge recursively; arrays are replaced).
+pub fn merge_config_overrides(base: [u8], over: [u8]) -> Vec<u8> {
+    let ov: [[u8]] = [over]
+    merge_config_chain(base, ov)
+}
+
+/// Merge object and volume config JSON over the session print config
+/// (precedence volume > object > print).
+pub fn merge_config_json(base: [u8], object_cfg: [u8], volume_cfg: [u8]) -> Vec<u8> {
+    let ov: [[u8]] = [object_cfg, volume_cfg]
+    merge_config_chain(base, ov)
+}
+
+fn merged_str(base: str, obj: str, vol: str) -> str {
+    let b = std.bytes.of_str(base)
+    let o = std.bytes.of_str(obj)
+    let v = std.bytes.of_str(vol)
+    let out = merge_config_json(b.view_of(), o.view_of(), v.view_of())
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "object override replaces print key and keeps other print keys" {
+    let m = merged_str("{\"name\":\"print\",\"layer_height\":\"0.2\",\"wall_loops\":\"2\",\"sparse_infill_density\":\"15%\"}", "{\"version\":\"\",\"name\":\"object\",\"from\":\"system\",\"wall_loops\":\"4\"}", "{}")
+    assert m.contains("\"wall_loops\":\"4\"")
+    assert m.contains("\"layer_height\":\"0.2\"")
+    assert m.contains("\"sparse_infill_density\":\"15%\"")
+    assert m.contains("\"name\":\"print\"")
+    assert !m.contains("\"name\":\"object\"")
+}
+
+test "volume override wins over object override and print" {
+    let m = merged_str("{\"wall_loops\":\"2\",\"layer_height\":\"0.2\",\"sparse_infill_density\":\"15%\"}", "{\"wall_loops\":\"3\",\"sparse_infill_density\":\"20%\"}", "{\"wall_loops\":\"5\",\"top_shell_layers\":\"7\"}")
+    assert m.contains("\"wall_loops\":\"5\"")
+    assert m.contains("\"sparse_infill_density\":\"20%\"")
+    assert m.contains("\"top_shell_layers\":\"7\"")
+    assert m.contains("\"layer_height\":\"0.2\"")
+}
+
+test "empty and invalid overrides leave the base config unchanged" {
+    let base = "{\"layer_height\":\"0.2\",\"wall_loops\":\"2\"}"
+    let m0 = merged_str(base, "", "")
+    assert m0 == base
+    let m1 = merged_str(base, "{}", "not json")
+    assert m1 == base
+    let m2 = merged_str(base, "[1,2]", "{\"wall_loops\":\"3\"}")
+    assert m2.contains("\"wall_loops\":\"3\"")
+    assert m2.contains("\"layer_height\":\"0.2\"")
+}
+
+test "arrays, numbers, bools and escaped strings survive the merge" {
+    let m = merged_str("{\"bed_shape\":[\"0x0\",\"220x0\"],\"nozzle_temperature\":210,\"enable_support\":false}", "{\"enable_support\":true,\"filament_start_gcode\":\"G28\\nM104 S200\"}", "{\"bed_shape\":[\"0x0\",\"250x0\"]}")
+    assert m.contains("\"bed_shape\":[\"0x0\",\"250x0\"]")
+    assert m.contains("\"nozzle_temperature\":210")
+    assert m.contains("\"enable_support\":true")
+    assert m.contains("\"filament_start_gcode\":\"G28\\nM104 S200\"")
+}
+
+test "nested objects merge recursively while arrays are replaced" {
+    let m = merged_str("{\"outer\":{\"a\":1,\"b\":{\"x\":\"keep\",\"y\":\"old\"}},\"arr\":[1,2,3]}", "{\"outer\":{\"b\":{\"y\":\"new\"},\"c\":true}}", "{\"arr\":[9]}")
+    assert m.contains("\"a\":1")
+    assert m.contains("\"x\":\"keep\"")
+    assert m.contains("\"y\":\"new\"")
+    assert m.contains("\"c\":true")
+    assert m.contains("\"arr\":[9]")
+    assert !m.contains("\"old\"")
+    assert !m.contains("[1,2,3]")
+}
+
+test "merged config parses through parse_config with override precedence" {
+    let base = "{\"name\":\"print\",\"layer_height\":\"0.2\",\"wall_loops\":\"2\",\"sparse_infill_density\":\"15%\",\"enable_support\":\"0\"}"
+    let obj = "{\"version\":\"\",\"name\":\"object\",\"from\":\"system\",\"wall_loops\":\"3\",\"enable_support\":\"1\"}"
+    let vol = "{\"version\":\"\",\"name\":\"volume\",\"from\":\"system\",\"wall_loops\":\"5\",\"sparse_infill_density\":\"30%\"}"
+    let m = merged_str(base, obj, vol)
+    let cfg = parse_config(std.bytes.of_str(m).view_of())
+    assert cfg.wall_loops == 5u64
+    assert cfg.gcode.sparse_infill_density == 0.30
+    assert cfg.enable_support
+    assert cfg.layer_height == 0.2
+}

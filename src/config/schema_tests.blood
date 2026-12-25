@@ -1,0 +1,174 @@
+/// Schema loading tests against the extracted OrcaSlicer config-schema.json.
+namespace orca.config
+
+const SCHEMA_PATH: str = "/Users/Timothy/.capy/work/orcaslicer-config/out/config-schema.json"
+
+test "loads the real OrcaSlicer config schema" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text(SCHEMA_PATH)?
+        let schema = Schema.from_json(text)?
+        assert schema.options.len() == 950
+        assert schema.enums.len() == 78
+        assert schema.legacy.key_renames.len() == 54
+        assert schema.legacy.ignored_keys.len() == 56
+        assert schema.legacy.value_migrations.len() == 12
+        assert schema.legacy.dropped_percent_keys.len() == 7
+        assert schema.material_types.len() == 76
+        assert schema.cardinality_map.len() == 341
+        assert schema.filament_override_keys.len() == 19
+        assert schema.per_rack_slot_keys.len() == 1
+        assert schema.per_rack_slot_keys[0] == "default_nozzle_volume_type"
+        assert schema.scopes.get_view("print") is .Some(ps) && ps.len() == 448
+        assert schema.scopes.get_view("filament") is .Some(fs) && fs.len() == 156
+        assert schema.scopes.get_view("printer") is .Some(prs) && prs.len() == 214
+        assert schema.scopes.get_view("print_options_with_variant") is .Some(pv) && pv.len() == 62
+        assert schema.scopes.get_view("filament_options_with_variant") is .Some(fv) && fv.len() == 64
+        assert schema.scopes.get_view("printer_options_with_variant_1") is .Some(p1) && p1.len() == 28
+        assert schema.scopes.get_view("printer_options_with_variant_2") is .Some(p2) && p2.len() == 16
+        assert schema.scopes.get_view("unscoped") is .Some(us) && us.len() == 62
+    }
+}
+
+test "option definitions carry types defaults bounds and enums" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text(SCHEMA_PATH)?
+        let schema = Schema.from_json(text)?
+        let lh = schema.option("layer_height") ?? fail ConfigError.NotFound("layer_height")
+        assert lh.type == .Float
+        assert lh.default == .Float(0.2)
+        assert lh.min == .Some(0.0)
+        assert lh.max == .None
+        assert lh.scope.len() == 2
+        assert lh.scope[0] == "print"
+        assert lh.scope[1] == "sla_print"
+        assert lh.mode == .Simple
+        assert lh.cardinality == .Scalar
+        assert lh.variant_class == VariantClass.None
+
+        let sip = schema.option("sparse_infill_pattern") ?? fail ConfigError.NotFound("sparse_infill_pattern")
+        assert sip.type == .Enum
+        assert sip.default == .Enum("crosshatch")
+        assert sip.enum_name == .Some("InfillPattern")
+        assert sip.enum_values.len() == 26
+        assert sip.enum_values[0] == "rectilinear"
+        assert sip.enum_values[18] == "crosshatch"
+        assert schema.enum_accepts(sip, "gyroid")
+        assert !schema.enum_accepts(sip, "monotonic")
+
+        let nd = schema.option("nozzle_diameter") ?? fail ConfigError.NotFound("nozzle_diameter")
+        assert nd.type == .Floats
+        assert nd.cardinality == .PerExtruder
+        assert nd.max == .Some(100.0)
+        assert nd.default is .Floats(xs) && xs.len() == 1 && xs[0] == .Some(0.4)
+
+        let pa = schema.option("printable_area") ?? fail ConfigError.NotFound("printable_area")
+        assert pa.type == .Points
+        assert pa.default is .Points(pts) && pts.len() == 4 && pts[2].x == 200.0 && pts[2].y == 200.0
+
+        let fraw = schema.option("filament_retract_after_wipe") ?? fail ConfigError.NotFound("filament_retract_after_wipe")
+        assert fraw.type == .Percents
+        assert fraw.nullable
+        assert fraw.variant_class == .PerFilamentVariant
+        assert fraw.cardinality == .PerFilamentVariant
+        assert fraw.default is .Percents(xs) && xs.len() == 1 && xs[0] == .Some(0.0)
+
+        let eaf = schema.option("enable_arc_fitting") ?? fail ConfigError.NotFound("enable_arc_fitting")
+        assert eaf.type == .Enum
+        assert eaf.default == .Enum("disabled")
+        assert schema.enum_accepts(eaf, "enabled")
+        assert schema.enum_accepts(eaf, "sparse_infill")
+
+        let msg = schema.option("machine_start_gcode") ?? fail ConfigError.NotFound("machine_start_gcode")
+        assert msg.type == .String
+        assert msg.multiline
+        assert msg.default is .String(s) && s.contains("G28")
+
+        let iam = schema.option("infill_anchor_max") ?? fail ConfigError.NotFound("infill_anchor_max")
+        assert iam.type == .FloatOrPercent
+        assert iam.default is .FloatOrPercent(f) && f.value == 20.0 && !f.percent
+        assert iam.ratio_over == .Some("sparse_infill_line_width")
+        assert iam.max_literal == .Some(1000.0)
+
+        let ows = schema.option("outer_wall_speed") ?? fail ConfigError.NotFound("outer_wall_speed")
+        assert ows.type == .Floats
+        assert ows.nullable
+        assert ows.variant_class == .PerProcessVariant
+        assert ows.min == .Some(1.0)
+
+        let ft = schema.option("filament_type") ?? fail ConfigError.NotFound("filament_type")
+        assert ft.type == .Strings
+        assert ft.enum_values.len() == 76
+        assert ft.default is .Strings(xs) && xs.len() == 1 && xs[0] == "PLA"
+    }
+}
+
+test "enums and legacy tables are loaded" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text(SCHEMA_PATH)?
+        let schema = Schema.from_json(text)?
+        let ip = schema.enums.get_view("InfillPattern") ?? fail ConfigError.NotFound("InfillPattern")
+        assert ip.values.len() == 35
+        assert ip.values[0] == "monotonic"
+        assert ip.value_map.get_view("crosshatch") is .Some(v) && v == "ipCrossHatch"
+        assert ip.enumerators.len() == 38
+        assert ip.enumerators[0].name == "ipMonotonic"
+        assert ip.enumerators[0].value == 0
+
+        let kr = schema.legacy.key_renames.get_view("enable_wipe_tower") ?? fail ConfigError.NotFound("enable_wipe_tower")
+        assert kr.new is .Some(nk) && nk == "enable_prime_tower"
+        assert !kr.dropped
+        let dropped = schema.legacy.key_renames.get_view("outer_wall_speed") ?? fail ConfigError.NotFound("outer_wall_speed")
+        assert dropped.dropped
+        assert dropped.new.is_none()
+        assert schema.legacy.ignored_keys.contains("spaghetti_detector")
+        assert schema.legacy.dropped_percent_keys.contains("support_object_xy_distance")
+        assert schema.legacy.value_migrations.len() == 12
+        assert schema.legacy.value_migrations[0].keys[0] == "curr_bed_type"
+        assert schema.legacy.value_migrations[0].when_value == "SuperTack Plate"
+        assert schema.legacy.value_migrations[0].new_value == "Supertack Plate"
+    }
+}
+
+test "parse_value parses every profile shape" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text(SCHEMA_PATH)?
+        let schema = Schema.from_json(text)?
+        let lh = schema.option("layer_height") ?? fail ConfigError.NotFound("layer_height")
+        assert parse_value(lh, .Str("0.25"))? == .Float(0.25)
+        let wl = schema.option("wall_loops") ?? fail ConfigError.NotFound("wall_loops")
+        assert parse_value(wl, .Str("3"))? == .Int(3)
+        let sup = schema.option("enable_support") ?? fail ConfigError.NotFound("enable_support")
+        assert parse_value(sup, .Str("1"))? == .Bool(true)
+        assert parse_value(sup, .Str("0"))? == .Bool(false)
+        let sid = schema.option("sparse_infill_density") ?? fail ConfigError.NotFound("sparse_infill_density")
+        assert parse_value(sid, .Str("15%"))? == .Percent(15.0)
+        let lw = schema.option("line_width") ?? fail ConfigError.NotFound("line_width")
+        assert parse_value(lw, .Str("0.45"))? is .FloatOrPercent(f) && f.value == 0.45 && !f.percent
+        assert parse_value(lw, .Str("150%"))? is .FloatOrPercent(f) && f.value == 150.0 && f.percent
+        let pa = schema.option("printable_area") ?? fail ConfigError.NotFound("printable_area")
+        let pts = parse_value(pa, .List(["0x0", "220x0", "220x220", "0x220"]))?
+        assert pts is .Points(ps) && ps.len() == 4 && ps[1].x == 220.0 && ps[1].y == 0.0
+        let nd = schema.option("nozzle_diameter") ?? fail ConfigError.NotFound("nozzle_diameter")
+        assert parse_value(nd, .List(["0.4"]))? is .Floats(xs) && xs.len() == 1 && xs[0] == .Some(0.4)
+        assert parse_value(nd, .Str("0.4,0.6"))? is .Floats(xs) && xs.len() == 2 && xs[1] == .Some(0.6)
+        let eph = schema.option("extruder_printable_height") ?? fail ConfigError.NotFound("extruder_printable_height")
+        assert parse_value(eph, .List([]))? is .Floats(xs) && xs.len() == 1 && xs[0] == .Some(0.0)
+        let ows = schema.option("outer_wall_speed") ?? fail ConfigError.NotFound("outer_wall_speed")
+        assert parse_value(ows, .List(["200", "350"]))? is .Floats(xs) && xs.len() == 2 && xs[1] == .Some(350.0)
+        let fraw = schema.option("filament_retract_after_wipe") ?? fail ConfigError.NotFound("filament_retract_after_wipe")
+        assert parse_value(fraw, .List(["nil", "nil"]))? is .Percents(xs) && xs.len() == 2 && xs[0] == .None
+        let ftype = schema.option("filament_type") ?? fail ConfigError.NotFound("filament_type")
+        assert parse_value(ftype, .List(["PLA"]))? is .Strings(xs) && xs.len() == 1 && xs[0] == "PLA"
+        let fsg = schema.option("file_start_gcode") ?? fail ConfigError.NotFound("file_start_gcode")
+        let g = parse_value(fsg, .Str(";FLAVOR:Marlin\\n;TIME:{t}\\n"))?
+        assert g is .String(s) && s == ";FLAVOR:Marlin\n;TIME:{t}\n"
+        let epa = schema.option("extruder_printable_area") ?? fail ConfigError.NotFound("extruder_printable_area")
+        assert parse_value(epa, .List(["0x0,325x0,325x320,0x320"]))? is .PointsGroups(gs) && gs.len() == 1
+        let bm = schema.option("bed_mesh_min") ?? fail ConfigError.NotFound("bed_mesh_min")
+        assert parse_value(bm, .Str("-99999,-99999"))? is .Point(p) && p.x == -99999.0 && p.y == -99999.0
+        let zht = schema.option("z_hop_types") ?? fail ConfigError.NotFound("z_hop_types")
+        assert parse_value(zht, .List(["Auto Lift"]))? is .Enums(xs) && xs.len() == 1 && xs[0] == .Some("Auto Lift")
+        let bad = try { let _ = parse_value(wl, .Str("abc"))?; false } catch { ConfigError.BadValue { .. } => true, _ => false }
+        assert bad
+    }
+}

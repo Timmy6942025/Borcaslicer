@@ -1,0 +1,477 @@
+/// Arachne wall generation + fill-surface recomputation for the pipeline.
+/// Mirrors PerimeterGenerator::process_arachne (src/libslic3r/PerimeterGenerator.cpp)
+/// on top of orca.arachne.generate_walls and the orca.slice surface pipeline.
+namespace orca.pipeline
+
+pub struct ArachneLayer {
+    pub print_z: f64
+    pub height: f64
+    pub slice_z: f64
+    pub slices: Vec<orca.geom.ExPolygon>
+    pub wall_paths: Vec<orca.gcode.ExtrusionPath>
+    pub fill_expolygons: Vec<orca.geom.ExPolygon>
+    pub fill_no_overlap: Vec<orca.geom.ExPolygon>
+    pub typed_slices: Vec<orca.slice.Surface>
+    pub fill_surfaces: Vec<orca.slice.Surface>
+}
+
+fn ex_to_arachne_rings(ex: orca.geom.ExPolygon) -> Vec<Vec<orca.arachne.ArachnePoint>> {
+    let rings: Vec<Vec<orca.arachne.ArachnePoint>> = []
+    let c = ex.contour.points
+    let cr: Vec<orca.arachne.ArachnePoint> = []
+    for i in 0..c.len() {
+        cr.push(orca.arachne.ArachnePoint { x: c[i].x, y: c[i].y })
+    }
+    if cr.len() >= 3u64 { rings.push(cr) }
+    for hi in 0..ex.holes.len() {
+        let h = ex.holes[hi].points
+        let hr: Vec<orca.arachne.ArachnePoint> = []
+        for i in 0..h.len() {
+            hr.push(orca.arachne.ArachnePoint { x: h[i].x, y: h[i].y })
+        }
+        if hr.len() >= 3u64 { rings.push(hr) }
+    }
+    rings
+}
+
+fn arachne_rings_to_expolys(rings: Vec<Vec<orca.arachne.ArachnePoint>>) -> Vec<orca.geom.ExPolygon> {
+    let ps: Vec<orca.geom.Polygon> = []
+    for ri in 0..rings.len() {
+        let ring = rings[ri]
+        let pts: Vec<orca.core.Point> = []
+        for pi in 0..ring.len() {
+            pts.push(orca.core.Point.new(ring[pi].x, ring[pi].y))
+        }
+        if pts.len() >= 3u64 {
+            ps.push(orca.geom.Polygon { points: pts })
+        }
+    }
+    orca.slice.union_polygons(ps, .NonZero)
+}
+
+fn simplify_expolys(es: Vec<orca.geom.ExPolygon>, tol: f64) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for i in 0..es.len() {
+        let s = orca.slice.expoly_simplify(es[i].clone(), tol)
+        for j in 0..s.len() {
+            out.push(s[j].clone())
+        }
+    }
+    orca.slice.union_ex(out)
+}
+
+fn arachne_wall_is_hole(w: orca.arachne.ArachneWall, ex: orca.geom.ExPolygon) -> bool {
+    if w.junctions.len() == 0u64 { return false }
+    let j = w.junctions[0]
+    let p = orca.core.Point.new(j.x, j.y)
+    if !orca.slice.point_in_ring(p, ex.contour.points) { return true }
+    for hi in 0..ex.holes.len() {
+        if orca.slice.point_in_ring(p, ex.holes[hi].points) { return true }
+    }
+    false
+}
+
+fn arachne_same_point(a: orca.arachne.ArachneJunction, b: orca.arachne.ArachneJunction) -> bool {
+    (a.x - b.x).abs() < 1.0e-9 && (a.y - b.y).abs() < 1.0e-9
+}
+
+/// Convert one Arachne wall (junctions with spacing widths) into G-code paths.
+/// Uniform-width walls become one closed/open path (closed loops get the
+/// generator's seam gap); variable-width walls are split into runs whose
+/// widths differ by less than 0.05 mm (thick_polyline_to_multi_path).
+fn arachne_wall_paths(w: orca.arachne.ArachneWall, layer_height: f64, is_hole: bool, wall_direction_ccw: bool, z: f64, setup: orca.gcode.SeamPosition, enforcers: [f64], blockers: [f64], nozzle_diameter: f64, has_anchor: bool, ax: f64, ay: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    let n = w.junctions.len()
+    if n < 2u64 { return out }
+    let role = if w.inset_idx == 0u32 { orca.gcode.ExtrusionRole.ExternalPerimeter } else { orca.gcode.ExtrusionRole.Perimeter }
+    let count = if w.is_closed && n >= 2u64 && arachne_same_point(w.junctions[0], w.junctions[n - 1u64]) { n - 1u64 } else { n }
+    if count < 2u64 { return out }
+    let pts: Vec<orca.gcode.PathPoint> = []
+    let ws: Vec<f64> = []
+    for i in 0..count {
+        let j = w.junctions[i]
+        pts.push(orca.gcode.PathPoint { x: j.x, y: j.y })
+        ws.push(orca.infill.flow_width_from_spacing(j.width, layer_height))
+    }
+    let area2 = 0.0
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % pts.len()]
+        area2 += a.x * b.y - b.x * a.y
+    }
+    let want_ccw = if is_hole { !wall_direction_ccw } else { wall_direction_ccw }
+    let need_rev = (want_ccw && area2 < 0.0) || (!want_ccw && area2 > 0.0)
+    if need_rev {
+        let rp: Vec<orca.gcode.PathPoint> = []
+        let rw: Vec<f64> = []
+        rp.push(pts[0].clone())
+        rw.push(ws[0])
+        let k = pts.len() - 1u64
+        while k > 0u64 {
+            rp.push(pts[k].clone())
+            rw.push(ws[k])
+            k = k - 1u64
+        }
+        pts = rp
+        ws = rw
+    }
+    let wmin = ws[0]
+    let wmax = ws[0]
+    for i in 0..ws.len() {
+        if ws[i] < wmin { wmin = ws[i] }
+        if ws[i] > wmax { wmax = ws[i] }
+    }
+    if wmax - wmin < 0.05 {
+        let sx = pts[0].x
+        let sy = pts[0].y
+        let path = orca.gcode.ExtrusionPath {
+            role: role
+            points: pts
+            closed: w.is_closed
+            width: ws[0]
+            height: layer_height
+            has_seam: w.is_closed
+            seam_x: sx
+            seam_y: sy
+        }
+        if enforcers.len() > 0u64 || blockers.len() > 0u64 {
+            let npts = path.points.len()
+            let xs: Vec<f64> = Vec.with_capacity(npts)
+            let ys: Vec<f64> = Vec.with_capacity(npts)
+            for i in 0..npts {
+                xs.push(path.points[i].x)
+                ys.push(path.points[i].y)
+            }
+            let (px, py, has) = orca.gcode.pick_painted_seam_point(xs, ys, z, ws[0], setup, enforcers, blockers, nozzle_diameter)
+            if has {
+                out.push(apply_painted_seam_at(path, px, py))
+                return out
+            }
+            if has_anchor && role is .Perimeter {
+                out.push(align_seam_to_point(path, ax, ay))
+                return out
+            }
+        }
+        out.push(path)
+        return out
+    }
+    let seg_count = if w.is_closed { pts.len() } else { pts.len() - 1u64 }
+    let run_pts: Vec<orca.gcode.PathPoint> = []
+    let run_w = 0.0
+    for si in 0..seg_count {
+        let a = pts[si]
+        let b = pts[(si + 1u64) % pts.len()]
+        let sw = 0.5 * (ws[si] + ws[(si + 1u64) % ws.len()])
+        if run_pts.len() == 0u64 {
+            run_pts.push(a.clone())
+            run_pts.push(b.clone())
+            run_w = sw
+        } else if (sw - run_w).abs() < 0.05 {
+            run_pts.push(b.clone())
+        } else {
+            out.push(orca.gcode.ExtrusionPath { role: role, points: run_pts.clone(), closed: false, width: run_w, height: layer_height })
+            run_pts.clear()
+            run_pts.push(a.clone())
+            run_pts.push(b.clone())
+            run_w = sw
+        }
+    }
+    if run_pts.len() >= 2u64 {
+        out.push(orca.gcode.ExtrusionPath { role: role, points: run_pts, closed: false, width: run_w, height: layer_height })
+    }
+    out
+}
+
+fn split_arachne_overhang(paths: Vec<orca.gcode.ExtrusionPath>, lower_polys: Vec<orca.geom.ExPolygon>, overhang_height: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    for pi in 0..paths.len() {
+        let p = paths[pi].clone()
+        if p.points.len() < 2u64 { continue }
+        let ring: Vec<orca.core.Point> = []
+        for k in 0..p.points.len() { ring.push(orca.core.Point.new(p.points[k].x, p.points[k].y)) }
+        if p.closed {
+            let first = p.points[0]
+            let last = p.points[p.points.len() - 1u64]
+            if (first.x - last.x).abs() > 1.0e-9 || (first.y - last.y).abs() > 1.0e-9 {
+                ring.push(orca.core.Point.new(first.x, first.y))
+            }
+        }
+        let inside = orca.slice.clip_polyline_pl(ring.clone(), lower_polys.clone(), true)
+        let outside = orca.slice.clip_polyline_pl(ring.clone(), lower_polys.clone(), false)
+        if outside.len() == 0u64 {
+            out.push(p)
+            continue
+        }
+        for k in 0..inside.len() {
+            let pts: Vec<orca.gcode.PathPoint> = []
+            for j in 0..inside[k].len() { pts.push(orca.gcode.PathPoint { x: inside[k][j].x, y: inside[k][j].y }) }
+            if pts.len() >= 2u64 {
+                out.push(orca.gcode.ExtrusionPath { role: p.role, points: pts, closed: false, width: p.width, height: p.height })
+            }
+        }
+        for k in 0..outside.len() {
+            let pts: Vec<orca.gcode.PathPoint> = []
+            for j in 0..outside[k].len() { pts.push(orca.gcode.PathPoint { x: outside[k][j].x, y: outside[k][j].y }) }
+            if pts.len() >= 2u64 {
+                out.push(orca.gcode.ExtrusionPath { role: .OverhangPerimeter, points: pts, closed: false, width: p.width, height: overhang_height })
+            }
+        }
+    }
+    out
+}
+
+/// Painted seam anchor from an outer Arachne wall (uniform-width closed loop).
+fn arachne_wall_anchor(w: orca.arachne.ArachneWall, layer_height: f64, z: f64, setup: orca.gcode.SeamPosition, enforcers: [f64], blockers: [f64], nozzle_diameter: f64) -> (f64, f64, bool) {
+    let n = w.junctions.len()
+    if n < 3u64 || !w.is_closed { return (0.0, 0.0, false) }
+    let count = if arachne_same_point(w.junctions[0], w.junctions[n - 1u64]) { n - 1u64 } else { n }
+    if count < 3u64 { return (0.0, 0.0, false) }
+    let xs: Vec<f64> = Vec.with_capacity(count)
+    let ys: Vec<f64> = Vec.with_capacity(count)
+    let wmin = 1.0e300
+    let wmax = 0.0
+    for i in 0..count {
+        let j = w.junctions[i]
+        xs.push(j.x)
+        ys.push(j.y)
+        let fw = orca.infill.flow_width_from_spacing(j.width, layer_height)
+        if fw < wmin { wmin = fw }
+        if fw > wmax { wmax = fw }
+    }
+    if wmax - wmin >= 0.05 { return (0.0, 0.0, false) }
+    let width = if wmin > 0.0 { wmin } else { nozzle_diameter }
+    orca.gcode.pick_painted_seam_point(xs, ys, z, width, setup, enforcers, blockers, nozzle_diameter)
+}
+
+/// Run slicing + Arachne walls + prepare_infill for every layer.
+pub fn run_print_arachne(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh) -> Vec<ArachneLayer> {
+    run_print_arachne_profile(cfg, mesh, [], [], [])
+}
+
+/// run_print_arachne with an object layer height profile and painted seam data.
+pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, layer_profile: [f64], enforcers: [f64], blockers: [f64]) -> Vec<ArachneLayer> {
+    let sc = slice_config(cfg)
+    let bb = mesh.bbox()
+    let object_height = bb.max.z - bb.min.z
+    let sp = orca.slice.slicing_parameters_default(cfg.layer_height, cfg.first_layer_height, object_height, cfg.nozzle_diameter)
+    let profile = orca.slice.resolve_layer_profile(sp, layer_profile)
+    let plan = orca.slice.layers_from_profile(sp, profile)
+    let seam_setup = parse_seam_position(cfg.seam_position)
+    let n = plan.len()
+    let zs: Vec<f64> = []
+    let print_z: Vec<f64> = []
+    let bottom_z: Vec<f64> = []
+    for i in 0..n {
+        zs.push(orca.slice.f32_round(plan[i].slice_z))
+        print_z.push(plan[i].print_z)
+        bottom_z.push(plan[i].bottom_z())
+    }
+    let slices = orca.slice.slice_mesh_ex(mesh, zs, sc.slice_closing_radius, 0.0, .NonZero, sc.resolution)
+    let layers: Vec<ArachneLayer> = []
+    for i in 0..n {
+        let first = i == 0u64
+        let is_bottom = i == cfg.raft_layers
+        let is_top = i + 1u64 == n
+        let pcfg = orca.slice.perimeter_config(sc, plan[i].height, i, first)
+        pcfg.slice_z = plan[i].slice_z
+        let ext_flow = orca.slice.region_flow(pcfg, .ExternalPerimeter)
+        let per_flow = orca.slice.region_flow(pcfg, .Perimeter)
+        let solid_flow = orca.slice.region_flow(pcfg, .SolidInfill)
+        let ext_width = ext_flow.width
+        let ext_spacing = ext_flow.spacing
+        let per_spacing = per_flow.spacing
+        let solid_spacing = solid_flow.spacing
+        let apply_precise = cfg.precise_outer_wall && cfg.wall_sequence_inner_outer
+        let offset_delta = if apply_precise { -(ext_width - ext_spacing) } else { -(ext_width * 0.5 - ext_spacing * 0.5) }
+        let a_cfg = arachne_config_for_layer(cfg, i, plan[i].height, is_bottom || is_top)
+        let mut_loop_number = cfg.wall_loops.to_i64() - 1i64
+        if is_top && cfg.only_one_wall_top && mut_loop_number > 0i64 {
+            mut_loop_number = 0i64
+            a_cfg.inset_count = 1i64
+        }
+        let wall_paths: Vec<orca.gcode.ExtrusionPath> = []
+        let wall_insets: Vec<u32> = []
+        let fill_exps: Vec<orca.geom.ExPolygon> = []
+        let no_overlap_exps: Vec<orca.geom.ExPolygon> = []
+        let layer_slices = slices[i].clone()
+        let do_overhang = cfg.detect_overhang_wall && i > cfg.raft_layers && i > 0u64
+        let lower_polys = if do_overhang { orca.slice.offset_ex(slices[i - 1u64].clone(), cfg.nozzle_diameter * 0.5) } else { [] }
+        let fuzzy_supported: Vec<orca.geom.ExPolygon> = []
+        let has_fuzzy_supported = false
+        if i > 0u64 && (orca.slice.should_fuzzify(sc.fuzzy, i.to_i64(), 0u64, true) || orca.slice.should_fuzzify(sc.fuzzy, i.to_i64(), 0u64, false)) {
+            fuzzy_supported = orca.slice.offset_ex(slices[i - 1u64].clone(), ext_width + sc.fuzzy.thickness)
+            has_fuzzy_supported = true
+        }
+        let ov_flow = orca.slice.region_bridging_flow(pcfg.clone(), .Perimeter, false)
+        for si in 0..layer_slices.len() {
+            let ex = layer_slices[si].clone()
+            let simp = orca.slice.expoly_simplify(ex.clone(), sc.resolution)
+            let offset = orca.slice.offset_ex(simp, offset_delta)
+            for oi in 0..offset.len() {
+                let oex = offset[oi].clone()
+                let rings = ex_to_arachne_rings(oex.clone())
+                if rings.len() == 0u64 { continue }
+                let res = orca.arachne.generate_walls(rings, a_cfg.clone())
+                let walls = res.walls.clone()
+                let anchor_x: f64 = 0.0
+                let anchor_y: f64 = 0.0
+                let has_anchor = false
+                if enforcers.len() > 0u64 || blockers.len() > 0u64 {
+                    for wi in 0..walls.len() {
+                        if walls[wi].inset_idx == 0u32 {
+                            let (ax, ay, has) = arachne_wall_anchor(walls[wi].clone(), plan[i].height, plan[i].slice_z, seam_setup, enforcers, blockers, sc.nozzle_diameter)
+                            if has {
+                                anchor_x = ax
+                                anchor_y = ay
+                                has_anchor = true
+                            }
+                        }
+                    }
+                }
+                for wi in 0..walls.len() {
+                    let w = walls[wi].clone()
+                    let inset_idx = w.inset_idx
+                    let is_hole = arachne_wall_is_hole(w.clone(), ex.clone())
+                    let is_contour = !w.is_closed || !is_hole
+                    let wf = w.clone()
+                    if orca.slice.should_fuzzify(sc.fuzzy, i.to_i64(), w.inset_idx.to_u64(), is_contour) {
+                        let allow = true
+                        if has_fuzzy_supported {
+                            for ji in 0..w.junctions.len() {
+                                let jp = orca.core.Point.new(w.junctions[ji].x, w.junctions[ji].y)
+                                let inside = false
+                                for fi in 0..fuzzy_supported.len() {
+                                    if orca.slice.expoly_contains(fuzzy_supported[fi].clone(), jp) { inside = true }
+                                }
+                                if !inside { allow = false }
+                            }
+                        }
+                        if allow {
+                            wf.junctions = orca.arachne.fuzzy_extrusion_line(w.junctions.clone(), plan[i].slice_z, plan[i].height, sc.fuzzy, w.is_closed)
+                        }
+                    }
+                    let ps = arachne_wall_paths(wf, plan[i].height, is_hole, sc.wall_direction_ccw, plan[i].slice_z, seam_setup, enforcers, blockers, sc.nozzle_diameter, has_anchor, anchor_x, anchor_y)
+                    if do_overhang {
+                        let split = split_arachne_overhang(ps.clone(), lower_polys.clone(), ov_flow.height)
+                        for pi in 0..split.len() {
+                            wall_paths.push(split[pi].clone())
+                            wall_insets.push(inset_idx)
+                        }
+                    } else {
+                        for pi in 0..ps.len() {
+                            wall_paths.push(ps[pi].clone())
+                            wall_insets.push(inset_idx)
+                        }
+                    }
+                }
+                let ic = arachne_rings_to_expolys(res.inner_contour.clone())
+                let spacing = if mut_loop_number == 0i64 {
+                    if apply_precise { 0.5 * (ext_width + per_flow.width) } else { 0.5 * (ext_spacing + per_spacing) }
+                } else { per_spacing }
+                let ic2 = if orca.slice.offset_ex(ic.clone(), -spacing * 0.5).len() == 0u64 { [] } else { ic }
+                let loop_number = mut_loop_number
+                let base_inset = if loop_number < 0i64 { 0.0 } else if loop_number == 0i64 { ext_spacing } else { per_spacing }
+                let top_inset = cfg.top_bottom_infill_wall_overlap_percent / 100.0 * base_inset
+                let inset = if is_top || is_bottom { top_inset } else { cfg.infill_wall_overlap_percent / 100.0 * base_inset }
+                let not_filled = simplify_expolys(ic2, sc.resolution)
+                let min_spacing = solid_spacing * (1.0 - 0.4)
+                let infill_exp = orca.slice.offset2_ex(not_filled.clone(), -min_spacing * 0.5, inset + min_spacing * 0.5)
+                let no_overlap = orca.slice.offset2_ex(not_filled, -min_spacing * 0.5, min_spacing * 0.5)
+                for ei in 0..infill_exp.len() { fill_exps.push(infill_exp[ei].clone()) }
+                for ei in 0..no_overlap.len() { no_overlap_exps.push(no_overlap[ei].clone()) }
+            }
+        }
+        // Wall order: innermost inset first (wall_sequence inner wall/outer wall),
+        // nearest-neighbor within each inset (PerimeterGenerator::process_arachne).
+        let ordered: Vec<orca.gcode.ExtrusionPath> = []
+        let max_inset = if wall_insets.len() > 0u64 { wall_insets[0] } else { 0u32 }
+        let mut_max = max_inset
+        for k in 0..wall_insets.len() {
+            if wall_insets[k] > mut_max { mut_max = wall_insets[k] }
+        }
+        let used: Vec<bool> = []
+        for k in 0..wall_paths.len() { used.push(false) }
+        let cur_x = 0.0
+        let cur_y = 0.0
+        let have_cur = false
+        let ins = mut_max
+        let done_inset = false
+        while !done_inset {
+            let any = false
+            for k in 0..wall_paths.len() {
+                if !used[k] && wall_insets[k] == ins { any = true }
+            }
+            if any {
+                let remaining = true
+                while remaining {
+                    let best: i64 = -1
+                    let best_d = 1.0e30
+                    for k in 0..wall_paths.len() {
+                        if used[k] || wall_insets[k] != ins { continue }
+                        let p = wall_paths[k]
+                        if p.points.len() == 0u64 { continue }
+                        let p0 = p.points[0]
+                        let d = if have_cur { (p0.x - cur_x) * (p0.x - cur_x) + (p0.y - cur_y) * (p0.y - cur_y) } else { 0.0 }
+                        if best < 0 || d < best_d {
+                            best = k.to_i64()
+                            best_d = d
+                        }
+                    }
+                    if best < 0 { remaining = false } else {
+                        let bi = best.to_u64()
+                        used[bi] = true
+                        let p = wall_paths[bi].clone()
+                        let last = p.points[p.points.len() - 1u64]
+                        cur_x = last.x
+                        cur_y = last.y
+                        have_cur = true
+                        ordered.push(p)
+                    }
+                }
+            }
+            if ins == 0u32 { done_inset = true } else { ins = ins - 1u32 }
+        }
+        layers.push(ArachneLayer {
+            print_z: plan[i].print_z
+            height: plan[i].height
+            slice_z: plan[i].slice_z
+            slices: layer_slices
+            wall_paths: ordered
+            fill_expolygons: fill_exps
+            fill_no_overlap: no_overlap_exps
+            typed_slices: []
+            fill_surfaces: []
+        })
+    }
+    let typed = orca.slice.detect_surfaces_type(slices, cfg.outer_wall_line_width)
+    let ls: Vec<orca.slice.LayerSurfaces> = []
+    for i in 0..n {
+        let l = orca.slice.LayerSurfaces.new()
+        l.slices = typed[i].clone()
+        l.fill_surfaces = orca.slice.slices_to_fill_surfaces_clipped(typed[i], layers[i].fill_expolygons)
+        l.fill_expolygons = layers[i].fill_expolygons.clone()
+        ls.push(l)
+    }
+    for i in 0..n {
+        orca.slice.prepare_fill_surfaces(mut ls[i].fill_surfaces, sc.top_shell_layers, sc.bottom_shell_layers, sc.sparse_infill_density)
+    }
+    let scfg = orca.slice.shell_config(sc)
+    orca.slice.discover_vertical_shells(mut ls, print_z, bottom_z, scfg)
+    let ls3 = if !sc.ensure_vertical_shell_thickness_all {
+        let p = orca.slice.perimeter_config(sc, sc.layer_height, 1u64, false)
+        let ext = orca.slice.region_flow(p, .ExternalPerimeter)
+        let solid = orca.slice.region_flow(p, .SolidInfill)
+        orca.slice.discover_horizontal_shells(ls, print_z, bottom_z, sc.top_shell_layers, sc.bottom_shell_layers, sc.top_shell_thickness, sc.bottom_shell_thickness, ext.width, solid.width)
+    } else {
+        ls
+    }
+    let ecfg = orca.slice.external_surface_config(sc)
+    orca.slice.process_external_surfaces(mut ls3, slices, ecfg)
+    let li: u64 = 0u64
+    for l in move ls3 {
+        layers[li].typed_slices = l.slices
+        layers[li].fill_surfaces = l.fill_surfaces
+        li += 1u64
+    }
+    layers
+}

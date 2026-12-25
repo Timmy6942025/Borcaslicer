@@ -1,0 +1,186 @@
+/// Mesh loading and TriangleMeshSlicer tests against the reference STL models
+/// and golden layer expectations.
+namespace orca.slice
+
+const MODEL_DIR: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models"
+
+priv fn layer_zs(count: u64, layer_height: f64, first_height: f64) -> Vec<f64> {
+    let zs: Vec<f64> = []
+    let print_z = 0.0
+    for i in 0..count {
+        let h = if i == 0u64 { first_height } else { layer_height }
+        let slice_z = print_z + 0.5 * h
+        zs.push(f32_round(slice_z))
+        print_z += h
+    }
+    zs
+}
+
+test "loads cube20 binary stl" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("$MODEL_DIR/cube20.stl")?
+        let mesh = load_stl_bytes(bytes)
+        assert mesh.triangle_count() == 12
+        assert mesh.vertex_count() == 8
+        let bb = mesh.bbox()
+        assert bb.min.x == 20.0 && bb.min.y == 20.0 && bb.min.z == 0.0
+        assert bb.max.x == 40.0 && bb.max.y == 40.0 && bb.max.z == 20.0
+        assert (mesh.volume() - 8000.0).abs() < 1.0e-3
+        assert (mesh.area() - 2400.0).abs() < 1.0e-3
+    }
+}
+
+test "loads cylinder30 sphere30 tower60 and overhang step" {
+    provide { std.sys.SystemFs } {
+        let cyl = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/cylinder30.stl")?)
+        assert cyl.triangle_count() == 256
+        let cb = cyl.bbox()
+        assert (cb.min.x - 20.0).abs() < 1.0e-4 && (cb.min.y - 20.0).abs() < 1.0e-4 && cb.min.z == 0.0
+        assert (cb.max.x - 50.0).abs() < 1.0e-4 && (cb.max.y - 50.0).abs() < 1.0e-4 && cb.max.z == 30.0
+        assert (cyl.volume() - 21171.7).abs() < 5.0
+
+        let sph = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/sphere30.stl")?)
+        assert sph.triangle_count() == 6016
+        let sb = sph.bbox()
+        assert (sb.min.x - 20.0).abs() < 1.0e-4 && (sb.min.y - 20.0).abs() < 1.0e-4 && sb.min.z == 0.0
+        assert (sb.max.x - 50.0).abs() < 1.0e-4 && (sb.max.y - 50.0).abs() < 1.0e-4 && sb.max.z == 30.0
+        assert (sph.volume() - 14137.17).abs() < 300.0
+
+        let tower = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/tower60.stl")?)
+        assert tower.triangle_count() == 12
+        let tb = tower.bbox()
+        assert tb.min.x == 20.0 && tb.min.y == 20.0 && tb.min.z == 0.0
+        assert tb.max.x == 30.0 && tb.max.y == 30.0 && tb.max.z == 60.0
+        assert (tower.volume() - 6000.0).abs() < 1.0e-3
+
+        let step = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/overhang_step_40x40x10.stl")?)
+        assert step.triangle_count() == 28
+        let ob = step.bbox()
+        assert ob.min.x == 20.0 && ob.min.y == 20.0 && ob.min.z == 0.0
+        assert ob.max.x == 80.0 && ob.max.y == 60.0 && ob.max.z == 10.0
+    }
+}
+
+test "ascii stl parses a tetrahedron" {
+    let text = "solid tet
+facet normal 0 0 -1
+outer loop
+vertex 0 0 0
+vertex 0 1 0
+vertex 1 0 0
+endloop
+endfacet
+facet normal 0 -1 0
+outer loop
+vertex 0 0 0
+vertex 1 0 0
+vertex 0 0 1
+endloop
+endfacet
+facet normal -1 0 0
+outer loop
+vertex 0 0 0
+vertex 0 0 1
+vertex 0 1 0
+endloop
+endfacet
+facet normal 1 1 1
+outer loop
+vertex 1 0 0
+vertex 0 1 0
+vertex 0 0 1
+endloop
+endfacet
+endsolid tet
+"
+    let mesh = load_stl_ascii(text)
+    assert mesh.triangle_count() == 4
+    assert mesh.vertex_count() == 4
+    assert (mesh.volume() - 0.1666666667).abs() < 1.0e-6
+    let bb = mesh.bbox()
+    assert bb.min.x == 0.0 && bb.max.x == 1.0 && bb.max.z == 1.0
+}
+
+test "face edge ids pair shared edges" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/cube20.stl")?)
+        let (ids, num_edges) = its_face_edge_ids(mesh)
+        assert ids.len() == 36
+        assert num_edges == 18
+        for i in 0..ids.len() {
+            assert ids[i] < num_edges
+        }
+    }
+}
+
+test "slice cube20 into 100 square layers" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/cube20.stl")?)
+        let zs = layer_zs(100u64, 0.2, 0.2)
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        assert layers.len() == 100
+        for i in 0..100u64 {
+            assert layers[i].len() == 1
+            let e = layers[i][0]
+            let area = expoly_area(e)
+            assert (area - 400.0).abs() < 0.01
+            let bb = expoly_bbox(e)
+            assert (bb.min.x - 20.0).abs() < 1.0e-4 && (bb.max.x - 40.0).abs() < 1.0e-4
+            assert (bb.min.y - 20.0).abs() < 1.0e-4 && (bb.max.y - 40.0).abs() < 1.0e-4
+            assert e.contour.points.len() == 4
+        }
+    }
+}
+
+test "slice cylinder30 layer 2 has 64 point contour" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/cylinder30.stl")?)
+        let zs = layer_zs(150u64, 0.2, 0.2)
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        assert layers.len() == 150
+        let e = layers[1][0]
+        assert layers[1].len() == 1
+        assert e.contour.points.len() == 64
+        let area = expoly_area(e)
+        assert (area - 705.72).abs() < 1.0
+        let bb = expoly_bbox(e)
+        assert (bb.min.x - 20.0).abs() < 0.05 && (bb.max.x - 50.0).abs() < 0.05
+    }
+}
+
+test "slice sphere30 and tower60 and overhang step layer counts" {
+    provide { std.sys.SystemFs } {
+        let sph = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/sphere30.stl")?)
+        let zs = layer_zs(150u64, 0.2, 0.2)
+        let layers = slice_mesh_ex(sph, zs, 0.049, 0.0, .NonZero, 0.0025)
+        assert layers.len() == 150
+        // Sphere radius 15 centered at (35,35,15): mid layer area ~ pi*15^2.
+        let mid = layers[75][0]
+        assert layers[75].len() == 1
+        assert (expoly_area(mid) - 706.86).abs() < 15.0
+        // Top layer is a small cap.
+        assert layers[149].len() == 1
+        assert expoly_area(layers[149][0]) > 0.0
+
+        let tower = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/tower60.stl")?)
+        let tzs = layer_zs(300u64, 0.2, 0.2)
+        let tlayers = slice_mesh_ex(tower, tzs, 0.049, 0.0, .NonZero, 0.0025)
+        assert tlayers.len() == 300
+        assert tlayers[0].len() == 1 && (expoly_area(tlayers[0][0]) - 100.0).abs() < 0.01
+        assert tlayers[299].len() == 1 && (expoly_area(tlayers[299][0]) - 100.0).abs() < 0.01
+
+        let step = load_stl_bytes(std.sys.Fs.read("$MODEL_DIR/overhang_step_40x40x10.stl")?)
+        let szs = layer_zs(50u64, 0.2, 0.2)
+        let slayers = slice_mesh_ex(step, szs, 0.049, 0.0, .NonZero, 0.0025)
+        assert slayers.len() == 50
+        assert slayers[0].len() == 1
+        let sb = expoly_bbox(slayers[0][0])
+        assert (sb.min.x - 20.0).abs() < 1.0e-4 && (sb.max.x - 60.0).abs() < 1.0e-4
+        assert (sb.min.y - 20.0).abs() < 1.0e-4 && (sb.max.y - 60.0).abs() < 1.0e-4
+        assert (expoly_area(slayers[0][0]) - 1600.0).abs() < 0.01
+        // Above z=4 the step shifts to x 40..80.
+        let ub = expoly_bbox(slayers[30][0])
+        assert (ub.min.x - 40.0).abs() < 1.0e-4 && (ub.max.x - 80.0).abs() < 1.0e-4
+        assert (expoly_area(slayers[30][0]) - 1600.0).abs() < 0.01
+    }
+}

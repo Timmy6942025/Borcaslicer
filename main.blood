@@ -1,0 +1,26 @@
+/// Native CLI entry for the Borcaslicer workspace (tests, oracle comparisons).
+/// The browser deliverable is built from src/wasm (see tools/build.sh).
+namespace orca
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("borcaslicer spine: workspace ok (wasm build: tools/build.sh)\n")?
+}
+
+test "root package wires every seam" {
+    let cfg = orca.config.PrintConfig.defaults()
+    assert cfg.is_valid()
+    let layers = orca.slice.plan_layer_count(10.0, cfg.layer_height)
+    assert layers == 50
+    assert orca.arachne.strategy_name() == "arachne"
+    assert orca.infill.pattern_name(4) == "gyroid"
+    assert orca.support.needs_support(45.0, cfg.support_threshold_angle)
+    assert orca.bridge.probe_add(19, 23) == 42
+    assert orca.bridge.ABI_VERSION == 1
+    let sq: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(2.0, 0.0),
+        orca.core.Point.new(2.0, 2.0),
+        orca.core.Point.new(0.0, 2.0),
+    ]
+    assert orca.geom.polygon_area(sq) == 4.0
+}

@@ -1,0 +1,84 @@
+/// Extrusion flow model (port of libslic3r/Flow.cpp): rounded-rectangle
+/// cross section for normal extrusions, circular thread for bridges.
+namespace orca.support
+
+pub const PI: f64 = 3.141592653589793
+pub const BRIDGE_EXTRA_SPACING: f64 = 0.05
+
+@derive(Copy)
+pub struct Flow {
+    width: f64
+    height: f64
+    nozzle_diameter: f64
+    bridge: bool
+}
+
+pub fn Flow.new(width: f64, height: f64, nozzle_diameter: f64) -> Flow {
+    Flow { width: width, height: height, nozzle_diameter: nozzle_diameter, bridge: false }
+}
+
+pub fn Flow.bridging(dmr: f64, nozzle_diameter: f64) -> Flow {
+    Flow { width: dmr, height: dmr, nozzle_diameter: nozzle_diameter, bridge: true }
+}
+
+pub fn Flow.spacing(f: Flow) -> f64 {
+    if f.bridge {
+        f.width + BRIDGE_EXTRA_SPACING
+    } else {
+        f.width - f.height * (1.0 - 0.25 * PI)
+    }
+}
+
+pub fn Flow.mm3_per_mm(f: Flow) -> f64 {
+    if f.bridge {
+        f.width * f.width * 0.25 * PI
+    } else {
+        f.height * (f.width - f.height * (1.0 - 0.25 * PI))
+    }
+}
+
+pub fn Flow.with_height(f: Flow, height: f64) -> Flow {
+    Flow { width: f.width, height: height, nozzle_diameter: f.nozzle_diameter, bridge: false }
+}
+
+pub fn Flow.with_width(f: Flow, width: f64) -> Flow {
+    Flow { width: width, height: f.height, nozzle_diameter: f.nozzle_diameter, bridge: false }
+}
+
+/// Port of Flow::with_cross_section (used for bridge_flow_ratio).
+pub fn Flow.with_flow_ratio(f: Flow, ratio: f64) -> Flow {
+    let area = f.mm3_per_mm()
+    let area_new = area * ratio
+    if area_new > area + 1e-9 {
+        let new_full_spacing = area_new / f.height
+        if new_full_spacing > f.spacing() {
+            let height = area_new / f.spacing()
+            let width = f.spacing() + height * (1.0 - 0.25 * PI)
+            return Flow.new(width, height, f.nozzle_diameter)
+        }
+        let width = area / f.height + f.height * (1.0 - 0.25 * PI)
+        return Flow.new(width, f.height, f.nozzle_diameter)
+    }
+    if area_new < area - 1e-9 {
+        let width_new = f.width - (area - area_new) / f.height
+        if width_new > f.height {
+            return Flow.new(width_new, f.height, f.nozzle_diameter)
+        }
+        let dmr = 2.0 * std.f64.sqrt(area_new / PI)
+        return Flow { width: dmr, height: dmr, nozzle_diameter: f.nozzle_diameter, bridge: false }
+    }
+    f
+}
+
+test "flow spacing and volume" {
+    let f = Flow.new(0.38, 0.2, 0.4)
+    assert std.f64.abs(f.spacing() - 0.33708) < 1e-6
+    assert std.f64.abs(f.mm3_per_mm() - 0.067416) < 1e-6
+    let ff = Flow.new(0.46, 0.2, 0.4)
+    assert std.f64.abs(ff.spacing() - 0.41708) < 1e-6
+    assert std.f64.abs(ff.mm3_per_mm() - 0.083416) < 1e-6
+    let b = Flow.bridging(0.4, 0.4)
+    assert std.f64.abs(b.spacing() - 0.45) < 1e-9
+    let r = f.with_flow_ratio(0.95)
+    assert std.f64.abs(r.width - 0.363146) < 1e-6
+}

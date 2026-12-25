@@ -1,0 +1,617 @@
+/// Vendor/preset index for the Setup Wizard and preset pickers: builds the
+/// wizard profile JSON (model/machine/filament/process) from raw vendor JSON
+/// files without instantiating C++ preset objects. Resolution mirrors
+/// PresetBundle::resolve_vendor_preset for the keys the index needs:
+/// printer_model/printer_variant (machines), filament_vendor/filament_type/
+/// compatible_printers (filaments), with inherits chains (same vendor, filaments
+/// falling back to OrcaFilamentLibrary) and include diffs against the collection
+/// defaults.
+namespace orca.config
+
+pub const IDX_KIND_MODEL: u8 = 0
+pub const IDX_KIND_MACHINE: u8 = 1
+pub const IDX_KIND_FILAMENT: u8 = 2
+pub const IDX_KIND_PROCESS: u8 = 3
+
+pub struct IndexModel {
+    pub vendor: str
+    pub model: str
+    pub name: str
+    pub nozzle_diameter: str
+    pub materials: str
+    pub cover: str
+}
+
+pub struct IndexMachine {
+    pub vendor: str
+    pub name: str
+    pub model: str
+    pub nozzle: str
+}
+
+pub struct IndexFilament {
+    pub vendor: str
+    pub name: str
+    pub sub_path: str
+    pub filament_vendor: str
+    pub filament_type: str
+    pub models: str
+}
+
+pub struct IndexProcess {
+    pub name: str
+    pub sub_path: str
+}
+
+pub struct PresetRecord {
+    pub vendor: str
+    pub name: str
+    pub sub_path: str
+    pub instantiation: str
+    pub inherits: Option<str>
+    pub includes: Vec<str>
+    pub printer_model: Option<str>
+    pub printer_variant: Option<str>
+    pub filament_vendor: Option<Vec<str>>
+    pub filament_type: Option<Vec<str>>
+    pub compatible_printers: Option<Vec<str>>
+}
+
+pub struct RootEntry {
+    pub name: str
+    pub sub_path: str
+}
+
+pub struct VendorRoot {
+    pub models: Vec<RootEntry>
+    pub machines: Vec<RootEntry>
+    pub filaments: Vec<RootEntry>
+    pub processes: Vec<RootEntry>
+}
+
+pub struct RecordSet {
+    pub kind: u8
+    pub records: Vec<PresetRecord>
+    pub index: Map<str, u64>
+    pub memo_str: Map<str, str>
+    pub memo_list: Map<str, Vec<str>>
+}
+
+pub struct PresetIndex {
+    pub system_dir: str
+    pub models: Vec<IndexModel>
+    pub machines: RecordSet
+    pub filaments: RecordSet
+    pub processes: RecordSet
+}
+
+priv fn skip_bom(text: str) -> [u8] {
+    let bytes: [u8] = text
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return bytes[3..bytes.len()]
+    }
+    bytes
+}
+
+/// Port of Slic3r::unescape_strings_cstyle: splits on ';' outside quotes, strips
+/// spaces/tabs around tokens, unescapes \" \\ \r \n inside quoted tokens.
+pub fn unescape_cstyle(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0 { return out }
+    let i: u64 = 0
+    loop {
+        let c: u8 = b[i]
+        while c == ' ' || c == '\t' {
+            i += 1
+            if i == n { return out }
+            c = b[i]
+        }
+        let buf = std.bytes.Bytes.new()
+        c = b[i]
+        if c == '"' {
+            i += 1
+            let closed: bool = false
+            while i < n {
+                c = b[i]
+                if c == '"' { closed = true; break }
+                if c == '\\' {
+                    i += 1
+                    if i == n { return out }
+                    c = b[i]
+                    if c == 'r' { c = '\r' } else if c == 'n' { c = '\n' }
+                }
+                buf.push_byte(c)
+                i += 1
+            }
+            if !closed { return out }
+            i += 1
+        } else {
+            while i < n {
+                c = b[i]
+                if c == ';' { break }
+                buf.push_byte(c)
+                i += 1
+            }
+        }
+        out.push(buf.into_str() ?? "")
+        if i == n { return out }
+        c = b[i]
+        while c == ' ' || c == '\t' {
+            i += 1
+            if i == n { return out }
+            c = b[i]
+        }
+        if c != ';' { return out }
+        i += 1
+        if i == n {
+            out.push("")
+            return out
+        }
+    }
+    out
+}
+
+/// coStrings value: a JSON string goes through unescape_strings_cstyle, an array
+/// keeps its string elements (C++ round-trips them through escape/unescape).
+priv fn parse_string_list(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match c.kind()? {
+        .Null => return out,
+        .Str => return unescape_cstyle(c.as_str()?),
+        .Array => {}
+        _ => return out,
+    }
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? is .Str {
+            out.push(e.as_str()?)
+        }
+    }
+    out
+}
+
+pub fn parse_vendor_root(text: str) -> VendorRoot fails { ConfigError } {
+    try {
+        let bytes = skip_bom(text)
+        let c = std.json.Cursor.new(bytes)
+        let root = VendorRoot { models: [], machines: [], filaments: [], processes: [] }
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "machine_model_list" { root.models = parse_root_entries(f.value)? }
+            else if k == "machine_list" { root.machines = parse_root_entries(f.value)? }
+            else if k == "filament_list" { root.filaments = parse_root_entries(f.value)? }
+            else if k == "process_list" { root.processes = parse_root_entries(f.value)? }
+        }
+        root
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+priv fn parse_root_entries(c: std.json.Cursor) -> Vec<RootEntry> fails { std.json.Bad } {
+    let out: Vec<RootEntry> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? is .Object {
+            let name: str = ""
+            let sub_path: str = ""
+            let o = e
+            while o.next_field()? is .Some(f) {
+                let k = f.key_str()?
+                if k == "name" { name = json_scalar_str(f.value)? }
+                else if k == "sub_path" { sub_path = json_scalar_str(f.value)? }
+            }
+            if name.len() > 0 && sub_path.len() > 0 {
+                out.push(RootEntry { name: name, sub_path: sub_path })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_model_json(vendor: str, model_id: str, cover: str, text: str) -> Option<IndexModel> fails { ConfigError } {
+    let name: str = ""
+    let nozzle_raw: str = ""
+    let materials_raw: str = ""
+    let ok = try {
+        let bytes = skip_bom(text)
+        let c = std.json.Cursor.new(bytes)
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "name" { name = json_scalar_str(f.value)? }
+            else if k == "nozzle_diameter" { nozzle_raw = json_scalar_str(f.value)? }
+            else if k == "default_materials" { materials_raw = json_scalar_str(f.value)? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { fail ConfigError.BadJson }
+    let variants: Vec<str> = []
+    for v in unescape_cstyle(nozzle_raw) {
+        if !variants.contains(v) { variants.push(v.clone()) }
+    }
+    if model_id.len() == 0 || variants.len() == 0 { return .None }
+    let mats: Vec<str> = []
+    for m in unescape_cstyle(materials_raw) { mats.push(m.clone()) }
+    mats.sort()
+    mats.dedup()
+    let mats_out: Vec<str> = []
+    let started: bool = false
+    for i in 0..mats.len() {
+        if !started && mats[i].len() == 0 { continue }
+        started = true
+        mats_out.push(mats[i].clone())
+    }
+    let nozzle_str: str = ""
+    for i in 0..variants.len() {
+        if i > 0 { nozzle_str.push(";") }
+        nozzle_str.push(variants[i].clone())
+    }
+    .Some(IndexModel {
+        vendor: vendor.clone(),
+        model: model_id.clone(),
+        name: name,
+        nozzle_diameter: nozzle_str,
+        materials: std.text.join(mats_out, ";"),
+        cover: cover.clone(),
+    })
+}
+
+pub fn parse_preset_json(kind: u8, vendor: str, fallback_name: str, sub_path: str, text: str) -> PresetRecord fails { ConfigError } {
+    let name: str = ""
+    let instantiation: str = ""
+    let has_inst: bool = false
+    let inherits: Option<str> = .None
+    let includes: Vec<str> = []
+    let printer_model: Option<str> = .None
+    let printer_variant: Option<str> = .None
+    let filament_vendor: Option<Vec<str>> = .None
+    let filament_type: Option<Vec<str>> = .None
+    let compatible_printers: Option<Vec<str>> = .None
+    let ok = try {
+        let bytes = skip_bom(text)
+        let c = std.json.Cursor.new(bytes)
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "name" { name = json_scalar_str(f.value)? }
+            else if k == "instantiation" {
+                instantiation = json_scalar_str(f.value)?
+                has_inst = true
+            }
+            else if k == "inherits" {
+                if f.value.kind()? is .Str {
+                    let s = f.value.as_str()?
+                    if s.len() > 0 { inherits = .Some(s) }
+                }
+            }
+            else if k == "include" { includes = parse_string_list(f.value)? }
+            else if k == "printer_model" { printer_model = .Some(json_scalar_str(f.value)?) }
+            else if k == "printer_variant" { printer_variant = .Some(json_scalar_str(f.value)?) }
+            else if k == "filament_vendor" { filament_vendor = .Some(parse_string_list(f.value)?) }
+            else if k == "filament_type" { filament_type = .Some(parse_string_list(f.value)?) }
+            else if k == "compatible_printers" { compatible_printers = .Some(parse_string_list(f.value)?) }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { fail ConfigError.BadJson }
+    let inst = instantiation
+    let nm = name
+    if (!has_inst || inst.len() == 0) && (nm.len() == 0 || nm.contains("gcode")) {
+        inst = "false"
+        if nm.len() == 0 { nm = fallback_name.clone() }
+    }
+    let _ = kind
+    PresetRecord {
+        vendor: vendor.clone(),
+        name: nm,
+        sub_path: sub_path.clone(),
+        instantiation: inst,
+        inherits: inherits,
+        includes: includes,
+        printer_model: printer_model,
+        printer_variant: printer_variant,
+        filament_vendor: filament_vendor,
+        filament_type: filament_type,
+        compatible_printers: compatible_printers,
+    }
+}
+
+pub fn RecordSet.new(kind: u8) -> RecordSet {
+    RecordSet {
+        kind: kind,
+        records: [],
+        index: Map.new(),
+        memo_str: Map.new(),
+        memo_list: Map.new(),
+    }
+}
+
+pub fn RecordSet.build_index(mut rs: RecordSet) -> bool {
+    rs.index = Map.new()
+    for i in 0..rs.records.len() {
+        let key = "${rs.records[i].vendor}/${rs.records[i].name}"
+        if rs.index.contains(key) { return false }
+        rs.index.insert(key, i)
+    }
+    true
+}
+
+priv fn RecordSet.find(rs: RecordSet, vendor: str, name: str) -> Option<u64> {
+    let key = "$vendor/$name"
+    if rs.index.lookup(key) is .Some(i) { return .Some(i) }
+    if rs.kind == IDX_KIND_FILAMENT && vendor != "OrcaFilamentLibrary" {
+        let alt = "OrcaFilamentLibrary/$name"
+        if rs.index.lookup(alt) is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+/// Resolve a string key (0 = printer_model, 1 = printer_variant; default "").
+pub fn RecordSet.resolve_str(mut rs: RecordSet, vendor: str, name: str, key: u8) -> str fails { ConfigError } {
+    let ri = rs.find(vendor, name) ?? fail ConfigError.NotFound(name.clone())
+    let rv = rs.records[ri].vendor.clone()
+    let mk = "$rv/$name#"
+    std.text.push_u64(mut mk, key.to_u64())
+    if rs.memo_str.lookup(mk) is .Some(v) { return v }
+    let own: Option<str> = if key == 0 { rs.records[ri].printer_model.clone() } else { rs.records[ri].printer_variant.clone() }
+    let val: str = ""
+    if own is .Some(v) { val = v }
+    else {
+        let found: bool = false
+        let n_inc = rs.records[ri].includes.len()
+        let ii: i64 = n_inc.to_i64() - 1
+        while ii >= 0 {
+            let inc_name = rs.records[ri].includes[ii.to_u64()].clone()
+            let iv = rs.resolve_str(rv.clone(), inc_name, key)?
+            if iv.len() > 0 { val = iv; found = true; break }
+            ii -= 1
+        }
+        if !found {
+            let inh = rs.records[ri].inherits.clone()
+            if inh is .Some(p) { val = rs.resolve_str(rv.clone(), p, key)? }
+        }
+    }
+    rs.memo_str.insert(mk, val.clone())
+    val
+}
+
+priv fn list_is_default(key: u8, xs: Vec<str>) -> bool {
+    if key == 0 { return xs.len() == 1 && xs[0] == "(Undefined)" }
+    if key == 1 { return xs.len() == 1 && xs[0] == "PLA" }
+    xs.len() == 0
+}
+
+priv fn default_list(key: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    if key == 0 { out.push("(Undefined)") }
+    else if key == 1 { out.push("PLA") }
+    out
+}
+
+/// Resolve a coStrings key (0 = filament_vendor, 1 = filament_type,
+/// 2 = compatible_printers) with the collection defaults of PrintConfigDef.
+pub fn RecordSet.resolve_list(mut rs: RecordSet, vendor: str, name: str, key: u8) -> Vec<str> fails { ConfigError } {
+    let ri = rs.find(vendor, name) ?? fail ConfigError.NotFound(name.clone())
+    let rv = rs.records[ri].vendor.clone()
+    let mk = "$rv/$name#"
+    std.text.push_u64(mut mk, key.to_u64())
+    if rs.memo_list.lookup(mk) is .Some(v) { return v }
+    let own: Option<Vec<str>> = if key == 0 { rs.records[ri].filament_vendor.clone() } else if key == 1 { rs.records[ri].filament_type.clone() } else { rs.records[ri].compatible_printers.clone() }
+    let val: Vec<str> = []
+    if own is .Some(v) { val = v }
+    else {
+        let found: bool = false
+        let n_inc = rs.records[ri].includes.len()
+        let ii: i64 = n_inc.to_i64() - 1
+        while ii >= 0 {
+            let inc_name = rs.records[ri].includes[ii.to_u64()].clone()
+            let iv = rs.resolve_list(rv.clone(), inc_name, key)?
+            if !list_is_default(key, iv.clone()) { val = iv; found = true; break }
+            ii -= 1
+        }
+        if !found {
+            let inh = rs.records[ri].inherits.clone()
+            if inh is .Some(p) { val = rs.resolve_list(rv.clone(), p, key)? }
+            else { val = default_list(key) }
+        }
+    }
+    rs.memo_list.insert(mk, val.clone())
+    val
+}
+
+pub fn PresetIndex.new(system_dir: str) -> PresetIndex {
+    PresetIndex {
+        system_dir: system_dir.clone(),
+        models: [],
+        machines: RecordSet.new(IDX_KIND_MACHINE),
+        filaments: RecordSet.new(IDX_KIND_FILAMENT),
+        processes: RecordSet.new(IDX_KIND_PROCESS),
+    }
+}
+
+pub fn PresetIndex.add_preset(mut idx: PresetIndex, kind: u8, move rec: PresetRecord) {
+    if kind == IDX_KIND_MACHINE { idx.machines.records.push(rec) }
+    else if kind == IDX_KIND_FILAMENT { idx.filaments.records.push(rec) }
+    else if kind == IDX_KIND_PROCESS { idx.processes.records.push(rec) }
+}
+
+priv fn model_has_variant(nozzle_diameter: str, nozzle: str) -> bool {
+    let parts = nozzle_diameter.split(";")
+    for i in 0..parts.len() {
+        if parts[i] == nozzle { return true }
+    }
+    false
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let hex: str = "0123456789abcdef"
+    out.push_byte('"')
+    let b: [u8] = s
+    let n = b.len()
+    for i in 0..n {
+        let c = b[i]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == 0x08 { out.push_str("\\b") }
+        else if c == 0x0C { out.push_str("\\f") }
+        else if c == 0x0A { out.push_str("\\n") }
+        else if c == 0x0D { out.push_str("\\r") }
+        else if c == 0x09 { out.push_str("\\t") }
+        else if c < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(((c >> 4) & 0xF).to_u64()))
+            out.push_byte(hex.byte((c & 0xF).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn PresetIndex.build_profile(mut idx: PresetIndex) -> str fails { ConfigError } {
+    if !idx.machines.build_index() { fail ConfigError.BadJson }
+    if !idx.filaments.build_index() { fail ConfigError.BadJson }
+    if !idx.processes.build_index() { fail ConfigError.BadJson }
+
+    let out_m: Vec<IndexMachine> = []
+    let seen_m: Set<str> = Set.new()
+    for i in 0..idx.machines.records.len() {
+        let inst = idx.machines.records[i].instantiation.clone()
+        if inst == "false" { continue }
+        let vendor = idx.machines.records[i].vendor.clone()
+        let name = idx.machines.records[i].name.clone()
+        if seen_m.contains(name.clone()) { fail ConfigError.NotFound(name.clone()) }
+        seen_m.insert(name.clone())
+        let model = idx.machines.resolve_str(vendor.clone(), name.clone(), 0)?
+        let nozzle = idx.machines.resolve_str(vendor.clone(), name.clone(), 1)?
+        if model.len() == 0 { fail ConfigError.NotFound(name.clone()) }
+        let found: bool = false
+        for j in 0..idx.models.len() {
+            if idx.models[j].vendor == vendor && idx.models[j].model == model {
+                if model_has_variant(idx.models[j].nozzle_diameter.clone(), nozzle.clone()) { found = true }
+                break
+            }
+        }
+        if !found { fail ConfigError.NotFound(model.clone()) }
+        out_m.push(IndexMachine { vendor: vendor, name: name, model: model, nozzle: nozzle })
+    }
+    out_m.sort_by { a, b => a.name.cmp(b.name) }
+
+    let machine_by_name: Map<str, u64> = Map.new()
+    for i in 0..out_m.len() {
+        machine_by_name.insert(out_m[i].name.clone(), i)
+    }
+
+    let out_f: Vec<IndexFilament> = []
+    let seen_f: Set<str> = Set.new()
+    for i in 0..idx.filaments.records.len() {
+        let inst = idx.filaments.records[i].instantiation.clone()
+        if inst == "false" { continue }
+        let vendor = idx.filaments.records[i].vendor.clone()
+        let name = idx.filaments.records[i].name.clone()
+        let sub_path = idx.filaments.records[i].sub_path.clone()
+        if seen_f.contains(name.clone()) { fail ConfigError.NotFound(name.clone()) }
+        seen_f.insert(name.clone())
+        let fv = idx.filaments.resolve_list(vendor.clone(), name.clone(), 0)?
+        let ft = idx.filaments.resolve_list(vendor.clone(), name.clone(), 1)?
+        let cp = idx.filaments.resolve_list(vendor.clone(), name.clone(), 2)?
+        let fv0: str = if fv.len() > 0 { fv[0].clone() } else { "" }
+        let ft0: str = if ft.len() > 0 { ft[0].clone() } else { "" }
+        let models: str = ""
+        for k in 0..cp.len() {
+            if machine_by_name.lookup(cp[k]) is .Some(mi) {
+                models.push("[")
+                models.push(out_m[mi].model.clone())
+                models.push("++")
+                models.push(out_m[mi].nozzle.clone())
+                models.push("]")
+            }
+        }
+        out_f.push(IndexFilament {
+            vendor: vendor,
+            name: name,
+            sub_path: "${idx.system_dir}/$vendor/$sub_path",
+            filament_vendor: fv0,
+            filament_type: ft0,
+            models: models,
+        })
+    }
+    out_f.sort_by { a, b => a.name.cmp(b.name) }
+
+    let out_p: Vec<IndexProcess> = []
+    let seen_p: Set<str> = Set.new()
+    for i in 0..idx.processes.records.len() {
+        let inst = idx.processes.records[i].instantiation.clone()
+        if inst == "false" { continue }
+        let vendor = idx.processes.records[i].vendor.clone()
+        let name = idx.processes.records[i].name.clone()
+        let sub_path = idx.processes.records[i].sub_path.clone()
+        if seen_p.contains(name.clone()) { fail ConfigError.NotFound(name.clone()) }
+        seen_p.insert(name.clone())
+        out_p.push(IndexProcess { name: name, sub_path: "${idx.system_dir}/$vendor/$sub_path" })
+    }
+    out_p.sort_by { a, b => a.name.cmp(b.name) }
+
+    idx.models.sort_by { a, b => a.vendor.cmp(b.vendor) }
+
+    let b = std.bytes.Bytes.with_capacity(3500000)
+    b.push_str("{\"filament\":{")
+    for i in 0..out_f.len() {
+        if i > 0 { b.push_byte(',') }
+        push_json_str(mut b, out_f[i].name.clone())
+        b.push_str(":{\"models\":")
+        push_json_str(mut b, out_f[i].models.clone())
+        b.push_str(",\"name\":")
+        push_json_str(mut b, out_f[i].name.clone())
+        b.push_str(",\"selected\":0,\"sub_path\":")
+        push_json_str(mut b, out_f[i].sub_path.clone())
+        b.push_str(",\"type\":")
+        push_json_str(mut b, out_f[i].filament_type.clone())
+        b.push_str(",\"vendor\":")
+        push_json_str(mut b, out_f[i].filament_vendor.clone())
+        b.push_str("}")
+    }
+    b.push_str("},\"machine\":{")
+    for i in 0..out_m.len() {
+        if i > 0 { b.push_byte(',') }
+        push_json_str(mut b, out_m[i].name.clone())
+        b.push_str(":{\"model\":")
+        push_json_str(mut b, out_m[i].model.clone())
+        b.push_str(",\"nozzle\":")
+        push_json_str(mut b, out_m[i].nozzle.clone())
+        b.push_str("}")
+    }
+    b.push_str("},\"model\":[")
+    for i in 0..idx.models.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"cover\":")
+        push_json_str(mut b, idx.models[i].cover.clone())
+        b.push_str(",\"materials\":")
+        push_json_str(mut b, idx.models[i].materials.clone())
+        b.push_str(",\"model\":")
+        push_json_str(mut b, idx.models[i].model.clone())
+        b.push_str(",\"name\":")
+        push_json_str(mut b, idx.models[i].name.clone())
+        b.push_str(",\"nozzle_diameter\":")
+        push_json_str(mut b, idx.models[i].nozzle_diameter.clone())
+        b.push_str(",\"nozzle_selected\":\"\",\"sub_path\":\"\",\"vendor\":")
+        push_json_str(mut b, idx.models[i].vendor.clone())
+        b.push_str("}")
+    }
+    b.push_str("],\"process\":[")
+    for i in 0..out_p.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"name\":")
+        push_json_str(mut b, out_p[i].name.clone())
+        b.push_str(",\"sub_path\":")
+        push_json_str(mut b, out_p[i].sub_path.clone())
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    try { b.into_str()? } catch { _ => fail ConfigError.BadJson }
+}

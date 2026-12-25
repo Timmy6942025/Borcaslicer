@@ -1,0 +1,259 @@
+/// Triangle mesh representation and STL loading for the slice seam.
+/// Ported from libslic3r TriangleMesh.cpp (its_volume, bbox) and the admesh
+/// STL reader (binary + ASCII, shared vertices merged by exact coordinate).
+namespace orca.slice
+
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.dist2(a: Vec3, b: Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+@derive(Copy, Eq)
+pub struct BBox3 {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+pub fn BBox3.empty() -> BBox3 {
+    BBox3 {
+        min: Vec3.new(1.0e30, 1.0e30, 1.0e30),
+        max: Vec3.new(-1.0e30, -1.0e30, -1.0e30),
+    }
+}
+
+pub fn BBox3.merge(mut b: BBox3, p: Vec3) {
+    if p.x < b.min.x { b.min.x = p.x }
+    if p.y < b.min.y { b.min.y = p.y }
+    if p.z < b.min.z { b.min.z = p.z }
+    if p.x > b.max.x { b.max.x = p.x }
+    if p.y > b.max.y { b.max.y = p.y }
+    if p.z > b.max.z { b.max.z = p.z }
+}
+
+pub fn BBox3.size(b: BBox3) -> Vec3 {
+    Vec3.new(b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z)
+}
+
+pub fn BBox3.is_valid(b: BBox3) -> bool {
+    b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+/// Indexed triangle mesh: `indices` holds 3 vertex indices per triangle.
+pub struct TriangleMesh {
+    pub vertices: Vec<Vec3>
+    pub indices: Vec<u32>
+}
+
+pub fn TriangleMesh.new(move vertices: Vec<Vec3>, move indices: Vec<u32>) -> TriangleMesh {
+    TriangleMesh { vertices: vertices, indices: indices }
+}
+
+pub fn TriangleMesh.triangle_count(m: TriangleMesh) -> u64 {
+    m.indices.len() / 3u64
+}
+
+pub fn TriangleMesh.vertex_count(m: TriangleMesh) -> u64 {
+    m.vertices.len()
+}
+
+pub fn TriangleMesh.is_empty(m: TriangleMesh) -> bool {
+    m.indices.len() == 0u64
+}
+
+/// Triangle vertices (v0, v1, v2) of triangle `t`.
+pub fn TriangleMesh.tri(m: TriangleMesh, t: u64) -> (Vec3, Vec3, Vec3) {
+    let base = t * 3u64
+    let i0 = m.indices[base].to_u64()
+    let i1 = m.indices[base + 1u64].to_u64()
+    let i2 = m.indices[base + 2u64].to_u64()
+    (m.vertices[i0], m.vertices[i1], m.vertices[i2])
+}
+
+pub fn TriangleMesh.bbox(m: TriangleMesh) -> BBox3 {
+    let b = BBox3.empty()
+    for i in 0..m.vertices.len() {
+        b.merge(m.vertices[i])
+    }
+    b
+}
+
+/// Surface area (mm^2).
+pub fn TriangleMesh.area(m: TriangleMesh) -> f64 {
+    let total = 0.0
+    let n = m.triangle_count()
+    for t in 0..n {
+        let (v0, v1, v2) = m.tri(t)
+        let c = Vec3.sub(v1, v0).cross(Vec3.sub(v2, v0))
+        total += 0.5 * c.dot(c).sqrt()
+    }
+    total
+}
+
+/// Signed volume (mm^3), same reference-point formula as libslic3r its_volume().
+pub fn TriangleMesh.volume(m: TriangleMesh) -> f64 {
+    if m.is_empty() { return 0.0 }
+    let p0 = m.vertices[0]
+    let vol = 0.0
+    let n = m.triangle_count()
+    for t in 0..n {
+        let (v0, v1, v2) = m.tri(t)
+        let u = Vec3.sub(v1, v0)
+        let v = Vec3.sub(v2, v0)
+        let c = Vec3.cross(u, v)
+        let norm = c.dot(c).sqrt()
+        if norm > 0.0 {
+            let normal = Vec3.new(c.x / norm, c.y / norm, c.z / norm)
+            let area = 0.5 * norm
+            let height = Vec3.dot(normal, Vec3.sub(v0, p0))
+            vol += area * height / 3.0
+        }
+    }
+    vol
+}
+
+// ---------------------------------------------------------------------------
+// STL loading
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct VertexKey {
+    bx: u32
+    by: u32
+    bz: u32
+}
+
+priv fn vertex_key(v: Vec3) -> VertexKey {
+    VertexKey {
+        bx: v.x.to_f32().to_bits(),
+        by: v.y.to_f32().to_bits(),
+        bz: v.z.to_f32().to_bits(),
+    }
+}
+
+/// Merge identical vertices (exact f32 coordinate equality, like admesh
+/// stl_generate_shared_vertices) and build the indexed triangle set.
+priv fn mesh_from_raw_triangles(raw: Vec<Vec3>) -> TriangleMesh {
+    let verts: Vec<Vec3> = []
+    let idx: Vec<u32> = []
+    let map: Map<VertexKey, u32> = Map.new()
+    for i in 0..raw.len() {
+        let v = raw[i]
+        let k = vertex_key(v)
+        let id = match map.lookup(k) {
+            .Some(x) => x
+            .None => {
+                let nid = verts.len().to_u32()
+                verts.push(v)
+                map.insert(k, nid)
+                nid
+            }
+        }
+        idx.push(id)
+    }
+    TriangleMesh { vertices: verts, indices: idx }
+}
+
+priv fn f32_at(bytes: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at)).to_f64()
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Binary STL: 80-byte header, u32 triangle count, 50 bytes per triangle
+/// (12 bytes normal + 3 * 12 bytes vertices + 2 bytes attribute).
+pub fn load_stl_binary(bytes: [u8]) -> TriangleMesh {
+    let raw: Vec<Vec3> = []
+    if bytes.len() < 84u64 { return mesh_from_raw_triangles(raw) }
+    let count = std.bytes.load_u32_le(bytes, 80u64).to_u64()
+    let avail = (bytes.len() - 84u64) / 50u64
+    let n = if count < avail { count } else { avail }
+    for i in 0..n {
+        let base = 84u64 + i * 50u64
+        let v0 = Vec3.new(f32_at(bytes, base + 12u64), f32_at(bytes, base + 16u64), f32_at(bytes, base + 20u64))
+        let v1 = Vec3.new(f32_at(bytes, base + 24u64), f32_at(bytes, base + 28u64), f32_at(bytes, base + 32u64))
+        let v2 = Vec3.new(f32_at(bytes, base + 36u64), f32_at(bytes, base + 40u64), f32_at(bytes, base + 44u64))
+        raw.push(v0)
+        raw.push(v1)
+        raw.push(v2)
+    }
+    mesh_from_raw_triangles(raw)
+}
+
+/// ASCII STL: collect the three floats following every `vertex` token.
+pub fn load_stl_ascii(bytes: [u8]) -> TriangleMesh {
+    let raw: Vec<Vec3> = []
+    let n = bytes.len()
+    let i: u64 = 0
+    while i + 6u64 <= n {
+        let is_vertex = bytes[i] == 118u8 && bytes[i + 1u64] == 101u8 && bytes[i + 2u64] == 114u8 &&
+            bytes[i + 3u64] == 116u8 && bytes[i + 4u64] == 101u8 && bytes[i + 5u64] == 120u8
+        let prev_ok = i == 0u64 || is_space(bytes[i - 1u64])
+        let next_ok = i + 6u64 == n || is_space(bytes[i + 6u64])
+        if is_vertex && prev_ok && next_ok {
+            let pos = i + 6u64
+            let vals: Vec<f64> = []
+            for _ in 0..3u64 {
+                while pos < n && is_space(bytes[pos]) { pos += 1u64 }
+                let start = pos
+                while pos < n && !is_space(bytes[pos]) { pos += 1u64 }
+                if pos > start {
+                    let val = std.num.parse_f64_bytes(bytes[start..pos]) ?? 0.0
+                    vals.push(val)
+                }
+            }
+            if vals.len() == 3u64 {
+                raw.push(Vec3.new(vals[0], vals[1], vals[2]))
+            }
+            i = pos
+            continue
+        }
+        i += 1u64
+    }
+    mesh_from_raw_triangles(raw)
+}
+
+/// Load an STL from raw bytes, auto-detecting binary vs ASCII.
+pub fn load_stl_bytes(bytes: [u8]) -> TriangleMesh {
+    if bytes.len() >= 84u64 {
+        let count = std.bytes.load_u32_le(bytes, 80u64).to_u64()
+        if 84u64 + count * 50u64 == bytes.len() {
+            return load_stl_binary(bytes)
+        }
+    }
+    load_stl_ascii(bytes)
+}

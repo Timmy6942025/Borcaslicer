@@ -1,0 +1,816 @@
+/// Infill pattern seam (port of libslic3r/Fill): rectilinear, grid, gyroid,
+/// honeycomb, concentric, lightning, ... Wave 2 owner fills in `generate`.
+namespace orca.infill
+
+/// Line spacing (mm) for a given infill density (0..1) and extrusion width.
+pub fn spacing(line_width: f64, density: f64) -> f64 {
+    if density <= 0.0 { return 0.0 }
+    let d = if density > 1.0 { 1.0 } else { density }
+    line_width / d
+}
+
+/// Stable pattern ids mirroring the OrcaSlicer infill enum order (subset).
+pub fn pattern_name(id: u32) -> str {
+    match id {
+        0 => "rectilinear"
+        1 => "grid"
+        2 => "triangles"
+        3 => "honeycomb"
+        4 => "gyroid"
+        5 => "concentric"
+        6 => "lightning"
+        _ => "unknown"
+    }
+}
+
+/// OrcaSlicer `InfillPattern` enum values (PrintConfig.hpp order).
+pub const IP_MONOTONIC: u32 = 0
+pub const IP_MONOTONIC_LINE: u32 = 1
+pub const IP_RECTILINEAR: u32 = 2
+pub const IP_ALIGNED_RECTILINEAR: u32 = 3
+pub const IP_ZIGZAG: u32 = 4
+pub const IP_CROSSZAG: u32 = 5
+pub const IP_LOCKEDZAG: u32 = 6
+pub const IP_LINE: u32 = 7
+pub const IP_GRID: u32 = 8
+pub const IP_TRIANGLES: u32 = 9
+pub const IP_STARS: u32 = 10
+pub const IP_CUBIC: u32 = 11
+pub const IP_ADAPTIVE_CUBIC: u32 = 12
+pub const IP_QUARTER_CUBIC: u32 = 13
+pub const IP_SUPPORT_CUBIC: u32 = 14
+pub const IP_LIGHTNING: u32 = 15
+pub const IP_HONEYCOMB: u32 = 16
+pub const IP_3D_HONEYCOMB: u32 = 17
+pub const IP_LATERAL_HONEYCOMB: u32 = 18
+pub const IP_LATERAL_LATTICE: u32 = 19
+pub const IP_CROSS_HATCH: u32 = 20
+pub const IP_TPMS_D: u32 = 21
+pub const IP_TPMS_FK: u32 = 22
+pub const IP_GYROID: u32 = 23
+pub const IP_CONCENTRIC: u32 = 24
+pub const IP_CONTOUR_CONCENTRIC: u32 = 25
+pub const IP_SPIRAL_INSET: u32 = 26
+pub const IP_HILBERT_CURVE: u32 = 27
+pub const IP_ARCHIMEDEAN_CHORDS: u32 = 28
+pub const IP_OCTAGRAM_SPIRAL: u32 = 29
+pub const IP_WAVE: u32 = 30
+pub const IP_WAVE_ZIGZAG: u32 = 31
+pub const IP_ONE_WAY_RECTILINEAR: u32 = 32
+pub const IP_SUPPORT_BASE: u32 = 33
+pub const IP_CONCENTRIC_INTERNAL: u32 = 34
+
+/// OrcaSlicer enum name for an InfillPattern id.
+pub fn pattern_name_orca(id: u32) -> str {
+    match id {
+        0 => "monotonic"
+        1 => "monotonicline"
+        2 => "rectilinear"
+        3 => "alignedrectilinear"
+        4 => "zigzag"
+        5 => "crosszag"
+        6 => "lockedzag"
+        7 => "line"
+        8 => "grid"
+        9 => "triangles"
+        10 => "tri-hexagon"
+        11 => "cubic"
+        12 => "adaptivecubic"
+        13 => "quartercubic"
+        14 => "supportcubic"
+        15 => "lightning"
+        16 => "honeycomb"
+        17 => "3dhoneycomb"
+        18 => "lateral-honeycomb"
+        19 => "lateral-lattice"
+        20 => "crosshatch"
+        21 => "tpmsd"
+        22 => "tpmsfk"
+        23 => "gyroid"
+        24 => "concentric"
+        25 => "contourconcentric"
+        26 => "spiralinset"
+        27 => "hilbertcurve"
+        28 => "archimedeanchords"
+        29 => "octagramspiral"
+        30 => "wave"
+        31 => "wavezigzag"
+        32 => "onewayrectilinear"
+        33 => "supportbase"
+        34 => "concentricinternal"
+        _ => "unknown"
+    }
+}
+
+/// Map a config enum string (sparse_infill_pattern / top_surface_pattern) to the
+/// OrcaSlicer InfillPattern id.
+pub fn pattern_id_from_name(name: str) -> u32 {
+    match name {
+        "monotonic" => IP_MONOTONIC
+        "monotonicline" => IP_MONOTONIC_LINE
+        "rectilinear" => IP_RECTILINEAR
+        "alignedrectilinear" => IP_ALIGNED_RECTILINEAR
+        "zigzag" => IP_ZIGZAG
+        "crosszag" => IP_CROSSZAG
+        "lockedzag" => IP_LOCKEDZAG
+        "line" => IP_LINE
+        "grid" => IP_GRID
+        "triangles" => IP_TRIANGLES
+        "tri-hexagon" => IP_STARS
+        "cubic" => IP_CUBIC
+        "adaptivecubic" => IP_ADAPTIVE_CUBIC
+        "quartercubic" => IP_QUARTER_CUBIC
+        "supportcubic" => IP_SUPPORT_CUBIC
+        "lightning" => IP_LIGHTNING
+        "honeycomb" => IP_HONEYCOMB
+        "3dhoneycomb" => IP_3D_HONEYCOMB
+        "lateral-honeycomb" => IP_LATERAL_HONEYCOMB
+        "lateral-lattice" => IP_LATERAL_LATTICE
+        "crosshatch" => IP_CROSS_HATCH
+        "tpmsd" => IP_TPMS_D
+        "tpmsfk" => IP_TPMS_FK
+        "gyroid" => IP_GYROID
+        "concentric" => IP_CONCENTRIC
+        "contourconcentric" => IP_CONTOUR_CONCENTRIC
+        "spiralinset" => IP_SPIRAL_INSET
+        "hilbertcurve" => IP_HILBERT_CURVE
+        "archimedeanchords" => IP_ARCHIMEDEAN_CHORDS
+        "octagramspiral" => IP_OCTAGRAM_SPIRAL
+        "wave" => IP_WAVE
+        "wavezigzag" => IP_WAVE_ZIGZAG
+        "onewayrectilinear" => IP_ONE_WAY_RECTILINEAR
+        "supportbase" => IP_SUPPORT_BASE
+        "concentricinternal" => IP_CONCENTRIC_INTERNAL
+        _ => IP_RECTILINEAR
+    }
+}
+
+/// Flow spacing for a rounded-rectangle extrusion (Flow::rounded_rectangle_extrusion_spacing).
+pub fn flow_spacing(width: f64, height: f64) -> f64 {
+    width - height * (1.0 - 0.25 * PI)
+}
+
+/// Flow width from spacing (Flow::rounded_rectangle_extrusion_width_from_spacing).
+pub fn flow_width_from_spacing(spacing: f64, height: f64) -> f64 {
+    spacing + height * (1.0 - 0.25 * PI)
+}
+
+/// Fill parameters and per-layer state (a flattened Fill + FillParams).
+pub struct FillJob {
+    pub pattern: u32 = IP_RECTILINEAR
+    pub density: f64 = 0.15
+    pub spacing: f64 = 0.45
+    pub angle: f64 = 0.7853981633974483
+    pub fixed_angle: bool = false
+    pub layer_id: u32 = 0
+    pub has_layer_id: bool = false
+    pub thickness_layers: u32 = 1
+    pub z: f64 = 0.0
+    pub overlap: f64 = 0.0
+    pub multiline: u32 = 1
+    pub dont_adjust: bool = true
+    pub monotonic: bool = false
+    pub complete: bool = false
+    pub anchor_length: f64 = 1000.0
+    pub anchor_length_max: f64 = 1000.0
+    pub resolution: f64 = 0.0125
+    pub link_max_length: f64 = 0.0
+    pub loop_clipping: f64 = 0.0
+    pub dont_sort: bool = false
+    pub can_reverse: bool = true
+    pub fill_order: u32 = 0
+    pub global_fill: bool = false
+    pub layer_height: f64 = 0.2
+    pub nozzle_diameter: f64 = 0.4
+    pub extrusion_role: u32 = 0
+    pub bridge_angle: f64 = -1.0
+    pub horiz_move: f64 = 0.0
+    pub symmetric_infill_y_axis: bool = false
+    pub symmetric_y_axis: f64 = 0.0
+    pub infill_complete_top: bool = false
+    pub locked_zag: bool = false
+    pub infill_lock_depth: f64 = 0.0
+    pub skin_infill_depth: f64 = 0.0
+    pub lateral_lattice_angle_1: f64 = 0.0
+    pub lateral_lattice_angle_2: f64 = 0.0
+    pub infill_overhang_angle: f64 = 60.0
+    pub gyroid_optimized: bool = false
+    pub adaptive_infill_mode: u32 = 0
+    pub adaptive_infill_interior_density: f64 = 0.0
+    pub adaptive_infill_gradient: u32 = 0
+    pub smooth_factor: f64 = 0.0
+    pub center_of_surface_pattern: u32 = 0
+    pub infill_strategy: u32 = 0
+    pub bbox_min_x: f64 = 0.0
+    pub bbox_min_y: f64 = 0.0
+    pub bbox_max_x: f64 = -1.0
+    pub bbox_max_y: f64 = -1.0
+    pub has_bbox: bool = false
+    pub lower_slices: Vec<ExPolygon> = []
+    pub has_lower_slices: bool = false
+}
+
+pub fn FillJob.full_infill(j: FillJob) -> bool {
+    j.density > 0.9999
+}
+
+pub fn FillJob.dont_connect(j: FillJob) -> bool {
+    j.anchor_length_max < 0.05
+}
+
+pub fn FillJob.non_crossing(j: FillJob) -> bool {
+    j.infill_strategy == 2 || (j.infill_strategy == 0 && j.multiline > 1)
+}
+
+pub fn FillJob.bbox(j: FillJob) -> orca.core.BBox {
+    if j.has_bbox {
+        orca.core.BBox { min: pt(j.bbox_min_x, j.bbox_min_y), max: pt(j.bbox_max_x, j.bbox_max_y) }
+    } else {
+        orca.core.BBox { min: pt(0.0, 0.0), max: pt(-1.0, -1.0) }
+    }
+}
+
+pub fn FillJob.has_valid_bbox(j: FillJob) -> bool {
+    j.has_bbox && j.bbox_max_x > j.bbox_min_x && j.bbox_max_y > j.bbox_min_y
+}
+
+/// Default layer angle alternation (Fill::_layer_angle): 0 on even layers, 90 deg on odd.
+pub fn default_layer_angle(idx: u32) -> f64 {
+    if (idx & 1) == 1 { PI * 0.5 } else { 0.0 }
+}
+
+/// Fill::_infill_direction: returns (angle, reference point).
+pub fn infill_direction(job: FillJob, ex: ExPolygon, layer_angle: f64) -> (f64, orca.core.Point) {
+    let out_angle = job.angle
+    let shift = if job.has_valid_bbox() {
+        bbox_center(job.bbox())
+    } else {
+        bbox_center(ex.bbox())
+    }
+    if job.bridge_angle >= 0.0 {
+        out_angle = job.bridge_angle
+    } else if job.has_layer_id && !job.fixed_angle {
+        out_angle += layer_angle
+    }
+    out_angle += PI * 0.5
+    (out_angle, shift)
+}
+
+/// Fill::_adjust_solid_spacing: fit an integer number of lines, at most 20% wider.
+pub fn adjust_solid_spacing(width: f64, distance: f64) -> f64 {
+    if distance <= 0.0 || width <= 0.0 { return distance }
+    let n = std.f64.floor((width - 1e-9) / distance)
+    let d_new = if n <= 0.0 { distance } else { (width - 1e-9) / n }
+    let factor = d_new / distance
+    if factor > 1.2 { distance * 1.2 } else { d_new }
+}
+
+/// Greedy nearest-endpoint chaining of polylines (chain_polylines).
+pub fn chain_polylines(polylines: Vec<Polyline>) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let n = polylines.len()
+    if n == 0 { return out }
+    let used: Vec<bool> = []
+    for _ in 0..n { used.push(false) }
+    let first = polylines[0].clone()
+    used[0] = true
+    out.push(first)
+    let remaining = n - 1
+    while remaining > 0 {
+        let last = out[out.len() - 1].last_point()
+        let best = 1000000
+        let best_rev = false
+        let best_d = 1e30
+        for i in 0..n {
+            if used[i] { continue }
+            let d0 = dist(last, polylines[i].first_point())
+            if d0 < best_d {
+                best_d = d0
+                best = i
+                best_rev = false
+            }
+            let d1 = dist(last, polylines[i].last_point())
+            if d1 < best_d {
+                best_d = d1
+                best = i
+                best_rev = true
+            }
+        }
+        if best >= n { break }
+        used[best] = true
+        let piece = polylines[best].clone()
+        if best_rev { piece.reverse() }
+        out.push(move piece)
+        remaining -= 1
+    }
+    out
+}
+
+/// Connect infill line ends along the boundary contour (Fill::connect_infill).
+/// `infill_ordered` lines are in the rotated frame; `boundary` rings are the
+/// fill region boundary in the same frame.
+pub fn count_arc_joins(arcs: Vec<(f64, u64, u64, u64, f64)>, order: Vec<u64>, n: u64, join_length: f64, anchor_length: f64) -> u64 {
+    let parent: Vec<u64> = []
+    for i in 0..n { parent.push(i) }
+    let end_used: Vec<bool> = []
+    for _ in 0..(n * 2) { end_used.push(false) }
+    let joins: u64 = 0
+    for oi in 0..order.len() {
+        let arc = arcs[order[oi]]
+        let len = arc.0
+        let ea = arc.2
+        let eb = arc.3
+        if end_used[ea] || end_used[eb] { continue }
+        let pa = ea / 2
+        let pb = eb / 2
+        if pa == pb { continue }
+        let ra = find_root(parent, pa)
+        let rb = find_root(parent, pb)
+        if ra == rb { continue }
+        if len < join_length {
+            end_used[ea] = true
+            end_used[eb] = true
+            union_root(mut parent, ra, rb)
+            joins += 1
+        } else if anchor_length > 1e-9 {
+            end_used[ea] = true
+            end_used[eb] = true
+        }
+    }
+    joins
+}
+
+pub fn connect_infill(infill_ordered: Vec<Polyline>, boundary: Vec<Polygon>, spacing: f64, job: FillJob) -> Vec<Polyline> {
+    let n = infill_ordered.len()
+    let out: Vec<Polyline> = []
+    if n == 0 { return out }
+    if job.dont_connect() {
+        return chain_polylines(infill_ordered)
+    }
+    let anchor_length = job.anchor_length
+    let anchor_length_max = job.anchor_length_max
+    let line_half_width = 0.5 * spacing
+    let join_length = if anchor_length > 1e-9 {
+        let a = 2.0 * (anchor_length + line_half_width)
+        if anchor_length_max > a { anchor_length_max } else { a }
+    } else {
+        anchor_length_max
+    }
+    let n_ends = n * 2
+    let end_ring: Vec<i64> = []
+    let end_param: Vec<f64> = []
+    let end_point: Vec<orca.core.Point> = []
+    for _ in 0..n_ends {
+        end_ring.push(-1)
+        end_param.push(0.0)
+        end_point.push(pt(0.0, 0.0))
+    }
+    let ring_len: Vec<f64> = []
+    for r in boundary {
+        let acc = 0.0
+        let m = r.points.len()
+        for i in 0..m {
+            acc += dist(r.points[i], r.points[(i + 1) % m])
+        }
+        ring_len.push(acc)
+    }
+    for pi in 0..n {
+        let pl = infill_ordered[pi]
+        if pl.points.len() < 2 { continue }
+        for e in 0..2 {
+            let ep = if e == 0 { pl.first_point() } else { pl.last_point() }
+            let best_d = 1e30
+            let best_ring: i64 = -1
+            let best_param = 0.0
+            let best_pt = ep
+            for ri in 0..boundary.len() {
+                let r = boundary[ri]
+                let m = r.points.len()
+                if m < 2 { continue }
+                let acc = 0.0
+                for i in 0..m {
+                    let a = r.points[i]
+                    let b = r.points[(i + 1) % m]
+                    let (d, q) = closest_on_segment(ep, a, b)
+                    if d < best_d {
+                        best_d = d
+                        best_ring = ri.to_i64()
+                        best_param = acc + dist(a, q)
+                        best_pt = q
+                    }
+                    acc += dist(a, b)
+                }
+            }
+            if best_d < 1e-3 && best_ring >= 0 {
+                let idx = pi * 2 + e
+                end_ring[idx] = best_ring
+                end_param[idx] = best_param
+                end_point[idx] = best_pt
+            }
+        }
+    }
+    let joints: Vec<Vec<(f64, u64)>> = []
+    for _ in 0..boundary.len() { joints.push([]) }
+    for idx in 0..n_ends {
+        if end_ring[idx] >= 0 {
+            joints[end_ring[idx].to_u64()].push((end_param[idx], idx))
+        }
+    }
+    for ri in 0..joints.len() {
+        joints[ri].sort_by { a, b => a.0.cmp(b.0) }
+    }
+    let arcs: Vec<(f64, u64, u64, u64, f64)> = []
+    for ri in 0..joints.len() {
+        let js = joints[ri]
+        let m = js.len()
+        if m < 2 { continue }
+        let total = ring_len[ri]
+        for k in 0..m {
+            let a = js[k]
+            let b = js[(k + 1) % m]
+            let arc = if k + 1 < m { b.0 - a.0 } else { total - a.0 + js[0].0 }
+            arcs.push((arc, ri, a.1, b.1, a.0))
+        }
+    }
+    let bucket = 0.5 * spacing
+    let order_len: Vec<u64> = []
+    for i in 0..arcs.len() { order_len.push(i) }
+    order_len.sort_by { a, b =>
+        let x = arcs[a]
+        let y = arcs[b]
+        let c = x.0.cmp(y.0)
+        if c != .Equal { return c }
+        let c2 = x.1.cmp(y.1)
+        if c2 != .Equal { return c2 }
+        x.4.cmp(y.4)
+    }
+    let order_fwd: Vec<u64> = []
+    for i in 0..arcs.len() { order_fwd.push(i) }
+    order_fwd.sort_by { a, b =>
+        let x = arcs[a]
+        let y = arcs[b]
+        let bx = std.f64.round(x.0 / bucket)
+        let by = std.f64.round(y.0 / bucket)
+        let c = bx.cmp(by)
+        if c != .Equal { return c }
+        let c2 = x.1.cmp(y.1)
+        if c2 != .Equal { return c2 }
+        x.4.cmp(y.4)
+    }
+    let order_bwd: Vec<u64> = []
+    for i in 0..arcs.len() { order_bwd.push(i) }
+    order_bwd.sort_by { a, b =>
+        let x = arcs[a]
+        let y = arcs[b]
+        let bx = std.f64.round(x.0 / bucket)
+        let by = std.f64.round(y.0 / bucket)
+        let c = bx.cmp(by)
+        if c != .Equal { return c }
+        let c2 = x.1.cmp(y.1)
+        if c2 != .Equal { return c2 }
+        y.4.cmp(x.4)
+    }
+    let mut_order = order_len.clone()
+    let mut_best = count_arc_joins(arcs, order_len, n, join_length, anchor_length)
+    let jf = count_arc_joins(arcs, order_fwd, n, join_length, anchor_length)
+    if jf > mut_best { mut_best = jf; mut_order = order_fwd }
+    let jb = count_arc_joins(arcs, order_bwd, n, join_length, anchor_length)
+    if jb > mut_best { mut_best = jb; mut_order = order_bwd }
+    let parent: Vec<u64> = []
+    for i in 0..n { parent.push(i) }
+    let end_used: Vec<bool> = []
+    for _ in 0..n_ends { end_used.push(false) }
+    let arc_to: Vec<i64> = []
+    for _ in 0..n_ends { arc_to.push(-1) }
+    let arc_ring: Vec<u64> = []
+    for _ in 0..n_ends { arc_ring.push(0) }
+    let arc_fwd: Vec<bool> = []
+    for _ in 0..n_ends { arc_fwd.push(false) }
+    let end_extra: Vec<Vec<orca.core.Point>> = []
+    for _ in 0..n_ends { end_extra.push([]) }
+    for oi in 0..mut_order.len() {
+        let arc = arcs[mut_order[oi]]
+        let len = arc.0
+        let ri = arc.1
+        let ea = arc.2
+        let eb = arc.3
+        if end_used[ea] || end_used[eb] { continue }
+        let pa = ea / 2
+        let pb = eb / 2
+        if pa == pb { continue }
+        let ra = find_root(parent, pa)
+        let rb = find_root(parent, pb)
+        if ra == rb { continue }
+        if len < join_length {
+            end_used[ea] = true
+            end_used[eb] = true
+            arc_to[ea] = eb.to_i64()
+            arc_to[eb] = ea.to_i64()
+            arc_ring[ea] = ri
+            arc_ring[eb] = ri
+            arc_fwd[ea] = true
+            arc_fwd[eb] = false
+            union_root(mut parent, ra, rb)
+        } else if anchor_length > 1e-9 {
+            let ring = boundary[ri]
+            let pts_a = ring_arc_points(ring, end_param[ea], end_param[eb])
+            let take_a = limited_arc(pts_a, anchor_length, line_half_width)
+            let pts_b = ring_arc_points(ring, end_param[eb], end_param[ea])
+            let take_b = limited_arc(pts_b, anchor_length, line_half_width)
+            for q in take_a { end_extra[ea].push(q) }
+            for q in take_b { end_extra[eb].push(q) }
+            end_used[ea] = true
+            end_used[eb] = true
+        }
+    }
+    // Hook remaining open ends toward the farther adjacent joint along the contour.
+    if anchor_length > 1e-9 {
+        for idx in 0..n_ends {
+            if end_ring[idx] < 0 || arc_to[idx] >= 0 || end_extra[idx].len() > 0 { continue }
+            let ri = end_ring[idx].to_u64()
+            let ring = boundary[ri]
+            let js = joints[ri]
+            let m = js.len()
+            if m < 2 { continue }
+            let total = ring_len[ri]
+            let ep = end_param[idx]
+            let mut_k: u64 = 0
+            for k in 0..m {
+                if js[k].1 == idx { mut_k = k }
+            }
+            let prev = js[(mut_k + m - 1) % m]
+            let next = js[(mut_k + 1) % m]
+            let gap_prev = if ep >= prev.0 { ep - prev.0 } else { total - prev.0 + ep }
+            let gap_next = if next.0 >= ep { next.0 - ep } else { total - ep + next.0 }
+            if gap_prev >= gap_next {
+                let pts = ring_arc_points(ring, prev.0, ep)
+                pts.reverse()
+                let take = limited_arc(pts, anchor_length, line_half_width)
+                for q in take { end_extra[idx].push(q) }
+            } else {
+                let pts = ring_arc_points(ring, ep, next.0)
+                let take = limited_arc(pts, anchor_length, line_half_width)
+                for q in take { end_extra[idx].push(q) }
+            }
+        }
+    }
+    let visited: Vec<bool> = []
+    for _ in 0..n { visited.push(false) }
+    for pass in 0..2 {
+    for start_line in 0..n {
+        if visited[start_line] { continue }
+        let has_open = arc_to[start_line * 2] < 0 || arc_to[start_line * 2 + 1] < 0
+        if pass == 0 && !has_open { continue }
+        let pl0 = infill_ordered[start_line]
+        if pl0.points.len() < 2 {
+            visited[start_line] = true
+            continue
+        }
+        let mut_start_end: u64 = 0
+        if arc_to[start_line * 2] >= 0 && arc_to[start_line * 2 + 1] < 0 {
+            mut_start_end = 1
+        }
+        let res = Polyline.new()
+        let cur_line = start_line
+        let cur_start = mut_start_end
+        let guard: u64 = 0
+        while guard < 100000 {
+            guard += 1
+            if visited[cur_line] { break }
+            visited[cur_line] = true
+            let pl = infill_ordered[cur_line]
+            let s_end = cur_start
+            let o_end = 1 - s_end
+            let extra_s = end_extra[cur_line * 2 + s_end]
+            if extra_s.len() > 1 {
+                let i = extra_s.len() - 1
+                while i > 0 {
+                    append_unique(mut res, extra_s[i])
+                    i -= 1
+                }
+            }
+            if s_end == 0 {
+                for q in pl.points { append_unique(mut res, q) }
+            } else {
+                let m = pl.points.len()
+                for i in 0..m { append_unique(mut res, pl.points[m - 1 - i]) }
+            }
+            let extra_o = end_extra[cur_line * 2 + o_end]
+            if extra_o.len() > 1 {
+                for i in 1..extra_o.len() { append_unique(mut res, extra_o[i]) }
+            }
+            let next = arc_to[cur_line * 2 + o_end]
+            if next < 0 { break }
+            let ne = next.to_u64()
+            let ring = boundary[arc_ring[cur_line * 2 + o_end]]
+            let arc_pts = if arc_fwd[cur_line * 2 + o_end] {
+                ring_arc_points(ring, end_param[cur_line * 2 + o_end], end_param[ne])
+            } else {
+                let v = ring_arc_points(ring, end_param[ne], end_param[cur_line * 2 + o_end])
+                v.reverse()
+                v
+            }
+            for q in arc_pts { append_unique(mut res, q) }
+            cur_line = ne / 2
+            cur_start = ne % 2
+        }
+        if res.points.len() >= 2 { out.push(res) }
+    }
+    }
+    out
+}
+
+pub fn append_unique(mut p: Polyline, q: orca.core.Point) {
+    if p.points.len() == 0 || dist(p.points[p.points.len() - 1], q) > 1e-9 {
+        p.points.push(q)
+    }
+}
+
+pub fn polylines_points(p: Polyline) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    for q in p.points { out.push(q) }
+    out
+}
+
+pub fn find_root(parent: Vec<u64>, i: u64) -> u64 {
+    let cur = i
+    while parent[cur] != cur {
+        cur = parent[cur]
+    }
+    cur
+}
+
+pub fn union_root(mut parent: Vec<u64>, a: u64, b: u64) {
+    if a != b {
+        parent[b] = a
+    }
+}
+
+/// Points along a ring from parameter p0 to p1 (increasing, wrapping).
+pub fn ring_arc_points(ring: Polygon, p0: f64, p1: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let m = ring.points.len()
+    if m < 2 { return out }
+    let total = 0.0
+    for i in 0..m {
+        total += dist(ring.points[i], ring.points[(i + 1) % m])
+    }
+    let mut_p1 = p1
+    if mut_p1 < p0 { mut_p1 += total }
+    for lap in 0..2 {
+        let lo = p0
+        let hi = mut_p1
+        let acc = 0.0
+        for i in 0..m {
+            let a = ring.points[i]
+            let b = ring.points[(i + 1) % m]
+            let seg = dist(a, b)
+            let s0 = acc
+            let s1 = acc + seg
+            let a0 = s0 + lap.to_f64() * total
+            let a1 = s1 + lap.to_f64() * total
+            if a1 > lo && a0 < hi && seg > 1e-12 {
+                let t0 = if lo > a0 { (lo - a0) / seg } else { 0.0 }
+                let t1 = if hi < a1 { (hi - a0) / seg } else { 1.0 }
+                if t1 > t0 + 1e-12 {
+                    let q0 = pt(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0)
+                    let q1 = pt(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1)
+                    if out.len() == 0 || dist(out[out.len() - 1], q0) > 1e-9 { out.push(q0) }
+                    out.push(q1)
+                }
+            }
+            acc = s1
+        }
+    }
+    out
+}
+
+/// Trim an arc to at most `length` (minus half a line width at the far end).
+pub fn limited_arc(pts: Vec<orca.core.Point>, length: f64, half_width: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    if pts.len() < 2 { return out }
+    let total = 0.0
+    for i in 1..pts.len() { total += dist(pts[i - 1], pts[i]) }
+    let avail = total - half_width
+    let limit = if avail < length { avail } else { length }
+    if limit <= 0.0 { return out }
+    let acc = 0.0
+    out.push(pts[0])
+    for i in 1..pts.len() {
+        let d = dist(pts[i - 1], pts[i])
+        if acc + d <= limit {
+            out.push(pts[i])
+            acc += d
+        } else {
+            let t = (limit - acc) / d
+            out.push(pt(pts[i - 1].x + (pts[i].x - pts[i - 1].x) * t, pts[i - 1].y + (pts[i].y - pts[i - 1].y) * t))
+            break
+        }
+    }
+    out
+}
+
+/// Main entry: generate infill polylines for one expolygon surface.
+pub fn fill_surface(pattern: u32, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    match pattern {
+        IP_MONOTONIC => fill_monotonic(ex, job)
+        IP_MONOTONIC_LINE => fill_monotonic_line(ex, job)
+        IP_RECTILINEAR => fill_rectilinear(ex, job)
+        IP_ALIGNED_RECTILINEAR => fill_aligned_rectilinear(ex, job)
+        IP_ZIGZAG => fill_zigzag(ex, job)
+        IP_CROSSZAG => fill_crosszag(ex, job)
+        IP_LOCKEDZAG => fill_lockedzag(ex, job)
+        IP_LINE => fill_line(ex, job)
+        IP_GRID => fill_grid(ex, job)
+        IP_TRIANGLES => fill_triangles(ex, job)
+        IP_STARS => fill_stars(ex, job)
+        IP_CUBIC => fill_cubic(ex, job)
+        IP_QUARTER_CUBIC => fill_quarter_cubic(ex, job)
+        IP_LATERAL_LATTICE => fill_lateral_lattice(ex, job)
+        IP_LATERAL_HONEYCOMB => fill_lateral_honeycomb(ex, job)
+        IP_ONE_WAY_RECTILINEAR => fill_one_way_rectilinear(ex, job)
+        IP_HONEYCOMB => fill_honeycomb(ex, job)
+        IP_3D_HONEYCOMB => fill_3d_honeycomb(ex, job)
+        IP_GYROID => fill_gyroid(ex, job)
+        IP_TPMS_D => fill_tpms_d(ex, job)
+        IP_TPMS_FK => fill_tpms_fk(ex, job)
+        IP_CONCENTRIC => fill_concentric(ex, job)
+        IP_CONTOUR_CONCENTRIC => fill_contour_concentric(ex, job)
+        IP_SPIRAL_INSET => fill_spiral_inset(ex, job)
+        IP_CROSS_HATCH => fill_cross_hatch(ex, job)
+        IP_HILBERT_CURVE => fill_hilbert(ex, job)
+        IP_ARCHIMEDEAN_CHORDS => fill_archimedean_chords(ex, job)
+        IP_OCTAGRAM_SPIRAL => fill_octagram_spiral(ex, job)
+        IP_WAVE => fill_wave(ex, job)
+        IP_WAVE_ZIGZAG => fill_wave_zigzag(ex, job)
+        IP_LIGHTNING => fill_lightning(ex, job)
+        IP_ADAPTIVE_CUBIC => fill_adaptive_cubic(ex, job)
+        IP_SUPPORT_CUBIC => fill_support_cubic(ex, job)
+        IP_SUPPORT_BASE => fill_support_base(ex, job)
+        IP_CONCENTRIC_INTERNAL => fill_concentric_internal(ex, job)
+        _ => fill_rectilinear(ex, job)
+    }
+}
+
+/// Fill::fill_surface: offset the surface expolygon by overlap - half spacing,
+/// then fill each resulting island.
+pub fn fill_surface_offset(pattern: u32, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    let out: Vec<Polyline> = []
+    for e in move expp {
+        let parts = fill_surface(pattern, e, job)
+        for p in move parts { out.push(move p) }
+    }
+    out
+}
+
+test "infill spacing" {
+    assert spacing(0.42, 0.15) == 0.42 / 0.15
+    assert spacing(0.42, 0.0) == 0.0
+    assert spacing(0.42, 2.0) == 0.42
+}
+
+test "infill pattern names" {
+    assert pattern_name(0) == "rectilinear"
+    assert pattern_name(4) == "gyroid"
+    assert pattern_name(99) == "unknown"
+    assert pattern_name_orca(IP_GRID) == "grid"
+    assert pattern_name_orca(IP_GYROID) == "gyroid"
+    assert pattern_id_from_name("grid") == IP_GRID
+    assert pattern_id_from_name("crosshatch") == IP_CROSS_HATCH
+}
+
+test "flow spacing matches rounded rectangle model" {
+    let s = flow_spacing(0.45, 0.2)
+    assert std.f64.abs(s - 0.4070796326794897) < 1e-12
+    assert std.f64.abs(flow_width_from_spacing(s, 0.2) - 0.45) < 1e-12
+}
+
+test "all infill patterns produce paths on a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let s = flow_spacing(0.45, 0.2)
+    let job = FillJob {
+        density: 0.15
+        spacing: s
+        angle: 0.7853981633974483
+        dont_adjust: true
+        anchor_length: 4.0 * s
+        anchor_length_max: 20.0
+        layer_id: 5
+        has_layer_id: true
+        z: 1.0
+        bbox_min_x: 0.0
+        bbox_min_y: 0.0
+        bbox_max_x: 20.0
+        bbox_max_y: 20.0
+        has_bbox: true
+    }
+    for pi in 0..=34 {
+        let p = pi.to_u32()
+        let lines = fill_surface(p, ex, job)
+        let total = 0.0
+        for l in lines { total += l.length() }
+        assert lines.len() > 0
+        assert total > 0.0
+    }
+}

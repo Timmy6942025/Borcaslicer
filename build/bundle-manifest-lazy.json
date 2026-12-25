@@ -1,0 +1,1738 @@
+{
+  "out": "/Users/Timothy/Borcasclier/index-lazy.html",
+  "mode": "st",
+  "bytes": 111570728,
+  "sha256": "a4a518c5d8f77c8fe83e51b63e61a55c9a6745d675bc7c4f9b5ddbe01a06fae8",
+  "bloodWasm": {
+    "bytes": 2337253,
+    "sha256": "be416a3971e51e99a6b11660676ebe8c18759307b7626e605931d78432ae7579"
+  },
+  "gui": {
+    "version": "2.6.0-dev-1-st",
+    "mode": "st",
+    "guiDir": "/Users/Timothy/.capy/work/orcaslicer-gui-nightly/w/bgui-st",
+    "jsRawBytes": 3670719,
+    "wasmRawBytes": 69101852,
+    "dataRawBytes": 2094969,
+    "dataTotalRawBytes": 156639141,
+    "jsBrBytes": 878535,
+    "wasmBrBytes": 15584781,
+    "dataBrBytes": 435825,
+    "dataTotalBrBytes": 63360324,
+    "jsSha256": "4a504f84d43be13b83d5522996decdc4673a0c5ce3f09dc6f011d9f87be73cb8",
+    "wasmSha256": "351547b4d9a7be351cbc44b1bab5abb3247f86687aa04be53c8882c0c9dca7e2",
+    "dataSha256": "25b8f67c2d066875c6c054962142caaa18c60418637142bbcf62998b05d786e6",
+    "wasmBrSource": "cache:/Users/Timothy/Borcasclier/build/brotli-cache/351547b4d9a7be351cbc44b1bab5abb3247f86687aa04be53c8882c0c9dca7e2.br",
+    "dataBrSource": "cache",
+    "patches": [
+      "scriptName",
+      "wasmBinary",
+      "getWasmBinary",
+      "noServiceWorker",
+      "wxwvResolveFileOrigin",
+      "webviewMemfs",
+      "webviewLoad",
+      "webviewSetHtml",
+      "freeWasmBinary",
+      "freeWasmBinaryInstantiateWasm",
+      "lazyLoadPackage",
+      "lazyInstall"
+    ],
+    "decoder": "brotli-dec-wasm 2.3.2 (MIT OR Apache-2.0)",
+    "dataBootSha256": "ac4a156268632edba033d687fc73894bceff2f57cae3ce631a85f39d25a7d8d1",
+    "lazy": {
+      "chunks": [
+        {
+          "id": 1,
+          "name": "calib/cornering",
+          "rawSize": 14441,
+          "brSize": 3509,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 2,
+          "name": "calib/filament_flow",
+          "rawSize": 1059625,
+          "brSize": 968817,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 3,
+          "name": "calib/input_shaping",
+          "rawSize": 30064,
+          "brSize": 6791,
+          "files": 2,
+          "unloadable": true
+        },
+        {
+          "id": 4,
+          "name": "calib/pressure_advance",
+          "rawSize": 96746,
+          "brSize": 64014,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 5,
+          "name": "calib/retraction",
+          "rawSize": 98845,
+          "brSize": 32173,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 6,
+          "name": "calib/temperature_tower",
+          "rawSize": 2093913,
+          "brSize": 389492,
+          "files": 9,
+          "unloadable": true
+        },
+        {
+          "id": 7,
+          "name": "calib/vfa",
+          "rawSize": 182340,
+          "brSize": 21620,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 8,
+          "name": "calib/volumetric_speed",
+          "rawSize": 87267,
+          "brSize": 15271,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 9,
+          "name": "fonts/HarmonyOS_Sans_SC_Bold.ttf",
+          "rawSize": 8159020,
+          "brSize": 4983274,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 10,
+          "name": "fonts/HarmonyOS_Sans_SC_Regular.ttf",
+          "rawSize": 8261152,
+          "brSize": 4907158,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 11,
+          "name": "fonts/NanumGothic-Bold.ttf",
+          "rawSize": 4004184,
+          "brSize": 1943456,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 12,
+          "name": "fonts/NanumGothic-Regular.ttf",
+          "rawSize": 4091796,
+          "brSize": 1898379,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 13,
+          "name": "fonts/NotoSans-Bold.ttf",
+          "rawSize": 515752,
+          "brSize": 201750,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 14,
+          "name": "fonts/NotoSans-BoldItalic.ttf",
+          "rawSize": 534180,
+          "brSize": 206499,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 15,
+          "name": "fonts/NotoSans-Italic.ttf",
+          "rawSize": 530120,
+          "brSize": 207012,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 16,
+          "name": "fonts/NotoSans-Regular.ttf",
+          "rawSize": 512672,
+          "brSize": 203897,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 17,
+          "name": "fonts/Sarabun-Medium.ttf",
+          "rawSize": 90292,
+          "brSize": 37649,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 18,
+          "name": "fonts/Sarabun-SemiBold.ttf",
+          "rawSize": 90200,
+          "brSize": 37498,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 19,
+          "name": "handy_models/3DBenchy.drc",
+          "rawSize": 583198,
+          "brSize": 458729,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 20,
+          "name": "handy_models/OrcaBadge.3mf",
+          "rawSize": 817091,
+          "brSize": 809572,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 21,
+          "name": "handy_models/OrcaCube_v2.drc",
+          "rawSize": 82802,
+          "brSize": 73649,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 22,
+          "name": "handy_models/OrcaPlug_v2.drc",
+          "rawSize": 28673,
+          "brSize": 26521,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 23,
+          "name": "handy_models/OrcaSliced.3mf",
+          "rawSize": 3170902,
+          "brSize": 2999443,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 24,
+          "name": "handy_models/OrcaToleranceTest.drc",
+          "rawSize": 95413,
+          "brSize": 33471,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 25,
+          "name": "handy_models/Orca_stringhell.drc",
+          "rawSize": 37645,
+          "brSize": 12554,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 26,
+          "name": "handy_models/Stanford_Bunny.drc",
+          "rawSize": 190569,
+          "brSize": 190574,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 27,
+          "name": "handy_models/Voron_Design_Cube_v7.drc",
+          "rawSize": 20956,
+          "brSize": 7054,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 28,
+          "name": "handy_models/calicat.drc",
+          "rawSize": 5536,
+          "brSize": 2280,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 29,
+          "name": "handy_models/cube20__standard.3mf",
+          "rawSize": 46300,
+          "brSize": 37482,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 30,
+          "name": "handy_models/ksr_fdmtest_v4.drc",
+          "rawSize": 75214,
+          "brSize": 30189,
+          "files": 1,
+          "unloadable": false
+        },
+        {
+          "id": 31,
+          "name": "i18n/0",
+          "rawSize": 5412401,
+          "brSize": 832935,
+          "files": 4,
+          "unloadable": true
+        },
+        {
+          "id": 32,
+          "name": "i18n/1",
+          "rawSize": 5437249,
+          "brSize": 832261,
+          "files": 4,
+          "unloadable": true
+        },
+        {
+          "id": 33,
+          "name": "i18n/2",
+          "rawSize": 5539015,
+          "brSize": 826460,
+          "files": 4,
+          "unloadable": true
+        },
+        {
+          "id": 34,
+          "name": "i18n/3",
+          "rawSize": 5779997,
+          "brSize": 853888,
+          "files": 4,
+          "unloadable": true
+        },
+        {
+          "id": 35,
+          "name": "i18n/4",
+          "rawSize": 6474690,
+          "brSize": 856025,
+          "files": 4,
+          "unloadable": true
+        },
+        {
+          "id": 36,
+          "name": "i18n/5",
+          "rawSize": 3771287,
+          "brSize": 610112,
+          "files": 3,
+          "unloadable": true
+        },
+        {
+          "id": 37,
+          "name": "images/0",
+          "rawSize": 2092541,
+          "brSize": 1382938,
+          "files": 129,
+          "unloadable": false
+        },
+        {
+          "id": 38,
+          "name": "images/1",
+          "rawSize": 2058998,
+          "brSize": 1543989,
+          "files": 200,
+          "unloadable": false
+        },
+        {
+          "id": 39,
+          "name": "images/10",
+          "rawSize": 2048363,
+          "brSize": 731803,
+          "files": 76,
+          "unloadable": false
+        },
+        {
+          "id": 40,
+          "name": "images/11",
+          "rawSize": 1126599,
+          "brSize": 798673,
+          "files": 129,
+          "unloadable": false
+        },
+        {
+          "id": 41,
+          "name": "images/2",
+          "rawSize": 2078222,
+          "brSize": 1386094,
+          "files": 33,
+          "unloadable": false
+        },
+        {
+          "id": 42,
+          "name": "images/3",
+          "rawSize": 2068964,
+          "brSize": 2068972,
+          "files": 25,
+          "unloadable": false
+        },
+        {
+          "id": 43,
+          "name": "images/4",
+          "rawSize": 1723200,
+          "brSize": 1723208,
+          "files": 8,
+          "unloadable": false
+        },
+        {
+          "id": 44,
+          "name": "images/5",
+          "rawSize": 2076668,
+          "brSize": 2042306,
+          "files": 13,
+          "unloadable": false
+        },
+        {
+          "id": 45,
+          "name": "images/6",
+          "rawSize": 1675926,
+          "brSize": 1663732,
+          "files": 15,
+          "unloadable": false
+        },
+        {
+          "id": 46,
+          "name": "images/7",
+          "rawSize": 2050372,
+          "brSize": 1842073,
+          "files": 81,
+          "unloadable": false
+        },
+        {
+          "id": 47,
+          "name": "images/8",
+          "rawSize": 2060975,
+          "brSize": 1208175,
+          "files": 318,
+          "unloadable": false
+        },
+        {
+          "id": 48,
+          "name": "images/9",
+          "rawSize": 1998563,
+          "brSize": 491172,
+          "files": 12,
+          "unloadable": true
+        },
+        {
+          "id": 49,
+          "name": "images/texture_displacement",
+          "rawSize": 2097292,
+          "brSize": 2053273,
+          "files": 53,
+          "unloadable": false
+        },
+        {
+          "id": 50,
+          "name": "profiles/Anker/assets",
+          "rawSize": 164878,
+          "brSize": 122727,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 51,
+          "name": "profiles/Anycubic/assets",
+          "rawSize": 1271098,
+          "brSize": 849562,
+          "files": 65,
+          "unloadable": false
+        },
+        {
+          "id": 52,
+          "name": "profiles/Anycubic/filament",
+          "rawSize": 855690,
+          "brSize": 14845,
+          "files": 223,
+          "unloadable": true
+        },
+        {
+          "id": 53,
+          "name": "profiles/Anycubic/machine",
+          "rawSize": 192856,
+          "brSize": 10622,
+          "files": 60,
+          "unloadable": true
+        },
+        {
+          "id": 54,
+          "name": "profiles/Anycubic/process",
+          "rawSize": 875549,
+          "brSize": 11355,
+          "files": 141,
+          "unloadable": true
+        },
+        {
+          "id": 55,
+          "name": "profiles/Artillery/assets",
+          "rawSize": 758367,
+          "brSize": 398589,
+          "files": 26,
+          "unloadable": false
+        },
+        {
+          "id": 56,
+          "name": "profiles/Artillery/filament",
+          "rawSize": 155200,
+          "brSize": 4699,
+          "files": 67,
+          "unloadable": true
+        },
+        {
+          "id": 57,
+          "name": "profiles/Artillery/machine",
+          "rawSize": 91271,
+          "brSize": 6984,
+          "files": 24,
+          "unloadable": true
+        },
+        {
+          "id": 58,
+          "name": "profiles/Artillery/process",
+          "rawSize": 214015,
+          "brSize": 6135,
+          "files": 67,
+          "unloadable": true
+        },
+        {
+          "id": 59,
+          "name": "profiles/BBL/assets",
+          "rawSize": 588135,
+          "brSize": 415048,
+          "files": 22,
+          "unloadable": false
+        },
+        {
+          "id": 60,
+          "name": "profiles/BBL/filament",
+          "rawSize": 3322365,
+          "brSize": 70186,
+          "files": 2054,
+          "unloadable": true
+        },
+        {
+          "id": 61,
+          "name": "profiles/BBL/machine",
+          "rawSize": 800278,
+          "brSize": 28083,
+          "files": 162,
+          "unloadable": true
+        },
+        {
+          "id": 62,
+          "name": "profiles/BBL/process",
+          "rawSize": 538821,
+          "brSize": 11371,
+          "files": 278,
+          "unloadable": true
+        },
+        {
+          "id": 63,
+          "name": "profiles/BIQU/assets",
+          "rawSize": 144073,
+          "brSize": 109426,
+          "files": 9,
+          "unloadable": false
+        },
+        {
+          "id": 64,
+          "name": "profiles/BenFab/assets",
+          "rawSize": 51245,
+          "brSize": 44049,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 65,
+          "name": "profiles/Blocks/assets",
+          "rawSize": 1180668,
+          "brSize": 275966,
+          "files": 10,
+          "unloadable": true
+        },
+        {
+          "id": 66,
+          "name": "profiles/Blocks/process",
+          "rawSize": 51721,
+          "brSize": 3016,
+          "files": 48,
+          "unloadable": true
+        },
+        {
+          "id": 67,
+          "name": "profiles/CONSTRUCT3D/assets",
+          "rawSize": 352890,
+          "brSize": 139383,
+          "files": 4,
+          "unloadable": false
+        },
+        {
+          "id": 68,
+          "name": "profiles/Chuanying/assets",
+          "rawSize": 145808,
+          "brSize": 64540,
+          "files": 4,
+          "unloadable": false
+        },
+        {
+          "id": 69,
+          "name": "profiles/Chuanying/filament",
+          "rawSize": 33268,
+          "brSize": 2260,
+          "files": 17,
+          "unloadable": true
+        },
+        {
+          "id": 70,
+          "name": "profiles/Co Print/assets",
+          "rawSize": 33421,
+          "brSize": 24483,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 71,
+          "name": "profiles/CoLiDo/assets",
+          "rawSize": 162468,
+          "brSize": 132503,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 72,
+          "name": "profiles/CoLiDo/process",
+          "rawSize": 39361,
+          "brSize": 4041,
+          "files": 34,
+          "unloadable": true
+        },
+        {
+          "id": 73,
+          "name": "profiles/Comgrow/assets",
+          "rawSize": 149222,
+          "brSize": 78557,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 74,
+          "name": "profiles/Comgrow/process",
+          "rawSize": 58729,
+          "brSize": 3201,
+          "files": 18,
+          "unloadable": true
+        },
+        {
+          "id": 75,
+          "name": "profiles/Creality/assets",
+          "rawSize": 3089386,
+          "brSize": 2213903,
+          "files": 126,
+          "unloadable": false
+        },
+        {
+          "id": 76,
+          "name": "profiles/Creality/filament",
+          "rawSize": 2379378,
+          "brSize": 38056,
+          "files": 772,
+          "unloadable": true
+        },
+        {
+          "id": 77,
+          "name": "profiles/Creality/machine",
+          "rawSize": 482910,
+          "brSize": 16347,
+          "files": 179,
+          "unloadable": true
+        },
+        {
+          "id": 78,
+          "name": "profiles/Creality/process",
+          "rawSize": 2096680,
+          "brSize": 22593,
+          "files": 416,
+          "unloadable": true
+        },
+        {
+          "id": 79,
+          "name": "profiles/Cubicon/assets",
+          "rawSize": 79973,
+          "brSize": 77983,
+          "files": 4,
+          "unloadable": false
+        },
+        {
+          "id": 80,
+          "name": "profiles/Custom/assets",
+          "rawSize": 41907,
+          "brSize": 33100,
+          "files": 8,
+          "unloadable": false
+        },
+        {
+          "id": 81,
+          "name": "profiles/Custom/machine",
+          "rawSize": 53464,
+          "brSize": 4236,
+          "files": 27,
+          "unloadable": true
+        },
+        {
+          "id": 82,
+          "name": "profiles/Custom/process",
+          "rawSize": 45275,
+          "brSize": 2778,
+          "files": 41,
+          "unloadable": true
+        },
+        {
+          "id": 83,
+          "name": "profiles/DeltaMaker/assets",
+          "rawSize": 100934,
+          "brSize": 91722,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 84,
+          "name": "profiles/Dremel/assets",
+          "rawSize": 175179,
+          "brSize": 125174,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 85,
+          "name": "profiles/Dremel/process",
+          "rawSize": 42248,
+          "brSize": 2131,
+          "files": 15,
+          "unloadable": true
+        },
+        {
+          "id": 86,
+          "name": "profiles/Elegoo/assets",
+          "rawSize": 951937,
+          "brSize": 668077,
+          "files": 50,
+          "unloadable": false
+        },
+        {
+          "id": 87,
+          "name": "profiles/Elegoo/filament",
+          "rawSize": 269772,
+          "brSize": 9596,
+          "files": 268,
+          "unloadable": true
+        },
+        {
+          "id": 88,
+          "name": "profiles/Elegoo/machine",
+          "rawSize": 113656,
+          "brSize": 8298,
+          "files": 94,
+          "unloadable": true
+        },
+        {
+          "id": 89,
+          "name": "profiles/Elegoo/process",
+          "rawSize": 110833,
+          "brSize": 8547,
+          "files": 271,
+          "unloadable": true
+        },
+        {
+          "id": 90,
+          "name": "profiles/Eryone/assets",
+          "rawSize": 173552,
+          "brSize": 142012,
+          "files": 7,
+          "unloadable": false
+        },
+        {
+          "id": 91,
+          "name": "profiles/Eryone/filament",
+          "rawSize": 42158,
+          "brSize": 3309,
+          "files": 46,
+          "unloadable": true
+        },
+        {
+          "id": 92,
+          "name": "profiles/Eryone/process",
+          "rawSize": 64447,
+          "brSize": 5064,
+          "files": 100,
+          "unloadable": true
+        },
+        {
+          "id": 93,
+          "name": "profiles/FELIX Printers/assets",
+          "rawSize": 875963,
+          "brSize": 407569,
+          "files": 19,
+          "unloadable": false
+        },
+        {
+          "id": 94,
+          "name": "profiles/FELIX Printers/filament",
+          "rawSize": 121892,
+          "brSize": 4641,
+          "files": 107,
+          "unloadable": true
+        },
+        {
+          "id": 95,
+          "name": "profiles/FELIX Printers/machine",
+          "rawSize": 38859,
+          "brSize": 2913,
+          "files": 47,
+          "unloadable": true
+        },
+        {
+          "id": 96,
+          "name": "profiles/FELIX Printers/process",
+          "rawSize": 47869,
+          "brSize": 2551,
+          "files": 40,
+          "unloadable": true
+        },
+        {
+          "id": 97,
+          "name": "profiles/FLSun/assets",
+          "rawSize": 433132,
+          "brSize": 225734,
+          "files": 18,
+          "unloadable": false
+        },
+        {
+          "id": 98,
+          "name": "profiles/FLSun/process",
+          "rawSize": 73152,
+          "brSize": 2517,
+          "files": 27,
+          "unloadable": true
+        },
+        {
+          "id": 99,
+          "name": "profiles/Flashforge/assets",
+          "rawSize": 874132,
+          "brSize": 485087,
+          "files": 30,
+          "unloadable": false
+        },
+        {
+          "id": 100,
+          "name": "profiles/Flashforge/filament",
+          "rawSize": 822456,
+          "brSize": 25061,
+          "files": 607,
+          "unloadable": true
+        },
+        {
+          "id": 101,
+          "name": "profiles/Flashforge/machine",
+          "rawSize": 202442,
+          "brSize": 8035,
+          "files": 68,
+          "unloadable": true
+        },
+        {
+          "id": 102,
+          "name": "profiles/Flashforge/process",
+          "rawSize": 188899,
+          "brSize": 9388,
+          "files": 134,
+          "unloadable": true
+        },
+        {
+          "id": 103,
+          "name": "profiles/FlyingBear/assets",
+          "rawSize": 280345,
+          "brSize": 177026,
+          "files": 12,
+          "unloadable": false
+        },
+        {
+          "id": 104,
+          "name": "profiles/FlyingBear/filament",
+          "rawSize": 59292,
+          "brSize": 2470,
+          "files": 59,
+          "unloadable": true
+        },
+        {
+          "id": 105,
+          "name": "profiles/FlyingBear/process",
+          "rawSize": 38505,
+          "brSize": 3071,
+          "files": 24,
+          "unloadable": true
+        },
+        {
+          "id": 106,
+          "name": "profiles/Folgertech/assets",
+          "rawSize": 306500,
+          "brSize": 148820,
+          "files": 10,
+          "unloadable": false
+        },
+        {
+          "id": 107,
+          "name": "profiles/Geeetech/assets",
+          "rawSize": 239736,
+          "brSize": 157087,
+          "files": 22,
+          "unloadable": false
+        },
+        {
+          "id": 108,
+          "name": "profiles/Geeetech/machine",
+          "rawSize": 114607,
+          "brSize": 4650,
+          "files": 62,
+          "unloadable": true
+        },
+        {
+          "id": 109,
+          "name": "profiles/Geeetech/process",
+          "rawSize": 57118,
+          "brSize": 3223,
+          "files": 89,
+          "unloadable": true
+        },
+        {
+          "id": 110,
+          "name": "profiles/Ginger Additive/assets",
+          "rawSize": 79004,
+          "brSize": 70161,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 111,
+          "name": "profiles/Goofoo/assets",
+          "rawSize": 127899,
+          "brSize": 98011,
+          "files": 9,
+          "unloadable": false
+        },
+        {
+          "id": 112,
+          "name": "profiles/InfiMech/assets",
+          "rawSize": 131361,
+          "brSize": 71180,
+          "files": 8,
+          "unloadable": false
+        },
+        {
+          "id": 113,
+          "name": "profiles/InfiMech/filament",
+          "rawSize": 87678,
+          "brSize": 2890,
+          "files": 88,
+          "unloadable": true
+        },
+        {
+          "id": 114,
+          "name": "profiles/InfiMech/process",
+          "rawSize": 43132,
+          "brSize": 2668,
+          "files": 24,
+          "unloadable": true
+        },
+        {
+          "id": 115,
+          "name": "profiles/Kingroon/assets",
+          "rawSize": 255823,
+          "brSize": 186457,
+          "files": 9,
+          "unloadable": false
+        },
+        {
+          "id": 116,
+          "name": "profiles/LH/assets",
+          "rawSize": 197259,
+          "brSize": 118889,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 117,
+          "name": "profiles/LH/filament",
+          "rawSize": 49696,
+          "brSize": 2618,
+          "files": 15,
+          "unloadable": true
+        },
+        {
+          "id": 118,
+          "name": "profiles/LONGER/assets",
+          "rawSize": 101926,
+          "brSize": 70199,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 119,
+          "name": "profiles/LONGER/process",
+          "rawSize": 52015,
+          "brSize": 2503,
+          "files": 49,
+          "unloadable": true
+        },
+        {
+          "id": 120,
+          "name": "profiles/Lulzbot/assets",
+          "rawSize": 945237,
+          "brSize": 317967,
+          "files": 12,
+          "unloadable": false
+        },
+        {
+          "id": 121,
+          "name": "profiles/Lulzbot/machine",
+          "rawSize": 49782,
+          "brSize": 4364,
+          "files": 12,
+          "unloadable": true
+        },
+        {
+          "id": 122,
+          "name": "profiles/M3D/assets",
+          "rawSize": 78087,
+          "brSize": 60780,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 123,
+          "name": "profiles/MagicMaker/assets",
+          "rawSize": 154278,
+          "brSize": 75108,
+          "files": 15,
+          "unloadable": false
+        },
+        {
+          "id": 124,
+          "name": "profiles/MagicMaker/process",
+          "rawSize": 94080,
+          "brSize": 2577,
+          "files": 27,
+          "unloadable": true
+        },
+        {
+          "id": 125,
+          "name": "profiles/Mellow/assets",
+          "rawSize": 48538,
+          "brSize": 37828,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 126,
+          "name": "profiles/Meltingplot/assets",
+          "rawSize": 219953,
+          "brSize": 125258,
+          "files": 15,
+          "unloadable": false
+        },
+        {
+          "id": 127,
+          "name": "profiles/Namma/assets",
+          "rawSize": 2819164,
+          "brSize": 775351,
+          "files": 30,
+          "unloadable": true
+        },
+        {
+          "id": 128,
+          "name": "profiles/Namma/filament",
+          "rawSize": 221652,
+          "brSize": 13242,
+          "files": 468,
+          "unloadable": true
+        },
+        {
+          "id": 129,
+          "name": "profiles/Namma/machine",
+          "rawSize": 59657,
+          "brSize": 3879,
+          "files": 68,
+          "unloadable": true
+        },
+        {
+          "id": 130,
+          "name": "profiles/Namma/process",
+          "rawSize": 96763,
+          "brSize": 6561,
+          "files": 111,
+          "unloadable": true
+        },
+        {
+          "id": 131,
+          "name": "profiles/OpenEYE/assets",
+          "rawSize": 92546,
+          "brSize": 56512,
+          "files": 2,
+          "unloadable": false
+        },
+        {
+          "id": 132,
+          "name": "profiles/OpenEYE/process",
+          "rawSize": 34377,
+          "brSize": 2671,
+          "files": 39,
+          "unloadable": true
+        },
+        {
+          "id": 133,
+          "name": "profiles/OrcaArena/filament",
+          "rawSize": 51721,
+          "brSize": 3791,
+          "files": 96,
+          "unloadable": true
+        },
+        {
+          "id": 134,
+          "name": "profiles/OrcaFilamentLibrary/filament",
+          "rawSize": 1414485,
+          "brSize": 53895,
+          "files": 1540,
+          "unloadable": true
+        },
+        {
+          "id": 135,
+          "name": "profiles/Peopoly/assets",
+          "rawSize": 87948,
+          "brSize": 44180,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 136,
+          "name": "profiles/Phrozen/assets",
+          "rawSize": 47403,
+          "brSize": 33628,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 137,
+          "name": "profiles/Positron3D/assets",
+          "rawSize": 80168,
+          "brSize": 54310,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 138,
+          "name": "profiles/Pragostroj/assets",
+          "rawSize": 56586,
+          "brSize": 28294,
+          "files": 2,
+          "unloadable": false
+        },
+        {
+          "id": 139,
+          "name": "profiles/Printcepts/assets",
+          "rawSize": 52430,
+          "brSize": 50269,
+          "files": 2,
+          "unloadable": false
+        },
+        {
+          "id": 140,
+          "name": "profiles/Prusa/assets",
+          "rawSize": 1267402,
+          "brSize": 862762,
+          "files": 39,
+          "unloadable": false
+        },
+        {
+          "id": 141,
+          "name": "profiles/Prusa/filament",
+          "rawSize": 346323,
+          "brSize": 16832,
+          "files": 365,
+          "unloadable": true
+        },
+        {
+          "id": 142,
+          "name": "profiles/Prusa/machine",
+          "rawSize": 182430,
+          "brSize": 13955,
+          "files": 100,
+          "unloadable": true
+        },
+        {
+          "id": 143,
+          "name": "profiles/Prusa/process",
+          "rawSize": 411603,
+          "brSize": 16777,
+          "files": 373,
+          "unloadable": true
+        },
+        {
+          "id": 144,
+          "name": "profiles/Qidi/assets",
+          "rawSize": 804159,
+          "brSize": 461795,
+          "files": 41,
+          "unloadable": false
+        },
+        {
+          "id": 145,
+          "name": "profiles/Qidi/filament",
+          "rawSize": 1089746,
+          "brSize": 43874,
+          "files": 1782,
+          "unloadable": true
+        },
+        {
+          "id": 146,
+          "name": "profiles/Qidi/machine",
+          "rawSize": 103496,
+          "brSize": 8486,
+          "files": 61,
+          "unloadable": true
+        },
+        {
+          "id": 147,
+          "name": "profiles/Qidi/process",
+          "rawSize": 232929,
+          "brSize": 9216,
+          "files": 242,
+          "unloadable": true
+        },
+        {
+          "id": 148,
+          "name": "profiles/RH3D/assets",
+          "rawSize": 631228,
+          "brSize": 221505,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 149,
+          "name": "profiles/Raise3D/assets",
+          "rawSize": 97361,
+          "brSize": 82126,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 150,
+          "name": "profiles/Ratrig/assets",
+          "rawSize": 1362399,
+          "brSize": 262320,
+          "files": 33,
+          "unloadable": true
+        },
+        {
+          "id": 151,
+          "name": "profiles/Ratrig/filament",
+          "rawSize": 42244,
+          "brSize": 1604,
+          "files": 20,
+          "unloadable": true
+        },
+        {
+          "id": 152,
+          "name": "profiles/Ratrig/machine",
+          "rawSize": 179021,
+          "brSize": 4059,
+          "files": 90,
+          "unloadable": true
+        },
+        {
+          "id": 153,
+          "name": "profiles/Ratrig/process",
+          "rawSize": 86409,
+          "brSize": 2969,
+          "files": 46,
+          "unloadable": true
+        },
+        {
+          "id": 154,
+          "name": "profiles/RolohaunDesign/assets",
+          "rawSize": 94329,
+          "brSize": 92839,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 155,
+          "name": "profiles/SecKit/assets",
+          "rawSize": 74615,
+          "brSize": 21140,
+          "files": 6,
+          "unloadable": true
+        },
+        {
+          "id": 156,
+          "name": "profiles/SeeMeCNC/assets",
+          "rawSize": 309716,
+          "brSize": 199222,
+          "files": 10,
+          "unloadable": false
+        },
+        {
+          "id": 157,
+          "name": "profiles/SeeMeCNC/filament",
+          "rawSize": 56818,
+          "brSize": 2874,
+          "files": 7,
+          "unloadable": true
+        },
+        {
+          "id": 158,
+          "name": "profiles/SeeMeCNC/machine",
+          "rawSize": 256006,
+          "brSize": 5019,
+          "files": 35,
+          "unloadable": true
+        },
+        {
+          "id": 159,
+          "name": "profiles/SeeMeCNC/process",
+          "rawSize": 131265,
+          "brSize": 6124,
+          "files": 132,
+          "unloadable": true
+        },
+        {
+          "id": 160,
+          "name": "profiles/Snapmaker/assets",
+          "rawSize": 360688,
+          "brSize": 206178,
+          "files": 31,
+          "unloadable": false
+        },
+        {
+          "id": 161,
+          "name": "profiles/Snapmaker/filament",
+          "rawSize": 377162,
+          "brSize": 15360,
+          "files": 357,
+          "unloadable": true
+        },
+        {
+          "id": 162,
+          "name": "profiles/Snapmaker/machine",
+          "rawSize": 164408,
+          "brSize": 9728,
+          "files": 120,
+          "unloadable": true
+        },
+        {
+          "id": 163,
+          "name": "profiles/Snapmaker/process",
+          "rawSize": 177239,
+          "brSize": 8622,
+          "files": 134,
+          "unloadable": true
+        },
+        {
+          "id": 164,
+          "name": "profiles/Sovol/assets",
+          "rawSize": 808375,
+          "brSize": 542303,
+          "files": 37,
+          "unloadable": false
+        },
+        {
+          "id": 165,
+          "name": "profiles/Sovol/filament",
+          "rawSize": 43236,
+          "brSize": 2478,
+          "files": 32,
+          "unloadable": true
+        },
+        {
+          "id": 166,
+          "name": "profiles/Sovol/machine",
+          "rawSize": 130275,
+          "brSize": 5189,
+          "files": 47,
+          "unloadable": true
+        },
+        {
+          "id": 167,
+          "name": "profiles/Sovol/process",
+          "rawSize": 155533,
+          "brSize": 5049,
+          "files": 53,
+          "unloadable": true
+        },
+        {
+          "id": 168,
+          "name": "profiles/Tiertime/assets",
+          "rawSize": 79172,
+          "brSize": 79177,
+          "files": 4,
+          "unloadable": false
+        },
+        {
+          "id": 169,
+          "name": "profiles/Tiertime/filament",
+          "rawSize": 96569,
+          "brSize": 4874,
+          "files": 95,
+          "unloadable": true
+        },
+        {
+          "id": 170,
+          "name": "profiles/Tiertime/process",
+          "rawSize": 45235,
+          "brSize": 2928,
+          "files": 65,
+          "unloadable": true
+        },
+        {
+          "id": 171,
+          "name": "profiles/Tronxy/assets",
+          "rawSize": 35442,
+          "brSize": 34607,
+          "files": 2,
+          "unloadable": false
+        },
+        {
+          "id": 172,
+          "name": "profiles/TwoTrees/assets",
+          "rawSize": 129622,
+          "brSize": 98840,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 173,
+          "name": "profiles/TwoTrees/process",
+          "rawSize": 34318,
+          "brSize": 2110,
+          "files": 16,
+          "unloadable": true
+        },
+        {
+          "id": 174,
+          "name": "profiles/UltiMaker/assets",
+          "rawSize": 287378,
+          "brSize": 202831,
+          "files": 9,
+          "unloadable": false
+        },
+        {
+          "id": 175,
+          "name": "profiles/Vivedino/assets",
+          "rawSize": 247005,
+          "brSize": 101056,
+          "files": 11,
+          "unloadable": false
+        },
+        {
+          "id": 176,
+          "name": "profiles/Vivedino/machine",
+          "rawSize": 74889,
+          "brSize": 4066,
+          "files": 24,
+          "unloadable": true
+        },
+        {
+          "id": 177,
+          "name": "profiles/Volumic/assets",
+          "rawSize": 774426,
+          "brSize": 391800,
+          "files": 27,
+          "unloadable": false
+        },
+        {
+          "id": 178,
+          "name": "profiles/Volumic/filament",
+          "rawSize": 37025,
+          "brSize": 2239,
+          "files": 37,
+          "unloadable": true
+        },
+        {
+          "id": 179,
+          "name": "profiles/Volumic/machine",
+          "rawSize": 44628,
+          "brSize": 2299,
+          "files": 51,
+          "unloadable": true
+        },
+        {
+          "id": 180,
+          "name": "profiles/Volumic/process",
+          "rawSize": 80607,
+          "brSize": 3293,
+          "files": 81,
+          "unloadable": true
+        },
+        {
+          "id": 181,
+          "name": "profiles/Voron/assets",
+          "rawSize": 436837,
+          "brSize": 190157,
+          "files": 14,
+          "unloadable": false
+        },
+        {
+          "id": 182,
+          "name": "profiles/Voron/machine",
+          "rawSize": 42490,
+          "brSize": 3183,
+          "files": 74,
+          "unloadable": true
+        },
+        {
+          "id": 183,
+          "name": "profiles/Voxelab/assets",
+          "rawSize": 43572,
+          "brSize": 37581,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 184,
+          "name": "profiles/Vzbot/assets",
+          "rawSize": 1061950,
+          "brSize": 256089,
+          "files": 7,
+          "unloadable": true
+        },
+        {
+          "id": 185,
+          "name": "profiles/WEMAKE3D/assets",
+          "rawSize": 94411,
+          "brSize": 72621,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 186,
+          "name": "profiles/WEMAKE3D/process",
+          "rawSize": 38958,
+          "brSize": 2606,
+          "files": 41,
+          "unloadable": true
+        },
+        {
+          "id": 187,
+          "name": "profiles/Wanhao France/assets",
+          "rawSize": 258721,
+          "brSize": 212254,
+          "files": 23,
+          "unloadable": false
+        },
+        {
+          "id": 188,
+          "name": "profiles/Wanhao France/machine",
+          "rawSize": 109414,
+          "brSize": 4203,
+          "files": 37,
+          "unloadable": true
+        },
+        {
+          "id": 189,
+          "name": "profiles/Wanhao/assets",
+          "rawSize": 55183,
+          "brSize": 16481,
+          "files": 4,
+          "unloadable": true
+        },
+        {
+          "id": 190,
+          "name": "profiles/WonderMaker/assets",
+          "rawSize": 207810,
+          "brSize": 172947,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 191,
+          "name": "profiles/WonderMaker/filament",
+          "rawSize": 38694,
+          "brSize": 2657,
+          "files": 34,
+          "unloadable": true
+        },
+        {
+          "id": 192,
+          "name": "profiles/WonderMaker/process",
+          "rawSize": 44237,
+          "brSize": 3170,
+          "files": 65,
+          "unloadable": true
+        },
+        {
+          "id": 193,
+          "name": "profiles/Z-Bolt/assets",
+          "rawSize": 637163,
+          "brSize": 199258,
+          "files": 15,
+          "unloadable": true
+        },
+        {
+          "id": 194,
+          "name": "profiles/Z-Bolt/machine",
+          "rawSize": 39582,
+          "brSize": 2448,
+          "files": 38,
+          "unloadable": true
+        },
+        {
+          "id": 195,
+          "name": "profiles/Z-Bolt/process",
+          "rawSize": 62003,
+          "brSize": 3837,
+          "files": 85,
+          "unloadable": true
+        },
+        {
+          "id": 196,
+          "name": "profiles/_small",
+          "rawSize": 1789004,
+          "brSize": 162419,
+          "files": 1600,
+          "unloadable": true
+        },
+        {
+          "id": 197,
+          "name": "profiles/_vendors",
+          "rawSize": 1509757,
+          "brSize": 67450,
+          "files": 70,
+          "unloadable": true
+        },
+        {
+          "id": 198,
+          "name": "profiles/iQ/assets",
+          "rawSize": 80150,
+          "brSize": 75092,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 199,
+          "name": "profiles/iQ/filament",
+          "rawSize": 33539,
+          "brSize": 2453,
+          "files": 7,
+          "unloadable": true
+        },
+        {
+          "id": 200,
+          "name": "profiles/re3D/assets",
+          "rawSize": 675887,
+          "brSize": 244301,
+          "files": 14,
+          "unloadable": false
+        },
+        {
+          "id": 201,
+          "name": "tooltip",
+          "rawSize": 1039816,
+          "brSize": 268700,
+          "files": 7,
+          "unloadable": true
+        },
+        {
+          "id": 202,
+          "name": "web/dialog",
+          "rawSize": 803894,
+          "brSize": 154560,
+          "files": 61,
+          "unloadable": true
+        },
+        {
+          "id": 203,
+          "name": "web/elegoolink",
+          "rawSize": 3603584,
+          "brSize": 1112208,
+          "files": 2,
+          "unloadable": true
+        },
+        {
+          "id": 204,
+          "name": "web/flush",
+          "rawSize": 31501,
+          "brSize": 6225,
+          "files": 2,
+          "unloadable": true
+        },
+        {
+          "id": 205,
+          "name": "web/homepage",
+          "rawSize": 22485,
+          "brSize": 11982,
+          "files": 5,
+          "unloadable": false
+        },
+        {
+          "id": 206,
+          "name": "web/image",
+          "rawSize": 24763,
+          "brSize": 23700,
+          "files": 3,
+          "unloadable": false
+        },
+        {
+          "id": 207,
+          "name": "web/include",
+          "rawSize": 964145,
+          "brSize": 199657,
+          "files": 12,
+          "unloadable": true
+        },
+        {
+          "id": 208,
+          "name": "web/js",
+          "rawSize": 9556,
+          "brSize": 3043,
+          "files": 2,
+          "unloadable": true
+        },
+        {
+          "id": 209,
+          "name": "web/mcp",
+          "rawSize": 79025,
+          "brSize": 19975,
+          "files": 1,
+          "unloadable": true
+        },
+        {
+          "id": 210,
+          "name": "web/model",
+          "rawSize": 19043,
+          "brSize": 18606,
+          "files": 6,
+          "unloadable": false
+        },
+        {
+          "id": 211,
+          "name": "web/orca",
+          "rawSize": 415404,
+          "brSize": 405804,
+          "files": 3,
+          "unloadable": false
+        }
+      ],
+      "totalRawBytes": 154544172,
+      "totalBrBytes": 62924499
+    }
+  }
+}

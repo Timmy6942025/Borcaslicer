@@ -1,0 +1,1069 @@
+/// Wipe/prime tower planning and footprint estimation.
+/// Ported from libslic3r/GCode/WipeTower.hpp/.cpp and WipeTowerEstimate.cpp (core planning,
+/// depth accounting and footprint estimate; full purge G-code emission is host-side).
+namespace orca.gcode
+
+@derive(Copy, Eq)
+pub enum WipeTowerType {
+    Type1
+    Type2
+}
+
+pub fn resolve_wipe_tower_type(printer_model: str, wipe_tower_type: u32) -> WipeTowerType {
+    if std.text.starts_with(printer_model, "Bambu Lab") { return .Type1 }
+    if wipe_tower_type == 1 { return .Type1 }
+    .Type2
+}
+
+/// Whether a prime tower is printed (WipeTowerEstimate.cpp:prime_tower_is_printed).
+pub fn prime_tower_is_printed(enable_prime_tower: bool, used_filaments: u32, num_instances: u32, has_mixed_filament: bool, print_sequence_by_object: bool, smooth_timelapse: bool, enable_wrapping: bool) -> bool {
+    if !enable_prime_tower { return false }
+    if used_filaments == 0 { return true }
+    if smooth_timelapse || enable_wrapping { return true }
+    if used_filaments == 1 && !has_mixed_filament { return false }
+    if print_sequence_by_object && num_instances > 1 { return false }
+    true
+}
+
+pub fn perimeter_width(nozzle_diameter: f64, configured_width: f64) -> f64 {
+    if configured_width > 0.0 { configured_width } else { nozzle_diameter * 1.25 }
+}
+
+pub fn nozzle_change_perimeter_width(nozzle_diameter: f64) -> f64 {
+    if nozzle_diameter == 0.2 { return 0.5 }
+    if nozzle_diameter == 0.4 { return 1.0 }
+    if nozzle_diameter == 0.6 { return 1.2 }
+    if nozzle_diameter == 0.8 { return 1.4 }
+    // nearest table entry
+    let best = 0.5
+    let best_d = 0.2
+    let best_dist = 1.0e9
+    let ds: Vec<f64> = [0.2, 0.4, 0.6, 0.8]
+    let ws: Vec<f64> = [0.5, 1.0, 1.2, 1.4]
+    let i: u64 = 0
+    while i < ds.len() {
+        let d = if ds[i] > nozzle_diameter { ds[i] - nozzle_diameter } else { nozzle_diameter - ds[i] }
+        if d < best_dist {
+            best_dist = d
+            best = ws[i]
+            best_d = ds[i]
+        }
+        i = i + 1
+    }
+    if best_dist > 0.0 && best_d == 0.2 && nozzle_diameter < 0.2 {
+        return 2.0 * nozzle_diameter * 1.25
+    }
+    best
+}
+
+pub fn get_limit_depth_by_height(max_height: f64) -> f64 {
+    let hs: Vec<f64> = [5.0, 100.0, 250.0, 350.0]
+    let ds: Vec<f64> = [5.0, 20.0, 40.0, 60.0]
+    if max_height <= hs[0] { return ds[0] }
+    let i: u64 = 0
+    while i + 1 < hs.len() {
+        if max_height <= hs[i + 1] {
+            let t = (max_height - hs[i]) / (hs[i + 1] - hs[i])
+            return ds[i] + t * (ds[i + 1] - ds[i])
+        }
+        i = i + 1
+    }
+    ds[ds.len() - 1]
+}
+
+pub fn get_auto_brim_by_height(max_height: f64) -> f64 {
+    if max_height < 100.0 { return max_height / 100.0 * 8.0 }
+    8.0
+}
+
+pub fn get_wrapping_detection_depth() -> f64 {
+    10.0
+}
+
+pub fn estimate_brim_real_width(brim_width: f64, nozzle_diameter: f64, first_layer_height: f64, type2: bool, configured_line_width: f64) -> f64 {
+    if brim_width <= 0.0 { return brim_width }
+    let spacing = perimeter_width(nozzle_diameter, configured_line_width) - first_layer_height * (1.0 - PI / 4.0)
+    if spacing <= EPSILON { return brim_width }
+    let loops = ((brim_width + spacing / 2.0) / spacing).to_i64()
+    loops.to_f64() * spacing + (if type2 { 0.0 } else { spacing / 2.0 })
+}
+
+pub fn volume_to_length(volume: f64, line_width: f64, layer_height: f64) -> f64 {
+    let denom = layer_height * (line_width - layer_height * (1.0 - PI / 4.0))
+    if denom <= 0.0 { return 0.0 }
+    let l = volume / denom
+    if l < 0.0 { 0.0 } else { l }
+}
+
+pub fn length_to_volume(length: f64, line_width: f64, layer_height: f64) -> f64 {
+    let v = length * (layer_height * (line_width - layer_height * (1.0 - PI / 4.0)))
+    if v < 0.0 { 0.0 } else { v }
+}
+
+pub struct PurgeEstimate {
+    prime_volume: f64 = 0.0
+    category: i64 = 0
+    filament_diameter: f64 = 1.75
+    filament_change_length: f64 = 0.0
+}
+
+fn line_area(layer_height: f64, w: f64) -> f64 {
+    layer_height * (w - layer_height * (1.0 - PI / 4.0))
+}
+
+/// Estimate the depth of a Type1 tower's purge blocks (WipeTower.cpp:estimate_tower_blocks_depth).
+pub fn estimate_tower_blocks_depth(purges: Vec<PurgeEstimate>, width: f64, layer_height: f64, nozzle_diameter: f64, extra_spacing: f64, configured_line_width: f64) -> f64 {
+    if purges.len() == 0 || layer_height < EPSILON || nozzle_diameter < EPSILON { return 0.0 }
+    let pw = perimeter_width(nozzle_diameter, configured_line_width)
+    let ncpw = nozzle_change_perimeter_width(nozzle_diameter)
+    let lw = width - 2.0 * pw
+    if lw <= EPSILON { return 0.0 }
+    let extra_width = (extra_spacing - 1.0) * pw
+    let gap = pw + extra_width
+    let nc_gap = ncpw + extra_width
+    // Group by category (categories are small integers).
+    let cats: Vec<i64> = []
+    let block_depth: Vec<f64> = []
+    let block_min: Vec<f64> = []
+    let block_count: Vec<u64> = []
+    let i: u64 = 0
+    while i < purges.len() {
+        let p = purges[i]
+        let idx: i64 = -1
+        let k: u64 = 0
+        while k < cats.len() {
+            if cats[k] == p.category { idx = k.to_i64(); break }
+            k = k + 1
+        }
+        if idx < 0 {
+            cats.push(p.category)
+            block_depth.push(0.0)
+            block_min.push(0.0)
+            block_count.push(0)
+            idx = cats.len().to_i64() - 1
+        }
+        let ci = idx.to_u64()
+        let purge_depth = std.f64.ceil(p.prime_volume / line_area(layer_height, pw) / lw) * gap
+        if block_count[ci] == 0 {
+            block_min[ci] = purge_depth
+        } else if purge_depth < block_min[ci] {
+            block_min[ci] = purge_depth
+        }
+        block_depth[ci] = block_depth[ci] + purge_depth
+        block_count[ci] = block_count[ci] + 1
+        if p.filament_change_length > EPSILON {
+            let filament_area = PI * p.filament_diameter * p.filament_diameter / 4.0
+            let nc_length = p.filament_change_length * filament_area / line_area(layer_height, ncpw)
+            let span = width - ncpw - pw
+            if span > EPSILON {
+                block_depth[ci] = block_depth[ci] + std.f64.ceil(nc_length / span) * nc_gap
+            }
+        }
+        i = i + 1
+    }
+    let depth = pw
+    let c: u64 = 0
+    while c < cats.len() {
+        if block_count[c] == purges.len() {
+            depth = depth + (block_depth[c] - block_min[c])
+        } else {
+            depth = depth + block_depth[c]
+        }
+        c = c + 1
+    }
+    depth
+}
+
+pub fn rib_footprint_side(width: f64, depth: f64, rib_width: f64, extra_rib_length: f64, max_height: f64) -> f64 {
+    if width < EPSILON || depth < EPSILON { return 0.0 }
+    let diagonal = std.f64.sqrt(width * width + depth * depth)
+    let rib_length = diagonal
+    if depth + EPSILON < get_limit_depth_by_height(max_height) {
+        let min_len = get_limit_depth_by_height(max_height) * std.f64.sqrt(2.0)
+        if min_len > rib_length { rib_length = min_len }
+    }
+    let ext = rib_length + extra_rib_length
+    if ext > rib_length { rib_length = ext }
+    if diagonal > rib_length { rib_length = diagonal }
+    let rib_w = std.f64.min(rib_width, std.f64.min(width, depth) / 2.0)
+    let per_side = ((rib_length - diagonal) / 2.0 + rib_w / 2.0) / std.f64.sqrt(2.0)
+    std.f64.max(width, depth) + 2.0 * per_side
+}
+
+pub fn estimate_rib_tower_bbox_side(purges: Vec<PurgeEstimate>, width: f64, layer_height: f64, nozzle_diameter: f64, extra_spacing: f64, rib_width: f64, extra_rib_length: f64, max_height: f64, configured_line_width: f64) -> f64 {
+    if purges.len() == 0 || width < EPSILON || layer_height < EPSILON || nozzle_diameter < EPSILON { return 0.0 }
+    let pw = perimeter_width(nozzle_diameter, configured_line_width)
+    let d0 = estimate_tower_blocks_depth(purges.clone(), width, layer_height, nozzle_diameter, extra_spacing, configured_line_width)
+    let square = std.f64.ceil(std.f64.sqrt(d0 * width) / pw) * pw
+    let depth = estimate_tower_blocks_depth(purges, square, layer_height, nozzle_diameter, extra_spacing, configured_line_width)
+    rib_footprint_side(square, depth, rib_width, extra_rib_length, max_height)
+}
+
+pub struct WipeTowerFootprint {
+    width: f64 = 0.0
+    depth: f64 = 0.0
+    height: f64 = 0.0
+    brim_width: f64 = 0.0
+}
+
+pub struct WipeTowerEstimateConfig {
+    tower_type: WipeTowerType = .Type2
+    prime_tower_width: f64 = 60.0
+    prime_volume: f64 = 45.0
+    layer_height: f64 = 0.2
+    first_layer_height: f64 = 0.2
+    nozzle_diameter: f64 = 0.4
+    extra_spacing: f64 = 1.0
+    rib_width: f64 = 0.0
+    extra_rib_length: f64 = 0.0
+    wall_type_rib: bool = false
+    cone_angle: f64 = 0.0
+    brim_width: f64 = 0.0
+    prime_tower_line_width: f64 = 0.0
+    prime_tower_brim_width: f64 = 0.0
+    filament_minimal_purge: Vec<f64> = []
+    filament_prime_volume: Vec<f64> = []
+    filament_adhesiveness_category: Vec<i64> = []
+    filament_diameter: Vec<f64> = []
+    filament_change_length: Vec<f64> = []
+    purge_in_prime_tower: bool = true
+    single_extruder_multi_material: bool = false
+    flush_volumes_matrix: Vec<f64> = []
+    smooth_timelapse: bool = false
+    wrapping: bool = false
+    dual_nozzle: bool = false
+    hotend_rack: bool = false
+    filament_map: Vec<i64> = []
+    wall_type_cone: bool = false
+    nozzle_count: u64 = 1
+    flush_multiplier: Vec<f64> = []
+    prime_volume_saving: bool = false
+}
+
+/// Estimate the wipe tower footprint (WipeTowerEstimate.cpp:estimate_wipe_tower_footprint).
+pub fn estimate_wipe_tower_footprint(cfg: WipeTowerEstimateConfig, filament_ids: Vec<u32>, max_object_height: f64) -> WipeTowerFootprint {
+    let footprint = WipeTowerFootprint { height: max_object_height }
+    let filaments_cnt = filament_ids.len()
+    let layer_height = cfg.layer_height
+    if filaments_cnt == 0 || layer_height < EPSILON { return footprint }
+    if cfg.first_layer_height > EPSILON {
+        layer_height = std.f64.min(layer_height, cfg.first_layer_height)
+    }
+    let type1 = cfg.tower_type is .Type1
+    let width = cfg.prime_tower_width
+    let prime_volume = cfg.prime_volume
+    let extra_spacing = cfg.extra_spacing
+    let nozzle_diameter = cfg.nozzle_diameter
+    let need_wipe_tower = cfg.smooth_timelapse || cfg.wrapping
+    if filaments_cnt < 2 && !need_wipe_tower { return footprint }
+    let purge_count = if filaments_cnt > 1 {
+        if cfg.dual_nozzle { filaments_cnt } else { filaments_cnt - 1 }
+    } else { 0 }
+    let purge_volume = prime_volume
+    let i: u64 = 0
+    while i < filament_ids.len() {
+        let id = filament_ids[i].to_u64()
+        let mp = if id < cfg.filament_minimal_purge.len() { cfg.filament_minimal_purge[id] } else { 0.0 }
+        if mp > purge_volume { purge_volume = mp }
+        i = i + 1
+    }
+    let volume = purge_volume * purge_count.to_f64()
+    let semm_flush = cfg.purge_in_prime_tower && cfg.single_extruder_multi_material
+    if semm_flush {
+        // WipeTower2::estimate_semm_flush_volume
+        let wv = extract_wipe_volumes(cfg.clone())
+        if wv.len() > 0 {
+            let maximum = 0.0
+            let r: u64 = 0
+            while r < wv.len() {
+                let row_max = 0.0
+                let c: u64 = 0
+                while c < wv[r].len() {
+                    let v = wv[r][c]
+                    if v > row_max { row_max = v }
+                    c = c + 1
+                }
+                maximum = maximum + row_max
+                r = r + 1
+            }
+            maximum = maximum * filaments_cnt.to_f64() / wv.len().to_f64()
+            volume = maximum * 0.6
+        }
+    }
+    let purges: Vec<PurgeEstimate> = []
+    if type1 && filaments_cnt > 1 {
+        let nozzles: Vec<i64> = []
+        let longest_ramming: u64 = 0
+        let idx: u64 = 0
+        while idx < filament_ids.len() {
+            let id = filament_ids[idx].to_u64()
+            let p = PurgeEstimate {}
+            p.prime_volume = if cfg.prime_volume_saving { 15.0 } else if id < cfg.filament_prime_volume.len() { cfg.filament_prime_volume[id] } else { prime_volume }
+            p.category = if id < cfg.filament_adhesiveness_category.len() { cfg.filament_adhesiveness_category[id] } else { 0 }
+            p.filament_diameter = if id < cfg.filament_diameter.len() { cfg.filament_diameter[id] } else { 1.75 }
+            p.filament_change_length = if id < cfg.filament_change_length.len() { cfg.filament_change_length[id] } else { 0.0 }
+            purges.push(p)
+            if cfg.dual_nozzle || cfg.hotend_rack {
+                let nz = if cfg.dual_nozzle {
+                    if id < cfg.filament_map.len() { cfg.filament_map[id] } else { 1 }
+                } else { idx.to_i64() }
+                let found = false
+                let k: u64 = 0
+                while k < nozzles.len() {
+                    if nozzles[k] == nz { found = true; break }
+                    k = k + 1
+                }
+                if !found { nozzles.push(nz) }
+                let cur_len = if id < cfg.filament_change_length.len() { cfg.filament_change_length[id] } else { 0.0 }
+                let long_id = filament_ids[longest_ramming].to_u64()
+                let long_len = if long_id < cfg.filament_change_length.len() { cfg.filament_change_length[long_id] } else { 0.0 }
+                if cur_len > long_len { longest_ramming = idx }
+            }
+            idx = idx + 1
+        }
+        if nozzles.len() > 1 {
+            purges[longest_ramming].filament_change_length = purges[longest_ramming].filament_change_length * (nozzles.len() - 1).to_f64()
+        }
+    }
+    let min_depth = get_limit_depth_by_height(max_object_height)
+    let configured_line_width = if type1 { cfg.prime_tower_line_width } else { 0.0 }
+    let pw = perimeter_width(nozzle_diameter, configured_line_width)
+    let idle_depth = if type1 && cfg.wrapping && !cfg.smooth_timelapse { get_wrapping_detection_depth() } else { min_depth }
+    if cfg.wall_type_rib {
+        let side = if purges.len() > 0 {
+            estimate_rib_tower_bbox_side(purges.clone(), width, layer_height, nozzle_diameter, extra_spacing, cfg.rib_width, cfg.extra_rib_length, max_object_height, configured_line_width)
+        } else {
+            let has_purge = !type1 && volume > EPSILON
+            let square = if has_purge { std.f64.sqrt(volume / layer_height * extra_spacing) } else { idle_depth }
+            rib_footprint_side(square, square, cfg.rib_width, cfg.extra_rib_length, max_object_height)
+        }
+        footprint.width = side
+        footprint.depth = side
+    } else {
+        let depth = 0.0
+        if type1 {
+            if purges.len() == 0 {
+                depth = idle_depth
+            } else {
+                let blocks = estimate_tower_blocks_depth(purges.clone(), width, layer_height, nozzle_diameter, extra_spacing, configured_line_width)
+                depth = std.f64.max(min_depth + pw, blocks)
+            }
+        } else {
+            depth = volume / (layer_height * width)
+            if !semm_flush { depth = depth * extra_spacing }
+            depth = std.f64.max(min_depth, depth)
+        }
+        footprint.width = width
+        footprint.depth = depth
+    }
+    footprint.brim_width = cfg.prime_tower_brim_width
+    if footprint.brim_width < 0.0 {
+        footprint.brim_width = get_auto_brim_by_height(max_object_height)
+    }
+    let flh = if cfg.first_layer_height > EPSILON { cfg.first_layer_height } else { layer_height }
+    footprint.brim_width = estimate_brim_real_width(footprint.brim_width, nozzle_diameter, flh, !type1, configured_line_width)
+    footprint
+}
+
+pub struct WipeTowerToolChange {
+    old_tool: u32
+    new_tool: u32
+    required_depth: f64 = 0.0
+    ramming_depth: f64 = 0.0
+    first_wipe_line: f64 = 0.0
+    wipe_volume: f64 = 0.0
+    wipe_length: f64 = 0.0
+    nozzle_change_depth: f64 = 0.0
+    nozzle_change_length: f64 = 0.0
+    purge_volume: f64 = 0.0
+}
+
+pub struct WipeTowerInfo {
+    z: f64
+    height: f64
+    depth: f64 = 0.0
+    extra_spacing: f64 = 1.0
+    extruder_fill: bool = true
+    combined_away: bool = false
+    tool_changes: Vec<WipeTowerToolChange> = []
+}
+
+pub fn WipeTowerInfo.toolchanges_depth(info: WipeTowerInfo) -> f64 {
+    let sum = 0.0
+    let i: u64 = 0
+    while i < info.tool_changes.len() {
+        sum = sum + info.tool_changes[i].required_depth
+        i = i + 1
+    }
+    sum
+}
+
+pub struct WipeTowerParams {
+    width: f64 = 60.0
+    layer_height: f64 = 0.2
+    nozzle_diameter: f64 = 0.4
+    filament_diameter: f64 = 1.75
+    extra_spacing: f64 = 1.0
+    configured_line_width: f64 = 0.0
+    filaments_change_length: f64 = 0.0
+    nozzle_change_width: f64 = 0.0
+    sparse_layers_skipped: bool = false
+}
+
+pub struct WipeTower {
+    params: WipeTowerParams
+    plan: Vec<WipeTowerInfo> = []
+    first_layer_idx: i64 = -1
+    used_filament_length: Vec<f64> = []
+}
+
+pub fn WipeTower.new(params: WipeTowerParams) -> WipeTower {
+    WipeTower { params: params.clone() }
+}
+
+pub fn WipeTower.line_width(wt: WipeTower) -> f64 {
+    perimeter_width(wt.params.nozzle_diameter, wt.params.configured_line_width)
+}
+
+pub fn WipeTower.filament_perimeter_width(wt: WipeTower) -> f64 {
+    wt.line_width()
+}
+
+pub fn WipeTower.nozzle_change_width(wt: WipeTower) -> f64 {
+    if wt.params.nozzle_change_width > 0.0 { wt.params.nozzle_change_width } else { nozzle_change_perimeter_width(wt.params.nozzle_diameter) }
+}
+
+/// Plan a tool change at print_z (WipeTower.cpp:plan_toolchange). old_tool == new_tool only
+/// creates the layer entry.
+pub fn WipeTower.plan_toolchange(mut wt: WipeTower, z: f64, layer_height: f64, old_tool: u32, new_tool: u32, wipe_volume_ec: f64, wipe_volume_nc: f64, purge_volume: f64) {
+    if wt.plan.len() == 0 || wt.plan[wt.plan.len() - 1].z + EPSILON < z {
+        wt.plan.push(WipeTowerInfo { z: z, height: layer_height })
+    }
+    if wt.first_layer_idx < 0 && (!wt.params.sparse_layers_skipped || old_tool != new_tool) {
+        wt.first_layer_idx = wt.plan.len().to_i64() - 1
+    }
+    if old_tool == new_tool { return }
+    let new_tool_width = wt.filament_perimeter_width()
+    let old_tool_nc_width = wt.nozzle_change_width()
+    let width = wt.params.width - 2.0 * new_tool_width
+    if width <= EPSILON { return }
+    let wipe_volume = wipe_volume_ec
+    let length_to_extrude = volume_to_length(wipe_volume, new_tool_width, layer_height)
+    let depth = std.f64.ceil(length_to_extrude / width) * new_tool_width
+    let nozzle_change_depth = 0.0
+    let nozzle_change_length = 0.0
+    if wt.params.filaments_change_length > EPSILON {
+        let e_flow = layer_height * (old_tool_nc_width - layer_height * (1.0 - PI / 4.0)) / (PI * wt.params.filament_diameter * wt.params.filament_diameter / 4.0)
+        if e_flow > EPSILON {
+            let length = wt.params.filaments_change_length / e_flow
+            let span = wt.params.width - 2.0 * old_tool_nc_width
+            if span > EPSILON {
+                let count = std.f64.ceil(length / span)
+                nozzle_change_depth = count * old_tool_nc_width
+                depth = depth + nozzle_change_depth
+                nozzle_change_length = length
+            }
+        }
+    }
+    let tc = WipeTowerToolChange {
+        old_tool: old_tool
+        new_tool: new_tool
+        required_depth: depth
+        ramming_depth: 0.0
+        first_wipe_line: 0.0
+        wipe_volume: wipe_volume
+        wipe_length: length_to_extrude
+        nozzle_change_depth: nozzle_change_depth
+        nozzle_change_length: nozzle_change_length
+        purge_volume: purge_volume
+    }
+    let last = wt.plan.len() - 1
+    let info = wt.plan[last].clone()
+    info.tool_changes.push(tc)
+    wt.plan[last] = info
+}
+
+pub fn WipeTower.tool_change_count(wt: WipeTower) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < wt.plan.len() {
+        n = n + wt.plan[i].tool_changes.len()
+        i = i + 1
+    }
+    n
+}
+
+pub fn WipeTower.total_purge_volume(wt: WipeTower) -> f64 {
+    let v = 0.0
+    let i: u64 = 0
+    while i < wt.plan.len() {
+        let k: u64 = 0
+        while k < wt.plan[i].tool_changes.len() {
+            v = v + wt.plan[i].tool_changes[k].purge_volume
+            k = k + 1
+        }
+        i = i + 1
+    }
+    v
+}
+
+pub fn WipeTower.total_wipe_volume(wt: WipeTower) -> f64 {
+    let v = 0.0
+    let i: u64 = 0
+    while i < wt.plan.len() {
+        let k: u64 = 0
+        while k < wt.plan[i].tool_changes.len() {
+            v = v + wt.plan[i].tool_changes[k].wipe_volume
+            k = k + 1
+        }
+        i = i + 1
+    }
+    v
+}
+
+pub fn WipeTower.total_depth(wt: WipeTower) -> f64 {
+    let d = 0.0
+    let i: u64 = 0
+    while i < wt.plan.len() {
+        d = d + wt.plan[i].toolchanges_depth()
+        i = i + 1
+    }
+    d
+}
+
+pub fn WipeTower.layer_count(wt: WipeTower) -> u64 {
+    wt.plan.len()
+}
+
+pub fn WipeTower.used_filament_length(wt: WipeTower, tool: u32) -> f64 {
+    let t = tool.to_u64()
+    if t < wt.used_filament_length.len() { wt.used_filament_length[t] } else { 0.0 }
+}
+
+test "prime tower printed decision" {
+    assert !prime_tower_is_printed(false, 2, 1, false, false, false, false)
+    assert prime_tower_is_printed(true, 2, 1, false, false, false, false)
+    assert !prime_tower_is_printed(true, 1, 1, false, false, false, false)
+    assert prime_tower_is_printed(true, 1, 1, false, false, true, false)
+    assert prime_tower_is_printed(true, 1, 1, false, false, false, true)
+    assert !prime_tower_is_printed(true, 2, 2, false, true, false, false)
+    assert prime_tower_is_printed(true, 2, 2, false, false, false, false)
+}
+
+test "wipe tower type resolution" {
+    assert resolve_wipe_tower_type("Bambu Lab X1", 2) is .Type1
+    assert resolve_wipe_tower_type("Creality Ender-3 V3 SE", 1) is .Type1
+    assert resolve_wipe_tower_type("Creality Ender-3 V3 SE", 2) is .Type2
+}
+
+test "wipe tower depth table and brim" {
+    assert get_limit_depth_by_height(5.0) == 5.0
+    assert get_limit_depth_by_height(100.0) == 20.0
+    assert get_limit_depth_by_height(250.0) == 40.0
+    assert get_limit_depth_by_height(350.0) == 60.0
+    assert get_limit_depth_by_height(52.5) == 12.5
+    assert get_auto_brim_by_height(50.0) == 4.0
+    assert get_auto_brim_by_height(150.0) == 8.0
+    assert get_wrapping_detection_depth() == 10.0
+}
+
+test "wipe tower plan toolchange depth" {
+    let wt = WipeTower.new(WipeTowerParams { width: 60.0, layer_height: 0.2, nozzle_diameter: 0.4 })
+    wt.plan_toolchange(0.2, 0.2, 0, 0, 0.0, 0.0, 0.0)
+    wt.plan_toolchange(0.4, 0.2, 0, 1, 45.0, 0.0, 45.0)
+    wt.plan_toolchange(0.6, 0.2, 1, 0, 45.0, 0.0, 45.0)
+    assert wt.layer_count() == 3
+    assert wt.tool_change_count() == 2
+    assert wt.total_purge_volume() == 90.0
+    assert wt.total_wipe_volume() == 90.0
+    // depth per change: ceil(volume_to_length(45, 0.5, 0.2) / (60 - 1.0)) * 0.5
+    let len = volume_to_length(45.0, 0.5, 0.2)
+    let expected = std.f64.ceil(len / 59.0) * 0.5
+    assert fabs(wt.total_depth() - 2.0 * expected) < 1e-9
+}
+
+test "wipe tower footprint type2" {
+    let cfg = WipeTowerEstimateConfig {
+        tower_type: .Type2
+        prime_tower_width: 60.0
+        prime_volume: 45.0
+        layer_height: 0.2
+        first_layer_height: 0.2
+        nozzle_diameter: 0.4
+        extra_spacing: 1.0
+        prime_tower_brim_width: -1.0
+    }
+    let ids: Vec<u32> = [0u32, 1u32]
+    let fp = estimate_wipe_tower_footprint(cfg, ids, 20.0)
+    assert fp.width == 60.0
+    assert fp.height == 20.0
+    // volume = 45 * 1 = 45; depth = 45 / (0.2 * 60) = 3.75; min depth at 20mm = 5 + (15/95)*15 = 7.368...
+    let min_depth = 5.0 + (20.0 - 5.0) / 95.0 * 15.0
+    assert fabs(fp.depth - min_depth) < 1e-9
+    assert fabs(fp.brim_width - estimate_brim_real_width(1.6, 0.4, 0.2, true, 0.0)) < 1e-9
+}
+
+test "wipe tower footprint type1 blocks" {
+    let cfg = WipeTowerEstimateConfig {
+        tower_type: .Type1
+        prime_tower_width: 60.0
+        prime_volume: 45.0
+        layer_height: 0.2
+        first_layer_height: 0.2
+        nozzle_diameter: 0.4
+        extra_spacing: 1.0
+        prime_tower_brim_width: -1.0
+        filament_prime_volume: [45.0, 45.0]
+        filament_adhesiveness_category: [0, 0]
+        filament_diameter: [1.75, 1.75]
+    }
+    let ids: Vec<u32> = [0u32, 1u32]
+    let fp = estimate_wipe_tower_footprint(cfg, ids, 20.0)
+    assert fp.width == 60.0
+    // Type1 depth is at least min_depth + perimeter_width.
+    let min_depth = 5.0 + (20.0 - 5.0) / 95.0 * 15.0
+    assert fp.depth >= min_depth + 0.5 - 1e-9
+    assert fabs(fp.brim_width - estimate_brim_real_width(1.6, 0.4, 0.2, false, 0.0)) < 1e-9
+}
+
+// ---- WipeTower2 / WipeTowerEstimate helpers ----------------------------------------------------
+
+/// WipeTower2::get_wipe_tower_cone_base (WipeTower2.cpp:2171).
+pub fn get_wipe_tower_cone_base(width: f64, height: f64, depth: f64, angle_deg: f64) -> (f64, f64) {
+    let r = std.f64.tan(angle_deg / 2.0 * PI / 180.0) * height
+    let fake_width = 0.66 * width
+    let diag = std.f64.hypot(fake_width / 2.0, depth / 2.0)
+    let mut_scale = 1.0
+    if r > diag {
+        let w = fake_width
+        let s = 0.5 * depth / diag
+        let t_ratio = depth / w
+        let t = (r - diag) * s
+        if t_ratio != 0.0 {
+            mut_scale = (w / 2.0 + t / t_ratio + t * t_ratio) / (w / 2.0)
+        }
+    }
+    (r, mut_scale)
+}
+
+/// WipeTower2::cone_base_polygon (WipeTower2.cpp:2185), in mm.
+pub fn cone_base_polygon(width: f64, depth: f64, height: f64, angle_deg: f64) -> orca.geom.Polygon {
+    let box = orca.geom.Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(width, 0.0),
+        orca.core.Point.new(width, depth),
+        orca.core.Point.new(0.0, depth),
+    ])
+    if angle_deg <= EPSILON || height <= EPSILON || width <= EPSILON || depth <= EPSILON { return box }
+    let (r, x_scale) = get_wipe_tower_cone_base(width, height, depth, angle_deg)
+    if r <= EPSILON { return box }
+    let cx = width / 2.0
+    let cy = depth / 2.0
+    let ellipse_pts: Vec<orca.core.Point> = []
+    let mut_alpha = 0.0
+    while mut_alpha < 2.0 * PI {
+        ellipse_pts.push(orca.core.Point.new(cx + r * std.f64.cos(mut_alpha) / x_scale, cy + r * std.f64.sin(mut_alpha)))
+        mut_alpha = mut_alpha + PI / 20.0
+    }
+    let ellipse = orca.geom.Polygon.new(ellipse_pts)
+    let u = orca.geom.union_([box.clone(), ellipse])
+    if u.len() == 0 { box } else { u[0].clone() }
+}
+
+/// estimate_wipe_tower_first_layer_outline (WipeTowerEstimate.cpp:76).
+pub fn estimate_wipe_tower_first_layer_outline(cfg: WipeTowerEstimateConfig, width: f64, depth: f64, height: f64) -> orca.geom.Polygon {
+    let cone = cfg.tower_type is .Type2 && cfg.wall_type_cone
+    cone_base_polygon(width, depth, height, if cone { cfg.cone_angle } else { 0.0 })
+}
+
+/// WipeTower::move_box_inside_polygon (WipeTower.cpp:1930), in mm.
+pub fn move_box_inside_polygon(box_min_x: f64, box_min_y: f64, box_max_x: f64, box_max_y: f64, polygons: Vec<orca.geom.Polygon>, offset: f64) -> (f64, f64) {
+    if polygons.len() == 0 { return (0.0, 0.0) }
+    let bed = orca.geom.get_extents_polygons(polygons.clone())
+    let box_w = box_max_x - box_min_x
+    let box_h = box_max_y - box_min_y
+    if box_w >= bed.width() - 2.0 * offset || box_h >= bed.height() - 2.0 * offset { return (0.0, 0.0) }
+    let mut_sx = 0.0
+    let mut_sy = 0.0
+    if box_max_x > bed.max.x - offset {
+        mut_sx = (bed.max.x - offset) - box_max_x
+    } else if box_min_x < bed.min.x + offset {
+        mut_sx = (bed.min.x + offset) - box_min_x
+    }
+    if box_max_y > bed.max.y - offset {
+        mut_sy = (bed.max.y - offset) - box_max_y
+    } else if box_min_y < bed.min.y + offset {
+        mut_sy = (bed.min.y + offset) - box_min_y
+    }
+    let area = 0.0
+    for poly in polygons.clone() {
+        area = area + std.f64.abs(orca.geom.polygon_area(poly.points))
+    }
+    let bed_area = bed.width() * bed.height()
+    if area >= bed_area * (1.0 - EPSILON) { return (mut_sx, mut_sy) }
+    let inflate = std.f64.max(offset, 0.0) - 1.0e-4
+    let pmin_x = box_min_x - inflate + mut_sx
+    let pmin_y = box_min_y - inflate + mut_sy
+    let pmax_x = box_max_x + inflate + mut_sx
+    let pmax_y = box_max_y + inflate + mut_sy
+    if box_fits(pmin_x, pmin_y, pmax_x, pmax_y, 0.0, 0.0, polygons.clone()) { return (mut_sx, mut_sy) }
+    let mut_lo_x = 0.0
+    let mut_lo_y = 0.0
+    let mut_hi_x = (bed.min.x + bed.max.x) / 2.0 - (pmin_x + pmax_x) / 2.0
+    let mut_hi_y = (bed.min.y + bed.max.y) / 2.0 - (pmin_y + pmax_y) / 2.0
+    if !box_fits(pmin_x, pmin_y, pmax_x, pmax_y, mut_hi_x, mut_hi_y, polygons.clone()) { return (mut_sx, mut_sy) }
+    let i: u64 = 0
+    while i < 12 {
+        let mid_x = (mut_lo_x + mut_hi_x) / 2.0
+        let mid_y = (mut_lo_y + mut_hi_y) / 2.0
+        if box_fits(pmin_x, pmin_y, pmax_x, pmax_y, mid_x, mid_y, polygons.clone()) {
+            mut_hi_x = mid_x
+            mut_hi_y = mid_y
+        } else {
+            mut_lo_x = mid_x
+            mut_lo_y = mid_y
+        }
+        i = i + 1
+    }
+    (mut_sx + mut_hi_x, mut_sy + mut_hi_y)
+}
+
+fn box_fits(pmin_x: f64, pmin_y: f64, pmax_x: f64, pmax_y: f64, mx: f64, my: f64, polygons: Vec<orca.geom.Polygon>) -> bool {
+    let moved = orca.geom.Polygon.new([
+        orca.core.Point.new(pmin_x + mx, pmin_y + my),
+        orca.core.Point.new(pmax_x + mx, pmin_y + my),
+        orca.core.Point.new(pmax_x + mx, pmax_y + my),
+        orca.core.Point.new(pmin_x + mx, pmax_y + my),
+    ])
+    orca.geom.diff([moved], polygons).len() == 0
+}
+
+/// WipeTower2::extract_wipe_volumes (WipeTower2.cpp:2205).
+pub fn extract_wipe_volumes(cfg: WipeTowerEstimateConfig) -> Vec<Vec<f64>> {
+    let raw = cfg.flush_volumes_matrix
+    let mut_nozzle_nums = if cfg.nozzle_count == 0 { 1u64 } else { cfg.nozzle_count }
+    let mut_n = (std.f64.sqrt(raw.len().to_f64() / mut_nozzle_nums.to_f64()) + EPSILON).to_u64()
+    if mut_n * mut_n * mut_nozzle_nums != raw.len() {
+        mut_nozzle_nums = 1
+        mut_n = (std.f64.sqrt(raw.len().to_f64()) + EPSILON).to_u64()
+    }
+    let n = mut_n
+    let nozzle_nums = mut_nozzle_nums
+    let purge = cfg.purge_in_prime_tower && cfg.single_extruder_multi_material
+    let wv: Vec<Vec<f64>> = []
+    let i: u64 = 0
+    while i < n {
+        let row: Vec<f64> = []
+        let j: u64 = 0
+        while j < n {
+            row.push(0.0)
+            j = j + 1
+        }
+        wv.push(row)
+        i = i + 1
+    }
+    if purge && n > 0 {
+        let block_len = raw.len() / nozzle_nums
+        let nz: u64 = 0
+        while nz < nozzle_nums {
+            let block = if nozzle_nums != 1 {
+                raw[block_len * nz..(block_len * (nz + 1u64))]
+            } else {
+                raw.view_of()
+            }
+            let scale = if cfg.flush_multiplier.len() == 0 {
+                1.0
+            } else if nz < cfg.flush_multiplier.len() {
+                cfg.flush_multiplier[nz]
+            } else {
+                cfg.flush_multiplier[cfg.flush_multiplier.len() - 1]
+            }
+            let r: u64 = 0
+            while r < n {
+                let c: u64 = 0
+                while c < n {
+                    let idx = r * n + c
+                    if idx < block.len() {
+                        let v = block[idx] * scale
+                        if v > wv[r][c] { wv[r][c] = v }
+                    }
+                    c = c + 1
+                }
+                r = r + 1
+            }
+            nz = nz + 1
+        }
+    }
+    let r: u64 = 0
+    while r < n {
+        let c: u64 = 0
+        while c < n {
+            let mp = if cfg.filament_minimal_purge.len() == 0 {
+                0.0
+            } else if c < cfg.filament_minimal_purge.len() {
+                cfg.filament_minimal_purge[c]
+            } else {
+                cfg.filament_minimal_purge[cfg.filament_minimal_purge.len() - 1]
+            }
+            if mp > wv[r][c] { wv[r][c] = mp }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    wv
+}
+
+fn closest_point_on_segment_mm(p: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> orca.core.Point {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let l2 = vx * vx + vy * vy
+    if l2 == 0.0 { return a }
+    let t = ((p.x - a.x) * vx + (p.y - a.y) * vy) / l2
+    let tt = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    orca.core.Point.new(a.x + tt * vx, a.y + tt * vy)
+}
+
+/// nearest_clear_wipe_tower_anchor (WipeTowerEstimate.cpp:229), in mm.
+pub fn nearest_clear_wipe_tower_anchor(anchor_min_x: f64, anchor_min_y: f64, anchor_max_x: f64, anchor_max_y: f64, footprint: orca.geom.Polygon, obstacles: Vec<orca.geom.Polygon>, target_x: f64, target_y: f64) -> Option<(f64, f64)> {
+    let tower = orca.geom.convex_hull(footprint.points.clone())
+    let blocked: Vec<orca.geom.Polygon> = []
+    for obstacle in obstacles {
+        let diffs: Vec<orca.core.Point> = []
+        for o in obstacle.points.clone() {
+            for f in tower.points.clone() {
+                diffs.push(orca.core.Point.new(o.x - f.x, o.y - f.y))
+            }
+        }
+        blocked.push(orca.geom.convex_hull(diffs))
+    }
+    let bounds = orca.geom.Polygon.new([
+        orca.core.Point.new(anchor_min_x - 1.0e-4, anchor_min_y - 1.0e-4),
+        orca.core.Point.new(anchor_max_x + 1.0e-4, anchor_min_y - 1.0e-4),
+        orca.core.Point.new(anchor_max_x + 1.0e-4, anchor_max_y + 1.0e-4),
+        orca.core.Point.new(anchor_min_x - 1.0e-4, anchor_max_y + 1.0e-4),
+    ])
+    let clear = orca.geom.diff_ex([bounds], blocked)
+    let target = orca.core.Point.new(target_x, target_y)
+    let mut_found = false
+    let mut_best_x = 0.0
+    let mut_best_y = 0.0
+    let mut_best_d = 1.0e300
+    for reg in clear {
+        if reg.contains_point(target) { return .Some((target_x, target_y)) }
+        for line in orca.geom.to_lines_expolygon(reg) {
+            let cp = closest_point_on_segment_mm(target, line.a, line.b)
+            let dx = cp.x - target.x
+            let dy = cp.y - target.y
+            let dist = dx * dx + dy * dy
+            if dist < mut_best_d {
+                mut_best_d = dist
+                mut_best_x = cp.x
+                mut_best_y = cp.y
+                mut_found = true
+            }
+        }
+    }
+    if mut_found { .Some((mut_best_x, mut_best_y)) } else { .None }
+}
+
+fn wt_cfg_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    orca.pipeline.cfg_f64(c, key) ?? fallback
+}
+
+fn wt_cfg_f64_at(c: std.json.Cursor, key: str, idx: u64, fallback: f64) -> f64 {
+    let xs = orca.pipeline.cfg_f64_vec(c, key) ?? []
+    if xs.len() == 0 { return fallback }
+    let i = if idx < xs.len() { idx } else { xs.len() - 1 }
+    xs[i]
+}
+
+fn wt_cfg_str(c: std.json.Cursor, key: str) -> str {
+    orca.pipeline.cfg_str(c, key) ?? ""
+}
+
+/// Parse the wipe-tower estimate config from Orca's flattened config JSON.
+pub fn wipe_tower_estimate_config_from_json(cfg_json: str, tower_type: u32) -> WipeTowerEstimateConfig {
+    let cfg = WipeTowerEstimateConfig {}
+    cfg.tower_type = if tower_type == 0 { .Type1 } else { .Type2 }
+    let bytes = std.bytes.of_str(cfg_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let type1 = tower_type == 0
+    cfg.prime_tower_width = wt_cfg_f64(c, "prime_tower_width", 60.0)
+    cfg.prime_volume = wt_cfg_f64(c, "prime_volume", 45.0)
+    cfg.first_layer_height = wt_cfg_f64(c, "initial_layer_print_height", 0.2)
+    let gap = wt_cfg_f64(c, "prime_tower_infill_gap", 150.0) / 100.0
+    let extra = wt_cfg_f64(c, "wipe_tower_extra_spacing", 100.0) / 100.0
+    cfg.extra_spacing = if type1 { gap } else { extra }
+    cfg.rib_width = wt_cfg_f64(c, "wipe_tower_rib_width", 8.0)
+    cfg.extra_rib_length = wt_cfg_f64(c, "wipe_tower_extra_rib_length", 0.0)
+    let nozzles = orca.pipeline.cfg_f64_vec(c, "nozzle_diameter") ?? []
+    cfg.nozzle_diameter = if nozzles.len() > 0 { nozzles[0] } else { 0.4 }
+    cfg.nozzle_count = if nozzles.len() > 0 { nozzles.len() } else { 1 }
+    cfg.dual_nozzle = nozzles.len() == 2
+    cfg.hotend_rack = orca.pipeline.cfg_bool(c, "handle_hotend_as_extruder") ?? false
+    let wall = wt_cfg_str(c, "wipe_tower_wall_type")
+    cfg.wall_type_rib = wall == "rib"
+    cfg.wall_type_cone = wall == "cone"
+    cfg.cone_angle = wt_cfg_f64(c, "wipe_tower_cone_angle", 30.0)
+    cfg.smooth_timelapse = wt_cfg_str(c, "timelapse_type") == "1"
+    cfg.wrapping = orca.pipeline.cfg_bool(c, "enable_wrapping_detection") ?? false
+    cfg.prime_tower_line_width = wt_cfg_f64(c, "prime_tower_line_width", 0.0)
+    cfg.prime_tower_brim_width = wt_cfg_f64(c, "prime_tower_brim_width", 3.0)
+    cfg.filament_minimal_purge = orca.pipeline.cfg_f64_vec(c, "filament_minimal_purge_on_wipe_tower") ?? []
+    cfg.filament_prime_volume = orca.pipeline.cfg_f64_vec(c, "filament_prime_volume") ?? []
+    cfg.filament_adhesiveness_category = orca.pipeline.cfg_i64_vec(c, "filament_adhesiveness_category") ?? []
+    cfg.filament_diameter = orca.pipeline.cfg_f64_vec(c, "filament_diameter") ?? []
+    cfg.filament_change_length = orca.pipeline.cfg_f64_vec(c, "filament_change_length") ?? []
+    cfg.purge_in_prime_tower = orca.pipeline.cfg_bool(c, "purge_in_prime_tower") ?? true
+    cfg.single_extruder_multi_material = orca.pipeline.cfg_bool(c, "single_extruder_multi_material") ?? false
+    cfg.flush_volumes_matrix = orca.pipeline.cfg_f64_vec(c, "flush_volumes_matrix") ?? []
+    cfg.flush_multiplier = orca.pipeline.cfg_f64_vec(c, "flush_multiplier") ?? []
+    cfg.filament_map = orca.pipeline.cfg_i64_vec(c, "filament_map") ?? []
+    cfg.prime_volume_saving = wt_cfg_str(c, "prime_volume_mode") == "Saving"
+    cfg
+}
+
+pub fn estimate_wipe_tower_footprint_json(cfg_json: str, tower_type: u32, filament_ids: Vec<u32>, layer_height: f64, max_object_height: f64) -> WipeTowerFootprint {
+    let cfg = wipe_tower_estimate_config_from_json(cfg_json, tower_type)
+    cfg.layer_height = layer_height
+    estimate_wipe_tower_footprint(cfg, filament_ids, max_object_height)
+}
+
+pub fn wipe_tower_footprint_to_json(f: WipeTowerFootprint) -> str {
+    let s = "{\"width\":"
+    std.text.push_f64_shortest(mut s, f.width)
+    std.text.push(mut s, ",\"depth\":")
+    std.text.push_f64_shortest(mut s, f.depth)
+    std.text.push(mut s, ",\"height\":")
+    std.text.push_f64_shortest(mut s, f.height)
+    std.text.push(mut s, ",\"brim_width\":")
+    std.text.push_f64_shortest(mut s, f.brim_width)
+    std.text.push(mut s, "}")
+    s
+}
+
+pub fn polygon_to_json(p: orca.geom.Polygon) -> str {
+    let s = "["
+    let i: u64 = 0
+    while i < p.points.len() {
+        if i > 0 { std.text.push(mut s, ",") }
+        std.text.push(mut s, "[")
+        std.text.push_f64_shortest(mut s, p.points[i].x)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, p.points[i].y)
+        std.text.push(mut s, "]")
+        i = i + 1
+    }
+    std.text.push(mut s, "]")
+    s
+}
+
+pub fn polygon_from_json(j: str) -> orca.geom.Polygon {
+    let pts: Vec<orca.core.Point> = []
+    let bytes = std.bytes.of_str(j)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let k = try { root.kind()? } catch { std.json.Bad { .. } => return orca.geom.Polygon.new(pts) }
+    if !(k is .Array) { return orca.geom.Polygon.new(pts) }
+    let cur = root
+    loop {
+        let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match e {
+            .None => break,
+            .Some(el) => {
+                let x = try { el.index(0)?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                let y = try { el.index(1)?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                pts.push(orca.core.Point.new(x, y))
+            }
+        }
+    }
+    orca.geom.Polygon.new(pts)
+}
+
+pub fn polygons_from_json(j: str) -> Vec<orca.geom.Polygon> {
+    let out: Vec<orca.geom.Polygon> = []
+    let bytes = std.bytes.of_str(j)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let k = try { root.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) { return out }
+    let cur = root
+    loop {
+        let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match e {
+            .None => break,
+            .Some(el) => {
+                let raw = try { el.raw()? } catch { std.json.Bad { .. } => [] }
+                let s = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
+                out.push(polygon_from_json(s))
+            }
+        }
+    }
+    out
+}
+
+test "wipe tower cone base" {
+    let (r, scale) = get_wipe_tower_cone_base(60.0, 300.0, 60.0, 30.0)
+    let expected_r = std.f64.tan(15.0 * PI / 180.0) * 300.0
+    assert std.f64.abs(r - expected_r) < 1e-9
+    assert scale > 1.0
+    let box = cone_base_polygon(60.0, 60.0, 0.0, 30.0)
+    assert box.points.len() == 4
+    let cone = cone_base_polygon(60.0, 60.0, 300.0, 30.0)
+    assert cone.points.len() > 4
+}
+
+test "wipe tower move box inside polygon" {
+    let bed = orca.geom.Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(220.0, 0.0),
+        orca.core.Point.new(220.0, 220.0),
+        orca.core.Point.new(0.0, 220.0),
+    ])
+    let (dx, dy) = move_box_inside_polygon(200.0, 10.0, 260.0, 70.0, [bed.clone()], 5.0)
+    assert dx == -45.0
+    assert dy == 0.0
+    let (dx2, dy2) = move_box_inside_polygon(50.0, 50.0, 110.0, 110.0, [bed], 5.0)
+    assert dx2 == 0.0
+    assert dy2 == 0.0
+}
+
+test "wipe tower nearest clear anchor" {
+    let footprint = orca.geom.Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let obstacle = orca.geom.Polygon.new([
+        orca.core.Point.new(100.0, 100.0),
+        orca.core.Point.new(120.0, 100.0),
+        orca.core.Point.new(120.0, 120.0),
+        orca.core.Point.new(100.0, 120.0),
+    ])
+    let r = nearest_clear_wipe_tower_anchor(0.0, 0.0, 200.0, 200.0, footprint.clone(), [obstacle], 50.0, 50.0)
+    assert r is .Some(_)
+    let r2 = nearest_clear_wipe_tower_anchor(0.0, 0.0, 200.0, 200.0, footprint, [], 50.0, 50.0)
+    assert r2 == .Some((50.0, 50.0))
+}
+
+test "wipe tower extract wipe volumes" {
+    let cfg = WipeTowerEstimateConfig {
+        flush_volumes_matrix: [0.0, 100.0, 200.0, 0.0]
+        purge_in_prime_tower: true
+        single_extruder_multi_material: true
+        filament_minimal_purge: [15.0, 15.0]
+    }
+    let wv = extract_wipe_volumes(cfg)
+    assert wv.len() == 2
+    assert wv[0][1] == 100.0
+    assert wv[1][0] == 200.0
+    assert wv[0][0] == 15.0
+}
+
+test "wipe tower footprint from json" {
+    let cfg_json = "{\"prime_tower_width\":\"60\",\"prime_volume\":\"45\",\"initial_layer_print_height\":\"0.2\",\"wipe_tower_extra_spacing\":\"100%\",\"wipe_tower_rib_width\":\"8\",\"wipe_tower_extra_rib_length\":\"0\",\"nozzle_diameter\":[\"0.4\"],\"wipe_tower_wall_type\":\"rectangle\",\"timelapse_type\":\"0\",\"enable_wrapping_detection\":\"0\",\"prime_tower_line_width\":\"0\",\"prime_tower_brim_width\":\"3\",\"filament_minimal_purge_on_wipe_tower\":[\"15\"],\"filament_prime_volume\":[\"45\"],\"filament_adhesiveness_category\":[\"0\"],\"filament_diameter\":[\"1.75\"],\"filament_change_length\":[\"10\"],\"purge_in_prime_tower\":\"1\",\"single_extruder_multi_material\":\"0\",\"flush_volumes_matrix\":[\"0\",\"0\",\"0\",\"0\"],\"filament_map\":[\"1\"]}"
+    let fp = estimate_wipe_tower_footprint_json(cfg_json, 1, [0u32, 1u32], 0.2, 20.0)
+    assert fp.width == 60.0
+    assert fp.height == 20.0
+    assert fp.depth > 0.0
+    assert fp.brim_width > 0.0
+}

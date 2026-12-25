@@ -1,0 +1,644 @@
+/// Port of libslic3r/Arachne/WallToolPaths.cpp.
+/// Generates variable-width wall toolpaths from an outline using the
+/// SkeletalTrapezoidation and beading strategies.
+namespace orca.arachne
+
+pub struct WallToolPathsParams {
+    pub min_bead_width: i64
+    pub min_feature_size: i64
+    pub min_length_factor: f64
+    pub wall_transition_length: i64
+    pub wall_transition_angle: f64
+    pub wall_transition_filter_deviation: i64
+    pub wall_distribution_count: i64
+    pub is_top_or_bottom_layer: bool
+    pub keep_last_printed_line: bool
+    pub wall_maximum_resolution: i64
+    pub wall_maximum_deviation: i64
+}
+
+/// Defaults matching OrcaSlicer's PrintConfig for a 0.4mm nozzle, 0.2mm layer.
+pub fn default_wall_params() -> WallToolPathsParams {
+    WallToolPathsParams {
+        min_bead_width: scaled_mm(0.34)
+        min_feature_size: scaled_mm(0.1)
+        min_length_factor: 0.5
+        wall_transition_length: scaled_mm(0.4)
+        wall_transition_angle: 10.0
+        wall_transition_filter_deviation: scaled_mm(0.1)
+        wall_distribution_count: 1
+        is_top_or_bottom_layer: false
+        keep_last_printed_line: false
+        wall_maximum_resolution: scaled_mm(0.5)
+        wall_maximum_deviation: scaled_mm(0.025)
+    }
+}
+
+/// Flow::rounded_rectangle_extrusion_width_from_spacing(spacing, height) in mm.
+pub fn rounded_rectangle_extrusion_width_from_spacing(spacing: f64, height: f64) -> f64 {
+    spacing + height * (1.0 - 0.25 * 3.141592653589793)
+}
+
+fn wtp_to_geom_ring(ring: Vec<IPoint>) -> orca.geom.IPolygon {
+    let pts: Vec<orca.geom.IPoint> = Vec.new()
+    for i in 0..ring.len() {
+        pts.push(orca.geom.IPoint.new(ring[i].x, ring[i].y))
+    }
+    orca.geom.IPolygon.new(pts)
+}
+
+fn wtp_from_geom_ring(poly: orca.geom.IPolygon) -> Vec<IPoint> {
+    let pts = poly.points.clone()
+    let out: Vec<IPoint> = Vec.new()
+    for i in 0..pts.len() {
+        out.push(IPoint.new(pts[i].x, pts[i].y))
+    }
+    out
+}
+
+fn wtp_to_geom_rings(rings: Vec<Vec<IPoint>>) -> Vec<orca.geom.IPolygon> {
+    let out: Vec<orca.geom.IPolygon> = Vec.new()
+    for i in 0..rings.len() {
+        out.push(wtp_to_geom_ring(rings[i].clone()))
+    }
+    out
+}
+
+fn wtp_from_geom_rings(polys: Vec<orca.geom.IPolygon>) -> Vec<Vec<IPoint>> {
+    let out: Vec<Vec<IPoint>> = Vec.new()
+    for i in 0..polys.len() {
+        out.push(wtp_from_geom_ring(polys[i].clone()))
+    }
+    out
+}
+
+pub struct WallToolPaths {
+    pub outline: Vec<Vec<IPoint>>
+    pub bead_width_0: i64
+    pub bead_width_x: i64
+    pub inset_count: i64
+    pub wall_0_inset: i64
+    pub layer_height: f64
+    pub print_thin_walls: bool
+    pub min_feature_size: i64
+    pub min_bead_width: i64
+    pub small_area_length: f64
+    pub wall_transition_filter_deviation: i64
+    pub toolpaths_generated: bool
+    pub params: WallToolPathsParams
+    pub toolpaths: Vec<Vec<ExtrusionLine>>
+    pub inner_contour: Vec<Vec<IPoint>>
+}
+
+pub fn WallToolPaths.new(outline: Vec<Vec<IPoint>>, bead_width_0: i64, bead_width_x: i64, inset_count: i64, wall_0_inset: i64, layer_height: f64, params: WallToolPathsParams) -> WallToolPaths {
+    WallToolPaths {
+        outline: outline.clone()
+        bead_width_0: bead_width_0
+        bead_width_x: bead_width_x
+        inset_count: inset_count
+        wall_0_inset: wall_0_inset
+        layer_height: layer_height
+        print_thin_walls: true
+        min_feature_size: params.min_feature_size
+        min_bead_width: params.min_bead_width
+        small_area_length: bead_width_0.to_f64() / 2.0
+        wall_transition_filter_deviation: params.wall_transition_filter_deviation
+        toolpaths_generated: false
+        params: params.clone()
+        toolpaths: Vec.new()
+        inner_contour: Vec.new()
+    }
+}
+
+fn wtp_shorter_than_line(line: ExtrusionLine, check_length: i64) -> bool {
+    let n = line.junctions.len()
+    if n == 0 { return true }
+    let mut_len: i64 = 0
+    let mut_p0 = line.junctions[n - 1].p
+    for i in 0..n {
+        let p1 = line.junctions[i].p
+        mut_len += ip_norm(ip_sub(mut_p0, p1))
+        if mut_len >= check_length { return false }
+        mut_p0 = p1
+    }
+    true
+}
+
+fn wtp_is_printed(line: ExtrusionLine) -> bool {
+    for i in 0..line.junctions.len() {
+        if line.junctions[i].w > 0 { return true }
+    }
+    false
+}
+
+fn wtp_stitch_tool_paths(mut toolpaths: Vec<Vec<ExtrusionLine>>, bead_width_x: i64) {
+    let stitch_distance = bead_width_x - 1
+    let snap_distance = scaled_mm(0.01)
+    for wall_idx in 0..toolpaths.len() {
+        let wall_lines = toolpaths[wall_idx].clone()
+        let (stitched_polylines, closed_polygons) = stitch_extrusion_lines(move wall_lines, stitch_distance, snap_distance)
+        let mut_new_lines: Vec<ExtrusionLine> = Vec.new()
+        for i in 0..stitched_polylines.len() {
+            mut_new_lines.push(stitched_polylines[i].clone())
+        }
+        for i in 0..closed_polygons.len() {
+            let mut_poly = closed_polygons[i].clone()
+            if mut_poly.junctions.len() == 0 { continue }
+            let front = mut_poly.junctions[0].p
+            let back = mut_poly.junctions[mut_poly.junctions.len() - 1].p
+            if (front.x != back.x || front.y != back.y) && ip_norm(ip_sub(back, front)) < stitch_distance {
+                let fj = mut_poly.junctions[0].clone()
+                mut_poly.junctions.push(fj)
+            }
+            mut_poly.is_closed = true
+            mut_new_lines.push(mut_poly)
+        }
+        toolpaths[wall_idx] = mut_new_lines
+    }
+}
+
+fn wtp_remove_small_lines(mut toolpaths: Vec<Vec<ExtrusionLine>>, params: WallToolPathsParams) {
+    let mut_printed_lines: i64 = 0
+    if params.keep_last_printed_line {
+        for inset in toolpaths {
+            for line in inset {
+                if wtp_is_printed(line) { mut_printed_lines += 1 }
+            }
+        }
+    }
+    for ii in 0..toolpaths.len() {
+        let mut_inset = toolpaths[ii].clone()
+        let mut_line_idx: i64 = 0
+        while mut_line_idx < mut_inset.len().to_i64() {
+            let line = mut_inset[mut_line_idx.to_u64()].clone()
+            let mut_min_width: i64 = 9223372036854775807
+            let mut_max_width: i64 = 0
+            for ji in 0..line.junctions.len() {
+                let w = line.junctions[ji].w
+                if w < mut_min_width { mut_min_width = w }
+                if w > mut_max_width { mut_max_width = w }
+            }
+            let check_len = if params.is_top_or_bottom_layer {
+                mut_min_width / 2
+            } else {
+                (mut_min_width.to_f64() * params.min_length_factor).to_i64()
+            }
+            if line.is_odd && !line.is_closed && wtp_shorter_than_line(line.clone(), check_len) {
+                if params.keep_last_printed_line && wtp_is_printed(line.clone()) {
+                    if mut_printed_lines == 1 {
+                        if line.get_length() < mut_max_width * 5 / 8 {
+                            let front = line.junctions[0].p
+                            let back = line.junctions[line.junctions.len() - 1].p
+                            let mid = IPoint { x: (front.x + back.x) / 2, y: (front.y + back.y) / 2 }
+                            let mut_dot = line.clone()
+                            mut_dot.make_dot(mid, mut_max_width)
+                            mut_inset[mut_line_idx.to_u64()] = mut_dot
+                        }
+                        mut_line_idx += 1
+                        continue
+                    }
+                    mut_printed_lines -= 1
+                }
+                let last_idx = mut_inset.len() - 1
+                mut_inset[mut_line_idx.to_u64()] = mut_inset[last_idx].clone()
+                mut_inset.truncate(last_idx)
+                continue
+            }
+            mut_line_idx += 1
+        }
+        toolpaths[ii] = mut_inset
+    }
+}
+
+fn wtp_simplify_tool_paths(mut toolpaths: Vec<Vec<ExtrusionLine>>, params: WallToolPathsParams) {
+    let maximum_resolution = params.wall_maximum_resolution
+    let maximum_deviation = params.wall_maximum_deviation
+    let smallest_line_segment_squared = maximum_resolution * maximum_resolution
+    let allowed_error_distance_squared = maximum_deviation * maximum_deviation
+    let maximum_extrusion_area_deviation = scaled_mm(2.0)
+    for ii in 0..toolpaths.len() {
+        let mut_lines = toolpaths[ii].clone()
+        for li in 0..mut_lines.len() {
+            let mut_line = mut_lines[li].clone()
+            mut_line.simplify(smallest_line_segment_squared, allowed_error_distance_squared, maximum_extrusion_area_deviation)
+            mut_lines[li] = mut_line
+        }
+        toolpaths[ii] = mut_lines
+    }
+}
+
+fn wtp_remove_empty_tool_paths(mut toolpaths: Vec<Vec<ExtrusionLine>>) {
+    let mut_i: i64 = 0
+    while mut_i < toolpaths.len().to_i64() {
+        if toolpaths[mut_i.to_u64()].len() == 0 {
+            let last_idx = toolpaths.len() - 1
+            toolpaths[mut_i.to_u64()] = toolpaths[last_idx].clone()
+            toolpaths.truncate(last_idx)
+            continue
+        }
+        mut_i += 1
+    }
+}
+
+/// Port of WallToolPaths::separateOutInnerContour. Returns the filtered
+/// toolpaths and the inner contour rings (even-odd normalized winding).
+fn wtp_separate_out_inner_contour(toolpaths: Vec<Vec<ExtrusionLine>>) -> (Vec<Vec<ExtrusionLine>>, Vec<Vec<IPoint>>) {
+    let actual_toolpaths: Vec<Vec<ExtrusionLine>> = Vec.new()
+    let inner_contour: Vec<Vec<IPoint>> = Vec.new()
+    for ii in 0..toolpaths.len() {
+        let inset = toolpaths[ii].clone()
+        if inset.len() == 0 { continue }
+        let mut_is_contour = false
+        for li in 0..inset.len() {
+            let line = inset[li]
+            if line.junctions.len() > 0 {
+                if line.junctions[0].w == 0 {
+                    mut_is_contour = true
+                } else {
+                    mut_is_contour = false
+                }
+            }
+        }
+        if mut_is_contour {
+            for li in 0..inset.len() {
+                let line = inset[li]
+                if line.is_odd { continue }
+                if line.is_closed {
+                    inner_contour.push(line.to_polygon())
+                }
+            }
+        } else {
+            actual_toolpaths.push(inset)
+        }
+    }
+    let mut_out_tp: Vec<Vec<ExtrusionLine>> = Vec.new()
+    if actual_toolpaths.len() > 0 {
+        for i in 0..actual_toolpaths.len() {
+            mut_out_tp.push(actual_toolpaths[i].clone())
+        }
+    }
+    // union_(inner_contour, pftEvenOdd)
+    let mut_rings: Vec<Vec<IPoint>> = Vec.new()
+    if inner_contour.len() > 0 {
+        let geom_in = wtp_to_geom_rings(inner_contour.clone())
+        let geom_out = orca.geom.union_fill_scaled(geom_in, .EvenOdd)
+        mut_rings = wtp_from_geom_rings(geom_out)
+    }
+    (mut_out_tp, mut_rings)
+}
+
+/// Port of WallToolPaths::generate.
+pub fn WallToolPaths.generate(mut w: WallToolPaths) -> Vec<Vec<ExtrusionLine>> {
+    if w.inset_count < 1 { return w.toolpaths.clone() }
+    let smallest_segment = w.params.wall_maximum_resolution
+    let allowed_distance = w.params.wall_maximum_deviation
+    let epsilon_offset = (allowed_distance / 2) - 1
+    let transitioning_angle = w.params.wall_transition_angle * 3.141592653589793 / 180.0
+    let discretization_step_size = scaled_mm(0.8)
+    let mut_prepared = w.outline.clone()
+    if epsilon_offset > 0 {
+        let eps = epsilon_offset.to_f64()
+        let g1 = orca.geom.offset_scaled(wtp_to_geom_rings(mut_prepared.clone()), -eps)
+        let g2 = orca.geom.offset_scaled(g1, eps * 2.0)
+        let g3 = orca.geom.offset_scaled(g2, -eps)
+        mut_prepared = wtp_from_geom_rings(g3)
+    }
+    mut_prepared = simplify_polygons(move mut_prepared, smallest_segment, allowed_distance)
+    fix_self_intersections(epsilon_offset, mut mut_prepared)
+    mut_prepared = remove_degenerate_verts(mut_prepared)
+    mut_prepared = remove_colinear_edges(mut_prepared, 0.005)
+    fix_self_intersections(epsilon_offset, mut mut_prepared)
+    mut_prepared = remove_degenerate_verts(mut_prepared)
+    let small_area_length = w.small_area_length
+    mut_prepared = remove_small_areas(mut_prepared, small_area_length * small_area_length, false)
+    mut_prepared = wtp_from_geom_rings(orca.geom.union_scaled(wtp_to_geom_rings(mut_prepared.clone())))
+    let mut_total_area = 0.0
+    for ri in 0..mut_prepared.len() {
+        mut_total_area += ring_area(mut_prepared[ri])
+    }
+    if mut_total_area <= 0.0 {
+        return w.toolpaths.clone()
+    }
+    let external_perimeter_extrusion_width = rounded_rectangle_extrusion_width_from_spacing(w.bead_width_0.to_f64() / 1_000_000.0, w.layer_height)
+    let perimeter_extrusion_width = rounded_rectangle_extrusion_width_from_spacing(w.bead_width_x.to_f64() / 1_000_000.0, w.layer_height)
+    let wall_transition_length = w.params.wall_transition_length
+    let mut_split = 2.0 * (w.min_bead_width.to_f64() / 1_000_000.0) / external_perimeter_extrusion_width - 1.0
+    if mut_split < 0.01 { mut_split = 0.01 }
+    if mut_split > 0.99 { mut_split = 0.99 }
+    let mut_add = (w.min_bead_width.to_f64() / 1_000_000.0) / perimeter_extrusion_width
+    if mut_add < 0.01 { mut_add = 0.01 }
+    if mut_add > 0.99 { mut_add = 0.99 }
+    let wall_distribution_count = w.params.wall_distribution_count
+    let max_bead_count = 2 * w.inset_count
+    let arena = make_strategy(w.bead_width_0, w.bead_width_x, wall_transition_length, transitioning_angle, w.print_thin_walls, w.min_bead_width, w.min_feature_size, mut_split, mut_add, max_bead_count, w.wall_0_inset, wall_distribution_count, 0.0)
+    let root = arena.root
+    let transition_filter_dist = scaled_mm(100.0)
+    let allowed_filter_deviation = w.wall_transition_filter_deviation
+    let mut_st = st_new(mut_prepared, arena, root, transitioning_angle, discretization_step_size, transition_filter_dist, allowed_filter_deviation, wall_transition_length)
+    st_generate_toolpaths(mut mut_st, false)
+    let mut_toolpaths = mut_st.toolpaths.clone()
+    wtp_stitch_tool_paths(mut mut_toolpaths, w.bead_width_x)
+    wtp_remove_small_lines(mut mut_toolpaths, w.params)
+    let sep = wtp_separate_out_inner_contour(mut_toolpaths.clone())
+    mut_toolpaths = sep.0
+    w.inner_contour = sep.1
+    wtp_simplify_tool_paths(mut mut_toolpaths, w.params)
+    wtp_remove_empty_tool_paths(mut mut_toolpaths)
+    w.toolpaths = mut_toolpaths.clone()
+    w.toolpaths_generated = true
+    w.toolpaths.clone()
+}
+
+/// Port of WallToolPaths::getRegionOrder (brute-force instead of SparsePointGrid).
+/// Returns pairs of line indices (first should print before second) for lines
+/// whose inset indices differ by one and whose junctions are within
+/// 1.9 * (w1 + w2) / 2 of each other.
+pub fn get_region_order(input: Vec<ExtrusionLine>, outer_to_inner: bool) -> Vec<(u32, u32)> {
+    let order: Vec<(u32, u32)> = Vec.new()
+    let mut_max_w: i64 = 0
+    for i in 0..input.len() {
+        let line = input[i]
+        for j in 0..line.junctions.len() {
+            if line.junctions[j].w > mut_max_w { mut_max_w = line.junctions[j].w }
+        }
+    }
+    if mut_max_w == 0 { return order }
+    for i in 0..input.len() {
+        let li = input[i]
+        for j in (i + 1)..input.len() {
+            let lj = input[j]
+            if lj.inset_idx == li.inset_idx { continue }
+            if lj.inset_idx > li.inset_idx + 1 { continue }
+            if li.inset_idx > lj.inset_idx + 1 { continue }
+            let mut_found = false
+            for a in 0..li.junctions.len() {
+                let ja = li.junctions[a]
+                for b in 0..lj.junctions.len() {
+                    let jb = lj.junctions[b]
+                    let lim = ((ja.w + jb.w) / 2).to_f64() * 1.9
+                    if shorter_then(ip_sub(ja.p, jb.p), lim.to_i64()) {
+                        mut_found = true
+                        break
+                    }
+                }
+                if mut_found { break }
+            }
+            if mut_found {
+                if (lj.inset_idx < li.inset_idx) == outer_to_inner {
+                    order.push((j.to_u32(), i.to_u32()))
+                } else {
+                    order.push((i.to_u32(), j.to_u32()))
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Port of WallToolPaths::getInnerContour.
+pub fn WallToolPaths.get_inner_contour(mut w: WallToolPaths) -> Vec<Vec<IPoint>> {
+    if !w.toolpaths_generated && w.inset_count > 0 {
+        let _ = WallToolPaths.generate(mut w)
+    } else if w.inset_count == 0 {
+        return w.outline.clone()
+    }
+    w.inner_contour.clone()
+}
+
+test "wall tool paths square 10mm" {
+    let ring: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000), IPoint.new(0, 10_000_000)]
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 417_080, 417_080, 2, 0, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 2
+    assert tps[0].len() == 1
+    assert tps[1].len() == 1
+    assert tps[0][0].is_closed
+    assert tps[1][0].is_closed
+    assert tps[0][0].inset_idx == 0
+    assert tps[1][0].inset_idx == 1
+    // Outer wall loop should sit at ~0.21mm inset (bead_width_0 / 2), inner at ~0.63mm.
+    let outer = tps[0][0]
+    let mut_min_x: i64 = 9223372036854775807
+    let mut_max_x: i64 = -9223372036854775807
+    for ji in 0..outer.junctions.len() {
+        let p = outer.junctions[ji].p
+        if p.x < mut_min_x { mut_min_x = p.x }
+        if p.x > mut_max_x { mut_max_x = p.x }
+    }
+    assert mut_min_x > 150_000 && mut_min_x < 270_000
+    assert mut_max_x > 9_730_000 && mut_max_x < 9_850_000
+    assert w.inner_contour.len() == 1
+}
+
+test "wall tool paths circle 30mm matches golden insets" {
+    let n: i64 = 64
+    let r: f64 = 15_000_000.0 - 42_920.0 / (3.141592653589793 / n.to_f64()).cos()
+    let ring: Vec<IPoint> = Vec.new()
+    for i in 0..n {
+        let a = 2.0 * 3.141592653589793 * i.to_f64() / n.to_f64()
+        ring.push(IPoint.new((r * a.cos()).to_i64(), (r * a.sin()).to_i64()))
+    }
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 417_080, 417_080, 2, -21_460, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 2
+    assert tps[0].len() == 1
+    assert tps[1].len() == 1
+    assert tps[0][0].is_closed
+    assert tps[1][0].is_closed
+    assert tps[0][0].junctions.len() == 65
+    assert tps[1][0].junctions.len() == 65
+    let mut_min_r0: f64 = 1e18
+    let mut_min_r1: f64 = 1e18
+    for ji in 0..tps[0][0].junctions.len() {
+        let p = tps[0][0].junctions[ji].p
+        let rr = (p.x.to_f64() * p.x.to_f64() + p.y.to_f64() * p.y.to_f64()).sqrt()
+        if rr < mut_min_r0 { mut_min_r0 = rr }
+    }
+    for ji in 0..tps[1][0].junctions.len() {
+        let p = tps[1][0].junctions[ji].p
+        let rr = (p.x.to_f64() * p.x.to_f64() + p.y.to_f64() * p.y.to_f64()).sqrt()
+        if rr < mut_min_r1 { mut_min_r1 = rr }
+    }
+    // Outer wall at 15 - 0.23 = 14.77mm, inner wall at 15 - 0.669 = 14.331mm.
+    assert (mut_min_r0 - 14_770_000.0).abs() < 5_000.0
+    assert (mut_min_r1 - 14_331_000.0).abs() < 5_000.0
+    assert w.inner_contour.len() == 1
+}
+
+test "wall tool paths thin wall emits single closed bead loop" {
+    let ring: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(800_000, 0), IPoint.new(800_000, 10_000_000), IPoint.new(0, 10_000_000)]
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 417_080, 417_080, 2, 0, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 1
+    assert tps[0].len() == 1
+    assert tps[0][0].is_closed
+    assert tps[0][0].junctions.len() == 5
+    assert tps[0][0].junctions[0].w == 400_000
+}
+
+test "wall tool paths square with hole produces outer and hole loops" {
+    let outer: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(20_000_000, 0), IPoint.new(20_000_000, 20_000_000), IPoint.new(0, 20_000_000)]
+    let hole: Vec<IPoint> = [IPoint.new(7_000_000, 7_000_000), IPoint.new(7_000_000, 13_000_000), IPoint.new(13_000_000, 13_000_000), IPoint.new(13_000_000, 7_000_000)]
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(outer)
+    outline.push(hole)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 417_080, 417_080, 2, 0, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 2
+    assert tps[0].len() == 2
+    assert tps[1].len() == 2
+    assert tps[0][0].is_closed && tps[0][1].is_closed
+    assert tps[1][0].is_closed && tps[1][1].is_closed
+    assert w.inner_contour.len() == 2
+}
+
+test "wall tool paths U-shape and bowtie" {
+    let u: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(20_000_000, 0), IPoint.new(20_000_000, 20_000_000), IPoint.new(13_000_000, 20_000_000), IPoint.new(13_000_000, 8_000_000), IPoint.new(7_000_000, 8_000_000), IPoint.new(7_000_000, 20_000_000), IPoint.new(0, 20_000_000)]
+    let o1: Vec<Vec<IPoint>> = Vec.new()
+    o1.push(u)
+    let params = default_wall_params()
+    let w1 = WallToolPaths.new(o1, 417_080, 417_080, 2, 0, 0.2, params.clone())
+    let t1 = WallToolPaths.generate(mut w1)
+    assert t1.len() == 2
+    assert t1[0].len() == 1 && t1[0][0].is_closed
+    assert t1[1].len() == 1 && t1[1][0].is_closed
+    let bow: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000), IPoint.new(20_000_000, 10_000_000), IPoint.new(20_000_000, 20_000_000), IPoint.new(10_000_000, 20_000_000), IPoint.new(10_000_000, 10_500_000), IPoint.new(0, 10_500_000)]
+    let o2: Vec<Vec<IPoint>> = Vec.new()
+    o2.push(bow)
+    let w2 = WallToolPaths.new(o2, 417_080, 417_080, 2, 0, 0.2, params)
+    let t2 = WallToolPaths.generate(mut w2)
+    assert t2.len() == 2
+    assert t2[0].len() == 1 && t2[0][0].is_closed
+    assert t2[1].len() == 2 && t2[1][0].is_closed && t2[1][1].is_closed
+    assert w2.inner_contour.len() == 2
+}
+
+test "wall tool paths golden cube20 first layer insets" {
+    let lo: i64 = 42_920
+    let hi: i64 = 20_000_000 - 42_920
+    let ring: Vec<IPoint> = [IPoint.new(lo, lo), IPoint.new(hi, lo), IPoint.new(hi, hi), IPoint.new(lo, hi)]
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 417_080, 417_080, 2, -21_460, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 2
+    let o = tps[0][0]
+    let i = tps[1][0]
+    let mut_ox: i64 = 0
+    let mut_ix: i64 = 0
+    for ji in 0..o.junctions.len() {
+        let p = o.junctions[ji].p
+        if p.x < mut_ox || mut_ox == 0 { mut_ox = p.x }
+    }
+    for ji in 0..i.junctions.len() {
+        let p = i.junctions[ji].p
+        if p.x < mut_ix || mut_ix == 0 { mut_ix = p.x }
+    }
+    assert mut_ox == 230_000
+    assert mut_ix == 668_540
+    assert w.inner_contour.len() == 1
+    let r = w.inner_contour[0]
+    let mut_rx: i64 = 0
+    for pi in 0..r.len() {
+        if r[pi].x < mut_rx || mut_rx == 0 { mut_rx = r[pi].x }
+    }
+    assert mut_rx == 877_080
+}
+
+test "region order constrains adjacent insets" {
+    let ring: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000), IPoint.new(0, 10_000_000)]
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 417_080, 417_080, 2, 0, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    let lines: Vec<ExtrusionLine> = Vec.new()
+    for i in 0..tps.len() {
+        for j in 0..tps[i].len() {
+            lines.push(tps[i][j].clone())
+        }
+    }
+    let inner_first = get_region_order(lines.clone(), false)
+    assert inner_first.len() == 1
+    assert inner_first[0].0 == 1
+    assert inner_first[0].1 == 0
+    let outer_first = get_region_order(lines, true)
+    assert outer_first.len() == 1
+    assert outer_first[0].0 == 0
+    assert outer_first[0].1 == 1
+}
+
+test "wall tool paths golden cube20 layer 1 insets" {
+    let lo: i64 = 42_920
+    let hi: i64 = 20_000_000 - 42_920
+    let ring: Vec<IPoint> = [IPoint.new(lo, lo), IPoint.new(hi, lo), IPoint.new(hi, hi), IPoint.new(lo, hi)]
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 377_080, 407_080, 2, -21_460, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 2
+    let o = tps[0][0]
+    let i = tps[1][0]
+    let mut_ox: i64 = 0
+    let mut_ix: i64 = 0
+    for ji in 0..o.junctions.len() {
+        let p = o.junctions[ji].p
+        if p.x < mut_ox || mut_ox == 0 { mut_ox = p.x }
+    }
+    for ji in 0..i.junctions.len() {
+        let p = i.junctions[ji].p
+        if p.x < mut_ix || mut_ix == 0 { mut_ix = p.x }
+    }
+    // Golden cube20__arachne.gcode layer 1: outer wall at 20.21 (inset 0.21), inner wall at 20.624 (inset 0.624).
+    assert mut_ox == 210_000
+    assert mut_ix == 623_540
+    assert o.junctions[0].w == 377_080
+    assert i.junctions[0].w == 407_080
+    assert w.inner_contour.len() == 1
+}
+
+test "wall tool paths golden cylinder30 layer 2 radii" {
+    let n: i64 = 64
+    let r: f64 = 15_000_000.0 - 42_920.0 / (3.141592653589793 / n.to_f64()).cos()
+    let ring: Vec<IPoint> = Vec.new()
+    for i in 0..n {
+        let a = 2.0 * 3.141592653589793 * i.to_f64() / n.to_f64()
+        ring.push(IPoint.new((r * a.cos()).to_i64(), (r * a.sin()).to_i64()))
+    }
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    outline.push(ring)
+    let params = default_wall_params()
+    let w = WallToolPaths.new(outline, 377_080, 407_080, 2, -21_460, 0.2, params)
+    let tps = WallToolPaths.generate(mut w)
+    assert tps.len() == 2
+    assert tps[0][0].junctions.len() == 65
+    assert tps[1][0].junctions.len() == 65
+    let mut_or: f64 = 0.0
+    let mut_ir: f64 = 0.0
+    for ji in 0..tps[0][0].junctions.len() {
+        let p = tps[0][0].junctions[ji].p
+        mut_or += (p.x.to_f64() * p.x.to_f64() + p.y.to_f64() * p.y.to_f64()).sqrt()
+    }
+    for ji in 0..tps[1][0].junctions.len() {
+        let p = tps[1][0].junctions[ji].p
+        mut_ir += (p.x.to_f64() * p.x.to_f64() + p.y.to_f64() * p.y.to_f64()).sqrt()
+    }
+    mut_or = mut_or / tps[0][0].junctions.len().to_f64()
+    mut_ir = mut_ir / tps[1][0].junctions.len().to_f64()
+    // Golden cylinder30__arachne.gcode layer 2: outer wall avg radius 14.7896, inner wall avg radius 14.3756.
+    assert (mut_or - 14_789_600.0).abs() < 2_000.0
+    assert (mut_ir - 14_375_600.0).abs() < 2_000.0
+    assert w.inner_contour.len() == 1
+}

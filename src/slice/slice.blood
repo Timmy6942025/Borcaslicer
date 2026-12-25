@@ -1,0 +1,570 @@
+/// Slicing pipeline seam: layer planning and (Wave 2) classic perimeter walls,
+/// surface detection and extrusion generation. Arachne, infill and support
+/// consume the layer model defined here.
+namespace orca.slice
+
+priv const EPSILON: f64 = 1.0e-4
+priv const MIN_LAYER_HEIGHT: f64 = 0.01
+priv const LAYER_HEIGHT_CHANGE_STEP: f64 = 0.04
+
+/// Number of layers needed for a model of `height` mm at `layer_height` mm.
+pub fn plan_layer_count(height: f64, layer_height: f64) -> u32 {
+    if height <= 0.0 || layer_height <= 0.0 { return 0 }
+    let raw = height / layer_height
+    let whole = raw.to_u64()
+    let n = if whole.to_f64() < raw { whole + 1 } else { whole }
+    n.to_u32()
+}
+
+/// Z height (mm) of layer `index` (0-based) for a given layer height.
+pub fn layer_z(index: u32, layer_height: f64) -> f64 {
+    (index.to_f64() + 1.0) * layer_height
+}
+
+/// Classic wall generator stub: number of perimeter loops for a wall thickness.
+pub fn classic_wall_loops(wall_thickness: f64, line_width: f64) -> u32 {
+    if wall_thickness <= 0.0 || line_width <= 0.0 { return 0 }
+    let raw = wall_thickness / line_width
+    let whole = raw.to_u64()
+    let n = if whole.to_f64() < raw { whole + 1 } else { whole }
+    n.to_u32()
+}
+
+priv fn is_approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < EPSILON
+}
+
+priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+// ---------------------------------------------------------------------------
+// SlicingParameters (Slicing.hpp / Slicing.cpp create_from_config)
+// ---------------------------------------------------------------------------
+
+pub struct SlicingParameters {
+    pub valid: bool
+    pub base_raft_layers: u64
+    pub interface_raft_layers: u64
+    pub base_raft_layer_height: f64
+    pub interface_raft_layer_height: f64
+    pub contact_raft_layer_height: f64
+    pub layer_height: f64
+    pub min_layer_height: f64
+    pub max_layer_height: f64
+    pub max_support_layer_height: f64
+    pub first_print_layer_height: f64
+    pub first_object_layer_height: f64
+    pub first_object_layer_bridging: bool
+    pub zero_gap_interface_top: bool
+    pub zero_gap_interface_bottom: bool
+    pub zero_gap_interface_raft: bool
+    pub gap_raft_object: f64
+    pub gap_object_support: f64
+    pub gap_support_object: f64
+    pub raft_base_top_z: f64
+    pub raft_interface_top_z: f64
+    pub raft_contact_top_z: f64
+    pub object_print_z_min: f64
+    pub object_print_z_max: f64
+    pub object_print_z_uncompensated_max: f64
+    pub object_shrinkage_compensation_z: f64
+}
+
+pub fn SlicingParameters.has_raft(sp: SlicingParameters) -> bool {
+    sp.raft_layers() > 0u64
+}
+
+pub fn SlicingParameters.raft_layers(sp: SlicingParameters) -> u64 {
+    sp.base_raft_layers + sp.interface_raft_layers
+}
+
+pub fn SlicingParameters.first_object_layer_height_fixed(sp: SlicingParameters) -> bool {
+    !sp.has_raft() || sp.first_object_layer_bridging
+}
+
+pub fn SlicingParameters.object_print_z_height(sp: SlicingParameters) -> f64 {
+    sp.object_print_z_max - sp.object_print_z_min
+}
+
+pub fn SlicingParameters.object_print_z_uncompensated_height(sp: SlicingParameters) -> f64 {
+    sp.object_print_z_uncompensated_max - sp.object_print_z_min
+}
+
+/// SlicingParameters::create_from_config for the common no-support, no-raft
+/// case (the golden Creality profile). `nozzle_diameter` sets the adaptive
+/// max layer height (0.75 * nozzle).
+pub fn slicing_parameters_default(layer_height: f64, first_layer_height: f64, object_height: f64, nozzle_diameter: f64) -> SlicingParameters {
+    let initial = if first_layer_height <= 0.0 { layer_height } else { first_layer_height }
+    let min_lh = MIN_LAYER_HEIGHT.min(layer_height)
+    let max_lh = (0.75 * nozzle_diameter).max(layer_height)
+    SlicingParameters {
+        valid: true,
+        base_raft_layers: 0u64,
+        interface_raft_layers: 0u64,
+        base_raft_layer_height: 0.0,
+        interface_raft_layer_height: 0.0,
+        contact_raft_layer_height: 0.0,
+        layer_height: layer_height,
+        min_layer_height: min_lh,
+        max_layer_height: max_lh,
+        max_support_layer_height: 0.0,
+        first_print_layer_height: initial,
+        first_object_layer_height: initial,
+        first_object_layer_bridging: false,
+        zero_gap_interface_top: false,
+        zero_gap_interface_bottom: false,
+        zero_gap_interface_raft: false,
+        gap_raft_object: 0.0,
+        gap_object_support: 0.0,
+        gap_support_object: 0.0,
+        raft_base_top_z: 0.0,
+        raft_interface_top_z: 0.0,
+        raft_contact_top_z: 0.0,
+        object_print_z_min: 0.0,
+        object_print_z_max: object_height,
+        object_print_z_uncompensated_max: object_height,
+        object_shrinkage_compensation_z: 1.0,
+    }
+}
+
+/// SlicingParameters::create_from_config with raft layers (no support).
+pub fn slicing_parameters_with_raft(layer_height: f64, first_layer_height: f64, object_height: f64, nozzle_diameter: f64, raft_layers: u64) -> SlicingParameters {
+    let sp = slicing_parameters_default(layer_height, first_layer_height, object_height, nozzle_diameter)
+    if raft_layers == 0u64 { return sp }
+    let initial = sp.first_print_layer_height
+    let interface_layers = (raft_layers + 1u64) / 2u64
+    let base_layers = raft_layers - interface_layers
+    sp.base_raft_layer_height = layer_height.max(0.75 * nozzle_diameter)
+    sp.interface_raft_layer_height = layer_height.max(0.75 * nozzle_diameter)
+    sp.contact_raft_layer_height = layer_height.max(0.75 * nozzle_diameter)
+    sp.first_object_layer_bridging = false
+    sp.first_object_layer_height = layer_height
+    if raft_layers == 1u64 {
+        sp.contact_raft_layer_height = initial
+        sp.interface_raft_layer_height = initial
+        sp.base_raft_layer_height = initial
+        sp.raft_contact_top_z = initial
+    } else {
+        sp.raft_base_top_z = initial + (base_layers - 1u64).to_f64() * sp.base_raft_layer_height
+        sp.raft_interface_top_z = sp.raft_base_top_z + (interface_layers - 1u64).to_f64() * sp.interface_raft_layer_height
+        sp.raft_contact_top_z = sp.raft_interface_top_z + sp.contact_raft_layer_height
+    }
+    sp.base_raft_layers = base_layers
+    sp.interface_raft_layers = interface_layers
+    let print_z = sp.raft_contact_top_z + sp.gap_raft_object
+    sp.object_print_z_min = print_z
+    sp.object_print_z_max += print_z
+    sp.object_print_z_uncompensated_max += print_z
+    sp
+}
+
+// ---------------------------------------------------------------------------
+// Layer height profile (Slicing.cpp)
+// ---------------------------------------------------------------------------
+
+/// layer_height_profile_from_ranges: `ranges` holds (lo, hi, layer_height)
+/// triples sorted by lo. Returns a flat [z0, h0, z1, h1, ...] profile.
+pub fn layer_height_profile_from_ranges(sp: SlicingParameters, ranges: Vec<(f64, f64, f64)>) -> Vec<f64> {
+    let trimmed: Vec<(f64, f64, f64)> = []
+    if sp.first_object_layer_height_fixed() {
+        trimmed.push((0.0, sp.first_object_layer_height, sp.first_object_layer_height))
+    }
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        let lo = r.0
+        let hi = r.1.min(sp.object_print_z_uncompensated_height())
+        let height = r.2
+        if trimmed.len() > 0u64 {
+            let last_hi = trimmed[trimmed.len() - 1u64].1
+            lo = lo.max(last_hi)
+        }
+        if lo + EPSILON < hi {
+            trimmed.push((lo, hi, height))
+        }
+    }
+    let profile: Vec<f64> = []
+    for i in 0..trimmed.len() {
+        let r = trimmed[i]
+        let lo = r.0
+        let hi = r.1
+        let height = r.2
+        let z = if profile.len() == 0u64 { 0.0 } else { profile[profile.len() - 2u64] }
+        if lo > z + EPSILON {
+            lh_append(mut profile, z, sp.layer_height)
+            lh_append(mut profile, lo, sp.layer_height)
+        }
+        lh_append(mut profile, lo, height)
+        lh_append(mut profile, hi, height)
+    }
+    let z = if profile.len() == 0u64 { 0.0 } else { profile[profile.len() - 2u64] }
+    if z < sp.object_print_z_uncompensated_height() {
+        lh_append(mut profile, z, sp.layer_height)
+        lh_append(mut profile, sp.object_print_z_uncompensated_height(), sp.layer_height)
+    }
+    profile
+}
+
+priv fn lh_append(mut profile: Vec<f64>, z: f64, layer_height: f64) {
+    let n = profile.len()
+    if n > 0u64 {
+        let last_z = profile[n - 2u64]
+        let last_h = profile[n - 1u64]
+        if is_approx(last_h, layer_height) {
+            if is_approx(last_z, z) {
+                return
+            }
+            if n >= 4u64 && is_approx(profile[n - 3u64], layer_height) {
+                profile[n - 2u64] = z
+                return
+            }
+        }
+    }
+    profile.push(z)
+    profile.push(layer_height)
+}
+
+/// Fixed layer height profile (no layer ranges).
+pub fn layer_height_profile_fixed(sp: SlicingParameters) -> Vec<f64> {
+    layer_height_profile_from_ranges(sp, [])
+}
+
+/// generate_object_layers: flat list of layer print_z boundaries
+/// [0, z1, z2, ..., top] (Slicing.cpp:912).
+pub fn generate_object_layers(sp: SlicingParameters, profile: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let print_z = 0.0
+    if sp.first_object_layer_height_fixed() {
+        out.push(0.0)
+        print_z = sp.first_object_layer_height
+        out.push(print_z)
+    }
+    let shrink = sp.object_shrinkage_compensation_z
+    let idx: u64 = 0u64
+    let slice_z = print_z + 0.5 * sp.min_layer_height
+    let height_limit = sp.object_print_z_height()
+    while slice_z < height_limit {
+        let height = sp.min_layer_height
+        if idx < profile.len() {
+            let next = idx + 2u64
+            loop {
+                if next >= profile.len() || slice_z < profile[next] * shrink {
+                    break
+                }
+                idx = next
+                next += 2u64
+            }
+            let z1 = profile[idx] * shrink
+            let h1 = profile[idx + 1u64]
+            height = h1
+            if next < profile.len() {
+                let z2 = profile[next] * shrink
+                let h2 = profile[next + 1u64]
+                height = lerp_f64(h1, h2, (slice_z - z1) / (z2 - z1))
+            }
+        }
+        slice_z = print_z + 0.5 * height
+        if slice_z >= height_limit {
+            break
+        }
+        out.push(print_z)
+        print_z += height
+        slice_z = print_z + 0.5 * sp.min_layer_height
+        out.push(print_z)
+    }
+    out
+}
+
+/// One planned layer: print_z is the top Z of the layer (libslic3r Layer::print_z),
+/// height the layer thickness and slice_z the slicing plane (0.5 * (lo + hi)).
+@derive(Copy, Eq)
+pub struct Layer {
+    pub print_z: f64
+    pub height: f64
+    pub slice_z: f64
+}
+
+pub fn Layer.bottom_z(l: Layer) -> f64 {
+    l.print_z - l.height
+}
+
+/// Build the layer list from a height profile. generate_object_layers returns
+/// pairs (lo, hi) per layer, matching new_layers() in PrintObjectSlice.cpp.
+pub fn layers_from_profile(sp: SlicingParameters, profile: [f64]) -> Vec<Layer> {
+    let zs = generate_object_layers(sp, profile)
+    let layers: Vec<Layer> = []
+    let n = zs.len() / 2u64
+    for i in 0..n {
+        let lo = zs[i * 2u64]
+        let hi = zs[i * 2u64 + 1u64]
+        layers.push(Layer { print_z: hi, height: hi - lo, slice_z: 0.5 * (lo + hi) })
+    }
+    layers
+}
+
+/// Fixed-height layer list (no layer ranges, no adaptive profile).
+pub fn plan_layers(sp: SlicingParameters) -> Vec<Layer> {
+    layers_from_profile(sp, layer_height_profile_fixed(sp))
+}
+
+/// Resolve the layer height profile for slicing (PrintObject::update_layer_height_profile):
+/// use the object's stored profile when it is valid (even length, ends at the object
+/// top within 1e-3 mm, first layer height matches), otherwise fall back to the fixed
+/// profile (no layer ranges).
+pub fn resolve_layer_profile(sp: SlicingParameters, layer_profile: [f64]) -> Vec<f64> {
+    let n = layer_profile.len()
+    if n >= 4u64 && n % 2u64 == 0u64 {
+        let top = sp.object_print_z_uncompensated_height()
+        let last_z = layer_profile[n - 2u64]
+        if (last_z - top).abs() <= 1.0e-3 && layer_profile[1u64] == sp.first_object_layer_height {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n { out.push(layer_profile[i]) }
+            return out
+        }
+    }
+    layer_height_profile_fixed(sp)
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive layer height (SlicingAdaptive.cpp)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct FaceZ {
+    pub z_min: f64
+    pub z_max: f64
+    pub n_cos: f64
+    pub n_sin: f64
+}
+
+pub struct SlicingAdaptive {
+    pub sp: SlicingParameters
+    pub faces: Vec<FaceZ>
+}
+
+pub fn SlicingAdaptive.new(sp: SlicingParameters) -> SlicingAdaptive {
+    SlicingAdaptive { sp: sp.clone(), faces: [] }
+}
+
+/// Collect faces (z span, |normal.z|, sqrt(nx^2+ny^2)) sorted by z span.
+pub fn SlicingAdaptive.prepare(mut a: SlicingAdaptive, mesh: TriangleMesh) {
+    a.faces.clear()
+    let nf = mesh.triangle_count()
+    for t in 0..nf {
+        let (v0, v1, v2) = mesh.tri(t)
+        let u = Vec3.sub(v1, v0)
+        let v = Vec3.sub(v2, v0)
+        let n = Vec3.cross(u, v)
+        let len = n.dot(n).sqrt()
+        let nz = if len > 0.0 { (n.z / len).abs() } else { 0.0 }
+        let nxy = if len > 0.0 { ((n.x * n.x + n.y * n.y).sqrt()) / len } else { 0.0 }
+        let zmin = v0.z.min(v1.z).min(v2.z)
+        let zmax = v0.z.max(v1.z).max(v2.z)
+        a.faces.push(FaceZ { z_min: zmin, z_max: zmax, n_cos: nz, n_sin: nxy })
+    }
+    a.faces.sort_by { x, y =>
+        let c = x.z_min.cmp(y.z_min)
+        if c is .Equal { x.z_max.cmp(y.z_max) } else { c }
+    }
+}
+
+priv fn layer_height_from_slope(face: FaceZ, max_surface_deviation: f64) -> f64 {
+    let cap = max_surface_deviation / 0.184
+    let slope = if face.n_cos > 1.0e-5 {
+        1.44 * max_surface_deviation * (face.n_sin / face.n_cos).sqrt()
+    } else {
+        1.0e30
+    }
+    cap.min(slope)
+}
+
+/// SlicingAdaptive::next_layer_height; `current_facet` is updated in place.
+pub fn SlicingAdaptive.next_layer_height(a: SlicingAdaptive, print_z: f64, quality_factor: f64, mut current_facet: u64) -> f64 {
+    let height = a.sp.max_layer_height
+    let delta_min = a.sp.min_layer_height
+    let delta_mid = a.sp.layer_height
+    let delta_max = a.sp.max_layer_height
+    let max_surface_deviation = if quality_factor < 0.5 {
+        lerp_f64(delta_min, delta_mid, 2.0 * quality_factor)
+    } else {
+        lerp_f64(delta_max, delta_mid, 2.0 * (1.0 - quality_factor))
+    }
+    let ordered_id = current_facet
+    let first_hit = false
+    while ordered_id < a.faces.len() {
+        let f = a.faces[ordered_id]
+        if f.z_min >= print_z { break }
+        if f.z_max > print_z {
+            if !first_hit {
+                first_hit = true
+                current_facet = ordered_id
+            }
+            if f.z_max < print_z + EPSILON {
+                ordered_id += 1u64
+                continue
+            }
+            height = height.min(layer_height_from_slope(f, max_surface_deviation))
+        }
+        ordered_id += 1u64
+    }
+    height = height.max(a.sp.min_layer_height)
+    if height > a.sp.min_layer_height {
+        while ordered_id < a.faces.len() {
+            let f = a.faces[ordered_id]
+            if f.z_min >= print_z + height { break }
+            if f.z_max < print_z + EPSILON {
+                ordered_id += 1u64
+                continue
+            }
+            let reduced_height = layer_height_from_slope(f, max_surface_deviation)
+            let z_diff = f.z_min - print_z
+            if reduced_height < z_diff {
+                height = z_diff
+            } else if reduced_height < height {
+                height = reduced_height
+            }
+            ordered_id += 1u64
+        }
+        height = height.max(a.sp.min_layer_height)
+    }
+    height
+}
+
+/// layer_height_profile_adaptive: cusp-height driven profile with the
+/// LAYER_HEIGHT_CHANGE_STEP (0.04 mm) gradation limit.
+pub fn layer_height_profile_adaptive(sp: SlicingParameters, mesh: TriangleMesh, quality_factor: f64) -> Vec<f64> {
+    let a = SlicingAdaptive.new(sp)
+    a.prepare(mesh)
+    let profile: Vec<f64> = []
+    profile.push(0.0)
+    profile.push(sp.first_object_layer_height)
+    if sp.first_object_layer_height_fixed() {
+        profile.push(sp.first_object_layer_height)
+        profile.push(sp.first_object_layer_height)
+    }
+    let print_z = sp.first_object_layer_height
+    let current_facet: u64 = 0u64
+    let top = sp.object_print_z_uncompensated_height()
+    while print_z + EPSILON < top {
+        let height = sp.max_layer_height
+        let cusp_height = a.next_layer_height(print_z, quality_factor, mut current_facet)
+        height = cusp_height.min(height)
+        let last_h = profile[profile.len() - 1u64]
+        if last_h < height && height - last_h > LAYER_HEIGHT_CHANGE_STEP {
+            height = last_h + LAYER_HEIGHT_CHANGE_STEP
+        } else if last_h > height && last_h - height > LAYER_HEIGHT_CHANGE_STEP {
+            height = last_h - LAYER_HEIGHT_CHANGE_STEP
+        }
+        profile.push(print_z)
+        profile.push(height)
+        print_z += height
+    }
+    let z_gap = top - profile[profile.len() - 2u64]
+    if z_gap > 0.0 {
+        profile.push(top)
+        profile.push(z_gap.max(sp.min_layer_height).min(sp.max_layer_height))
+    }
+    profile
+}
+
+test "layer planning rounds up" {
+    assert plan_layer_count(10.0, 0.25) == 40
+    assert plan_layer_count(10.1, 0.25) == 41
+    assert plan_layer_count(0.0, 0.25) == 0
+    assert layer_z(0, 0.25) == 0.25
+    assert layer_z(39, 0.25) == 10.0
+}
+
+test "classic wall loop count" {
+    assert classic_wall_loops(0.8, 0.4) == 2
+    assert classic_wall_loops(1.0, 0.4) == 3
+    assert classic_wall_loops(0.0, 0.4) == 0
+}
+
+test "fixed layer profile and generate_object_layers" {
+    let sp = slicing_parameters_default(0.2, 0.2, 20.0, 0.4)
+    assert sp.has_raft() == false
+    assert sp.first_object_layer_height_fixed()
+    assert sp.min_layer_height == 0.01
+    assert (sp.max_layer_height - 0.3).abs() < 1.0e-12
+    let profile = layer_height_profile_fixed(sp)
+    assert profile.len() == 4
+    assert profile[0] == 0.0 && profile[1] == 0.2 && profile[2] == 20.0 && profile[3] == 0.2
+    let zs = generate_object_layers(sp, profile)
+    assert zs.len() == 200
+    assert zs[0] == 0.0 && zs[1] == 0.2 && (zs[198] - 19.8).abs() < 1.0e-9 && (zs[199] - 20.0).abs() < 1.0e-9
+    let layers = plan_layers(sp)
+    assert layers.len() == 100
+    assert layers[0].print_z == 0.2 && layers[0].height == 0.2 && (layers[0].slice_z - 0.1).abs() < 1.0e-12
+    assert layers[0].bottom_z() == 0.0
+    assert (layers[99].slice_z - 19.9).abs() < 1.0e-9
+}
+
+test "first layer height differs from layer height" {
+    let sp = slicing_parameters_default(0.2, 0.3, 1.0, 0.4)
+    let layers = plan_layers(sp)
+    assert layers[0].height == 0.3
+    assert (layers[0].slice_z - 0.15).abs() < 1.0e-12
+    assert layers[1].height == 0.2
+    assert (layers[1].print_z - 0.5).abs() < 1.0e-12
+    assert (layers[1].bottom_z() - 0.3).abs() < 1.0e-12
+    // 0.3 + 0.2*3 = 0.9; double accumulation leaves slice_z just below 1.0,
+    // so a 5th layer is emitted exactly as libslic3r's double loop does.
+    assert layers.len() == 5
+}
+
+test "layer ranges produce stepped profile" {
+    let sp = slicing_parameters_default(0.2, 0.2, 10.0, 0.4)
+    let ranges: Vec<(f64, f64, f64)> = [(2.0, 4.0, 0.1)]
+    let profile = layer_height_profile_from_ranges(sp, ranges)
+    // [0,0.2] [2,0.2] [2,0.1] [4,0.1] [4,0.2] [10,0.2] with duplicate merging
+    assert profile.len() >= 8
+    let layers = layers_from_profile(sp, profile)
+    let n01: u64 = 0u64
+    let n02: u64 = 0u64
+    for l in layers {
+        if (l.height - 0.1).abs() < 1.0e-6 { n01 += 1u64 }
+        if (l.height - 0.2).abs() < 1.0e-6 { n02 += 1u64 }
+    }
+    assert n01 == 20u64
+    assert n02 == 40u64
+}
+
+test "variable layer height profile drives layer plan" {
+    let sp = slicing_parameters_default(0.2, 0.2, 20.0, 0.4)
+    let profile: [f64; 18] = [0.0, 0.2, 0.2, 0.1, 4.9, 0.1, 5.0, 0.1, 5.0, 0.3, 14.9, 0.3, 15.0, 0.3, 15.0, 0.2, 20.0, 0.2]
+    let resolved = resolve_layer_profile(sp, profile)
+    assert resolved.len() == 18u64
+    let layers = layers_from_profile(sp, resolved)
+    assert layers.len() == 107u64
+    assert (layers[0].print_z - 0.2).abs() < 1.0e-9 && (layers[0].height - 0.2).abs() < 1.0e-9
+    assert (layers[1].print_z - 0.3).abs() < 1.0e-9 && (layers[1].height - 0.1).abs() < 1.0e-9
+    assert (layers[48].print_z - 5.0).abs() < 1.0e-9 && (layers[48].height - 0.1).abs() < 1.0e-9
+    assert (layers[49].print_z - 5.3).abs() < 1.0e-9 && (layers[49].height - 0.3).abs() < 1.0e-9
+    assert (layers[82].print_z - 15.2).abs() < 1.0e-9 && (layers[82].height - 0.3).abs() < 1.0e-9
+    assert (layers[83].print_z - 15.4).abs() < 1.0e-9 && (layers[83].height - 0.2).abs() < 1.0e-9
+    assert (layers[106].print_z - 20.0).abs() < 1.0e-6
+    // Invalid profiles fall back to the fixed profile.
+    let bad: [f64; 4] = [0.0, 0.2, 10.0, 0.2]
+    let fixed = resolve_layer_profile(sp, bad)
+    assert fixed.len() == 4u64
+    assert layers_from_profile(sp, fixed).len() == 100u64
+    let odd: [f64; 5] = [0.0, 0.2, 5.0, 0.1, 20.0]
+    assert resolve_layer_profile(sp, odd).len() == 4u64
+}
+
+test "adaptive layer height on cube20 stays at layer height" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("/Users/Timothy/.capy/work/orcaslicer-oracle/models/cube20.stl")?)
+        let sp = slicing_parameters_default(0.2, 0.2, 20.0, 0.4)
+        let profile = layer_height_profile_adaptive(sp, mesh, 0.5)
+        assert profile.len() >= 4
+        let layers = layers_from_profile(sp, profile)
+        // Vertical cube walls allow the max layer height (0.75 * nozzle = 0.3).
+        assert layers.len() == 67
+        assert (layers[0].height - 0.2).abs() < 1.0e-9
+        for l in layers {
+            assert l.height >= sp.min_layer_height - 1.0e-9 && l.height <= sp.max_layer_height + 1.0e-9
+        }
+    }
+}

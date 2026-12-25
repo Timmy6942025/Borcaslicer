@@ -1,0 +1,459 @@
+/// Clipper utility helpers: subject-bbox polygon clipping, tiling, interior
+/// point selection and source-path fragment ordering.
+namespace orca.geom
+
+// ---------------------------------------------------------------------------
+// clip_clipper_polygon_with_subject_bbox
+// ---------------------------------------------------------------------------
+
+priv fn clip_bbox_sides(p: orca.core.Point, bbox: orca.core.BBox) -> i32 {
+    let s: i32 = 0
+    if p.x < bbox.min.x { s |= 1 }
+    if p.x > bbox.max.x { s |= 2 }
+    if p.y > bbox.max.y { s |= 4 }
+    if p.y < bbox.min.y { s |= 8 }
+    s
+}
+
+/// Drop runs of vertices that lie outside the same side of `bbox`, keeping
+/// vertices inside or near a bbox corner (ClipperUtils::clip_clipper_polygon_with_subject_bbox).
+pub fn clip_polygon_with_subject_bbox(src: Vec<orca.core.Point>, bbox: orca.core.BBox, get_entire: bool = false) -> Vec<orca.core.Point> {
+    let out = Vec.new<orca.core.Point>()
+    let cnt = src.len()
+    if cnt < 3 {
+        return out
+    }
+    let sides_prev = clip_bbox_sides(src[cnt - 1], bbox)
+    let sides_this = clip_bbox_sides(src[0], bbox)
+    let last = cnt - 1
+    for i in 0..last {
+        let sides_next = clip_bbox_sides(src[i + 1], bbox)
+        if sides_this == 0 || (sides_prev & sides_this & sides_next) == 0 {
+            out.push(src[i])
+            sides_prev = sides_this
+        }
+        sides_this = sides_next
+    }
+    if out.len() > 0 {
+        if get_entire {
+            return src.clone()
+        }
+        let sides_next = clip_bbox_sides(out[0], bbox)
+        if sides_this == 0 || (sides_prev & sides_this & sides_next) == 0 {
+            out.push(src[cnt - 1])
+        }
+    }
+    out
+}
+
+pub fn clip_clipper_polygon_with_subject_bbox(src: Vec<IPoint>, bbox: orca.core.BBox, get_entire: bool = false) -> Vec<IPoint> {
+    let pts = Vec.with_capacity<orca.core.Point>(src.len())
+    for p in src {
+        pts.push(orca.core.Point.new(p.x.to_f64(), p.y.to_f64()))
+    }
+    let clipped = clip_polygon_with_subject_bbox(pts, bbox, get_entire)
+    let out = Vec.with_capacity<IPoint>(clipped.len())
+    for p in clipped {
+        out.push(IPoint.new(p.x.to_i64(), p.y.to_i64()))
+    }
+    out
+}
+
+pub fn clip_clipper_polygon_with_subject_bbox_mm(src: Polygon, bbox: orca.core.BBox, get_entire: bool = false) -> Polygon {
+    Polygon.new(clip_polygon_with_subject_bbox(src.points.clone(), bbox, get_entire))
+}
+
+pub fn clip_clipper_polygons_with_subject_bbox(src: Vec<IPolygon>, bbox: orca.core.BBox, get_entire: bool = false) -> Vec<IPolygon> {
+    let out = Vec.new<IPolygon>()
+    for p in src {
+        let clipped = clip_clipper_polygon_with_subject_bbox(p.points, bbox, get_entire)
+        if clipped.len() > 0 {
+            out.push(IPolygon.new(clipped))
+        }
+    }
+    out
+}
+
+pub fn clip_clipper_polygons_with_subject_bbox_ex(src: IExPolygon, bbox: orca.core.BBox, get_entire: bool = false) -> Vec<IPolygon> {
+    let out = Vec.new<IPolygon>()
+    let c = clip_clipper_polygon_with_subject_bbox(src.contour.points, bbox, get_entire)
+    if c.len() > 0 {
+        out.push(IPolygon.new(c))
+    }
+    for h in src.holes {
+        let hc = clip_clipper_polygon_with_subject_bbox(h.points, bbox, get_entire)
+        if hc.len() > 0 {
+            out.push(IPolygon.new(hc))
+        }
+    }
+    out
+}
+
+pub fn clip_clipper_polygons_with_subject_bbox_exs(src: Vec<IExPolygon>, bbox: orca.core.BBox, get_entire: bool = false) -> Vec<IPolygon> {
+    let out = Vec.new<IPolygon>()
+    for e in src {
+        let ps = clip_clipper_polygons_with_subject_bbox_ex(e, bbox, get_entire)
+        for p in move ps {
+            out.push(p)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// tile_expolygons
+// ---------------------------------------------------------------------------
+
+pub struct ExPolygonsTile {
+    pub bbox: orca.core.BBox
+    pub members: Vec<u64>
+}
+
+/// Split expolygons into tiles by the centres of their boxes, about `per_tile`
+/// of them to a tile. Bounding boxes are in scaled coordinates.
+pub fn tile_expolygons_scaled(expolygons: Vec<IExPolygon>, per_tile: u64) -> Vec<ExPolygonsTile> {
+    let out = Vec.new<ExPolygonsTile>()
+    let n = expolygons.len()
+    if n == 0 {
+        return out
+    }
+    let bboxes = Vec.with_capacity<orca.core.BBox>(n)
+    for e in expolygons {
+        bboxes.push(ipolygon_bbox(e.contour))
+    }
+    let extent = bboxes[0]
+    for i in 1..n {
+        extent = bbox_merge(extent, bboxes[i])
+    }
+    let pt = std.f64.max(per_tile.to_f64(), 1.0)
+    let tiles_f = (n.to_f64() / pt).sqrt().to_i64()
+    let tiles = if tiles_f < 1 { 1 } else if tiles_f > 32 { 32 } else { tiles_f }
+    let sx = (extent.max.x - extent.min.x).to_i64()
+    let sy = (extent.max.y - extent.min.y).to_i64()
+    let tw0 = sx / tiles + 1
+    let tile_w = if tw0 < 1 { 1 } else { tw0 }
+    let th0 = sy / tiles + 1
+    let tile_h = if th0 < 1 { 1 } else { th0 }
+    let total = (tiles * tiles).to_u64()
+    let members = Vec.new<Vec<u64>>()
+    let tbboxes = Vec.new<orca.core.BBox>()
+    let has = Vec.new<bool>()
+    for i in 0..total {
+        members.push(Vec.new<u64>())
+        tbboxes.push(orca.core.BBox.empty())
+        has.push(false)
+    }
+    for i in 0..n {
+        let c = bbox_center(bboxes[i])
+        let tx = util_clamp_i64(((c.y - extent.min.y) / tile_h.to_f64()).to_i64(), 0, tiles - 1)
+        let ty = util_clamp_i64(((c.x - extent.min.x) / tile_w.to_f64()).to_i64(), 0, tiles - 1)
+        let idx = (tx * tiles + ty).to_u64()
+        members[idx].push(i)
+        if has[idx] {
+            tbboxes[idx] = bbox_merge(tbboxes[idx], bboxes[i])
+        } else {
+            tbboxes[idx] = bboxes[i]
+            has[idx] = true
+        }
+    }
+    for i in 0..total {
+        if members[i].len() > 0 {
+            out.push(ExPolygonsTile { bbox: tbboxes[i], members: members[i].clone() })
+        }
+    }
+    out
+}
+
+priv fn util_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn tile_expolygons(expolygons: Vec<ExPolygon>, per_tile: u64) -> Vec<ExPolygonsTile> {
+    let scaled = Vec.with_capacity<IExPolygon>(expolygons.len())
+    for e in expolygons {
+        scaled.push(to_scaled_expolygon(e))
+    }
+    let tiles = tile_expolygons_scaled(scaled, per_tile)
+    let out = Vec.with_capacity<ExPolygonsTile>(tiles.len())
+    for t in move tiles {
+        out.push(ExPolygonsTile {
+            bbox: orca.core.BBox {
+                min: orca.core.Point.new(t.bbox.min.x * SCALING_FACTOR, t.bbox.min.y * SCALING_FACTOR),
+                max: orca.core.Point.new(t.bbox.max.x * SCALING_FACTOR, t.bbox.max.y * SCALING_FACTOR),
+            },
+            members: t.members,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// interior_point
+// ---------------------------------------------------------------------------
+
+/// A grid point strictly inside the polygon, or none if the polygon is at most
+/// a few units thick everywhere (ClipperUtils::interior_point).
+pub fn interior_point_scaled(polygon: IPolygon) -> Option<IPoint> {
+    let n = polygon.points.len()
+    if n < 3 {
+        return .None
+    }
+    let heights = Vec.with_capacity<i64>(n)
+    for pt in polygon.points {
+        heights.push(pt.y)
+    }
+    heights.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let uniq = Vec.new<i64>()
+    for h in heights {
+        if uniq.len() == 0 || uniq[uniq.len() - 1] != h {
+            uniq.push(h)
+        }
+    }
+    let bands = Vec.new<(i64, i64)>()
+    for i in 1..uniq.len() {
+        if uniq[i] - uniq[i - 1] >= 2 {
+            bands.push((uniq[i - 1], uniq[i]))
+        }
+    }
+    bands.sort_by { a, b =>
+        let da = a.1 - a.0
+        let db = b.1 - b.0
+        if da > db { .Less } else if da < db { .Greater } else { .Equal }
+    }
+    let crossings = Vec.new<f64>()
+    for band in bands {
+        let low = band.0
+        let high = band.1
+        let y = low + (high - low) / 2
+        crossings.truncate(0)
+        let j = n - 1
+        for i in 0..n {
+            let a = polygon.points[j]
+            let b = polygon.points[i]
+            if (a.y > y) != (b.y > y) {
+                crossings.push(a.x.to_f64() + (y - a.y).to_f64() * (b.x - a.x).to_f64() / (b.y - a.y).to_f64())
+            }
+            j = i
+        }
+        crossings.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let left = 0.0
+        let right = 0.0
+        let i = 1
+        while i < crossings.len() {
+            if crossings[i] - crossings[i - 1] > right - left {
+                left = crossings[i - 1]
+                right = crossings[i]
+            }
+            i += 2
+        }
+        if right > left {
+            let pt = IPoint.new((0.5 * (left + right)).round().to_i64(), y)
+            if IPolygon.contains_point(polygon, pt, false) {
+                return .Some(pt)
+            }
+        }
+    }
+    .None
+}
+
+pub fn interior_point(polygon: Polygon) -> Option<orca.core.Point> {
+    if interior_point_scaled(to_scaled_polygon(polygon)) is .Some(pt) {
+        .Some(unscale_point(pt))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// restore_source_path_order
+// ---------------------------------------------------------------------------
+
+priv fn source_point_index(src: Vec<orca.core.Point>, pt: orca.core.Point) -> Option<u64> {
+    for i in 0..src.len() {
+        if src[i] == pt {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Sort and orient open polyline fragments produced by intersection_pl() so
+/// that they run in the same order and direction as the source polyline.
+pub fn restore_source_path_order(source: Polyline, mut fragments: Vec<Polyline>) {
+    let src = source.points
+    if src.len() < 2 || fragments.len() == 0 {
+        return
+    }
+    let nf = fragments.len()
+    let keys_front = Vec.with_capacity<u64>(nf)
+    let keys_offset = Vec.with_capacity<f64>(nf)
+    for n in 0..nf {
+        let pl = fragments[n]
+        let npos: u64 = 0xffff_ffff_ffff_ffff
+        let front: u64 = npos
+        let back: u64 = npos
+        for pt in pl.points {
+            if source_point_index(src, pt) is .Some(idx) {
+                front = idx
+                break
+            }
+        }
+        let k = pl.points.len()
+        let ri = k
+        while ri > 0 {
+            ri -= 1
+            if source_point_index(src, pl.points[ri]) is .Some(idx) {
+                back = idx
+                break
+            }
+        }
+        let source_dir = orca.core.Point.new(0.0, 0.0)
+        if front == npos {
+            let best = 1.0e300
+            for i in 0..(src.len() - 1) {
+                let d = line_distance_to_squared(pl.points[0], src[i], src[i + 1])
+                if d < best {
+                    best = d
+                    front = i
+                }
+            }
+            back = front
+            source_dir = orca.core.Point.sub(src[front + 1], src[front])
+        } else {
+            let bi = if back + 1 < src.len() { back + 1 } else { src.len() - 1 }
+            let fi = if front > 0 { front - 1 } else { 0 }
+            source_dir = orca.core.Point.sub(src[bi], src[fi])
+        }
+        if front > back {
+            pl.reverse()
+            let tmp = front
+            front = back
+            back = tmp
+        } else if front == back {
+            let last = pl.points[pl.points.len() - 1]
+            let first = pl.points[0]
+            let d = orca.core.Point.sub(last, first)
+            if d.x * source_dir.x + d.y * source_dir.y < 0.0 {
+                pl.reverse()
+            }
+        }
+        let si = if front + 1 < src.len() { front + 1 } else { src.len() - 1 }
+        let seg = orca.core.Point.sub(src[si], src[front])
+        let first = pl.points[0]
+        let off = (first.x - src[front].x) * seg.x + (first.y - src[front].y) * seg.y
+        keys_front.push(front)
+        keys_offset.push(off)
+    }
+    let order = Vec.with_capacity<u64>(nf)
+    for i in 0..nf {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let fa = keys_front[a]
+        let fb = keys_front[b]
+        if fa < fb { .Less } else if fa > fb { .Greater } else {
+            let oa = keys_offset[a]
+            let ob = keys_offset[b]
+            if oa < ob { .Less } else if oa > ob { .Greater } else { .Equal }
+        }
+    }
+    let sorted = Vec.with_capacity<Polyline>(nf)
+    for idx in order {
+        sorted.push(fragments[idx].clone())
+    }
+    fragments.truncate(0)
+    for pl in move sorted {
+        fragments.push(pl)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+priv fn util_sq_i(x0: i64, y0: i64, x1: i64, y1: i64) -> IPolygon {
+    IPolygon.new([
+        IPoint.new(x0, y0),
+        IPoint.new(x1, y0),
+        IPoint.new(x1, y1),
+        IPoint.new(x0, y1),
+    ])
+}
+
+test "clip polygon with subject bbox" {
+    let sq = util_sq_i(0, 0, 10_000_000, 10_000_000)
+    let bbox = orca.core.BBox {
+        min: orca.core.Point.new(0.0, 0.0),
+        max: orca.core.Point.new(5_000_000.0, 5_000_000.0),
+    }
+    let clipped = clip_clipper_polygon_with_subject_bbox(sq.points, bbox, false)
+    assert clipped.len() == 4
+    let entire = clip_clipper_polygon_with_subject_bbox(sq.points, bbox, true)
+    assert entire.len() == 4
+    let outside = clip_clipper_polygon_with_subject_bbox(sq.points, orca.core.BBox {
+        min: orca.core.Point.new(20_000_000.0, 20_000_000.0),
+        max: orca.core.Point.new(30_000_000.0, 30_000_000.0),
+    }, false)
+    assert outside.len() == 0
+    let long_poly = IPolygon.new([
+        IPoint.new(0, 0),
+        IPoint.new(10_000_000, 0),
+        IPoint.new(20_000_000, 0),
+        IPoint.new(20_000_000, 10_000_000),
+        IPoint.new(0, 10_000_000),
+    ])
+    let trimmed = clip_clipper_polygon_with_subject_bbox(long_poly.points, bbox, false)
+    assert trimmed.len() == 4
+}
+
+test "tile expolygons" {
+    let exps = Vec.new<IExPolygon>()
+    for i in 0..8 {
+        let x = (i % 4).to_i64() * 10_000_000
+        let y = (i / 4).to_i64() * 10_000_000
+        exps.push(IExPolygon.new(util_sq_i(x, y, x + 5_000_000, y + 5_000_000), Vec.new<IPolygon>()))
+    }
+    let tiles = tile_expolygons_scaled(exps, 2)
+    assert tiles.len() == 4
+    let total = 0
+    for t in tiles {
+        total += t.members.len()
+    }
+    assert total == 8
+}
+
+test "interior point of square and thin sliver" {
+    let sq = util_sq_i(0, 0, 10_000_000, 10_000_000)
+    let pt = interior_point_scaled(sq)
+    let ok = if pt is .Some(p) {
+        IPolygon.contains_point(sq, p, false)
+    } else {
+        false
+    }
+    assert ok
+    let sliver = IPolygon.new([
+        IPoint.new(0, 0),
+        IPoint.new(10_000_000, 0),
+        IPoint.new(10_000_000, 1),
+        IPoint.new(0, 1),
+    ])
+    let none = interior_point_scaled(sliver)
+    assert none is .None
+}
+
+test "restore source path order" {
+    let src = Polyline.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+    ])
+    let f1 = Polyline.new([orca.core.Point.new(10.0, 5.0), orca.core.Point.new(10.0, 10.0)])
+    let f2 = Polyline.new([orca.core.Point.new(2.0, 0.0), orca.core.Point.new(6.0, 0.0)])
+    let frags = Vec.new<Polyline>()
+    frags.push(f1)
+    frags.push(f2)
+    restore_source_path_order(src, mut frags)
+    assert frags.len() == 2
+    assert (frags[0].points[0].x - 2.0).abs() < 1.0e-9
+    assert (frags[1].points[0].y - 5.0).abs() < 1.0e-9
+}

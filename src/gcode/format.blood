@@ -1,0 +1,219 @@
+/// G-code number formatting, ported from GCodeFormatter in libslic3r/GCodeWriter.cpp.
+namespace orca.gcode
+
+pub const F_EXPORT_DIGITS: u64 = 3
+
+pub fn pow10(n: u64) -> f64 {
+    let r: f64 = 1.0
+    let i = 0
+    while i < n {
+        r = r * 10.0
+        i = i + 1
+    }
+    r
+}
+
+/// Quantize a double to a resolution of the G-code (GCodeFormatter::quantize).
+pub fn quantize(v: f64, ndigits: u64) -> f64 {
+    let p = pow10(ndigits)
+    std.f64.round(v * p) / p
+}
+
+pub fn xyz_digits(high_precision: bool) -> u64 {
+    if high_precision { 4 } else { 3 }
+}
+
+pub fn e_digits(high_precision: bool) -> u64 {
+    if high_precision { 6 } else { 5 }
+}
+
+pub fn quantize_xyz(v: f64, high_precision: bool) -> f64 {
+    quantize(v, xyz_digits(high_precision))
+}
+
+pub fn quantize_e(v: f64, high_precision: bool) -> f64 {
+    quantize(v, e_digits(high_precision))
+}
+
+/// Formats one axis word exactly like GCodeFormatter::emit_axis: a leading
+/// space, the axis letter, then the fixed-point value with trailing zeros
+/// trimmed and the leading zero before the decimal point dropped
+/// (`" X39.31"`, `" Z.2"`, `" E-.7"`, `" F9000"`, `" X0"`).
+pub fn emit_axis(axis: str, v: f64, digits: u64) -> str {
+    let p = pow10(digits)
+    let vi = std.f64.round(v * p).to_i64()
+    let out = " "
+    std.text.push(mut out, axis)
+    if vi == 0 {
+        std.text.push(mut out, "0")
+        return out
+    }
+    let neg = vi < 0
+    let mag: u64 = if neg { (0 - vi).to_u64() } else { vi.to_u64() }
+    let ds = ""
+    std.text.push_u64(mut ds, mag)
+    let dlen = ds.len()
+    let int_len = if dlen > digits { dlen - digits } else { 0 }
+    let pad_zeros = if dlen < digits { digits - dlen } else { 0 }
+    // The fractional field always has `digits` positions: pad_zeros leading
+    // zeros followed by the last min(dlen, digits) digits of ds.
+    let frac_src_len = if dlen < digits { dlen } else { digits }
+    let frac_len = digits
+    while frac_len > 0 {
+        let pos = frac_len - 1
+        let digit: u8 = if pos < pad_zeros {
+            48u8
+        } else {
+            std.text.byte(ds, dlen - frac_src_len + (pos - pad_zeros))
+        }
+        if digit != 48u8 {
+            break
+        }
+        frac_len = frac_len - 1
+    }
+    if neg {
+        std.text.push(mut out, "-")
+    }
+    if int_len > 0 {
+        let i = 0
+        while i < int_len {
+            std.text.push_byte(mut out, std.text.byte(ds, i))
+            i = i + 1
+        }
+    } else if frac_len == 0 {
+        std.text.push(mut out, "0")
+    }
+    if frac_len > 0 {
+        std.text.push(mut out, ".")
+        let j = 0
+        while j < frac_len {
+            let digit: u8 = if j < pad_zeros {
+                48u8
+            } else {
+                std.text.byte(ds, dlen - frac_src_len + (j - pad_zeros))
+            }
+            std.text.push_byte(mut out, digit)
+            j = j + 1
+        }
+    }
+    out
+}
+
+pub fn emit_xy(x: f64, y: f64, high_precision: bool) -> str {
+    let d = xyz_digits(high_precision)
+    let s = emit_axis("X", x, d)
+    std.text.push(mut s, emit_axis("Y", y, d))
+    s
+}
+
+pub fn emit_xyz(x: f64, y: f64, z: f64, high_precision: bool) -> str {
+    let d = xyz_digits(high_precision)
+    let s = emit_axis("X", x, d)
+    std.text.push(mut s, emit_axis("Y", y, d))
+    std.text.push(mut s, emit_axis("Z", z, d))
+    s
+}
+
+pub fn emit_z(z: f64, high_precision: bool) -> str {
+    emit_axis("Z", z, xyz_digits(high_precision))
+}
+
+pub fn emit_e(e: f64, high_precision: bool) -> str {
+    emit_axis("E", e, e_digits(high_precision))
+}
+
+pub fn emit_f(speed: f64) -> str {
+    emit_axis("F", speed, F_EXPORT_DIGITS)
+}
+
+pub fn emit_ij(i: f64, j: f64, high_precision: bool) -> str {
+    let d = xyz_digits(high_precision)
+    let s = emit_axis("I", i, d)
+    std.text.push(mut s, emit_axis("J", j, d))
+    s
+}
+
+/// Appends ` ; comment` when comments are enabled and the comment is non-empty.
+pub fn emit_comment(mut out: str, allow_comments: bool, comment: str) {
+    if allow_comments && comment.len() > 0 {
+        std.text.push(mut out, " ; ")
+        std.text.push(mut out, comment)
+    }
+}
+
+/// Formats a G1 line: `G1` + words + optional comment + newline.
+pub fn g1_line(words: str, allow_comments: bool, comment: str) -> str {
+    let s = "G1"
+    std.text.push(mut s, words)
+    emit_comment(mut s, allow_comments, comment)
+    std.text.push(mut s, "\n")
+    s
+}
+
+/// Formats a G2/G3 arc line.
+pub fn g23_line(is_ccw: bool, words: str, allow_comments: bool, comment: str) -> str {
+    let s = if is_ccw { "G3" } else { "G2" }
+    std.text.push(mut s, words)
+    emit_comment(mut s, allow_comments, comment)
+    std.text.push(mut s, "\n")
+    s
+}
+
+/// `%g`-style short formatting used for `;WIDTH:` and `;HEIGHT:` comments.
+pub fn format_g(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, v, 6)
+    s
+}
+
+test "emit_axis matches GCodeFormatter" {
+    assert emit_axis("X", 39.31, 3) == " X39.31"
+    assert emit_axis("X", 20.69, 3) == " X20.69"
+    assert emit_axis("X", 39.77, 3) == " X39.77"
+    assert emit_axis("Z", 0.2, 3) == " Z.2"
+    assert emit_axis("Z", 0.0, 3) == " Z0"
+    assert emit_axis("Z", 0.4, 3) == " Z.4"
+    assert emit_axis("E", 0.61346, 5) == " E.61346"
+    assert emit_axis("E", 1.0, 5) == " E1"
+    assert emit_axis("E", -0.7, 5) == " E-.7"
+    assert emit_axis("E", -0.3, 5) == " E-.3"
+    assert emit_axis("E", 0.03104, 5) == " E.03104"
+    assert emit_axis("E", 0.0197, 5) == " E.0197"
+    assert emit_axis("F", 9000.0, 3) == " F9000"
+    assert emit_axis("F", 2400.0, 3) == " F2400"
+    assert emit_axis("F", 1800.0, 3) == " F1800"
+    assert emit_axis("F", 7210.738, 3) == " F7210.738"
+    assert emit_axis("X", -0.0004, 3) == " X0"
+    assert emit_axis("X", -0.4, 3) == " X-.4"
+    assert emit_axis("X", 100.0, 3) == " X100"
+    assert emit_axis("X", 0.04, 3) == " X.04"
+}
+
+test "quantize matches GCodeFormatter" {
+    assert quantize(0.2, 3) == 0.2
+    assert quantize(39.3104, 3) == 39.31
+    assert quantize(0.613456, 5) == 0.61346
+    assert quantize_xyz(1.23456, false) == 1.235
+    assert quantize_xyz(1.23456, true) == 1.2346
+    assert quantize_e(0.613456, false) == 0.61346
+    assert quantize_e(0.613456, true) == 0.613456
+}
+
+test "g1 line formatting" {
+    let w = emit_xy(39.31, 39.31, false)
+    std.text.push(mut w, emit_f(9000.0))
+    assert g1_line(w, true, "move to first perimeter point") == "G1 X39.31 Y39.31 F9000 ; move to first perimeter point\n"
+    let e = emit_xy(20.69, 39.31, false)
+    std.text.push(mut e, emit_e(0.61346, false))
+    assert g1_line(e, true, "perimeter") == "G1 X20.69 Y39.31 E.61346 ; perimeter\n"
+    assert g1_line(emit_e(1.0, false), true, " ; unretract") == "G1 E1 ;  ; unretract\n"
+    assert g1_line(emit_f(1800.0), true, "") == "G1 F1800\n"
+    assert g1_line(emit_f(1800.0), false, "x") == "G1 F1800\n"
+}
+
+test "format_g trims" {
+    assert format_g(0.462883) == "0.462883"
+    assert format_g(0.45) == "0.45"
+    assert format_g(0.2) == "0.2"
+    assert format_g(0.568452) == "0.568452"
+}

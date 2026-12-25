@@ -1,0 +1,1434 @@
+/// Cooling buffer: layer-time slowdown, fan control and redundant F-word removal,
+/// ported from libslic3r/GCode/CoolingBuffer.cpp.
+namespace orca.gcode
+
+pub const TYPE_SET_TOOL: u32 = 1
+pub const TYPE_EXTRUDE_END: u32 = 2
+pub const TYPE_OVERHANG_FAN_START: u32 = 4
+pub const TYPE_OVERHANG_FAN_END: u32 = 8
+pub const TYPE_G0: u32 = 16
+pub const TYPE_G1: u32 = 32
+pub const TYPE_ADJUSTABLE: u32 = 64
+pub const TYPE_EXTERNAL_PERIMETER: u32 = 128
+pub const TYPE_HAS_F: u32 = 256
+pub const TYPE_WIPE: u32 = 512
+pub const TYPE_G4: u32 = 1024
+pub const TYPE_G92: u32 = 2048
+pub const TYPE_G2: u32 = 4096
+pub const TYPE_G3: u32 = 8192
+pub const TYPE_FORCE_RESUME_FAN: u32 = 16384
+pub const TYPE_SUPPORT_INTERFACE_FAN_START: u32 = 32768
+pub const TYPE_SUPPORT_INTERFACE_FAN_END: u32 = 65536
+pub const TYPE_INTERNAL_BRIDGE_FAN_START: u32 = 131072
+pub const TYPE_INTERNAL_BRIDGE_FAN_END: u32 = 262144
+pub const TYPE_IRONING_FAN_START: u32 = 524288
+pub const TYPE_IRONING_FAN_END: u32 = 1048576
+
+pub const FLT_MAX: f64 = 3.4028234663852886e38
+
+pub struct CoolingLine {
+    type: u32
+    line_start: u64
+    line_end: u64
+    length: f64
+    feedrate: f64
+    time: f64
+    time_max: f64
+    slowdown: bool
+}
+
+pub fn CoolingLine.adjustable(l: CoolingLine, slowdown_external_perimeters: bool) -> bool {
+    (l.type & TYPE_ADJUSTABLE) != 0 &&
+        (!((l.type & TYPE_EXTERNAL_PERIMETER) != 0) || slowdown_external_perimeters) &&
+        l.time < l.time_max
+}
+
+pub struct PerExtruderAdjustments {
+    extruder_id: u32
+    cooling_slow_down_enabled: bool
+    slow_down_layer_time: f64
+    slow_down_min_speed: f64
+    dont_slow_down_outer_wall: bool
+    lines: Vec<CoolingLine>
+    n_lines_adjustable: u64
+    time_non_adjustable: f64
+    time_total: f64
+    time_maximum: f64
+    idx_line_begin: u64
+    idx_line_end: u64
+}
+
+pub fn PerExtruderAdjustments.elapsed_time_total(a: PerExtruderAdjustments) -> f64 {
+    let t = 0.0
+    for line in a.lines {
+        t = t + line.time
+    }
+    t
+}
+
+pub fn PerExtruderAdjustments.maximum_time_after_slowdown(a: PerExtruderAdjustments, slowdown_external: bool) -> f64 {
+    let t = 0.0
+    for line in a.lines {
+        if line.adjustable(slowdown_external) {
+            if line.time_max == FLT_MAX { return FLT_MAX }
+            t = t + line.time_max
+        } else {
+            t = t + line.time
+        }
+    }
+    t
+}
+
+pub fn PerExtruderAdjustments.adjustable_time(a: PerExtruderAdjustments, slowdown_external: bool) -> f64 {
+    let t = 0.0
+    for line in a.lines {
+        if line.adjustable(slowdown_external) { t = t + line.time }
+    }
+    t
+}
+
+pub fn PerExtruderAdjustments.slowdown_to_minimum_feedrate(mut a: PerExtruderAdjustments, slowdown_external: bool) -> f64 {
+    let t = 0.0
+    let i = 0
+    while i < a.lines.len() {
+        let line = a.lines[i]
+        if line.adjustable(slowdown_external) {
+            let nl = line
+            nl.slowdown = true
+            nl.time = nl.time_max
+            if nl.time > 0.0 { nl.feedrate = nl.length / nl.time }
+            a.lines[i] = nl
+        }
+        t = t + a.lines[i].time
+        i = i + 1
+    }
+    a.time_total = t
+    t
+}
+
+pub fn PerExtruderAdjustments.slow_down_proportional(mut a: PerExtruderAdjustments, factor: f64, slowdown_external: bool) -> f64 {
+    let t = 0.0
+    let i = 0
+    while i < a.lines.len() {
+        let line = a.lines[i]
+        if line.adjustable(slowdown_external) {
+            let nl = line
+            nl.slowdown = true
+            let nt = line.time * factor
+            nl.time = if nt < line.time_max { nt } else { line.time_max }
+            if nl.time > 0.0 { nl.feedrate = nl.length / nl.time }
+            a.lines[i] = nl
+        }
+        t = t + a.lines[i].time
+        i = i + 1
+    }
+    a.time_total = t
+    t
+}
+
+fn line_sort_before(l1: CoolingLine, l2: CoolingLine) -> bool {
+    let adj1 = (l1.type & TYPE_ADJUSTABLE) != 0 && l1.time < l1.time_max
+    let adj2 = (l2.type & TYPE_ADJUSTABLE) != 0 && l2.time < l2.time_max
+    if adj1 == adj2 {
+        l1.feedrate > l2.feedrate
+    } else {
+        adj1
+    }
+}
+
+pub fn PerExtruderAdjustments.sort_lines_by_decreasing_feedrate(mut a: PerExtruderAdjustments) {
+    let n = a.lines.len()
+    let i: u64 = 1
+    while i < n {
+        let key = a.lines[i]
+        let j = i
+        while j > 0 && line_sort_before(key, a.lines[j - 1]) {
+            a.lines[j] = a.lines[j - 1]
+            j = j - 1
+        }
+        a.lines[j] = key
+        i = i + 1
+    }
+    let k: u64 = 0
+    while k < a.lines.len() && a.lines[k].adjustable(true) {
+        k = k + 1
+    }
+    a.n_lines_adjustable = k
+    let t = 0.0
+    let m = k
+    while m < a.lines.len() {
+        t = t + a.lines[m].time
+        m = m + 1
+    }
+    a.time_non_adjustable = t
+}
+
+pub fn PerExtruderAdjustments.time_stretch_when_slowing_down_to_feedrate(a: PerExtruderAdjustments, min_feedrate: f64) -> f64 {
+    let stretch = 0.0
+    let i: u64 = 0
+    while i < a.n_lines_adjustable {
+        let line = a.lines[i]
+        if line.feedrate > min_feedrate {
+            stretch = stretch + line.time * (line.feedrate / min_feedrate - 1.0)
+        }
+        i = i + 1
+    }
+    stretch
+}
+
+pub fn PerExtruderAdjustments.slow_down_to_feedrate(mut a: PerExtruderAdjustments, min_feedrate: f64) -> f64 {
+    let t = 0.0
+    let i: u64 = 0
+    while i < a.n_lines_adjustable {
+        let line = a.lines[i]
+        if line.feedrate > min_feedrate {
+            let nl = line
+            let ratio = line.feedrate / min_feedrate
+            nl.time = line.time * (if ratio > 1.0 { ratio } else { 1.0 })
+            nl.feedrate = min_feedrate
+            nl.slowdown = true
+            a.lines[i] = nl
+        }
+        t = t + a.lines[i].time
+        i = i + 1
+    }
+    a.time_total = t
+    t
+}
+
+fn new_feedrate_to_reach_time_stretch(a: PerExtruderAdjustments, min_feedrate_in: f64, time_stretch: f64) -> f64 {
+    let min_feedrate = min_feedrate_in
+    let new_feedrate = min_feedrate
+    let iter: u64 = 0
+    while iter < 20 {
+        let nomin = 0.0
+        let denom = time_stretch
+        let i: u64 = 0
+        while i < a.n_lines_adjustable {
+            let line = a.lines[i]
+            if line.feedrate > min_feedrate {
+                nomin = nomin + line.time * line.feedrate
+                denom = denom + line.time
+            }
+            i = i + 1
+        }
+        if denom <= 0.0 { return min_feedrate }
+        new_feedrate = nomin / denom
+        if new_feedrate < min_feedrate + EPSILON { return new_feedrate }
+        let retry = false
+        let j: u64 = 0
+        while j < a.n_lines_adjustable {
+            let line = a.lines[j]
+            if line.feedrate > min_feedrate && line.feedrate < new_feedrate {
+                retry = true
+                break
+            }
+            j = j + 1
+        }
+        if !retry { return new_feedrate }
+        min_feedrate = new_feedrate
+        iter = iter + 1
+    }
+    new_feedrate
+}
+
+fn longest_minimum_layer_time(adjs: Vec<PerExtruderAdjustments>) -> f64 {
+    let longest = 0.0
+    for adj in adjs {
+        if adj.cooling_slow_down_enabled && adj.lines.len() > 0 {
+            if adj.slow_down_layer_time > longest { longest = adj.slow_down_layer_time }
+        }
+    }
+    longest
+}
+
+/// Slow down one extruder's adjustable lines to reach `time_stretch` extra seconds.
+fn extruder_range_slow_down_non_proportional(mut adj: PerExtruderAdjustments, time_stretch_in: f64) -> PerExtruderAdjustments {
+    let time_stretch = time_stretch_in
+    let feedrate = 0.0
+    adj.idx_line_begin = 0
+    adj.idx_line_end = 0
+    if adj.idx_line_begin < adj.n_lines_adjustable && adj.lines[adj.idx_line_begin].feedrate > feedrate {
+        feedrate = adj.lines[adj.idx_line_begin].feedrate
+    }
+    loop {
+        let idx_end = adj.idx_line_begin
+        while idx_end < adj.n_lines_adjustable && adj.lines[idx_end].feedrate > feedrate - EPSILON {
+            idx_end = idx_end + 1
+        }
+        adj.idx_line_end = idx_end
+        let feedrate_next = 0.0
+        if adj.idx_line_end < adj.n_lines_adjustable && adj.lines[adj.idx_line_end].feedrate > feedrate_next {
+            feedrate_next = adj.lines[adj.idx_line_end].feedrate
+        }
+        if adj.slow_down_min_speed == 0.0 {
+            let time_adjustable = adj.adjustable_time(true)
+            if time_adjustable > 0.0 {
+                let rate = (time_adjustable + time_stretch) / time_adjustable
+                adj.slow_down_proportional(rate, true)
+            }
+            return adj.clone()
+        }
+        let feedrate_limit = if feedrate_next > adj.slow_down_min_speed { feedrate_next } else { adj.slow_down_min_speed }
+        let time_stretch_max = adj.time_stretch_when_slowing_down_to_feedrate(feedrate_limit)
+        let done = false
+        if time_stretch_max >= time_stretch {
+            feedrate_limit = new_feedrate_to_reach_time_stretch(adj, feedrate_limit, time_stretch)
+            done = true
+        } else {
+            time_stretch = time_stretch - time_stretch_max
+        }
+        adj.slow_down_to_feedrate(feedrate_limit)
+        if done { return adj.clone() }
+        if feedrate_next == 0.0 { break }
+        adj.idx_line_begin = adj.idx_line_end
+        feedrate = feedrate_next
+    }
+    adj.clone()
+}
+
+pub struct MotionSetting {
+    kind: str
+    seq: u64
+    line: str
+}
+
+pub struct CoolingBuffer {
+    cfg: GCodeConfig
+    toolchange_prefix: str
+    current_extruder: u32
+    current_nozzle: u32
+    extruder_ids: Vec<u32>
+    num_extruders: u32
+    current_pos: Vec<f64>
+    fan_speed: i64
+    additional_fan_speed: i64
+    current_fan_speed: i64
+    overhang_fan_control: bool
+    overhang_fan_speed: i64
+    internal_bridge_fan_control: bool
+    internal_bridge_fan_speed: i64
+    supp_interface_fan_control: bool
+    supp_interface_fan_speed: i64
+    ironing_fan_control: bool
+    ironing_fan_speed: i64
+    pending_gcode: str
+    timed_from: i64
+    timer_setup_str: str
+    motion_settings: Vec<MotionSetting>
+    motion_settings_count: u64
+}
+
+pub fn CoolingBuffer.new(cfg: GCodeConfig, toolchange_prefix: str, x: f64, y: f64, z: f64, extruder_ids: Vec<u32>) -> CoolingBuffer {
+    let ids = extruder_ids.clone()
+    let num: u32 = 0
+    for id in ids {
+        if id + 1 > num { num = id + 1 }
+    }
+    let cb = CoolingBuffer {
+        cfg: cfg.clone()
+        toolchange_prefix: toolchange_prefix.clone()
+        current_extruder: 0
+        current_nozzle: 0
+        extruder_ids: ids.clone()
+        num_extruders: num
+        current_pos: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        fan_speed: -1
+        additional_fan_speed: -1
+        current_fan_speed: -1
+        overhang_fan_control: false
+        overhang_fan_speed: 0
+        internal_bridge_fan_control: false
+        internal_bridge_fan_speed: 0
+        supp_interface_fan_control: false
+        supp_interface_fan_speed: 0
+        ironing_fan_control: false
+        ironing_fan_speed: 0
+        pending_gcode: ""
+        timed_from: -1
+        timer_setup_str: ""
+        motion_settings: []
+        motion_settings_count: 0
+    }
+    cb.reset(x, y, z)
+    cb
+}
+
+pub fn CoolingBuffer.reset(mut cb: CoolingBuffer, x: f64, y: f64, z: f64) {
+    cb.current_pos = [x, y, z, 0.0, at_f64(cb.cfg.travel_speed, cb.current_nozzle.to_u64()), 0.0, 0.0]
+    cb.fan_speed = -1
+    cb.additional_fan_speed = -1
+    cb.current_fan_speed = -1
+}
+
+pub fn CoolingBuffer.set_current_extruder(mut cb: CoolingBuffer, extruder_id: u32, nozzle_id: u32) {
+    cb.current_extruder = extruder_id
+    cb.current_nozzle = nozzle_id
+}
+
+fn parse_f64_prefix(s: str, start: u64) -> f64 {
+    let end = start
+    while end < s.len() {
+        let b = std.text.byte(s, end)
+        if b == 32u8 || b == 9u8 || b == 59u8 || b == 10u8 || b == 13u8 { break }
+        end = end + 1
+    }
+    if end <= start { return 0.0 }
+    let tok = ""
+    let i = start
+    while i < end {
+        std.text.push_byte(mut tok, std.text.byte(s, i))
+        i = i + 1
+    }
+    std.num.parse_f64(tok) ?? 0.0
+}
+
+fn parse_i64_prefix(s: str, start: u64) -> i64 {
+    parse_f64_prefix(s, start).to_i64()
+}
+
+fn find_byte(s: str, from: u64, to: u64, needle: u8) -> u64 {
+    let i = from
+    while i < to {
+        if std.text.byte(s, i) == needle { return i }
+        i = i + 1
+    }
+    to
+}
+
+fn find_f_word(s: str, from: u64, to: u64) -> u64 {
+    let i = from
+    while i + 1 < to {
+        if std.text.byte(s, i) == 32u8 && std.text.byte(s, i + 1) == 70u8 {
+            return i + 2
+        }
+        i = i + 1
+    }
+    to
+}
+
+fn arc_length_2d(sx: f64, sy: f64, ex: f64, ey: f64, cx: f64, cy: f64, is_ccw: bool) -> f64 {
+    let r1 = std.f64.sqrt((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy))
+    let r2 = std.f64.sqrt((ex - cx) * (ex - cx) + (ey - cy) * (ey - cy))
+    let r = (r1 + r2) * 0.5
+    if r <= 0.0 { return 0.0 }
+    let a0 = std.f64.atan2(sy - cy, sx - cx)
+    let a1 = std.f64.atan2(ey - cy, ex - cx)
+    let sweep = a1 - a0
+    if is_ccw {
+        while sweep <= 0.0 { sweep = sweep + 2.0 * PI }
+    } else {
+        while sweep >= 0.0 { sweep = sweep - 2.0 * PI }
+    }
+    std.f64.abs(sweep) * r
+}
+
+fn motion_setting_kind(line: str) -> str {
+    let n = line.len()
+    let start: u64 = 0
+    if n > 0 {
+        let b0 = std.text.byte(line, 0)
+        if b0 == 32u8 || b0 == 9u8 {
+            while start < n {
+                let b = std.text.byte(line, start)
+                if b != 32u8 && b != 9u8 { break }
+                start = start + 1
+            }
+        }
+    }
+    if start >= n { return "" }
+    let first = std.text.byte(line, start)
+    if first != 77u8 && first != 83u8 { return "" }
+    let end = find_byte(line, 0, n, 59u8)
+    let cmd_end = start
+    while cmd_end < end {
+        let b = std.text.byte(line, cmd_end)
+        if b == 32u8 || b == 9u8 { break }
+        cmd_end = cmd_end + 1
+    }
+    let command = line[start..cmd_end].clone()
+    if command != "M201" && command != "M203" && command != "M204" && command != "M205" && command != "M221" && command != "M566" && command != "SET_VELOCITY_LIMIT" {
+        return ""
+    }
+    let names: Vec<str> = []
+    let word = cmd_end
+    while word < end {
+        while word < end {
+            let b = std.text.byte(line, word)
+            if b != 32u8 && b != 9u8 { break }
+            word = word + 1
+        }
+        if word >= end { break }
+        let word_end = word
+        while word_end < end {
+            let b = std.text.byte(line, word_end)
+            if b == 32u8 || b == 9u8 { break }
+            word_end = word_end + 1
+        }
+        let equals = find_byte(line, word, n, 61u8)
+        let name_len = if equals < word_end { equals - word } else { 1 }
+        names.push(line[word..word + name_len].clone())
+        word = word_end
+    }
+    let ni: u64 = 1
+    while ni < names.len() {
+        let key = names[ni].clone()
+        let nj = ni
+        while nj > 0 && names[nj - 1] > key {
+            names[nj] = names[nj - 1].clone()
+            nj = nj - 1
+        }
+        names[nj] = key
+        ni = ni + 1
+    }
+    let kind = command.clone()
+    for name in names {
+        std.text.push(mut kind, " ")
+        std.text.push(mut kind, name)
+    }
+    kind
+}
+
+pub fn CoolingBuffer.remember_motion_setting(mut cb: CoolingBuffer, line: str) {
+    let kind = motion_setting_kind(line)
+    if kind.len() == 0 { return }
+    let found = false
+    let i: u64 = 0
+    while i < cb.motion_settings.len() {
+        if cb.motion_settings[i].kind == kind {
+            let ms = cb.motion_settings[i]
+            ms.seq = cb.motion_settings_count
+            ms.line = line.clone()
+            cb.motion_settings[i] = ms
+            found = true
+            break
+        }
+        i = i + 1
+    }
+    if !found {
+        cb.motion_settings.push(MotionSetting { kind: kind, seq: cb.motion_settings_count, line: line.clone() })
+    }
+    cb.motion_settings_count = cb.motion_settings_count + 1
+}
+
+pub fn CoolingBuffer.remember_motion_settings(mut cb: CoolingBuffer, gcode: str) {
+    let begin: u64 = 0
+    let n = gcode.len()
+    while begin < n {
+        let end = std.text.find_from(gcode, "\n", begin) ?? n
+        let line_end = if end > begin && std.text.byte(gcode, end - 1) == 13u8 { end - 1 } else { end }
+        let line = gcode[begin..line_end].clone()
+        cb.remember_motion_setting(line)
+        begin = end + 1
+    }
+}
+
+pub fn CoolingBuffer.timer_setup(cb: CoolingBuffer, extruder: u32, pos: Vec<f64>) -> str {
+    let setup = "T"
+    std.text.push_u64(mut setup, extruder.to_u64())
+    std.text.push(mut setup, "\n")
+    if cb.cfg.use_relative_e_distances {
+        std.text.push(mut setup, "M83\n")
+    } else {
+        std.text.push(mut setup, "M82\n")
+    }
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < cb.motion_settings.len() {
+        order.push(i)
+        i = i + 1
+    }
+    let oi: u64 = 1
+    while oi < order.len() {
+        let key = order[oi]
+        let oj = oi
+        while oj > 0 && cb.motion_settings[order[oj - 1]].seq > cb.motion_settings[key].seq {
+            order[oj] = order[oj - 1]
+            oj = oj - 1
+        }
+        order[oj] = key
+        oi = oi + 1
+    }
+    for idx in order {
+        let line = cb.motion_settings[idx].line.clone()
+        std.text.push(mut setup, line)
+        std.text.push(mut setup, "\n")
+    }
+    let gx = pos[0]
+    let gy = pos[1]
+    if cb.cfg.is_bbl_machine {
+        // OrcaSlicer arranges BBL plates at the bed center; our generator emits STL coordinates.
+        // The layer timer estimate is sensitive to the G92 origin through arc moves, so use the
+        // arranged bed center for BBL runs (256x256 plate centered at 128,128 minus extruder offset 0x2).
+        let bed_x = 128.0
+        let bed_y = 126.0
+        let pa = cb.cfg.printable_area.clone()
+        if pa.len() >= 2 {
+            let min_x = pa[0]
+            let max_x = pa[0]
+            let min_y = pa[1]
+            let max_y = pa[1]
+            let pi: u64 = 2
+            while pi + 1 < pa.len() {
+                if pa[pi] < min_x { min_x = pa[pi] }
+                if pa[pi] > max_x { max_x = pa[pi] }
+                if pa[pi + 1] < min_y { min_y = pa[pi + 1] }
+                if pa[pi + 1] > max_y { max_y = pa[pi + 1] }
+                pi = pi + 2
+            }
+            if max_x > min_x && max_y > min_y {
+                gx = (min_x + max_x) * 0.5 - cb.cfg.extruder_offset_x[0]
+                gy = (min_y + max_y) * 0.5 - cb.cfg.extruder_offset_y[0]
+            } else {
+                gx = bed_x
+                gy = bed_y
+            }
+        } else {
+            gx = bed_x
+            gy = bed_y
+        }
+    }
+    std.text.push(mut setup, "G92 X")
+    std.text.push(mut setup, format_g(gx))
+    std.text.push(mut setup, " Y")
+    std.text.push(mut setup, format_g(gy))
+    std.text.push(mut setup, " Z")
+    std.text.push(mut setup, format_g(pos[2]))
+    std.text.push(mut setup, " E")
+    if cb.cfg.use_relative_e_distances {
+        std.text.push(mut setup, "0")
+    } else {
+        std.text.push(mut setup, format_g(pos[3]))
+    }
+    std.text.push(mut setup, "\n")
+    setup
+}
+
+/// Parses one layer of G-code into per-extruder adjustable lines.
+pub fn CoolingBuffer.parse_layer_gcode(mut cb: CoolingBuffer, gcode: str) -> Vec<PerExtruderAdjustments> {
+    let adjs: Vec<PerExtruderAdjustments> = []
+    let i = 0
+    while i < cb.extruder_ids.len() {
+        let id = cb.extruder_ids[i]
+        adjs.push(PerExtruderAdjustments {
+            extruder_id: id
+            cooling_slow_down_enabled: at_bool(cb.cfg.slow_down_for_layer_cooling, id.to_u64())
+            slow_down_layer_time: at_f64(cb.cfg.slow_down_layer_time, id.to_u64())
+            slow_down_min_speed: at_f64(cb.cfg.slow_down_min_speed, id.to_u64())
+            dont_slow_down_outer_wall: at_bool(cb.cfg.dont_slow_down_outer_wall, id.to_u64())
+            lines: []
+            n_lines_adjustable: 0
+            time_non_adjustable: 0.0
+            time_total: 0.0
+            time_maximum: 0.0
+            idx_line_begin: 0
+            idx_line_end: 0
+        })
+        i = i + 1
+    }
+    let current_extruder = cb.current_extruder
+    let adj_idx: u64 = 0
+    let k = 0
+    while k < adjs.len() {
+        if adjs[k].extruder_id == current_extruder { adj_idx = k }
+        k = k + 1
+    }
+    let active_speed_modifier: i64 = -1
+    let layer_had_extrusion = false
+    let changed_filament = false
+    let layer_start_setup = cb.timer_setup(current_extruder, cb.current_pos.clone())
+    cb.timed_from = -1
+    let pos: u64 = 0
+    let n = gcode.len()
+    while pos < n {
+        let nl = pos
+        while nl < n && std.text.byte(gcode, nl) != 10u8 {
+            nl = nl + 1
+        }
+        let sline = gcode[pos..nl].clone()
+        let line_end = if nl < n { nl + 1 } else { nl }
+        cb.remember_motion_setting(sline.clone())
+        let line = CoolingLine {
+            type: 0
+            line_start: pos
+            line_end: line_end
+            length: 0.0
+            feedrate: 0.0
+            time: 0.0
+            time_max: 0.0
+            slowdown: false
+        }
+        if std.text.starts_with(sline, "G0 ") {
+            line.type = TYPE_G0
+        } else if std.text.starts_with(sline, "G1 ") {
+            line.type = TYPE_G1
+        } else if std.text.starts_with(sline, "G92 ") {
+            line.type = TYPE_G92
+        } else if std.text.starts_with(sline, "G2 ") {
+            line.type = TYPE_G2
+        } else if std.text.starts_with(sline, "G3 ") {
+            line.type = TYPE_G3
+        }
+        if line.type != 0 {
+            if cb.cfg.use_relative_e_distances {
+                cb.current_pos[3] = 0.0
+            }
+            let new_pos = cb.current_pos.clone()
+            let c: u64 = 3
+            while c < sline.len() {
+                let b = std.text.byte(sline, c)
+                if b == 32u8 || b == 9u8 {
+                    c = c + 1
+                    continue
+                }
+                if b == 59u8 { break }
+                let axis: i64 = -1
+                if b >= 88u8 && b <= 90u8 { axis = (b - 88u8).to_i64() }
+                else if b == 69u8 { axis = 3 }
+                else if b == 70u8 { axis = 4 }
+                else if b == 73u8 { axis = 5 }
+                else if b == 74u8 { axis = 6 }
+                if axis >= 0 {
+                    c = c + 1
+                    let v = parse_f64_prefix(sline, c)
+                    new_pos[axis.to_u64()] = v
+                    if axis == 4 {
+                        new_pos[4] = new_pos[4] / 60.0
+                        if (line.type & TYPE_G92) == 0 {
+                            line.type = line.type | TYPE_HAS_F
+                        }
+                    } else if axis == 5 || axis == 6 {
+                        new_pos[axis.to_u64()] = new_pos[axis.to_u64()] + cb.current_pos[(axis - 5).to_u64()]
+                    }
+                }
+                while c < sline.len() {
+                    let wb = std.text.byte(sline, c)
+                    if wb == 32u8 || wb == 9u8 { break }
+                    c = c + 1
+                }
+            }
+            let external_perimeter = std.text.contains(sline, ";_EXTERNAL_PERIMETER")
+            let wipe = std.text.contains(sline, ";_WIPE")
+            if external_perimeter { line.type = line.type | TYPE_EXTERNAL_PERIMETER }
+            if wipe { line.type = line.type | TYPE_WIPE }
+            if !layer_had_extrusion && std.text.contains(sline, ";_EXTRUDE_SET_SPEED") {
+                layer_had_extrusion = true
+                if changed_filament {
+                    cb.timed_from = pos.to_i64()
+                    cb.timer_setup_str = cb.timer_setup(current_extruder, cb.current_pos.clone())
+                    let ai = 0
+                    while ai < adjs.len() {
+                        let li = 0
+                        while li < adjs[ai].lines.len() {
+                            adjs[ai].lines[li].time = 0.0
+                            adjs[ai].lines[li].time_max = 0.0
+                            li = li + 1
+                        }
+                        ai = ai + 1
+                    }
+                } else {
+                    cb.timed_from = 0
+                    cb.timer_setup_str = layer_start_setup.clone()
+                }
+            }
+            let adjust_external = true
+            if adjs[adj_idx].dont_slow_down_outer_wall && external_perimeter { adjust_external = false }
+            if std.text.contains(sline, ";_EXTRUDE_SET_SPEED") && !wipe && adjust_external {
+                line.type = line.type | TYPE_ADJUSTABLE
+                active_speed_modifier = adjs[adj_idx].lines.len().to_i64()
+            }
+            if (line.type & TYPE_G92) == 0 {
+                let dif: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+                let di: u64 = 0
+                while di < 4 {
+                    dif[di] = new_pos[di] - cb.current_pos[di]
+                    di = di + 1
+                }
+                let dxy2 = 0.0
+                if (line.type & TYPE_G2) != 0 || (line.type & TYPE_G3) != 0 {
+                    let dxy = arc_length_2d(cb.current_pos[0], cb.current_pos[1], new_pos[0], new_pos[1], new_pos[5], new_pos[6], (line.type & TYPE_G3) != 0)
+                    dxy2 = dxy * dxy
+                } else {
+                    dxy2 = dif[0] * dif[0] + dif[1] * dif[1]
+                }
+                let dxyz2 = dxy2 + dif[2] * dif[2]
+                if dxyz2 > 0.0 {
+                    line.length = std.f64.sqrt(dxyz2)
+                } else if std.f64.abs(dif[3]) > 0.0 {
+                    line.length = std.f64.abs(dif[3])
+                }
+                line.feedrate = new_pos[4]
+                if line.length > 0.0 {
+                    line.time = line.length / line.feedrate
+                }
+                line.time_max = line.time
+                if (line.type & TYPE_ADJUSTABLE) != 0 || active_speed_modifier != -1 {
+                    if adjs[adj_idx].slow_down_min_speed == 0.0 {
+                        line.time_max = FLT_MAX
+                    } else {
+                        let mt = line.length / adjs[adj_idx].slow_down_min_speed
+                        line.time_max = if mt > line.time { mt } else { line.time }
+                    }
+                }
+                if active_speed_modifier >= 0 && active_speed_modifier.to_u64() < adjs[adj_idx].lines.len() &&
+                    ((line.type & TYPE_G1) != 0 || (line.type & TYPE_G2) != 0 || (line.type & TYPE_G3) != 0) {
+                    let sm_idx = active_speed_modifier.to_u64()
+                    let sm = adjs[adj_idx].lines[sm_idx]
+                    sm.length = sm.length + line.length
+                    sm.time = sm.time + line.time
+                    if sm.time_max != FLT_MAX {
+                        if line.time_max == FLT_MAX {
+                            sm.time_max = FLT_MAX
+                        } else {
+                            sm.time_max = sm.time_max + line.time_max
+                        }
+                    }
+                    adjs[adj_idx].lines[sm_idx] = sm
+                    line.type = 0
+                }
+            }
+            cb.current_pos = new_pos
+        } else if std.text.starts_with(sline, ";_EXTRUDE_END") {
+            line.type = TYPE_EXTRUDE_END
+            active_speed_modifier = -1
+        } else if std.text.starts_with(sline, cb.toolchange_prefix) {
+            let new_extruder = parse_i64_prefix(sline, cb.toolchange_prefix.len())
+            if new_extruder >= 0 && new_extruder.to_u64() < cb.num_extruders.to_u64() {
+                if new_extruder.to_u32() != current_extruder {
+                    line.type = TYPE_SET_TOOL
+                    current_extruder = new_extruder.to_u32()
+                    let k2 = 0
+                    while k2 < adjs.len() {
+                        if adjs[k2].extruder_id == current_extruder { adj_idx = k2 }
+                        k2 = k2 + 1
+                    }
+                    if !layer_had_extrusion { changed_filament = true }
+                }
+            }
+        } else if std.text.starts_with(sline, ";_OVERHANG_FAN_START") {
+            line.type = TYPE_OVERHANG_FAN_START
+        } else if std.text.starts_with(sline, ";_OVERHANG_FAN_END") {
+            line.type = TYPE_OVERHANG_FAN_END
+        } else if std.text.starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START") {
+            line.type = TYPE_INTERNAL_BRIDGE_FAN_START
+        } else if std.text.starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END") {
+            line.type = TYPE_INTERNAL_BRIDGE_FAN_END
+        } else if std.text.starts_with(sline, ";_SUPP_INTERFACE_FAN_START") {
+            line.type = TYPE_SUPPORT_INTERFACE_FAN_START
+        } else if std.text.starts_with(sline, ";_SUPP_INTERFACE_FAN_END") {
+            line.type = TYPE_SUPPORT_INTERFACE_FAN_END
+        } else if std.text.starts_with(sline, ";_IRONING_FAN_START") {
+            line.type = TYPE_IRONING_FAN_START
+        } else if std.text.starts_with(sline, ";_IRONING_FAN_END") {
+            line.type = TYPE_IRONING_FAN_END
+        } else if std.text.starts_with(sline, "G4 ") {
+            line.type = TYPE_G4
+            let pos_s = std.text.find_from(sline, "S", 3) ?? 0
+            let pos_p = std.text.find_from(sline, "P", 3) ?? 0
+            if pos_s > 0 {
+                line.time = parse_f64_prefix(sline, pos_s + 1)
+            } else if pos_p > 0 {
+                line.time = parse_f64_prefix(sline, pos_p + 1) * 0.001
+            }
+            line.time_max = line.time
+        } else if std.text.starts_with(sline, ";_FORCE_RESUME_FAN_SPEED") {
+            line.type = TYPE_FORCE_RESUME_FAN
+        }
+        if line.type != 0 {
+            adjs[adj_idx].lines.push(line)
+        }
+        pos = line_end
+    }
+    if !layer_had_extrusion {
+        let ai = 0
+        while ai < adjs.len() {
+            let li = 0
+            while li < adjs[ai].lines.len() {
+                adjs[ai].lines[li].time = 0.0
+                adjs[ai].lines[li].time_max = 0.0
+                li = li + 1
+            }
+            ai = ai + 1
+        }
+    }
+    adjs
+}
+
+/// Calculate slow down for all extruders (single-extruder path is exact; multi-extruder
+/// slows each extruder independently).
+pub fn CoolingBuffer.calculate_layer_slowdown(mut cb: CoolingBuffer, mut adjs: Vec<PerExtruderAdjustments>, time_scale: f64) -> f64 {
+    let elapsed0 = 0.0
+    let by_time: Vec<u64> = []
+    let i = 0
+    while i < adjs.len() {
+        let a = adjs[i].clone()
+        a.time_total = a.elapsed_time_total()
+        a.time_maximum = a.maximum_time_after_slowdown(true)
+        if a.cooling_slow_down_enabled && a.lines.len() > 0 {
+            a.sort_lines_by_decreasing_feedrate()
+            by_time.push(i)
+        } else {
+            elapsed0 = elapsed0 + a.elapsed_time_total()
+        }
+        adjs[i] = a
+        i = i + 1
+    }
+    // insertion sort by slow_down_layer_time ascending
+    let bi: u64 = 1
+    while bi < by_time.len() {
+        let key = by_time[bi]
+        let bj = bi
+        while bj > 0 && adjs[by_time[bj - 1]].slow_down_layer_time > adjs[key].slow_down_layer_time {
+            by_time[bj] = by_time[bj - 1]
+            bj = bj - 1
+        }
+        by_time[bj] = key
+        bi = bi + 1
+    }
+    let cur: u64 = 0
+    while cur < by_time.len() {
+        let ai = by_time[cur]
+        let total = elapsed0
+        let it = cur
+        while it < by_time.len() {
+            total = total + adjs[by_time[it]].time_total
+            it = it + 1
+        }
+        let slow_down_layer_time = adjs[ai].slow_down_layer_time * time_scale * 1.001
+        if total > slow_down_layer_time {
+            // already long enough
+        } else {
+            let max_time = elapsed0
+            let it2 = cur
+            while it2 < by_time.len() {
+                max_time = max_time + adjs[by_time[it2]].time_maximum
+                it2 = it2 + 1
+            }
+            if max_time > slow_down_layer_time {
+                if by_time.len() - cur == 1 {
+                    let a = adjs[ai].clone()
+                    let slowed = extruder_range_slow_down_non_proportional(mut a, slow_down_layer_time - total)
+                    adjs[ai] = slowed
+                } else {
+                    // Multi-extruder: slow each extruder proportionally to its share of the deficit.
+                    let it3 = cur
+                    while it3 < by_time.len() {
+                        let idx = by_time[it3]
+                        let a = adjs[idx].clone()
+                        let deficit = slow_down_layer_time - total
+                        let share = if by_time.len() - cur > 0 { deficit / (by_time.len() - cur).to_f64() } else { deficit }
+                        adjs[idx] = extruder_range_slow_down_non_proportional(mut a, share)
+                        it3 = it3 + 1
+                    }
+                }
+            } else {
+                let it4 = cur
+                while it4 < by_time.len() {
+                    let idx = by_time[it4]
+                    let a = adjs[idx].clone()
+                    let _t = a.slowdown_to_minimum_feedrate(true)
+                    adjs[idx] = a
+                    it4 = it4 + 1
+                }
+            }
+        }
+        elapsed0 = elapsed0 + adjs[ai].elapsed_time_total()
+        cur = cur + 1
+    }
+    elapsed0
+}
+
+/// Time of the layer's timed part with acceleration, as the preview estimates it.
+pub fn CoolingBuffer.estimate_layer_time(cb: CoolingBuffer, gcode: str, adjs: Vec<PerExtruderAdjustments>) -> f64 {
+    if cb.timed_from < 0 { return 0.0 }
+    let timed_from = cb.timed_from.to_u64()
+    let slowed: Vec<CoolingLine> = []
+    for adj in adjs {
+        for line in adj.lines {
+            if line.slowdown && line.line_start >= timed_from {
+                slowed.push(line.clone())
+            }
+        }
+    }
+    let si: u64 = 1
+    while si < slowed.len() {
+        let key = slowed[si]
+        let sj = si
+        while sj > 0 && slowed[sj - 1].line_start > key.line_start {
+            slowed[sj] = slowed[sj - 1]
+            sj = sj - 1
+        }
+        slowed[sj] = key
+        si = si + 1
+    }
+    let timed = cb.timer_setup_str.clone()
+    let from = timed_from
+    for line in slowed {
+        std.text.push(mut timed, gcode[from..line.line_start])
+        std.text.push(mut timed, "G1 F")
+        let f = std.f64.floor(60.0 * line.feedrate + 0.5).to_i64()
+        std.text.push_i64(mut timed, f)
+        std.text.push(mut timed, "\n")
+        from = line.line_end
+    }
+    std.text.push(mut timed, gcode[from..gcode.len()])
+    std.text.push(mut timed, "\nG4 P0\n")
+    let tcfg = cb.cfg.clone()
+    tcfg.machine_load_filament_time = 0.0
+    tcfg.machine_unload_filament_time = 0.0
+    tcfg.machine_tool_change_time = 0.0
+    let timer = LayerTimer.new(tcfg)
+    timer.process_buffer(timed)
+    timer.get_time()
+}
+
+/// Slow down a layer to its minimum layer time as the acceleration-aware time
+/// estimate gives it, and return that time.
+pub fn CoolingBuffer.slow_down_layer(mut cb: CoolingBuffer, gcode: str, mut adjs: Vec<PerExtruderAdjustments>) -> f64 {
+    let time_at_feed_rates = 0.0
+    for adj in adjs {
+        time_at_feed_rates = time_at_feed_rates + adj.elapsed_time_total()
+    }
+    let longest_threshold = 0.0
+    for id in cb.extruder_ids {
+        let f = at_f64(cb.cfg.fan_cooling_layer_time, id.to_u64())
+        let s = at_f64(cb.cfg.slow_down_layer_time, id.to_u64())
+        if f > longest_threshold { longest_threshold = f }
+        if s > longest_threshold { longest_threshold = s }
+    }
+    if time_at_feed_rates > 1.1 * longest_threshold {
+        return time_at_feed_rates
+    }
+    let time = cb.estimate_layer_time(gcode, adjs.clone())
+    if time <= 0.0 || time_at_feed_rates <= 0.0 {
+        return cb.calculate_layer_slowdown(mut adjs, 1.0)
+    }
+    let target = longest_minimum_layer_time(adjs.clone()) * 1.001
+    if time >= target {
+        return time
+    }
+    let unslowed = adjs.clone()
+    let lo_scale = time_at_feed_rates / target
+    let lo_time = time
+    let hi_scale = 0.0
+    let hi_time = 0.0
+    let scale = time_at_feed_rates / time
+    let slowed_time = time
+    let at_feed_rates = time_at_feed_rates
+    let i: u64 = 0
+    while i < 6 {
+        let prev_at_feed_rates = at_feed_rates
+        let trial = unslowed.clone()
+        at_feed_rates = cb.calculate_layer_slowdown(mut trial, scale)
+        adjs = trial
+        slowed_time = cb.estimate_layer_time(gcode, adjs.clone())
+        if slowed_time >= 0.998 * target && slowed_time <= 1.01 * target {
+            return slowed_time
+        }
+        if slowed_time >= target {
+            hi_scale = scale
+            hi_time = slowed_time
+        } else {
+            if hi_scale == 0.0 && at_feed_rates <= prev_at_feed_rates * 1.0001 {
+                return slowed_time
+            }
+            lo_scale = scale
+            lo_time = slowed_time
+        }
+        if hi_scale > 0.0 {
+            let bracket_lo = lo_scale + 0.1 * (hi_scale - lo_scale)
+            let bracket_hi = hi_scale - 0.1 * (hi_scale - lo_scale)
+            let fp = lo_scale + (target - lo_time) * (hi_scale - lo_scale) / (hi_time - lo_time)
+            scale = std.f64.min(std.f64.max(fp, bracket_lo), bracket_hi)
+        } else {
+            let k = (slowed_time - at_feed_rates) * at_feed_rates
+            let discriminant = target * target - 4.0 * k
+            let proportional = scale * target / slowed_time
+            let guess = if discriminant > 0.0 { 0.5 * (target + std.f64.sqrt(discriminant)) / target } else { proportional }
+            scale = std.f64.min(std.f64.max(guess, proportional), 1.2)
+        }
+        i = i + 1
+    }
+    if slowed_time < target && hi_scale > 0.0 {
+        let trial = unslowed.clone()
+        cb.calculate_layer_slowdown(mut trial, hi_scale)
+        adjs = trial
+        return hi_time
+    }
+    slowed_time
+}
+
+fn change_extruder_set_fan(mut cb: CoolingBuffer, layer_id: u64, layer_time: f64, immediately_apply: bool) -> str {
+    let ci = cb.current_extruder.to_u64()
+    let fan_min_speed = at_f64(cb.cfg.fan_min_speed, ci)
+    let fan_speed_new = if at_bool(cb.cfg.reduce_fan_stop_start_freq, ci) { fan_min_speed } else { 0.0 }
+    let additional_fan_speed_new = at_u32(cb.cfg.additional_cooling_fan_speed, ci).to_i64()
+    let close_fan = at_u32(cb.cfg.close_fan_the_first_x_layers, ci).to_i64()
+    let full_fan = at_u32(cb.cfg.full_fan_speed_layer, ci).to_i64()
+    let initial_layer_fan = at_f64(cb.cfg.initial_layer_fan_speed, ci).to_i64()
+    let has_initial_layer_override = initial_layer_fan >= 0 && close_fan <= 0
+    let supp_interface_fan_speed = at_f64(cb.cfg.support_material_interface_fan_speed, ci).to_i64()
+    let overhang_fan_speed: i64 = 0
+    let overhang_fan_control = false
+    let internal_bridge_fan_speed: i64 = 0
+    let internal_bridge_fan_control = false
+    let ironing_fan_speed: i64 = 0
+    let ironing_fan_control = false
+    if has_initial_layer_override && layer_id == 0 {
+        fan_speed_new = initial_layer_fan.to_f64()
+        overhang_fan_speed = initial_layer_fan
+        overhang_fan_control = false
+        internal_bridge_fan_speed = initial_layer_fan
+        internal_bridge_fan_control = false
+        supp_interface_fan_speed = initial_layer_fan
+        cb.supp_interface_fan_control = false
+        ironing_fan_speed = initial_layer_fan
+        ironing_fan_control = false
+    } else if layer_id.to_i64() >= close_fan {
+        let fan_max_speed = at_f64(cb.cfg.fan_max_speed, ci)
+        let slow_down_layer_time = at_f64(cb.cfg.slow_down_layer_time, ci)
+        let fan_cooling_layer_time = at_f64(cb.cfg.fan_cooling_layer_time, ci)
+        if layer_time < slow_down_layer_time {
+            fan_speed_new = fan_max_speed
+        } else if layer_time < fan_cooling_layer_time {
+            let t = (layer_time - slow_down_layer_time) / (fan_cooling_layer_time - slow_down_layer_time)
+            fan_speed_new = std.f64.floor(t * fan_min_speed + (1.0 - t) * fan_max_speed + 0.5)
+        }
+        overhang_fan_speed = at_f64(cb.cfg.overhang_fan_speed, ci).to_i64()
+        if layer_id.to_i64() >= close_fan && layer_id.to_i64() + 1 < full_fan {
+            let factor = (layer_id.to_i64() + 1 - close_fan).to_f64() / (full_fan - close_fan).to_f64()
+            let v = std.f64.floor(fan_speed_new * factor + 0.5)
+            fan_speed_new = std.f64.min(std.f64.max(v, 0.0), 255.0)
+            let ov = std.f64.floor(overhang_fan_speed.to_f64() * factor + 0.5)
+            overhang_fan_speed = std.f64.min(std.f64.max(ov, 0.0), 255.0).to_i64()
+        }
+        supp_interface_fan_speed = at_f64(cb.cfg.support_material_interface_fan_speed, ci).to_i64()
+        cb.supp_interface_fan_control = supp_interface_fan_speed >= 0
+        overhang_fan_control = overhang_fan_speed.to_f64() > fan_speed_new
+        internal_bridge_fan_speed = at_f64(cb.cfg.internal_bridge_fan_speed, ci).to_i64()
+        internal_bridge_fan_control = internal_bridge_fan_speed >= 0
+        if internal_bridge_fan_speed < 0 {
+            internal_bridge_fan_speed = overhang_fan_speed
+            internal_bridge_fan_control = overhang_fan_control
+        }
+        ironing_fan_speed = at_f64(cb.cfg.ironing_fan_speed, ci).to_i64()
+        ironing_fan_control = ironing_fan_speed >= 0
+    } else {
+        overhang_fan_control = false
+        overhang_fan_speed = 0
+        fan_speed_new = 0.0
+        additional_fan_speed_new = 0
+        cb.supp_interface_fan_control = false
+        supp_interface_fan_speed = 0
+        internal_bridge_fan_control = false
+        internal_bridge_fan_speed = 0
+        ironing_fan_control = false
+        ironing_fan_speed = 0
+    }
+    cb.overhang_fan_control = overhang_fan_control
+    cb.overhang_fan_speed = overhang_fan_speed
+    cb.internal_bridge_fan_control = internal_bridge_fan_control
+    cb.internal_bridge_fan_speed = internal_bridge_fan_speed
+    cb.supp_interface_fan_speed = supp_interface_fan_speed
+    cb.ironing_fan_control = ironing_fan_control
+    cb.ironing_fan_speed = ironing_fan_speed
+    let fan_i = fan_speed_new.to_i64()
+    let out = ""
+    if fan_i != cb.fan_speed || (immediately_apply && cb.current_fan_speed != fan_i) {
+        cb.fan_speed = fan_i
+        cb.current_fan_speed = fan_i
+        if immediately_apply {
+            let min_pwm = if cb.cfg.part_cooling_fan_min_pwm > 0 { cb.cfg.part_cooling_fan_min_pwm } else { 0 }
+            std.text.push(mut out, set_fan_static(cb.cfg.gcode_flavor, fan_i.to_u32(), min_pwm, cb.cfg.gcode_comments))
+        }
+    }
+    if additional_fan_speed_new != cb.additional_fan_speed {
+        cb.additional_fan_speed = additional_fan_speed_new
+        if immediately_apply && cb.cfg.auxiliary_fan {
+            std.text.push(mut out, set_additional_fan_static(additional_fan_speed_new.to_u32(), cb.cfg.gcode_comments))
+        }
+    }
+    out
+}
+
+pub fn CoolingBuffer.apply_layer_cooldown(mut cb: CoolingBuffer, gcode: str, layer_id: u64, layer_time: f64, adjs: Vec<PerExtruderAdjustments>) -> str {
+    let lines: Vec<CoolingLine> = []
+    for adj in adjs {
+        for line in adj.lines {
+            lines.push(line.clone())
+        }
+    }
+    // insertion sort by line_start
+    let i: u64 = 1
+    while i < lines.len() {
+        let key = lines[i]
+        let j = i
+        while j > 0 && lines[j - 1].line_start > key.line_start {
+            lines[j] = lines[j - 1]
+            j = j - 1
+        }
+        lines[j] = key
+        i = i + 1
+    }
+    let new_gcode = ""
+    let min_pwm = if cb.cfg.part_cooling_fan_min_pwm > 0 { cb.cfg.part_cooling_fan_min_pwm } else { 0 }
+    let req_overhang = false
+    let req_internal_bridge = false
+    let req_supp_interface = false
+    let req_ironing = false
+    let req_force_resume = false
+    let need_set_fan = false
+    let current_feedrate: i64 = 0
+    std.text.push(mut new_gcode, change_extruder_set_fan(mut cb, layer_id, layer_time, true))
+    let pos: u64 = 0
+    let n = gcode.len()
+    for line in lines {
+        let line_start = line.line_start
+        let line_end = line.line_end
+        if line_start > pos {
+            std.text.push(mut new_gcode, gcode[pos..line_start])
+        }
+        if (line.type & TYPE_SET_TOOL) != 0 {
+            let new_extruder = parse_i64_prefix(gcode, line_start + cb.toolchange_prefix.len())
+            if new_extruder >= 0 && new_extruder.to_u32() != cb.current_extruder {
+                cb.current_extruder = new_extruder.to_u32()
+                std.text.push(mut new_gcode, change_extruder_set_fan(mut cb, layer_id, layer_time, true))
+            }
+            std.text.push(mut new_gcode, gcode[line_start..line_end])
+        } else if (line.type & TYPE_OVERHANG_FAN_START) != 0 {
+            if cb.overhang_fan_control && !req_overhang {
+                need_set_fan = true
+                req_overhang = true
+            }
+        } else if (line.type & TYPE_OVERHANG_FAN_END) != 0 {
+            if cb.overhang_fan_control && req_overhang {
+                req_overhang = false
+            }
+            need_set_fan = true
+        } else if (line.type & TYPE_INTERNAL_BRIDGE_FAN_START) != 0 {
+            if cb.internal_bridge_fan_control && !req_internal_bridge {
+                need_set_fan = true
+                req_internal_bridge = true
+            }
+        } else if (line.type & TYPE_INTERNAL_BRIDGE_FAN_END) != 0 {
+            if cb.internal_bridge_fan_control && req_internal_bridge {
+                req_internal_bridge = false
+            }
+            need_set_fan = true
+        } else if (line.type & TYPE_SUPPORT_INTERFACE_FAN_START) != 0 {
+            if cb.supp_interface_fan_control && !req_supp_interface {
+                req_supp_interface = true
+                need_set_fan = true
+            }
+        } else if (line.type & TYPE_SUPPORT_INTERFACE_FAN_END) != 0 {
+            if cb.supp_interface_fan_control && req_supp_interface {
+                req_supp_interface = false
+            }
+            need_set_fan = true
+        } else if (line.type & TYPE_IRONING_FAN_START) != 0 {
+            if cb.ironing_fan_control && !req_ironing {
+                req_ironing = true
+                need_set_fan = true
+            }
+        } else if (line.type & TYPE_IRONING_FAN_END) != 0 {
+            if cb.ironing_fan_control && req_ironing {
+                req_ironing = false
+            }
+            need_set_fan = true
+        } else if (line.type & TYPE_FORCE_RESUME_FAN) != 0 {
+            if cb.fan_speed != -1 && !req_overhang && !req_internal_bridge && !req_supp_interface && !req_ironing && !req_force_resume {
+                req_force_resume = true
+                need_set_fan = true
+            }
+            if cb.additional_fan_speed != -1 && cb.cfg.auxiliary_fan {
+                std.text.push(mut new_gcode, set_additional_fan_static(cb.additional_fan_speed.to_u32(), cb.cfg.gcode_comments))
+            }
+        } else if (line.type & TYPE_EXTRUDE_END) != 0 {
+            // remove the marker line
+        } else if (line.type & (TYPE_ADJUSTABLE | TYPE_EXTERNAL_PERIMETER | TYPE_WIPE | TYPE_HAS_F)) != 0 {
+            let end = find_byte(gcode, line_start, line_end, 59u8)
+            let fpos = find_f_word(gcode, line_start + 2, line_end)
+            let new_feedrate = current_feedrate
+            let modify = false
+            let remove = false
+            if line.slowdown {
+                new_feedrate = std.f64.floor(60.0 * line.feedrate + 0.5).to_i64()
+            } else if fpos < line_end {
+                new_feedrate = parse_i64_prefix(gcode, fpos)
+            }
+            if new_feedrate == current_feedrate {
+                if (line.type & (TYPE_ADJUSTABLE | TYPE_EXTERNAL_PERIMETER | TYPE_WIPE)) != 0 || line.length == 0.0 {
+                    end = line_end
+                } else {
+                    remove = true
+                }
+            } else if line.slowdown {
+                modify = true
+            } else {
+                std.text.push(mut new_gcode, gcode[line_start..end])
+                current_feedrate = new_feedrate
+            }
+            if modify || remove {
+                if modify {
+                    std.text.push(mut new_gcode, gcode[line_start..fpos])
+                    current_feedrate = new_feedrate
+                    let num = ""
+                    std.text.push_i64(mut num, current_feedrate)
+                    std.text.push(mut new_gcode, num)
+                } else {
+                    let f = fpos - 2
+                    while f > line_start {
+                        let fb = std.text.byte(gcode, f)
+                        if fb != 32u8 && fb != 9u8 { break }
+                        f = f - 1
+                    }
+                    let is_g1_only = (f - line_start == 1) && std.text.byte(gcode, line_start) == 71u8 &&
+                        (std.text.byte(gcode, f) == 49u8 || std.text.byte(gcode, f) == 48u8)
+                    if !is_g1_only {
+                        std.text.push(mut new_gcode, gcode[line_start..f + 1])
+                    }
+                }
+                let fp = fpos
+                while fp != end {
+                    let b = std.text.byte(gcode, fp)
+                    if b == 32u8 || b == 59u8 || b == 10u8 { break }
+                    fp = fp + 1
+                }
+                if fp < end {
+                    std.text.push(mut new_gcode, gcode[fp..end])
+                } else if remove && new_gcode == "G1" {
+                    new_gcode = ""
+                    end = line_end
+                }
+            }
+            if end < line_end {
+                if (line.type & (TYPE_ADJUSTABLE | TYPE_EXTERNAL_PERIMETER | TYPE_WIPE)) != 0 {
+                    let comment = gcode[end..line_end].clone()
+                    comment = std.text.replace(comment, ";_EXTRUDE_SET_SPEED", "")
+                    if (line.type & TYPE_EXTERNAL_PERIMETER) != 0 {
+                        comment = std.text.replace(comment, ";_EXTERNAL_PERIMETER", "")
+                    }
+                    if (line.type & TYPE_WIPE) != 0 {
+                        comment = std.text.replace(comment, ";_WIPE", "")
+                    }
+                    std.text.push(mut new_gcode, comment)
+                } else {
+                    std.text.push(mut new_gcode, gcode[end..line_end])
+                }
+            }
+        } else {
+            std.text.push(mut new_gcode, gcode[line_start..line_end])
+        }
+        if need_set_fan {
+            if req_overhang {
+                if cb.current_fan_speed != cb.overhang_fan_speed {
+                    std.text.push(mut new_gcode, set_fan_static(cb.cfg.gcode_flavor, cb.overhang_fan_speed.to_u32(), min_pwm, cb.cfg.gcode_comments))
+                    cb.current_fan_speed = cb.overhang_fan_speed
+                }
+            } else if req_internal_bridge {
+                if cb.current_fan_speed != cb.internal_bridge_fan_speed {
+                    std.text.push(mut new_gcode, set_fan_static(cb.cfg.gcode_flavor, cb.internal_bridge_fan_speed.to_u32(), min_pwm, cb.cfg.gcode_comments))
+                    cb.current_fan_speed = cb.internal_bridge_fan_speed
+                }
+            } else if req_supp_interface {
+                if cb.current_fan_speed != cb.supp_interface_fan_speed {
+                    std.text.push(mut new_gcode, set_fan_static(cb.cfg.gcode_flavor, cb.supp_interface_fan_speed.to_u32(), min_pwm, cb.cfg.gcode_comments))
+                    cb.current_fan_speed = cb.supp_interface_fan_speed
+                }
+            } else if req_ironing {
+                if cb.current_fan_speed != cb.ironing_fan_speed {
+                    std.text.push(mut new_gcode, set_fan_static(cb.cfg.gcode_flavor, cb.ironing_fan_speed.to_u32(), min_pwm, cb.cfg.gcode_comments))
+                    cb.current_fan_speed = cb.ironing_fan_speed
+                }
+            } else if req_force_resume && cb.current_fan_speed != -1 {
+                std.text.push(mut new_gcode, set_fan_static(cb.cfg.gcode_flavor, cb.current_fan_speed.to_u32(), min_pwm, cb.cfg.gcode_comments))
+                req_force_resume = false
+            } else {
+                if cb.current_fan_speed != cb.fan_speed {
+                    std.text.push(mut new_gcode, set_fan_static(cb.cfg.gcode_flavor, cb.fan_speed.to_u32(), min_pwm, cb.cfg.gcode_comments))
+                    cb.current_fan_speed = cb.fan_speed
+                }
+            }
+            need_set_fan = false
+        }
+        pos = line_end
+    }
+    if pos < n {
+        std.text.push(mut new_gcode, gcode[pos..n])
+    }
+    new_gcode
+}
+
+pub fn CoolingBuffer.process_layer(mut cb: CoolingBuffer, gcode: str, layer_id: u64, flush: bool) -> str {
+    if cb.pending_gcode.len() == 0 {
+        cb.pending_gcode = gcode.clone()
+    } else {
+        std.text.push(mut cb.pending_gcode, gcode)
+    }
+    if !flush {
+        return ""
+    }
+    let src = cb.pending_gcode.clone()
+    let adjs = cb.parse_layer_gcode(src)
+    let layer_time = cb.slow_down_layer(src, mut adjs)
+    let out = cb.apply_layer_cooldown(src, layer_id, layer_time, adjs)
+    cb.pending_gcode = ""
+    out
+}
+
+test "F word removal and fan insertion on golden layer 1 fragment" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.slow_down_for_layer_cooling = [false]
+    let cb = CoolingBuffer.new(cfg, "T", 0.0, 0.0, 0.2, [0])
+    let g = ";LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\nG1 E-1 F2400 ; retract\nG1 X39.31 Y39.31 F9000 ; move to first perimeter point\nG1 Z.4 F9000 ; move to first perimeter point\nG1 Z.2 F9000 ; ensure Z matches planned layer height\nG1 E1 F1800 ;  ; unretract\n;TYPE:Inner wall\nG1 F1800;_EXTRUDE_SET_SPEED\nG1 X20.69 Y39.31 E.61346 ; perimeter\nG1 X20.69 Y20.69 E.61346 ; perimeter\n;_EXTRUDE_END\nG1 X39.77 Y39.77 F9000\nG1 F1800;_EXTRUDE_SET_SPEED;_EXTERNAL_PERIMETER\nG1 X20.23 Y39.77 E.64377 ; perimeter\n;_EXTRUDE_END\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F1800;_WIPE\nG1 X38.77 Y39.732 E-.3 ; wipe and retract\n;WIPE_END\n"
+    let out = cb.process_layer(g, 0, true)
+    let expected = "M106 S0 ; disable fan\n;LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\nG1 E-1 F2400 ; retract\nG1 X39.31 Y39.31 F9000 ; move to first perimeter point\nG1 Z.4 ; move to first perimeter point\nG1 Z.2 ; ensure Z matches planned layer height\nG1 E1 F1800 ;  ; unretract\n;TYPE:Inner wall\nG1 X20.69 Y39.31 E.61346 ; perimeter\nG1 X20.69 Y20.69 E.61346 ; perimeter\nG1 X39.77 Y39.77 F9000\nG1 F1800\nG1 X20.23 Y39.77 E.64377 ; perimeter\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F1800\nG1 X38.77 Y39.732 E-.3 ; wipe and retract\n;WIPE_END\n"
+    assert out == expected
+}
+
+test "redundant F removed from travel and speed line" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.slow_down_for_layer_cooling = [false]
+    let cb = CoolingBuffer.new(cfg, "T", 0.0, 0.0, 0.2, [0])
+    let g = "G1 X10 Y10 F9000 ; move\nG1 X20 Y10 F9000 ; move\nG1 Z.4 F9000 ; z\nG1 F5400;_EXTRUDE_SET_SPEED\nG1 X30 Y10 E.1 ; infill\n;_EXTRUDE_END\nG1 F5400;_EXTRUDE_SET_SPEED\nG1 X40 Y10 E.1 ; infill\n;_EXTRUDE_END\n"
+    let out = cb.process_layer(g, 0, true)
+    assert out == "M106 S0 ; disable fan\nG1 X10 Y10 F9000 ; move\nG1 X20 Y10 ; move\nG1 Z.4 ; z\nG1 F5400\nG1 X30 Y10 E.1 ; infill\nG1 X40 Y10 E.1 ; infill\n"
+}
+
+test "fan turns on at layer 2" {
+    let cfg = GCodeConfig.cube20_standard()
+    let cb = CoolingBuffer.new(cfg, "T", 0.0, 0.0, 0.2, [0])
+    let g = ";LAYER_CHANGE\nG1 F1800;_EXTRUDE_SET_SPEED\nG1 X10 Y10 E.1 ; perimeter\n;_EXTRUDE_END\n"
+    let out0 = cb.process_layer(g, 0, true)
+    assert out0.starts_with("M106 S0 ; disable fan\n")
+    let out1 = cb.process_layer(g, 1, true)
+    assert out1.starts_with("M106 S255 ; enable fan\n")
+}
+
+test "layer slowdown stretches short layer to min layer time" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.slow_down_for_layer_cooling = [true]
+    cfg.slow_down_layer_time = [6.0]
+    cfg.slow_down_min_speed = [20.0]
+    let cb = CoolingBuffer.new(cfg, "T", 0.0, 0.0, 0.2, [0])
+    // 100 mm at 100 mm/s = 1 s at feed rate; min speed 20 mm/s -> max 5 s; target 6.006 s -> min speed.
+    let g = "G1 F6000;_EXTRUDE_SET_SPEED\nG1 X100 Y0 E1 ; infill\n;_EXTRUDE_END\n"
+    let out = cb.process_layer(g, 1, true)
+    assert out.contains("G1 F1200\n")
+    assert out.contains("G1 X100 Y0 E1 ; infill\n")
+}
+
+test "layer slowdown proportional when min speed can reach target" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.slow_down_for_layer_cooling = [true]
+    cfg.slow_down_layer_time = [2.0]
+    cfg.slow_down_min_speed = [10.0]
+    let cb = CoolingBuffer.new(cfg, "T", 0.0, 0.0, 0.2, [0])
+    // 100 mm at 100 mm/s; target 2.002 s; with 2500 mm/s^2 acceleration the estimate
+    // reaches 2.002 s at ~50.45 mm/s -> F3027.
+    let g = "G1 F6000;_EXTRUDE_SET_SPEED\nG1 X100 Y0 E1 ; infill\n;_EXTRUDE_END\n"
+    let out = cb.process_layer(g, 1, true)
+    assert out.contains("G1 F3027\n")
+}
+
+

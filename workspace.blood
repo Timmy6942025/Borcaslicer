@@ -1,0 +1,7 @@
+/// Borcaslicer workspace.
+/// "." is the root package (native CLI entry `orca.main`, workspace tests).
+/// Every directory under src/ that holds a package.blood is a member package,
+/// so Wave 2 threads can add or fill seam packages without editing this file.
+Workspace {
+    members: ["src/*", "."]
+}

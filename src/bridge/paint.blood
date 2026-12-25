@@ -1,0 +1,214 @@
+/// Decode Orca seam paint blobs (TriangleSelector::TriangleSplittingData) into
+/// enforcer/blocker triangles in the mesh's coordinate space.
+namespace orca.bridge
+
+pub struct PaintTris {
+    pub enforcers: Vec<f64>
+    pub blockers: Vec<f64>
+}
+
+@derive(Copy)
+priv struct PaintNode {
+    ax: f64
+    ay: f64
+    az: f64
+    bx: f64
+    by: f64
+    bz: f64
+    cx: f64
+    cy: f64
+    cz: f64
+}
+
+priv fn paint_bit(bits: [u8], ibit: u64) -> u32 {
+    let byte = bits[ibit / 8u64].to_u32()
+    let shift = (ibit % 8u64).to_u32()
+    (byte >> shift) & 1u32
+}
+
+priv fn paint_nibble(bits: [u8], ibit: u64, nbits: u64) -> (u32, u64) {
+    if ibit + 4u64 > nbits { return (0u32, ibit) }
+    let v = paint_bit(bits, ibit) | (paint_bit(bits, ibit + 1u64) << 1) | (paint_bit(bits, ibit + 2u64) << 2) | (paint_bit(bits, ibit + 3u64) << 3)
+    (v, ibit + 4u64)
+}
+
+priv fn paint_leaf_state(bits: [u8], code: u32, ibit: u64, nbits: u64) -> (u32, u64) {
+    let s = code >> 2
+    if s != 3u32 { return (s, ibit) }
+    let (n1, i1) = paint_nibble(bits, ibit, nbits)
+    if n1 == 15u32 {
+        let (n2, i2) = paint_nibble(bits, i1, nbits)
+        return (n2 + 18u32, i2)
+    }
+    (n1 + 3u32, i1)
+}
+
+priv fn paint_vertex(n: PaintNode, idx: u32) -> (f64, f64, f64) {
+    if idx == 0u32 { return (n.ax, n.ay, n.az) }
+    if idx == 1u32 { return (n.bx, n.by, n.bz) }
+    (n.cx, n.cy, n.cz)
+}
+
+priv fn paint_mid(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> (f64, f64, f64) {
+    (0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
+}
+
+priv fn paint_world_vertex(verts: [f32], v_start: u64, li: u64, m: [f64], ox: f64, oy: f64) -> (f64, f64, f64) {
+    let f = (v_start + li) * 3u64
+    let x = verts[f].to_f64()
+    let y = verts[f + 1u64].to_f64()
+    let z = verts[f + 2u64].to_f64()
+    let px = m[0] * x + m[1] * y + m[2] * z + m[3] - ox
+    let py = m[4] * x + m[5] * y + m[6] * z + m[7] - oy
+    let pz = m[8] * x + m[9] * y + m[10] * z + m[11]
+    (px, py, pz)
+}
+
+priv fn paint_decode_tree(bits: [u8], nbits: u64, ibit0: u64, root: PaintNode, mut enforcers: Vec<f64>, mut blockers: Vec<f64>) {
+    let stack: Vec<PaintNode> = Vec.with_capacity(64u64)
+    stack.push(root)
+    let ibit = ibit0
+    while stack.len() > 0u64 {
+        let node = stack.pop() ?? PaintNode { ax: 0.0, ay: 0.0, az: 0.0, bx: 0.0, by: 0.0, bz: 0.0, cx: 0.0, cy: 0.0, cz: 0.0 }
+        let (code, i1) = paint_nibble(bits, ibit, nbits)
+        if i1 == ibit { break }
+        ibit = i1
+        let split = code & 3u32
+        if split == 0u32 {
+            let (state, i2) = paint_leaf_state(bits, code, ibit, nbits)
+            ibit = i2
+            if state == 1u32 {
+                enforcers.push(node.ax)
+                enforcers.push(node.ay)
+                enforcers.push(node.az)
+                enforcers.push(node.bx)
+                enforcers.push(node.by)
+                enforcers.push(node.bz)
+                enforcers.push(node.cx)
+                enforcers.push(node.cy)
+                enforcers.push(node.cz)
+            } else if state == 2u32 {
+                blockers.push(node.ax)
+                blockers.push(node.ay)
+                blockers.push(node.az)
+                blockers.push(node.bx)
+                blockers.push(node.by)
+                blockers.push(node.bz)
+                blockers.push(node.cx)
+                blockers.push(node.cy)
+                blockers.push(node.cz)
+            }
+            continue
+        }
+        let special = if split == 3u32 { 0u32 } else { code >> 2 }
+        let (ax, ay, az) = paint_vertex(node, special)
+        let (bx, by, bz) = paint_vertex(node, (special + 1u32) % 3u32)
+        let (cx, cy, cz) = paint_vertex(node, (special + 2u32) % 3u32)
+        if split == 1u32 {
+            let (mx, my, mz) = paint_mid(bx, by, bz, cx, cy, cz)
+            stack.push(PaintNode { ax: ax, ay: ay, az: az, bx: bx, by: by, bz: bz, cx: mx, cy: my, cz: mz })
+            stack.push(PaintNode { ax: mx, ay: my, az: mz, bx: cx, by: cy, bz: cz, cx: ax, cy: ay, cz: az })
+        } else if split == 2u32 {
+            let (abx, aby, abz) = paint_mid(ax, ay, az, bx, by, bz)
+            let (acx, acy, acz) = paint_mid(ax, ay, az, cx, cy, cz)
+            stack.push(PaintNode { ax: ax, ay: ay, az: az, bx: abx, by: aby, bz: abz, cx: acx, cy: acy, cz: acz })
+            stack.push(PaintNode { ax: abx, ay: aby, az: abz, bx: bx, by: by, bz: bz, cx: acx, cy: acy, cz: acz })
+            stack.push(PaintNode { ax: bx, ay: by, az: bz, bx: cx, by: cy, bz: cz, cx: acx, cy: acy, cz: acz })
+        } else {
+            let (abx, aby, abz) = paint_mid(ax, ay, az, bx, by, bz)
+            let (bcx, bcy, bcz) = paint_mid(bx, by, bz, cx, cy, cz)
+            let (acx, acy, acz) = paint_mid(ax, ay, az, cx, cy, cz)
+            stack.push(PaintNode { ax: ax, ay: ay, az: az, bx: abx, by: aby, bz: abz, cx: acx, cy: acy, cz: acz })
+            stack.push(PaintNode { ax: abx, ay: aby, az: abz, bx: bx, by: by, bz: bz, cx: bcx, cy: bcy, cz: bcz })
+            stack.push(PaintNode { ax: bcx, ay: bcy, az: bcz, bx: cx, by: cy, bz: cz, cx: acx, cy: acy, cz: acz })
+            stack.push(PaintNode { ax: abx, ay: aby, az: abz, bx: bcx, by: bcy, bz: bcz, cx: acx, cy: acy, cz: acz })
+        }
+    }
+}
+
+/// Decode a seam paint blob for one volume and append its enforcer/blocker
+/// triangles transformed by `m` and shifted by (-ox, -oy) into plate-local
+/// world coordinates.
+pub fn decode_seam_paint(blob: [u8], verts: [f32], indices: [u32], v_start: u64, v_count: u64, i_start: u64, i_count: u64, m: [f64], ox: f64, oy: f64, mut out: PaintTris) {
+    if blob.len() < 16u64 { return }
+    let tri_count = read_u32_slice(blob, 0).to_u64()
+    let nbits = read_u32_slice(blob, 4).to_u64()
+    let nbytes = read_u32_slice(blob, 8).to_u64()
+    let table_end = 16u64 + tri_count * 8u64
+    if table_end + nbytes > blob.len() || nbytes * 8u64 < nbits { return }
+    let bits: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0..nbytes { bits.push(blob[table_end + i]) }
+    let bview = bits.view_of()
+    for k in 0..tri_count {
+        let tri = read_u32_slice(blob, 16u64 + k * 8u64).to_u64()
+        let ibit = read_u32_slice(blob, 16u64 + k * 8u64 + 4u64).to_u64()
+        if tri >= i_count { continue }
+        let g = (i_start + tri) * 3u64
+        let l0 = indices[g].to_u64()
+        let l1 = indices[g + 1u64].to_u64()
+        let l2 = indices[g + 2u64].to_u64()
+        if l0 >= v_count || l1 >= v_count || l2 >= v_count { continue }
+        let (ax, ay, az) = paint_world_vertex(verts, v_start, l0, m, ox, oy)
+        let (bx, by, bz) = paint_world_vertex(verts, v_start, l1, m, ox, oy)
+        let (cx, cy, cz) = paint_world_vertex(verts, v_start, l2, m, ox, oy)
+        let root = PaintNode { ax: ax, ay: ay, az: az, bx: bx, by: by, bz: bz, cx: cx, cy: cy, cz: cz }
+        paint_decode_tree(bview, nbits, ibit, root, mut out.enforcers, mut out.blockers)
+    }
+}
+
+test "seam paint blob decodes leaf enforcer and blocker states" {
+    // Two triangles: triangle 0 enforcer (state 1), triangle 1 blocker (state 2).
+    // Nibbles: 4 (enforcer), 8 (blocker) -> bits LSB-first: 0,0,1,0, 0,0,0,1 -> byte 0x84.
+    let blob: Vec<u8> = [
+        2, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 4, 0, 0, 0,
+        0x84,
+    ]
+    let verts: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0]
+    let idx: Vec<u32> = [0, 1, 2, 3, 4, 5]
+    let out = PaintTris { enforcers: [], blockers: [] }
+    decode_seam_paint(blob, verts, idx, 0u64, 6u64, 0u64, 2u64, mat4_identity(), 0.0, 0.0, mut out)
+    assert out.enforcers.len() == 9u64
+    assert out.blockers.len() == 9u64
+    assert out.enforcers[0] == 0.0 && out.enforcers[3] == 1.0
+    assert out.blockers[0] == 0.0 && out.blockers[5] == 1.0
+}
+
+test "seam paint blob decodes a split triangle into child leaves" {
+    // Triangle 0 split on 1 side (special 0): code = 1 | (0 << 2) = 1;
+    // children serialized child 1 then child 0: child 1 = enforcer (0x1), child 0 = blocker (0x2).
+    // Nibbles: 1 (split 1 side, special 0), 4 (enforcer), 8 (blocker) -> byte0 = 0x41, byte1 = 0x08.
+    let blob: Vec<u8> = [
+        1, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0x41, 0x08,
+    ]
+    let verts: Vec<f32> = [0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 4.0, 0.0]
+    let idx: Vec<u32> = [0, 1, 2]
+    let out = PaintTris { enforcers: [], blockers: [] }
+    decode_seam_paint(blob, verts, idx, 0u64, 3u64, 0u64, 1u64, mat4_identity(), 0.0, 0.0, mut out)
+    assert out.enforcers.len() == 9u64
+    assert out.blockers.len() == 9u64
+    // Child 1 = (M, C, A) with M = mid(B, C) = (2, 2, 0), C = (0, 4, 0), A = (0, 0, 0).
+    assert out.enforcers[0] == 2.0 && out.enforcers[1] == 2.0
+    assert out.enforcers[3] == 0.0 && out.enforcers[4] == 4.0
+    // Child 0 = (A, B, M).
+    assert out.blockers[0] == 0.0 && out.blockers[3] == 4.0 && out.blockers[6] == 2.0
+}
+
+test "seam paint blob applies transform and plate origin shift" {
+    let blob: Vec<u8> = [
+        1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0x04,
+    ]
+    let verts: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let idx: Vec<u32> = [0, 1, 2]
+    let m: [f64; 16] = [1.0, 0.0, 0.0, 294.0, 0.0, 1.0, 0.0, 30.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0, 0.0, 1.0]
+    let out = PaintTris { enforcers: [], blockers: [] }
+    decode_seam_paint(blob, verts, idx, 0u64, 3u64, 0u64, 1u64, m, 264.0, 0.0, mut out)
+    assert out.enforcers.len() == 9u64
+    assert out.enforcers[0] == 30.0 && out.enforcers[1] == 30.0 && out.enforcers[2] == 10.0
+    assert out.enforcers[3] == 31.0
+}

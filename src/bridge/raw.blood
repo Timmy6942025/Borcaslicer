@@ -1,0 +1,310 @@
+/// Raw linear-memory buffers for session state. Session state is a `Copy`
+/// struct stored in a `blood_alloc` block whose address is the session id;
+/// dynamic payloads live in budget-checked raw buffers.
+namespace orca.bridge
+
+extern service Heap {
+    fn alloc(size: u32, align: u32) -> u32 = "blood_alloc"
+    fn free(ptr: u32, size: u32) = "blood_free"
+}
+
+@derive(Copy)
+pub struct RawBuf {
+    pub ptr: u32
+    pub len: u32
+    pub cap: u32
+}
+
+pub fn raw_empty() -> RawBuf {
+    RawBuf { ptr: 0, len: 0, cap: 0 }
+}
+
+pub fn raw_free(mut b: RawBuf, live: u64) -> u64 needs { Heap } {
+    if b.ptr != 0 {
+        let old_cap = b.cap
+        Heap.free(b.ptr, old_cap)
+        b.ptr = 0
+        b.len = 0
+        b.cap = 0
+        return live - old_cap.to_u64()
+    }
+    live
+}
+
+pub fn raw_reserve(mut b: RawBuf, need: u32, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    if need <= b.cap { return (true, live) }
+    let new_cap: u32 = if b.cap == 0 { 64 } else { b.cap }
+    while new_cap < need {
+        if new_cap >= 0x10000000 { new_cap = need; break }
+        if new_cap >= 1048576u32 {
+            let step64 = ((need.to_u64() + 1048575u64) / 1048576u64) * 1048576u64
+            new_cap = if step64 > 0xFFFFFFFFu64 { need } else if step64.to_u32() > new_cap { step64.to_u32() } else { need }
+            break
+        }
+        new_cap = new_cap * 2
+    }
+    let delta: u64 = new_cap.to_u64() - b.cap.to_u64()
+    if live + delta > budget { return (false, live) }
+    let np = Heap.alloc(new_cap, 16)
+    if np == 0 { return (false, live) }
+    if b.ptr != 0 {
+        let sp = std.ffi.Ptr.from_raw<u8>(b.ptr.to_u64())
+        let dp = std.ffi.MutPtr.from_raw<u8>(np.to_u64())
+        let n = b.len.to_u64()
+        for i in 0..n { dp.write_at(i, sp.read_at(i)) }
+        Heap.free(b.ptr, b.cap)
+    }
+    b.ptr = np
+    b.cap = new_cap
+    (true, live + delta)
+}
+
+pub fn raw_append_bytes(mut b: RawBuf, src: [u8], live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let n = src.len()
+    if n == 0 { return (true, live) }
+    if n > 0xFFFFFFFFu64 - b.len.to_u64() { return (false, live) }
+    let need = b.len + n.to_u32()
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    for i in 0..n { dp.write_at(base + i, src[i]) }
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_append_u8(mut b: RawBuf, v: u8, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let need = b.len + 1
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    dp.write_at(b.len.to_u64(), v)
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_append_u16(mut b: RawBuf, v: u16, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let need = b.len + 2
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    let x = v.to_u32()
+    dp.write_at(base, (x & 0xFF).to_u8())
+    dp.write_at(base + 1, ((x >> 8) & 0xFF).to_u8())
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_append_u32(mut b: RawBuf, v: u32, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let need = b.len + 4
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    dp.write_at(base, (v & 0xFF).to_u8())
+    dp.write_at(base + 1, ((v >> 8) & 0xFF).to_u8())
+    dp.write_at(base + 2, ((v >> 16) & 0xFF).to_u8())
+    dp.write_at(base + 3, ((v >> 24) & 0xFF).to_u8())
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_append_u32x4(mut b: RawBuf, v0: u32, v1: u32, v2: u32, v3: u32, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let need64 = b.len.to_u64() + 16u64
+    if need64 > 0xFFFFFFFFu64 { return (false, live) }
+    let need = need64.to_u32()
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    write_u32_le(dp, base, v0)
+    write_u32_le(dp, base + 4u64, v1)
+    write_u32_le(dp, base + 8u64, v2)
+    write_u32_le(dp, base + 12u64, v3)
+    b.len = need
+    (true, nl)
+}
+
+priv fn write_u32_le(dp: std.ffi.MutPtr<u8>, base: u64, v: u32) needs { std.Unsafe } {
+    dp.write_at(base, (v & 0xFF).to_u8())
+    dp.write_at(base + 1u64, ((v >> 8) & 0xFF).to_u8())
+    dp.write_at(base + 2u64, ((v >> 16) & 0xFF).to_u8())
+    dp.write_at(base + 3u64, ((v >> 24) & 0xFF).to_u8())
+}
+
+pub fn raw_append_u64(mut b: RawBuf, v: u64, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let need = b.len + 8
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    for i in 0..8u64 {
+        dp.write_at(base + i, ((v >> (i * 8)) & 0xFF).to_u8())
+    }
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_append_f32s(mut b: RawBuf, xs: [f32], live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let n = xs.len()
+    if n == 0 { return (true, live) }
+    let bytes = n * 4
+    if bytes > 0xFFFFFFFFu64 - b.len.to_u64() { return (false, live) }
+    let need = b.len + bytes.to_u32()
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    for i in 0..n {
+        let bits = xs[i].to_bits()
+        let off = base + i * 4
+        dp.write_at(off, (bits & 0xFF).to_u8())
+        dp.write_at(off + 1, ((bits >> 8) & 0xFF).to_u8())
+        dp.write_at(off + 2, ((bits >> 16) & 0xFF).to_u8())
+        dp.write_at(off + 3, ((bits >> 24) & 0xFF).to_u8())
+    }
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_append_u32s(mut b: RawBuf, xs: [u32], live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let n = xs.len()
+    if n == 0 { return (true, live) }
+    let bytes = n * 4
+    if bytes > 0xFFFFFFFFu64 - b.len.to_u64() { return (false, live) }
+    let need = b.len + bytes.to_u32()
+    let (ok, nl) = raw_reserve(mut b, need, live, budget)
+    if !ok { return (false, live) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let base = b.len.to_u64()
+    for i in 0..n {
+        let v = xs[i]
+        let off = base + i * 4
+        dp.write_at(off, (v & 0xFF).to_u8())
+        dp.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+        dp.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+        dp.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+    }
+    b.len = need
+    (true, nl)
+}
+
+pub fn raw_replace(mut b: RawBuf, src: [u8], live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let nl = raw_free(mut b, live)
+    raw_append_bytes(mut b, src, nl, budget)
+}
+
+/// Replace a raw buffer's contents with a `str` without an intermediate copy.
+pub fn raw_replace_str(mut b: RawBuf, src: str, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let nl = raw_free(mut b, live)
+    let n = src.len()
+    if n == 0u64 { return (true, nl) }
+    if n > 0xFFFFFFFFu64 { return (false, nl) }
+    let (ok, nl2) = raw_reserve(mut b, n.to_u32(), nl, budget)
+    if !ok { return (false, nl) }
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let sb: [u8] = src
+    for i in 0..n { dp.write_at(i, sb[i]) }
+    b.len = n.to_u32()
+    (true, nl2)
+}
+
+pub fn raw_copy_to_out(src: RawBuf, mut out: [u8]) -> u32 needs { std.Unsafe } {
+    let out_len = out.len()
+    let n = if src.len.to_u64() < out_len { src.len.to_u64() } else { out_len }
+    if n == 0 { return 0 }
+    let sp = std.ffi.Ptr.from_raw<u8>(src.ptr.to_u64())
+    for i in 0..n { out[i] = sp.read_at(i) }
+    n.to_u32()
+}
+
+pub fn copy_to_out(src: [u8], mut out: [u8]) -> u32 {
+    let n = if src.len() < out.len() { src.len() } else { out.len() }
+    for i in 0..n { out[i] = src[i] }
+    n.to_u32()
+}
+
+pub fn read_u16_slice(d: [u8], off: u64) -> u32 {
+    d[off].to_u32() | (d[off + 1].to_u32() << 8)
+}
+
+pub fn read_u32_slice(d: [u8], off: u64) -> u32 {
+    d[off].to_u32() | (d[off + 1].to_u32() << 8) | (d[off + 2].to_u32() << 16) | (d[off + 3].to_u32() << 24)
+}
+
+pub fn read_i32_slice(d: [u8], off: u64) -> i32 {
+    read_u32_slice(d, off).to_i32()
+}
+
+pub fn read_f64_slice(d: [u8], off: u64) -> f64 {
+    let lo = read_u32_slice(d, off).to_u64()
+    let hi = read_u32_slice(d, off + 4u64).to_u64()
+    std.f64.from_bits(lo | (hi << 32u64))
+}
+
+/// Copy a raw buffer into a `Vec<u8>` so it can be passed as `[u8]` to the
+/// pipeline (config JSON, object descriptors, warnings).
+pub fn raw_to_u8_vec(b: RawBuf) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(b.len.to_u64())
+    if b.len == 0 { return out }
+    let p = std.ffi.Ptr.from_raw<u8>(b.ptr.to_u64())
+    for i in 0..b.len.to_u64() { out.push(p.read_at(i)) }
+    out
+}
+
+/// Copy a raw buffer of little-endian f32 values into a `Vec<f32>`.
+pub fn raw_to_f32_vec(b: RawBuf) -> Vec<f32> needs { std.Unsafe } {
+    let n = b.len.to_u64() / 4u64
+    let out: Vec<f32> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    let p = std.ffi.Ptr.from_raw<f32>(b.ptr.to_u64())
+    for i in 0..n { out.push(p.read_at(i)) }
+    out
+}
+
+/// Copy a raw buffer of little-endian u32 values into a `Vec<u32>`.
+pub fn raw_to_u32_vec(b: RawBuf) -> Vec<u32> needs { std.Unsafe } {
+    let n = b.len.to_u64() / 4u64
+    let out: Vec<u32> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    let p = std.ffi.Ptr.from_raw<u32>(b.ptr.to_u64())
+    for i in 0..n { out.push(p.read_at(i)) }
+    out
+}
+
+/// Copy `n` bytes starting at `off` from a raw buffer into a `Vec<u8>`.
+pub fn raw_read_u8_vec(b: RawBuf, off: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    let p = std.ffi.Ptr.from_raw<u8>(b.ptr.to_u64())
+    for i in 0..n { out.push(p.read_at(off + i)) }
+    out
+}
+
+/// Copy `n` bytes starting at `off` from a raw buffer into a `Bytes` chunk.
+pub fn raw_read_chunk(b: RawBuf, off: u64, n: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    if n == 0 { return out }
+    let p = std.ffi.Ptr.from_raw<u8>(b.ptr.to_u64())
+    for i in 0..n { out.push_byte(p.read_at(off + i)) }
+    out
+}
+
+/// Append all bytes of a raw buffer to a `Bytes` builder.
+pub fn raw_append_to_bytes(mut b: std.bytes.Bytes, src: RawBuf) needs { std.Unsafe } {
+    if src.len == 0 { return }
+    let p = std.ffi.Ptr.from_raw<u8>(src.ptr.to_u64())
+    for i in 0..src.len.to_u64() { b.push_byte(p.read_at(i)) }
+}
+
+test "slice helpers read little-endian fields" {
+    let d: [u8; 8] = [0x4F, 0x52, 0x43, 0x41, 0x34, 0x12, 0x00, 0x00]
+    assert read_u32_slice(d, 0) == 0x4143524F
+    assert read_u16_slice(d, 4) == 0x1234
+    let out = std.bytes.Bytes.zeroed(4)
+    let buf = out.slice_mut(0, 4)
+    let n = copy_to_out(d, mut buf)
+    assert n == 4
+    assert buf[0] == 0x4F && buf[3] == 0x41
+}

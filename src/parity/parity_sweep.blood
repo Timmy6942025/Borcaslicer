@@ -1,0 +1,434 @@
+/// Golden parity sweep harness for the Borcaslicer Blood pipeline.
+///
+/// Run all 46 oracle runs (big_sphere_1m__arachne skipped by default):
+///   blood test src/parity -k parity
+/// Run a subset by test name:
+///   blood test src/parity -k "parity cube20"
+/// Or via the one-command wrapper (writes ~/.capy/work/parity-out/parity_table.md):
+///   tools/parity_sweep.sh [--include-slow] [--filter TEXT] [--skip TEXT]
+///
+/// Environment overrides:
+///   PARITY_OUT            output dir (default ~/.capy/work/parity-out/)
+///   PARITY_MODELS         STL dir (default ~/.capy/work/orcaslicer-oracle/models/)
+///   PARITY_CONFIGS        flattened config dir (default <BORCA_ROOT>/parity/configs/)
+///   PARITY_FILTER         comma-separated substrings; only matching runs execute
+///   PARITY_SKIP           comma-separated substrings; matching runs are skipped
+///   PARITY_INCLUDE_SLOW=1 also run big_sphere_1m__arachne (slow)
+namespace orca.parity
+
+const PARITY_DEFAULT_MODELS: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models/"
+const PARITY_DEFAULT_OUT: str = "/Users/Timothy/.capy/work/parity-out/"
+const PARITY_DEFAULT_ROOT: str = "/Users/Timothy/Borcasclier"
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    let v = (std.sys.Env.var(name) ?? "").trim()
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+fn ensure_slash(dir: str) -> str {
+    if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+fn contains_any(name: str, patterns: str) -> bool {
+    let ps = patterns.split(",")
+    for i in 0..ps.len() {
+        let p = ps[i].trim()
+        if p.len() > 0 && name.contains(p) { return true }
+    }
+    false
+}
+
+fn should_run(name: str) -> bool needs { std.sys.Env } {
+    let filter = (std.sys.Env.var("PARITY_FILTER") ?? "").trim()
+    if filter.len() > 0 && !contains_any(name, filter) { return false }
+    let skip = (std.sys.Env.var("PARITY_SKIP") ?? "").trim()
+    if skip.len() > 0 && contains_any(name, skip) { return false }
+    if name == "big_sphere_1m__arachne" && !env_flag("PARITY_INCLUDE_SLOW") { return false }
+    true
+}
+
+fn parity_run(name: str, model: str, cfg_name: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out_dir = ensure_slash(env_or("PARITY_OUT", PARITY_DEFAULT_OUT))
+    std.sys.Fs.make_dir_all(out_dir)?
+    if !should_run(name) {
+        let reason = if name == "big_sphere_1m__arachne" && !env_flag("PARITY_INCLUDE_SLOW") {
+            "slow (set PARITY_INCLUDE_SLOW=1 to run)"
+        } else {
+            "filtered out (PARITY_FILTER/PARITY_SKIP)"
+        }
+        std.sys.write_text("${out_dir}${name}.skip", reason)?
+        return
+    }
+    let models_dir = ensure_slash(env_or("PARITY_MODELS", PARITY_DEFAULT_MODELS))
+    let default_configs = "${ensure_slash(env_or("BORCA_ROOT", PARITY_DEFAULT_ROOT))}parity/configs/"
+    let configs_dir = ensure_slash(env_or("PARITY_CONFIGS", default_configs))
+    let model_bytes = std.sys.Fs.read("${models_dir}${model}")?
+    let cfg_bytes = std.sys.Fs.read("${configs_dir}${cfg_name}")?
+    let t0 = std.perf.now_ns()
+    let mesh = orca.slice.load_stl_bytes(model_bytes)
+    let cfg = orca.pipeline.parse_config(cfg_bytes)
+    let res = orca.pipeline.run_pipeline_cfg(cfg, mesh, "model.stl")
+    let t1 = std.perf.now_ns()
+    let ms = (t1 - t0).to_f64() / 1000000.0
+    std.sys.write_text("${out_dir}${name}.gcode", res.gcode)?
+    let mut_s = "name\t${name}\n".clone()
+    mut_s.push("result\t${name}\t${res.total_e}\t${res.filament_volume_mm3}\t${res.filament_length_mm}\t${res.time_estimate_s}\t${res.support_volume_mm3}\t${res.layer_count}\t${res.gcode_layer_count}\t${res.support_layer_count}\t${res.warnings.len()}\t${ms}\n")
+    mut_s.push("total_e\t${res.total_e}\n")
+    mut_s.push("filament_volume_mm3\t${res.filament_volume_mm3}\n")
+    mut_s.push("filament_length_mm\t${res.filament_length_mm}\n")
+    mut_s.push("time_estimate_s\t${res.time_estimate_s}\n")
+    mut_s.push("support_volume_mm3\t${res.support_volume_mm3}\n")
+    mut_s.push("layer_count\t${res.layer_count}\n")
+    mut_s.push("gcode_layer_count\t${res.gcode_layer_count}\n")
+    mut_s.push("support_layer_count\t${res.support_layer_count}\n")
+    mut_s.push("warnings\t${res.warnings.len()}\n")
+    mut_s.push("ms\t${ms}\n")
+    mut_s.push("extrude_moves\t${res.extrude_moves}\n")
+    mut_s.push("travel_moves\t${res.travel_moves}\n")
+    mut_s.push("retract_e\t${res.retract_e}\n")
+    mut_s.push("arc_moves\t${res.stats.arc_moves}\n")
+    mut_s.push("stats_layer_count\t${res.stats.layer_count}\n")
+    mut_s.push("gcode_bytes\t${res.gcode.len()}\n")
+    for i in 0..res.warnings.len() {
+        let w = res.warnings[i].clone()
+        mut_s.push("warning\t${w}\n")
+    }
+    for i in 0..res.feature_e.len() {
+        let fe = res.feature_e[i].clone()
+        mut_s.push("fe\t${fe.0}\t${fe.1}\n")
+    }
+    for i in 0..res.feature_sections.len() {
+        let fs = res.feature_sections[i].clone()
+        mut_s.push("fs\t${fs.0}\t${fs.1}\n")
+    }
+    std.sys.write_text("${out_dir}${name}.txt", mut_s)?
+    if std.sys.Fs.exists("${out_dir}${name}.skip")? {
+        std.sys.Fs.remove("${out_dir}${name}.skip")?
+    }
+}
+
+test "parity cube20__standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__standard", "cube20.stl", "cube20__standard.json")?
+        ()
+    }
+}
+
+test "parity cube20__arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__arachne", "cube20.stl", "cube20__arachne.json")?
+        ()
+    }
+}
+
+test "parity cube20__tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__tree", "cube20.stl", "cube20__tree.json")?
+        ()
+    }
+}
+
+test "parity cube20__snug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__snug", "cube20.stl", "cube20__snug.json")?
+        ()
+    }
+}
+
+test "parity cube20__grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__grid", "cube20.stl", "cube20__grid.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__standard", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__standard.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__arachne", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__arachne.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__tree", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__tree.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__snug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__snug", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__snug.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__grid", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__grid.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__standard", "cylinder30.stl", "cylinder30__standard.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__arachne", "cylinder30.stl", "cylinder30__arachne.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__tree", "cylinder30.stl", "cylinder30__tree.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__snug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__snug", "cylinder30.stl", "cylinder30__snug.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__grid", "cylinder30.stl", "cylinder30__grid.json")?
+        ()
+    }
+}
+
+test "parity sphere30__standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__standard", "sphere30.stl", "sphere30__standard.json")?
+        ()
+    }
+}
+
+test "parity sphere30__arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__arachne", "sphere30.stl", "sphere30__arachne.json")?
+        ()
+    }
+}
+
+test "parity sphere30__tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__tree", "sphere30.stl", "sphere30__tree.json")?
+        ()
+    }
+}
+
+test "parity sphere30__snug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__snug", "sphere30.stl", "sphere30__snug.json")?
+        ()
+    }
+}
+
+test "parity sphere30__grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__grid", "sphere30.stl", "sphere30__grid.json")?
+        ()
+    }
+}
+
+test "parity tower60__standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__standard", "tower60.stl", "tower60__standard.json")?
+        ()
+    }
+}
+
+test "parity tower60__arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__arachne", "tower60.stl", "tower60__arachne.json")?
+        ()
+    }
+}
+
+test "parity tower60__tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__tree", "tower60.stl", "tower60__tree.json")?
+        ()
+    }
+}
+
+test "parity tower60__snug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__snug", "tower60.stl", "tower60__snug.json")?
+        ()
+    }
+}
+
+test "parity tower60__grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__grid", "tower60.stl", "tower60__grid.json")?
+        ()
+    }
+}
+
+test "parity big_sphere_1m__standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("big_sphere_1m__standard", "big_sphere_1m.stl", "big_sphere_1m__standard.json")?
+        ()
+    }
+}
+
+test "parity big_sphere_1m__arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("big_sphere_1m__arachne", "big_sphere_1m.stl", "big_sphere_1m__arachne.json")?
+        ()
+    }
+}
+
+test "parity big_sphere_1m__tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("big_sphere_1m__tree", "big_sphere_1m.stl", "big_sphere_1m__tree.json")?
+        ()
+    }
+}
+
+test "parity big_sphere_1m__snug" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("big_sphere_1m__snug", "big_sphere_1m.stl", "big_sphere_1m__snug.json")?
+        ()
+    }
+}
+
+test "parity big_sphere_1m__grid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("big_sphere_1m__grid", "big_sphere_1m.stl", "big_sphere_1m__grid.json")?
+        ()
+    }
+}
+
+test "parity cube20__bbl_standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__bbl_standard", "cube20.stl", "cube20__bbl_standard.json")?
+        ()
+    }
+}
+
+test "parity cube20__bbl_arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__bbl_arachne", "cube20.stl", "cube20__bbl_arachne.json")?
+        ()
+    }
+}
+
+test "parity cube20__bbl_tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cube20__bbl_tree", "cube20.stl", "cube20__bbl_tree.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__bbl_standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__bbl_standard", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__bbl_standard.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__bbl_arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__bbl_arachne", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__bbl_arachne.json")?
+        ()
+    }
+}
+
+test "parity overhang_step_40x40x10__bbl_tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("overhang_step_40x40x10__bbl_tree", "overhang_step_40x40x10.stl", "overhang_step_40x40x10__bbl_tree.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__bbl_standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__bbl_standard", "cylinder30.stl", "cylinder30__bbl_standard.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__bbl_arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__bbl_arachne", "cylinder30.stl", "cylinder30__bbl_arachne.json")?
+        ()
+    }
+}
+
+test "parity cylinder30__bbl_tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("cylinder30__bbl_tree", "cylinder30.stl", "cylinder30__bbl_tree.json")?
+        ()
+    }
+}
+
+test "parity sphere30__bbl_standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__bbl_standard", "sphere30.stl", "sphere30__bbl_standard.json")?
+        ()
+    }
+}
+
+test "parity sphere30__bbl_arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__bbl_arachne", "sphere30.stl", "sphere30__bbl_arachne.json")?
+        ()
+    }
+}
+
+test "parity sphere30__bbl_tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("sphere30__bbl_tree", "sphere30.stl", "sphere30__bbl_tree.json")?
+        ()
+    }
+}
+
+test "parity tower60__bbl_standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__bbl_standard", "tower60.stl", "tower60__bbl_standard.json")?
+        ()
+    }
+}
+
+test "parity tower60__bbl_arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__bbl_arachne", "tower60.stl", "tower60__bbl_arachne.json")?
+        ()
+    }
+}
+
+test "parity tower60__bbl_tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("tower60__bbl_tree", "tower60.stl", "tower60__bbl_tree.json")?
+        ()
+    }
+}
+
+test "parity big_sphere_1m__bbl_standard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        parity_run("big_sphere_1m__bbl_standard", "big_sphere_1m.stl", "big_sphere_1m__bbl_standard.json")?
+        ()
+    }
+}

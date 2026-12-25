@@ -1,0 +1,2205 @@
+/// Skeletal trapezoidation (port of libslic3r/Arachne/SkeletalTrapezoidation*).
+/// The Voronoi diagram is replaced by the wavefront medial-axis graph from
+/// voronoi.blood; cell chains from build_cell_chains() play the role of the
+/// Boost.Polygon Voronoi cells.
+namespace orca.arachne
+
+pub const ET_NORMAL: u8 = 0
+pub const ET_EXTRA_VD: u8 = 1
+pub const ET_TRANSITION_END: u8 = 2
+
+pub struct STNode {
+    pub p: IPoint
+    pub incident_edge: u32
+    pub distance_to_boundary: i64
+    pub bead_count: i64
+    pub transition_ratio: f64
+    pub beading: u32
+    pub dead: bool
+}
+
+pub struct STEdge {
+    pub twin: u32
+    pub next: u32
+    pub prev: u32
+    pub from: u32
+    pub to: u32
+    pub etype: u8
+    pub central: i8
+    pub transitions: u32
+    pub transition_ends: u32
+    pub junctions: u32
+    pub dead: bool
+}
+
+pub struct TransitionMid {
+    pub pos: i64
+    pub lower_bead_count: i64
+    pub feature_radius: i64
+    pub dead: bool
+}
+
+pub struct TransitionEnd {
+    pub pos: i64
+    pub lower_bead_count: i64
+    pub is_lower_end: bool
+}
+
+pub struct BeadingPropagation {
+    pub beading: Beading
+    pub dist_to_bottom_source: i64
+    pub dist_from_top_source: i64
+    pub is_upward_propagated_only: bool
+}
+
+pub struct STGraph {
+    pub nodes: Vec<STNode>
+    pub edges: Vec<STEdge>
+    pub beadings: Vec<BeadingPropagation>
+    pub transitions: Vec<Vec<TransitionMid>>
+    pub transition_ends: Vec<Vec<TransitionEnd>>
+    pub junctions: Vec<Vec<ExtrusionJunction>>
+}
+
+pub fn st_new_graph() -> STGraph {
+    STGraph {
+        nodes: Vec.new(),
+        edges: Vec.new(),
+        beadings: Vec.new(),
+        transitions: Vec.new(),
+        transition_ends: Vec.new(),
+        junctions: Vec.new()
+    }
+}
+
+fn st_add_node(mut g: STGraph, p: IPoint) -> u32 {
+    let idx = g.nodes.len().to_u32()
+    g.nodes.push(STNode {
+        p: p,
+        incident_edge: NONE,
+        distance_to_boundary: -1,
+        bead_count: -1,
+        transition_ratio: 0.0,
+        beading: NONE,
+        dead: false
+    })
+    idx
+}
+
+fn st_add_edge(mut g: STGraph, etype: u8) -> u32 {
+    let idx = g.edges.len().to_u32()
+    g.edges.push(STEdge {
+        twin: NONE,
+        next: NONE,
+        prev: NONE,
+        from: NONE,
+        to: NONE,
+        etype: etype,
+        central: -1,
+        transitions: NONE,
+        transition_ends: NONE,
+        junctions: NONE,
+        dead: false
+    })
+    idx
+}
+
+fn st_edge_is_central(g: STGraph, e: u32) -> bool {
+    g.edges[e.to_u64()].central == 1
+}
+
+fn st_set_central(mut g: STGraph, e: u32, b: bool) {
+    g.edges[e.to_u64()].central = if b { 1 } else { 0 }
+}
+
+fn st_central_is_set(g: STGraph, e: u32) -> bool {
+    g.edges[e.to_u64()].central >= 0
+}
+
+fn st_has_transitions(g: STGraph, e: u32) -> bool {
+    let ti = g.edges[e.to_u64()].transitions
+    if ti == NONE { return false }
+    g.transitions[ti.to_u64()].len() > 0
+}
+
+fn st_has_transition_ends(g: STGraph, e: u32) -> bool {
+    let ti = g.edges[e.to_u64()].transition_ends
+    if ti == NONE { return false }
+    g.transition_ends[ti.to_u64()].len() > 0
+}
+
+fn st_has_junctions(g: STGraph, e: u32) -> bool {
+    let ji = g.edges[e.to_u64()].junctions
+    if ji == NONE { return false }
+    g.junctions[ji.to_u64()].len() > 0
+}
+
+fn st_node_has_beading(g: STGraph, n: u32) -> bool {
+    g.nodes[n.to_u64()].beading != NONE
+}
+
+fn st_edge_len(g: STGraph, e: u32) -> i64 {
+    let ed = g.edges[e.to_u64()]
+    let a = g.nodes[ed.from.to_u64()].p
+    let b = g.nodes[ed.to.to_u64()].p
+    ip_norm(ip_sub(b, a))
+}
+
+// ---------------------------------------------------------------------------
+// Discretization of Voronoi edges
+// ---------------------------------------------------------------------------
+
+fn rotate_point(p: IPoint, cos_a: f64, sin_a: f64) -> IPoint {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    IPoint {
+        x: (cos_a * x - sin_a * y).round().to_i64(),
+        y: (cos_a * y + sin_a * x).round().to_i64()
+    }
+}
+
+/// Port of VoronoiUtils::discretize_parabola.
+fn discretize_parabola(p: IPoint, a: IPoint, b: IPoint, start: IPoint, end: IPoint, approximate_step_size: i64, transitioning_angle: f64) -> Vec<IPoint> {
+    let discretized: Vec<IPoint> = Vec.new()
+    let ab = ip_sub(b, a)
+    let asv = ip_sub(start, a)
+    let aev = ip_sub(end, a)
+    let ab_size = ip_norm(ab)
+    if ab_size == 0 {
+        discretized.push(start)
+        discretized.push(end)
+        return discretized
+    }
+    let sx = ip_dot(asv, ab) / ab_size
+    let ex = ip_dot(aev, ab) / ab_size
+    let sxex = ex - sx
+    let ap = ip_sub(p, a)
+    let px = ip_dot(ap, ab) / ab_size
+    let pxx = line_closest_point_infinite(p, a, b)
+    let ppxx = ip_sub(pxx, p)
+    let d = ip_norm(ppxx)
+    let perp = IPoint { x: -ppxx.y, y: ppxx.x }
+    let plen = ip_sqnorm(perp).to_f64().sqrt()
+    let rot_cos_theta = perp.x.to_f64() / plen
+    let rot_sin_theta = perp.y.to_f64() / plen
+    if d == 0 {
+        discretized.push(start)
+        discretized.push(end)
+        return discretized
+    }
+    let marking_bound = (transitioning_angle * 0.5).atan()
+    let msx0 = (-marking_bound * d.to_f64()).to_i64()
+    let mex0 = (marking_bound * d.to_f64()).to_i64()
+    let marking_start_end_h = msx0 * msx0 / (2 * d) + d / 2
+    let ms_rot = rotate_point(IPoint { x: msx0, y: marking_start_end_h }, rot_cos_theta, rot_sin_theta)
+    let me_rot = rotate_point(IPoint { x: mex0, y: marking_start_end_h }, rot_cos_theta, rot_sin_theta)
+    let mut_marking_start = ip_add(ms_rot, pxx)
+    let mut_marking_end = ip_add(me_rot, pxx)
+    let mut_msx = msx0
+    let mut_mex = mex0
+    let dir: i64 = if sx > ex { -1 } else { 1 }
+    if dir < 0 {
+        let tmp = mut_marking_start
+        mut_marking_start = mut_marking_end
+        mut_marking_end = tmp
+        let tmp2 = mut_msx
+        mut_msx = mut_mex
+        mut_mex = tmp2
+    }
+    let mut_add_marking_start = mut_msx * dir > (sx - px) * dir && mut_msx * dir < (ex - px) * dir
+    let mut_add_marking_end = mut_mex * dir > (sx - px) * dir && mut_mex * dir < (ex - px) * dir
+    let apex_rot = rotate_point(IPoint { x: 0, y: d / 2 }, rot_cos_theta, rot_sin_theta)
+    let apex = ip_add(apex_rot, pxx)
+    let mut_add_apex = (sx - px) * dir < 0 && (ex - px) * dir > 0
+    let step_count = (sxex.abs().to_f64() / approximate_step_size.to_f64()).round().to_i64()
+    discretized.push(start)
+    let step: i64 = 1
+    while step < step_count {
+        let x = sx + sxex * step / step_count - px
+        let y = x * x / (2 * d) + d / 2
+        if mut_add_marking_start && mut_msx * dir < x * dir {
+            discretized.push(mut_marking_start)
+            mut_add_marking_start = false
+        }
+        if mut_add_apex && x * dir > 0 {
+            discretized.push(apex)
+            mut_add_apex = false
+        }
+        if mut_add_marking_end && mut_mex * dir < x * dir {
+            discretized.push(mut_marking_end)
+            mut_add_marking_end = false
+        }
+        let result = ip_add(rotate_point(IPoint { x: x, y: y }, rot_cos_theta, rot_sin_theta), pxx)
+        discretized.push(result)
+        step += 1
+    }
+    if mut_add_apex {
+        discretized.push(apex)
+    }
+    if mut_add_marking_end {
+        discretized.push(mut_marking_end)
+    }
+    discretized.push(end)
+    discretized
+}
+
+/// Port of the point-point branch of SkeletalTrapezoidation::discretize.
+fn discretize_point_point(left_point: IPoint, right_point: IPoint, start: IPoint, end: IPoint, discretization_step_size: i64, transitioning_angle: f64) -> Vec<IPoint> {
+    let ret: Vec<IPoint> = Vec.new()
+    let d = ip_norm(ip_sub(right_point, left_point))
+    let middle = IPoint { x: (left_point.x + right_point.x) / 2, y: (left_point.y + right_point.y) / 2 }
+    let x_axis_dir = IPoint { x: -(right_point.y - left_point.y), y: right_point.x - left_point.x }
+    let x_axis_length = ip_norm(x_axis_dir)
+    if x_axis_length == 0 {
+        ret.push(start)
+        ret.push(end)
+        return ret
+    }
+    let start_x = ip_dot(ip_sub(start, middle), x_axis_dir) / x_axis_length
+    let end_x = ip_dot(ip_sub(end, middle), x_axis_dir) / x_axis_length
+    let bound = 0.5 / ((3.141592653589793 - transitioning_angle) * 0.5).tan()
+    let mut_marking_start_x = -(d.to_f64() * bound).to_i64()
+    let mut_marking_end_x = (d.to_f64() * bound).to_i64()
+    let ms_off = ip_scale(x_axis_dir, mut_marking_start_x / x_axis_length)
+    let me_off = ip_scale(x_axis_dir, mut_marking_end_x / x_axis_length)
+    let mut_marking_start = ip_add(middle, ms_off)
+    let mut_marking_end = ip_add(middle, me_off)
+    let mut_direction: i64 = 1
+    if start_x > end_x {
+        mut_direction = -1
+        let tmp = mut_marking_start
+        mut_marking_start = mut_marking_end
+        mut_marking_end = tmp
+        let tmp2 = mut_marking_start_x
+        mut_marking_start_x = mut_marking_end_x
+        mut_marking_end_x = tmp2
+    }
+    let a = start
+    let b = end
+    ret.push(a)
+    let mut_add_marking_start = mut_marking_start_x * mut_direction > start_x * mut_direction
+    let mut_add_marking_end = mut_marking_end_x * mut_direction > start_x * mut_direction
+    let ab = ip_sub(b, a)
+    let ab_size = ip_norm(ab)
+    let mut_step_count = (ab_size + discretization_step_size / 2) / discretization_step_size
+    if mut_step_count % 2 == 1 {
+        mut_step_count += 1
+    }
+    if mut_step_count < 1 { mut_step_count = 1 }
+    let step: i64 = 1
+    while step < mut_step_count {
+        let here = ip_add(a, ip_scale(ab, step / mut_step_count))
+        let x_here = ip_dot(ip_sub(here, middle), x_axis_dir) / x_axis_length
+        if mut_add_marking_start && mut_marking_start_x * mut_direction < x_here * mut_direction {
+            ret.push(mut_marking_start)
+            mut_add_marking_start = false
+        }
+        if mut_add_marking_end && mut_marking_end_x * mut_direction < x_here * mut_direction {
+            ret.push(mut_marking_end)
+            mut_add_marking_end = false
+        }
+        ret.push(here)
+        step += 1
+    }
+    if mut_add_marking_end && mut_marking_end_x * mut_direction < end_x * mut_direction {
+        ret.push(mut_marking_end)
+    }
+    ret.push(b)
+    ret
+}
+
+/// Port of SkeletalTrapezoidation::discretize for a medial edge traversed from
+/// `start` to `end` with `left_site` on the left and `right_site` on the right.
+fn st_discretize(mg: MedialGraph, left_site: u32, right_site: u32, start: IPoint, end: IPoint, discretization_step_size: i64, transitioning_angle: f64) -> Vec<IPoint> {
+    let sites = mg.sites
+    let point_left = site_is_point(sites, left_site)
+    let point_right = site_is_point(sites, right_site)
+    let ret: Vec<IPoint> = Vec.new()
+    if !point_left && !point_right {
+        ret.push(start)
+        ret.push(end)
+        return ret
+    }
+    if point_left != point_right {
+        let pt_site = if point_left { left_site } else { right_site }
+        let seg_site = if point_left { right_site } else { left_site }
+        let pidx = site_point_index(sites, pt_site)
+        if site_is_incident(sites, pidx, seg_site) {
+            ret.push(start)
+            ret.push(end)
+            return ret
+        }
+        let pf = sites.pt[pidx.to_u64()]
+        let p = IPoint { x: pf.x.round().to_i64(), y: pf.y.round().to_i64() }
+        let af = sites.seg_a[seg_site.to_u64()]
+        let bf = sites.seg_b[seg_site.to_u64()]
+        let a = IPoint { x: af.x.round().to_i64(), y: af.y.round().to_i64() }
+        let b = IPoint { x: bf.x.round().to_i64(), y: bf.y.round().to_i64() }
+        return discretize_parabola(p, a, b, start, end, discretization_step_size, transitioning_angle)
+    }
+    let lpidx = site_point_index(sites, left_site)
+    let rpidx = site_point_index(sites, right_site)
+    let lf = sites.pt[lpidx.to_u64()]
+    let rf = sites.pt[rpidx.to_u64()]
+    let lp = IPoint { x: lf.x.round().to_i64(), y: lf.y.round().to_i64() }
+    let rp = IPoint { x: rf.x.round().to_i64(), y: rf.y.round().to_i64() }
+    discretize_point_point(lp, rp, start, end, discretization_step_size, transitioning_angle)
+}
+
+// ---------------------------------------------------------------------------
+// Graph construction
+// ---------------------------------------------------------------------------
+
+fn st_make_node(mut g: STGraph, mg: MedialGraph, mut v_to_node: Vec<u32>, v: u32) -> u32 {
+    let existing = v_to_node[v.to_u64()]
+    if existing != NONE { return existing }
+    let mv = mg.vertices[v.to_u64()]
+    let n = st_add_node(mut g, IPoint { x: mv.x, y: mv.y })
+    g.nodes[n.to_u64()].distance_to_boundary = mv.t
+    v_to_node[v.to_u64()] = n
+    n
+}
+
+fn st_make_rib(mut g: STGraph, prev_edge: u32, start_source_point: IPoint, end_source_point: IPoint) -> u32 {
+    let to_node = g.edges[prev_edge.to_u64()].to
+    let p_to = g.nodes[to_node.to_u64()].p
+    let p = line_closest_point_infinite(p_to, start_source_point, end_source_point)
+    let dist = ip_norm(ip_sub(p_to, p))
+    g.nodes[to_node.to_u64()].distance_to_boundary = dist
+    let node = st_add_node(mut g, p)
+    g.nodes[node.to_u64()].distance_to_boundary = 0
+    let forth = st_add_edge(mut g, ET_EXTRA_VD)
+    let back = st_add_edge(mut g, ET_EXTRA_VD)
+    g.edges[prev_edge.to_u64()].next = forth
+    g.edges[forth.to_u64()].prev = prev_edge
+    g.edges[forth.to_u64()].from = to_node
+    g.edges[forth.to_u64()].to = node
+    g.edges[forth.to_u64()].twin = back
+    g.edges[back.to_u64()].twin = forth
+    g.edges[back.to_u64()].from = node
+    g.edges[back.to_u64()].to = to_node
+    g.nodes[node.to_u64()].incident_edge = back
+    back
+}
+
+fn st_transfer_edge(mut g: STGraph, mg: MedialGraph, mut v_to_node: Vec<u32>, mut last_he: Vec<u32>, med_edge_idx: u32, ce: CellEdge, left_site: u32, right_site: u32, prev_edge_in: u32, start_source_point: IPoint, end_source_point: IPoint, discretization_step_size: i64, transitioning_angle: f64) -> u32 {
+    let mut_prev = prev_edge_in
+    let existing = last_he[med_edge_idx.to_u64()]
+    if existing != NONE {
+        let source_twin = existing
+        let end_node = st_make_node(mut g, mg, mut v_to_node, ce.v1)
+        let mut_twin = source_twin
+        let te_guard: u64 = 0
+        while true {
+            te_guard += 1
+            if te_guard > 10000u64 { return mut_prev }
+            let tf = g.edges[mut_twin.to_u64()].from
+            let tt = g.edges[mut_twin.to_u64()].to
+            let edge = st_add_edge(mut g, ET_NORMAL)
+            g.edges[edge.to_u64()].from = tt
+            g.edges[edge.to_u64()].to = tf
+            g.edges[edge.to_u64()].twin = mut_twin
+            g.edges[mut_twin.to_u64()].twin = edge
+            g.nodes[tt.to_u64()].incident_edge = edge
+            if mut_prev != NONE {
+                g.edges[edge.to_u64()].prev = mut_prev
+                g.edges[mut_prev.to_u64()].next = edge
+            }
+            mut_prev = edge
+            if g.edges[mut_prev.to_u64()].to == end_node {
+                return mut_prev
+            }
+            let tp = g.edges[mut_twin.to_u64()].prev
+            if tp == NONE { return mut_prev }
+            let tpt = g.edges[tp.to_u64()].twin
+            if tpt == NONE { return mut_prev }
+            let tptp = g.edges[tpt.to_u64()].prev
+            if tptp == NONE { return mut_prev }
+            mut_prev = st_make_rib(mut g, mut_prev, start_source_point, end_source_point)
+            mut_twin = tptp
+        }
+        return mut_prev
+    }
+    let sv = mg.vertices[ce.v0.to_u64()]
+    let ev = mg.vertices[ce.v1.to_u64()]
+    let start_ip = IPoint { x: sv.x, y: sv.y }
+    let end_ip = IPoint { x: ev.x, y: ev.y }
+    let discretized = st_discretize(mg, left_site, right_site, start_ip, end_ip, discretization_step_size, transitioning_angle)
+    let n = discretized.len()
+    let mut_v0 = if mut_prev != NONE {
+        g.edges[mut_prev.to_u64()].to
+    } else {
+        let v0 = st_make_node(mut g, mg, mut v_to_node, ce.v0)
+        g.nodes[v0.to_u64()].distance_to_boundary = 0
+        v0
+    }
+    let p1_idx: u64 = 1
+    while p1_idx < n {
+        let p1 = discretized[p1_idx]
+        let mut_v1 = if p1_idx < n - 1 {
+            st_add_node(mut g, p1)
+        } else {
+            st_make_node(mut g, mg, mut v_to_node, ce.v1)
+        }
+        let edge = st_add_edge(mut g, ET_NORMAL)
+        g.edges[edge.to_u64()].from = mut_v0
+        g.edges[edge.to_u64()].to = mut_v1
+        g.nodes[mut_v0.to_u64()].incident_edge = edge
+        if mut_prev != NONE {
+            g.edges[edge.to_u64()].prev = mut_prev
+            g.edges[mut_prev.to_u64()].next = edge
+        }
+        mut_prev = edge
+        mut_v0 = mut_v1
+        if p1_idx < n - 1 {
+            mut_prev = st_make_rib(mut g, mut_prev, start_source_point, end_source_point)
+        }
+        p1_idx += 1
+    }
+    last_he[med_edge_idx.to_u64()] = mut_prev
+    mut_prev
+}
+
+pub fn st_construct(rings: Vec<Vec<IPoint>>, discretization_step_size: i64, transitioning_angle: f64) -> STGraph {
+    let g = st_new_graph()
+    let mg = build_medial_graph(rings)
+    let chains = build_cell_chains(mg)
+    let n_verts = mg.vertices.len()
+    let v_to_node: Vec<u32> = Vec.new()
+    for _ in 0..n_verts { v_to_node.push(NONE) }
+    let last_he: Vec<u32> = Vec.new()
+    for _ in 0..mg.edges.len() { last_he.push(NONE) }
+    for ci in 0..chains.len() {
+        let chain = chains[ci].clone()
+        let cell_site = chain.site
+        let start_pt = chain.start_point
+        let end_pt = chain.end_point
+        let mut_prev: u32 = NONE
+        let ne = chain.edges.len()
+        for ei in 0..ne {
+            let ce = chain.edges[ei]
+            let med_edge = mg.edges[ce.edge.to_u64()]
+            let right_site = if med_edge.site_a == cell_site { med_edge.site_b } else { med_edge.site_a }
+            mut_prev = st_transfer_edge(mut g, mg, mut v_to_node, mut last_he, ce.edge, ce, cell_site, right_site, mut_prev, start_pt, end_pt, discretization_step_size, transitioning_angle)
+            if ei + 1 < ne {
+                mut_prev = st_make_rib(mut g, mut_prev, start_pt, end_pt)
+            }
+        }
+        if mut_prev != NONE {
+            let tn = g.edges[mut_prev.to_u64()].to
+            if tn != NONE { g.nodes[tn.to_u64()].distance_to_boundary = 0 }
+        }
+    }
+    st_separate_pointy_quad_end_nodes(mut g)
+    st_collapse_small_edges(mut g, 5)
+    for ei in 0..g.edges.len() {
+        if !g.edges[ei].dead && g.edges[ei].prev == NONE {
+            let f = g.edges[ei].from
+            if f != NONE { g.nodes[f.to_u64()].incident_edge = ei.to_u32() }
+        }
+    }
+    g
+}
+
+fn st_separate_pointy_quad_end_nodes(mut g: STGraph) {
+    let visited: Vec<bool> = Vec.new()
+    for _ in 0..g.nodes.len() { visited.push(false) }
+    for ei in 0..g.edges.len() {
+        if g.edges[ei].dead || g.edges[ei].prev != NONE { continue }
+        let quad_start = ei.to_u32()
+        let f = g.edges[ei].from
+        if !visited[f.to_u64()] {
+            visited[f.to_u64()] = true
+        } else {
+            let old = g.nodes[f.to_u64()]
+            let nn = st_add_node(mut g, old.p)
+            g.nodes[nn.to_u64()].distance_to_boundary = old.distance_to_boundary
+            g.nodes[nn.to_u64()].bead_count = old.bead_count
+            g.nodes[nn.to_u64()].transition_ratio = old.transition_ratio
+            g.nodes[nn.to_u64()].beading = old.beading
+            g.nodes[nn.to_u64()].incident_edge = quad_start
+            g.edges[ei].from = nn
+            let tw = g.edges[ei].twin
+            if tw != NONE { g.edges[tw.to_u64()].to = nn }
+        }
+    }
+}
+
+fn st_quad_end(g: STGraph, quad_start: u32) -> u32 {
+    let mut_e = quad_start
+    let guard: u64 = 0
+    while g.edges[mut_e.to_u64()].next != NONE {
+        mut_e = g.edges[mut_e.to_u64()].next
+        guard += 1
+        if guard > 10000u64 { return mut_e }
+    }
+    mut_e
+}
+
+fn st_collapse_small_edges(mut g: STGraph, snap_dist: i64) {
+    let i: u64 = 0
+    while i < g.edges.len() {
+        let quad_start = i.to_u32()
+        if g.edges[i].dead || g.edges[i].prev != NONE {
+            i += 1
+            continue
+        }
+        let quad_end = st_quad_end(g, quad_start)
+        let qs_next = g.edges[i].next
+        let quad_mid = if qs_next == quad_end { NONE } else { qs_next }
+        if quad_mid != NONE {
+            let mf = g.edges[quad_mid.to_u64()].from
+            let mt = g.edges[quad_mid.to_u64()].to
+            if shorter_then(ip_sub(g.nodes[mf.to_u64()].p, g.nodes[mt.to_u64()].p), snap_dist) {
+                let mid_twin = g.edges[quad_mid.to_u64()].twin
+                if mid_twin != NONE {
+                    let e3_start = g.edges[quad_mid.to_u64()].next
+                    let mut_e3 = e3_start
+                    let count: i64 = 0
+                    while mut_e3 != NONE && mut_e3 != mid_twin && count <= 1000 {
+                        g.edges[mut_e3.to_u64()].from = mf
+                        let tw = g.edges[mut_e3.to_u64()].twin
+                        if tw != NONE { g.edges[tw.to_u64()].to = mf }
+                        mut_e3 = if tw != NONE { g.edges[tw.to_u64()].next } else { NONE }
+                        count += 1
+                    }
+                    if g.nodes[mf.to_u64()].incident_edge == quad_mid {
+                        let mtn = g.edges[mid_twin.to_u64()].next
+                        if mtn != NONE {
+                            g.nodes[mf.to_u64()].incident_edge = mtn
+                        } else {
+                            let qmp = g.edges[quad_mid.to_u64()].prev
+                            if qmp != NONE {
+                                let qmpt = g.edges[qmp.to_u64()].twin
+                                if qmpt != NONE { g.nodes[mf.to_u64()].incident_edge = qmpt }
+                            }
+                        }
+                    }
+                    g.nodes[mt.to_u64()].dead = true
+                    let qmp = g.edges[quad_mid.to_u64()].prev
+                    let qmn = g.edges[quad_mid.to_u64()].next
+                    if qmp != NONE { g.edges[qmp.to_u64()].next = qmn }
+                    if qmn != NONE { g.edges[qmn.to_u64()].prev = qmp }
+                    let mtn = g.edges[mid_twin.to_u64()].next
+                    let mtp = g.edges[mid_twin.to_u64()].prev
+                    if mtn != NONE { g.edges[mtn.to_u64()].prev = mtp }
+                    if mtp != NONE { g.edges[mtp.to_u64()].next = mtn }
+                    g.edges[mid_twin.to_u64()].dead = true
+                    g.edges[quad_mid.to_u64()].dead = true
+                }
+            }
+        }
+        let qs_from = g.edges[quad_start.to_u64()].from
+        let qs_to = g.edges[quad_start.to_u64()].to
+        let qe_from = g.edges[quad_end.to_u64()].from
+        let qe_to = g.edges[quad_end.to_u64()].to
+        if shorter_then(ip_sub(g.nodes[qs_from.to_u64()].p, g.nodes[qe_to.to_u64()].p), snap_dist) && shorter_then(ip_sub(g.nodes[qs_to.to_u64()].p, g.nodes[qe_from.to_u64()].p), snap_dist) {
+            let qs_twin = g.edges[quad_start.to_u64()].twin
+            let qe_twin = g.edges[quad_end.to_u64()].twin
+            if qs_twin != NONE && qe_twin != NONE {
+                g.edges[qs_twin.to_u64()].to = qe_to
+                g.nodes[qe_to.to_u64()].incident_edge = qe_twin
+                if g.nodes[qe_from.to_u64()].incident_edge == quad_end {
+                    let qetn = g.edges[qe_twin.to_u64()].next
+                    if qetn != NONE {
+                        g.nodes[qe_from.to_u64()].incident_edge = qetn
+                    } else {
+                        let qep = g.edges[quad_end.to_u64()].prev
+                        if qep != NONE {
+                            let qept = g.edges[qep.to_u64()].twin
+                            if qept != NONE { g.nodes[qe_from.to_u64()].incident_edge = qept }
+                        }
+                    }
+                }
+                g.nodes[qs_from.to_u64()].dead = true
+                g.edges[qs_twin.to_u64()].twin = qe_twin
+                g.edges[qe_twin.to_u64()].twin = qs_twin
+                g.edges[quad_start.to_u64()].dead = true
+                g.edges[quad_end.to_u64()].dead = true
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph queries
+// ---------------------------------------------------------------------------
+
+fn st_can_go_up(g: STGraph, e: u32, strict: bool, depth: i64, mut budget: Vec<u64>) -> bool {
+    if depth > 16 { return false }
+    if budget[0] == 0u64 { return false }
+    budget[0] -= 1u64
+    let ed = g.edges[e.to_u64()]
+    let fr = g.nodes[ed.from.to_u64()].distance_to_boundary
+    let tr = g.nodes[ed.to.to_u64()].distance_to_boundary
+    if tr > fr { return true }
+    if tr < fr || strict { return false }
+    let mut_out = ed.next
+    let guard: u64 = 0
+    while mut_out != NONE && mut_out != ed.twin {
+        guard += 1
+        if guard > 10000u64 { return false }
+        if st_can_go_up(g, mut_out, false, depth + 1, mut budget) { return true }
+        let tw = g.edges[mut_out.to_u64()].twin
+        if tw == NONE { return false }
+        if g.edges[tw.to_u64()].next == NONE { return true }
+        mut_out = g.edges[tw.to_u64()].next
+    }
+    false
+}
+
+fn st_dist_to_go_up(g: STGraph, e: u32, depth: i64, mut budget: Vec<u64>) -> Option<i64> {
+    if depth > 16 { return .None }
+    if budget[0] == 0u64 { return .None }
+    budget[0] -= 1u64
+    let ed = g.edges[e.to_u64()]
+    let fr = g.nodes[ed.from.to_u64()].distance_to_boundary
+    let tr = g.nodes[ed.to.to_u64()].distance_to_boundary
+    if tr > fr { return .Some(0) }
+    if tr < fr { return .None }
+    let mut_ret: Option<i64> = .None
+    let mut_out = ed.next
+    let guard: u64 = 0
+    while mut_out != NONE && mut_out != ed.twin {
+        guard += 1
+        if guard > 10000u64 { return .None }
+        let d = st_dist_to_go_up(g, mut_out, depth + 1, mut budget)
+        match d {
+            .Some(dv) => {
+                match mut_ret {
+                    .Some(rv) => { if dv < rv { mut_ret = .Some(dv) } }
+                    .None => { mut_ret = .Some(dv) }
+                }
+            }
+            .None => {}
+        }
+        let tw = g.edges[mut_out.to_u64()].twin
+        if tw == NONE { return .None }
+        if g.edges[tw.to_u64()].next == NONE { return .Some(0) }
+        mut_out = g.edges[tw.to_u64()].next
+    }
+    match mut_ret {
+        .Some(rv) => .Some(rv + ip_norm(ip_sub(g.nodes[ed.to.to_u64()].p, g.nodes[ed.from.to_u64()].p))),
+        .None => .None
+    }
+}
+
+fn st_is_upward(g: STGraph, e: u32) -> bool {
+    let ed = g.edges[e.to_u64()]
+    let fr = g.nodes[ed.from.to_u64()].distance_to_boundary
+    let tr = g.nodes[ed.to.to_u64()].distance_to_boundary
+    if tr > fr { return true }
+    if tr < fr { return false }
+    let fwd = st_dist_to_go_up(g, e, 0, mut [10000u64])
+    let bwd = st_dist_to_go_up(g, ed.twin, 0, mut [10000u64])
+    match fwd {
+        .Some(fv) => {
+            match bwd {
+                .Some(bv) => { return fv < bv }
+                .None => { return true }
+            }
+        }
+        .None => {
+            match bwd {
+                .Some(bv) => { return false }
+                .None => {}
+            }
+        }
+    }
+    let tp = g.nodes[ed.to.to_u64()].p
+    let fp = g.nodes[ed.from.to_u64()].p
+    tp.x < fp.x || (tp.x == fp.x && tp.y < fp.y)
+}
+
+fn st_get_next_unconnected(g: STGraph, e: u32) -> u32 {
+    let mut_r = e
+    while g.edges[mut_r.to_u64()].next != NONE {
+        mut_r = g.edges[mut_r.to_u64()].next
+        if mut_r == e { return NONE }
+    }
+    g.edges[mut_r.to_u64()].twin
+}
+
+fn st_node_is_multi_intersection(g: STGraph, n: u32) -> bool {
+    let mut_odd: i64 = 0
+    let inc = g.nodes[n.to_u64()].incident_edge
+    if inc == NONE { return false }
+    let mut_out = inc
+    let guard: u64 = 0
+    while true {
+        guard += 1
+        if guard > 10000u64 { return false }
+        if mut_out == NONE { return false }
+        if st_edge_is_central(g, mut_out) { mut_odd += 1 }
+        let tw = g.edges[mut_out.to_u64()].twin
+        if tw == NONE { return false }
+        mut_out = g.edges[tw.to_u64()].next
+        if mut_out == inc { break }
+    }
+    mut_odd > 2
+}
+
+fn st_node_is_central(g: STGraph, n: u32) -> bool {
+    let inc = g.nodes[n.to_u64()].incident_edge
+    if inc == NONE { return false }
+    let mut_e = inc
+    let guard: u64 = 0
+    while true {
+        guard += 1
+        if guard > 10000u64 { return false }
+        if st_edge_is_central(g, mut_e) { return true }
+        let tw = g.edges[mut_e.to_u64()].twin
+        if tw == NONE { return false }
+        mut_e = g.edges[tw.to_u64()].next
+        if mut_e == inc { break }
+    }
+    false
+}
+
+fn st_node_is_local_maximum(g: STGraph, n: u32, strict: bool) -> bool {
+    if g.nodes[n.to_u64()].distance_to_boundary == 0 { return false }
+    let inc = g.nodes[n.to_u64()].incident_edge
+    if inc == NONE { return false }
+    let mut_e = inc
+    let guard: u64 = 0
+    let budget: Vec<u64> = [10000u64]
+    while true {
+        guard += 1
+        if guard > 10000u64 { return false }
+        if st_can_go_up(g, mut_e, strict, 0, mut budget) { return false }
+        let tw = g.edges[mut_e.to_u64()].twin
+        if tw == NONE { return false }
+        if g.edges[tw.to_u64()].next == NONE { return false }
+        mut_e = g.edges[tw.to_u64()].next
+        if mut_e == inc { break }
+    }
+    true
+}
+
+fn st_get_source(g: STGraph, e: u32) -> (IPoint, IPoint) {
+    let mut_fe = e
+    let g1: u64 = 0
+    while g.edges[mut_fe.to_u64()].prev != NONE {
+        g1 += 1
+        if g1 > 10000u64 { break }
+        mut_fe = g.edges[mut_fe.to_u64()].prev
+    }
+    let mut_te = e
+    let g2: u64 = 0
+    while g.edges[mut_te.to_u64()].next != NONE {
+        g2 += 1
+        if g2 > 10000u64 { break }
+        mut_te = g.edges[mut_te.to_u64()].next
+    }
+    (g.nodes[g.edges[mut_fe.to_u64()].from.to_u64()].p, g.nodes[g.edges[mut_te.to_u64()].to.to_u64()].p)
+}
+
+fn st_insert_rib(mut g: STGraph, edge: u32, mid_node: u32) -> (u32, u32) {
+    let edge_before = g.edges[edge.to_u64()].prev
+    let edge_after = g.edges[edge.to_u64()].next
+    let node_before = g.edges[edge.to_u64()].from
+    let node_after = g.edges[edge.to_u64()].to
+    let p = g.nodes[mid_node.to_u64()].p
+    let src = st_get_source(g, edge)
+    let px = line_closest_point_infinite(p, src.0, src.1)
+    let dist = ip_norm(ip_sub(p, px))
+    g.nodes[mid_node.to_u64()].distance_to_boundary = dist
+    g.nodes[mid_node.to_u64()].transition_ratio = 0.0
+    let source_node = st_add_node(mut g, px)
+    g.nodes[source_node.to_u64()].distance_to_boundary = 0
+    let first = edge
+    let second = st_add_edge(mut g, ET_NORMAL)
+    let outward_edge = st_add_edge(mut g, ET_TRANSITION_END)
+    let inward_edge = st_add_edge(mut g, ET_TRANSITION_END)
+    if edge_before != NONE { g.edges[edge_before.to_u64()].next = first }
+    g.edges[first.to_u64()].next = outward_edge
+    g.edges[outward_edge.to_u64()].next = NONE
+    g.edges[inward_edge.to_u64()].next = second
+    g.edges[second.to_u64()].next = edge_after
+    if edge_after != NONE { g.edges[edge_after.to_u64()].prev = second }
+    g.edges[second.to_u64()].prev = inward_edge
+    g.edges[inward_edge.to_u64()].prev = NONE
+    g.edges[outward_edge.to_u64()].prev = first
+    g.edges[first.to_u64()].prev = edge_before
+    g.edges[first.to_u64()].to = mid_node
+    g.edges[outward_edge.to_u64()].to = source_node
+    g.edges[inward_edge.to_u64()].to = mid_node
+    g.edges[second.to_u64()].to = node_after
+    g.edges[first.to_u64()].from = node_before
+    g.edges[outward_edge.to_u64()].from = mid_node
+    g.edges[inward_edge.to_u64()].from = source_node
+    g.edges[second.to_u64()].from = mid_node
+    g.nodes[node_before.to_u64()].incident_edge = first
+    g.nodes[mid_node.to_u64()].incident_edge = outward_edge
+    g.nodes[source_node.to_u64()].incident_edge = inward_edge
+    if edge_after != NONE { g.nodes[node_after.to_u64()].incident_edge = edge_after }
+    st_set_central(mut g, first, true)
+    st_set_central(mut g, outward_edge, false)
+    st_set_central(mut g, inward_edge, false)
+    st_set_central(mut g, second, true)
+    g.edges[outward_edge.to_u64()].twin = inward_edge
+    g.edges[inward_edge.to_u64()].twin = outward_edge
+    g.edges[first.to_u64()].twin = NONE
+    g.edges[second.to_u64()].twin = NONE
+    (first, second)
+}
+
+fn st_insert_node(mut g: STGraph, edge: u32, mid: IPoint, mid_node_bead_count: i64) -> u32 {
+    let mut_last = edge
+    let mid_node = st_add_node(mut g, mid)
+    let twin = g.edges[mut_last.to_u64()].twin
+    g.edges[mut_last.to_u64()].twin = NONE
+    g.edges[twin.to_u64()].twin = NONE
+    let lp = st_insert_rib(mut g, mut_last, mid_node)
+    let rp = st_insert_rib(mut g, twin, mid_node)
+    let first_left = lp.0
+    mut_last = lp.1
+    let first_right = rp.0
+    let last_right = rp.1
+    g.edges[first_left.to_u64()].twin = last_right
+    g.edges[last_right.to_u64()].twin = first_left
+    g.edges[mut_last.to_u64()].twin = first_right
+    g.edges[first_right.to_u64()].twin = mut_last
+    g.nodes[mid_node.to_u64()].bead_count = mid_node_bead_count
+    mut_last
+}
+
+fn normal_dir(p0: IPoint, len: i64) -> IPoint {
+    let l = ip_norm(p0)
+    if l < 1 { return IPoint { x: len, y: 0 } }
+    IPoint { x: p0.x * len / l, y: p0.y * len / l }
+}
+
+// ---------------------------------------------------------------------------
+// SkeletalTrapezoidation state
+// ---------------------------------------------------------------------------
+
+pub struct SkeletalTrapezoidation {
+    pub graph: STGraph
+    pub transitioning_angle: f64
+    pub discretization_step_size: i64
+    pub transition_filter_dist: i64
+    pub allowed_filter_deviation: i64
+    pub beading_propagation_transition_dist: i64
+    pub arena: StrategyArena
+    pub strat: u32
+    pub toolpaths: Vec<Vec<ExtrusionLine>>
+}
+
+pub fn st_new(rings: Vec<Vec<IPoint>>, arena: StrategyArena, strat: u32, transitioning_angle: f64, discretization_step_size: i64, transition_filter_dist: i64, allowed_filter_deviation: i64, beading_propagation_transition_dist: i64) -> SkeletalTrapezoidation {
+    let g = st_construct(rings, discretization_step_size, transitioning_angle)
+    SkeletalTrapezoidation {
+        graph: g,
+        transitioning_angle: transitioning_angle,
+        discretization_step_size: discretization_step_size,
+        transition_filter_dist: transition_filter_dist,
+        allowed_filter_deviation: allowed_filter_deviation,
+        beading_propagation_transition_dist: beading_propagation_transition_dist,
+        arena: arena.clone(),
+        strat: strat,
+        toolpaths: Vec.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transitioning
+// ---------------------------------------------------------------------------
+
+fn st_update_is_central(mut s: SkeletalTrapezoidation) {
+    let arena = s.arena.clone()
+    let outer_edge_filter_length = transition_thickness(arena, s.strat, 0) / 2
+    let cap = (transitioning_angle(arena, s.strat) * 0.5).sin()
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        let tw = s.graph.edges[ei].twin
+        if tw == NONE { continue }
+        if st_central_is_set(s.graph, tw) {
+            let c = st_edge_is_central(s.graph, tw)
+            st_set_central(mut s.graph, e, c)
+        } else if s.graph.edges[ei].etype == ET_EXTRA_VD {
+            st_set_central(mut s.graph, e, false)
+        } else {
+            let ed = s.graph.edges[ei]
+            let fr = s.graph.nodes[ed.from.to_u64()].distance_to_boundary
+            let tr = s.graph.nodes[ed.to.to_u64()].distance_to_boundary
+            let mx = if fr > tr { fr } else { tr }
+            if mx < outer_edge_filter_length {
+                st_set_central(mut s.graph, e, false)
+            } else {
+                let a = s.graph.nodes[ed.from.to_u64()].p
+                let b = s.graph.nodes[ed.to.to_u64()].p
+                let dR = (tr - fr).abs()
+                let dD = ip_norm(ip_sub(b, a))
+                st_set_central(mut s.graph, e, dR.to_f64() < dD.to_f64() * cap)
+            }
+        }
+    }
+}
+
+fn st_filter_central_rec(mut s: SkeletalTrapezoidation, starting_edge: u32, traveled_dist: i64, max_length: i64, depth: u64) -> bool {
+    if depth > 64u64 { return false }
+    let length = st_edge_len(s.graph, starting_edge)
+    if traveled_dist + length > max_length { return false }
+    let mut_should_dissolve = true
+    let mut_next = s.graph.edges[starting_edge.to_u64()].next
+    let guard: u64 = 0
+    while mut_next != NONE && mut_next != s.graph.edges[starting_edge.to_u64()].twin {
+        guard += 1
+        if guard > 10000u64 { break }
+        if st_edge_is_central(s.graph, mut_next) {
+            if !st_filter_central_rec(mut s, mut_next, traveled_dist + length, max_length, depth + 1) {
+                mut_should_dissolve = false
+            }
+        }
+        let tw = s.graph.edges[mut_next.to_u64()].twin
+        if tw == NONE { break }
+        mut_next = s.graph.edges[tw.to_u64()].next
+    }
+    let tn = s.graph.edges[starting_edge.to_u64()].to
+    if st_node_is_local_maximum(s.graph, tn, false) { mut_should_dissolve = false }
+    if mut_should_dissolve {
+        st_set_central(mut s.graph, starting_edge, false)
+        let tw = s.graph.edges[starting_edge.to_u64()].twin
+        if tw != NONE { st_set_central(mut s.graph, tw, false) }
+    }
+    mut_should_dissolve
+}
+
+fn st_filter_central(mut s: SkeletalTrapezoidation, max_length: i64) {
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        let tn = s.graph.edges[ei].to
+        if st_is_end_of_central(s.graph, e) && st_node_is_local_maximum(s.graph, tn, false) && !st_node_is_local_maximum(s.graph, tn, false) {
+            let tw = s.graph.edges[ei].twin
+            if tw != NONE { st_filter_central_rec(mut s, tw, 0, max_length, 0) }
+        }
+    }
+}
+
+fn st_filter_outer_central(mut s: SkeletalTrapezoidation) {
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        if s.graph.edges[ei].prev == NONE {
+            let e = ei.to_u32()
+            st_set_central(mut s.graph, e, false)
+            let tw = s.graph.edges[ei].twin
+            if tw != NONE { st_set_central(mut s.graph, tw, false) }
+        }
+    }
+}
+
+fn st_update_bead_count(mut s: SkeletalTrapezoidation) {
+    let arena = s.arena.clone()
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if st_edge_is_central(s.graph, e) {
+            let tn = s.graph.edges[ei].to
+            let r = s.graph.nodes[tn.to_u64()].distance_to_boundary
+            let bc = optimal_bead_count(arena, s.strat, r * 2)
+            s.graph.nodes[tn.to_u64()].bead_count = bc
+        }
+    }
+    for ni in 0..s.graph.nodes.len() {
+        if s.graph.nodes[ni].dead { continue }
+        let n = ni.to_u32()
+        if st_node_is_local_maximum(s.graph, n, false) {
+            if s.graph.nodes[ni].distance_to_boundary < 0 {
+                let mut_d: i64 = 9223372036854775807
+                let inc = s.graph.nodes[ni].incident_edge
+                if inc != NONE {
+                    let mut_e = inc
+                    let inc_guard: u64 = 0
+                    while true {
+                        inc_guard += 1
+                        if inc_guard > 10000u64 { break }
+                        let ed = s.graph.edges[mut_e.to_u64()]
+                        let d = s.graph.nodes[ed.to.to_u64()].distance_to_boundary + st_edge_len(s.graph, mut_e)
+                        if d < mut_d { mut_d = d }
+                        let tw = ed.twin
+                        if tw == NONE { break }
+                        mut_e = s.graph.edges[tw.to_u64()].next
+                        if mut_e == inc || mut_e == NONE { break }
+                    }
+                }
+                s.graph.nodes[ni].distance_to_boundary = mut_d
+            }
+            let r = s.graph.nodes[ni].distance_to_boundary
+            let bc = optimal_bead_count(arena, s.strat, r * 2)
+            s.graph.nodes[ni].bead_count = bc
+        }
+    }
+}
+
+fn st_filter_noncentral_regions_rec(mut s: SkeletalTrapezoidation, to_edge: u32, bead_count: i64, traveled_dist: i64, max_dist: i64, depth: u64) -> bool {
+    if depth > 64u64 { return false }
+    let arena = s.arena.clone()
+    let r = s.graph.nodes[s.graph.edges[to_edge.to_u64()].to.to_u64()].distance_to_boundary
+    let mut_next = s.graph.edges[to_edge.to_u64()].next
+    let walk_guard: u64 = 0
+    while mut_next != NONE && mut_next != s.graph.edges[to_edge.to_u64()].twin {
+        walk_guard += 1
+        if walk_guard > 10000u64 { break }
+        let ed = s.graph.edges[mut_next.to_u64()]
+        let nr = s.graph.nodes[ed.to.to_u64()].distance_to_boundary
+        let np = s.graph.nodes[ed.to.to_u64()].p
+        let fp = s.graph.nodes[ed.from.to_u64()].p
+        if nr >= r || shorter_then(ip_sub(np, fp), scaled_mm(0.01)) { break }
+        let tw = ed.twin
+        if tw == NONE { break }
+        mut_next = s.graph.edges[tw.to_u64()].next
+    }
+    if mut_next == s.graph.edges[to_edge.to_u64()].twin || mut_next == NONE { return false }
+    let length = st_edge_len(s.graph, mut_next)
+    let mut_dissolve = false
+    let next_to = s.graph.edges[mut_next.to_u64()].to
+    let next_bc = s.graph.nodes[next_to.to_u64()].bead_count
+    if next_bc == bead_count {
+        mut_dissolve = true
+    } else if next_bc < 0 {
+        mut_dissolve = st_filter_noncentral_regions_rec(mut s, mut_next, bead_count, traveled_dist + length, max_dist, depth + 1)
+    } else {
+        mut_dissolve = (traveled_dist + length < max_dist) && (next_bc - bead_count).abs() == 1
+    }
+    if mut_dissolve {
+        st_set_central(mut s.graph, mut_next, true)
+        let tw = s.graph.edges[mut_next.to_u64()].twin
+        if tw != NONE { st_set_central(mut s.graph, tw, true) }
+        let nr = s.graph.nodes[next_to.to_u64()].distance_to_boundary
+        let bc = optimal_bead_count(arena, s.strat, nr * 2)
+        s.graph.nodes[next_to.to_u64()].bead_count = bc
+        s.graph.nodes[next_to.to_u64()].transition_ratio = 0.0
+    }
+    mut_dissolve
+}
+
+fn st_filter_noncentral_regions(mut s: SkeletalTrapezoidation) {
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if !st_is_end_of_central(s.graph, e) { continue }
+        let tn = s.graph.edges[ei].to
+        let bc = s.graph.nodes[tn.to_u64()].bead_count
+        let max_dist = scaled_mm(0.4)
+        st_filter_noncentral_regions_rec(mut s, e, bc, 0, max_dist, 0)
+    }
+}
+
+fn st_is_end_of_central(g: STGraph, e: u32) -> bool {
+    if !st_edge_is_central(g, e) { return false }
+    let ed = g.edges[e.to_u64()]
+    if ed.next == NONE { return true }
+    let mut_edge = ed.next
+    let guard: u64 = 0
+    while mut_edge != NONE && mut_edge != ed.twin {
+        guard += 1
+        if guard > 10000u64 { break }
+        if st_edge_is_central(g, mut_edge) { return false }
+        let tw = g.edges[mut_edge.to_u64()].twin
+        if tw == NONE { break }
+        mut_edge = g.edges[tw.to_u64()].next
+    }
+    true
+}
+
+// --- transition middles ---
+
+fn st_trans_live_count(g: STGraph, ti: u32) -> u64 {
+    let tv = g.transitions[ti.to_u64()]
+    let mut_c: u64 = 0
+    for k in 0..tv.len() {
+        if !tv[k].dead { mut_c += 1 }
+    }
+    mut_c
+}
+
+fn st_trans_front(g: STGraph, ti: u32) -> u32 {
+    let tv = g.transitions[ti.to_u64()]
+    for k in 0..tv.len() {
+        if !tv[k].dead { return k.to_u32() }
+    }
+    NONE
+}
+
+fn st_trans_back(g: STGraph, ti: u32) -> u32 {
+    let tv = g.transitions[ti.to_u64()]
+    let mut_r: u32 = NONE
+    for k in 0..tv.len() {
+        if !tv[k].dead { mut_r = k.to_u32() }
+    }
+    mut_r
+}
+
+fn st_trans_mark_dead(mut g: STGraph, edge: u32, idx: u32) {
+    let ti = g.edges[edge.to_u64()].transitions
+    if ti == NONE { return }
+    let tv = g.transitions[ti.to_u64()].clone()
+    if idx.to_u64() < tv.len() {
+        tv[idx.to_u64()].dead = true
+        g.transitions[ti.to_u64()] = tv
+    }
+}
+
+fn st_trans_pop_back(mut g: STGraph, ti: u32) {
+    let idx = st_trans_back(g, ti)
+    if idx != NONE {
+        let tv = g.transitions[ti.to_u64()].clone()
+        tv[idx.to_u64()].dead = true
+        g.transitions[ti.to_u64()] = tv
+    }
+}
+
+fn st_trans_pop_front(mut g: STGraph, ti: u32) {
+    let idx = st_trans_front(g, ti)
+    if idx != NONE {
+        let tv = g.transitions[ti.to_u64()].clone()
+        tv[idx.to_u64()].dead = true
+        g.transitions[ti.to_u64()] = tv
+    }
+}
+
+pub struct TransRef {
+    pub edge: u32
+    pub idx: u32
+}
+
+fn st_generate_transition_mids(mut s: SkeletalTrapezoidation) {
+    let arena = s.arena.clone()
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if !st_edge_is_central(s.graph, e) { continue }
+        let ed = s.graph.edges[ei]
+        let start_R = s.graph.nodes[ed.from.to_u64()].distance_to_boundary
+        let end_R = s.graph.nodes[ed.to.to_u64()].distance_to_boundary
+        let start_bc = s.graph.nodes[ed.from.to_u64()].bead_count
+        let end_bc = s.graph.nodes[ed.to.to_u64()].bead_count
+        if start_R == end_R { continue }
+        if start_R > end_R { continue }
+        if start_bc == end_bc { continue }
+        let edge_size = st_edge_len(s.graph, e)
+        let mut_lbc = start_bc
+        while mut_lbc < end_bc {
+            let mut_mid_R = transition_thickness(arena, s.strat, mut_lbc) / 2
+            if mut_mid_R > end_R { mut_mid_R = end_R }
+            if mut_mid_R < start_R { mut_mid_R = start_R }
+            let mid_pos = edge_size * (mut_mid_R - start_R) / (end_R - start_R)
+            if s.graph.edges[ei].transitions == NONE {
+                let ti = s.graph.transitions.len().to_u32()
+                s.graph.transitions.push(Vec.new())
+                s.graph.edges[ei].transitions = ti
+            }
+            let ti = s.graph.edges[ei].transitions
+            let tv = s.graph.transitions[ti.to_u64()].clone()
+            tv.push(TransitionMid { pos: mid_pos, lower_bead_count: mut_lbc, feature_radius: mut_mid_R, dead: false })
+            s.graph.transitions[ti.to_u64()] = tv
+            mut_lbc += 1
+        }
+    }
+}
+
+fn st_dissolve_nearby_transitions(mut s: SkeletalTrapezoidation, edge_to_start: u32, origin: TransitionMid, traveled_dist: i64, max_dist: i64, going_up: bool, depth: u64) -> Vec<TransRef> {
+    let to_be_dissolved: Vec<TransRef> = Vec.new()
+    if traveled_dist > max_dist || depth > 64u64 { return to_be_dissolved }
+    let mut_should_dissolve = true
+    let mut_edge = s.graph.edges[edge_to_start.to_u64()].next
+    let dn_guard: u64 = 0
+    while mut_edge != NONE && mut_edge != s.graph.edges[edge_to_start.to_u64()].twin {
+        dn_guard += 1
+        if dn_guard > 10000u64 { break }
+        if !st_edge_is_central(s.graph, mut_edge) {
+            let tw = s.graph.edges[mut_edge.to_u64()].twin
+            if tw == NONE { break }
+            mut_edge = s.graph.edges[tw.to_u64()].next
+            continue
+        }
+        let ab_size = st_edge_len(s.graph, mut_edge)
+        let is_aligned = st_is_upward(s.graph, mut_edge)
+        let aligned_edge = if is_aligned { mut_edge } else { s.graph.edges[mut_edge.to_u64()].twin }
+        let mut_seen = false
+        let origin_radius = origin.feature_radius
+        let radius_here = s.graph.nodes[s.graph.edges[mut_edge.to_u64()].from.to_u64()].distance_to_boundary
+        let dissolve_result_is_odd = (origin.lower_bead_count % 2 != 0) == going_up
+        let width_deviation = (origin_radius - radius_here).abs() * 2
+        let line_width_deviation = if dissolve_result_is_odd { width_deviation } else { width_deviation / 2 }
+        if line_width_deviation > s.allowed_filter_deviation { mut_should_dissolve = false }
+        if mut_should_dissolve && st_has_transitions(s.graph, aligned_edge) {
+            let ti = s.graph.edges[aligned_edge.to_u64()].transitions
+            let tv = s.graph.transitions[ti.to_u64()].clone()
+            for k in 0..tv.len() {
+                if tv[k].dead { continue }
+                let pos = if is_aligned { tv[k].pos } else { ab_size - tv[k].pos }
+                if traveled_dist + pos < max_dist && tv[k].lower_bead_count == origin.lower_bead_count {
+                    to_be_dissolved.push(TransRef { edge: aligned_edge, idx: k.to_u32() })
+                    mut_seen = true
+                }
+            }
+        }
+        if mut_should_dissolve && !mut_seen {
+            let here = st_dissolve_nearby_transitions(mut s, mut_edge, origin, traveled_dist + ab_size, max_dist, going_up, depth + 1)
+            if here.len() == 0 {
+                to_be_dissolved.clear()
+                return to_be_dissolved
+            }
+            for k in 0..here.len() { to_be_dissolved.push(here[k].clone()) }
+            mut_should_dissolve = mut_should_dissolve && to_be_dissolved.len() > 0
+        }
+        let tw = s.graph.edges[mut_edge.to_u64()].twin
+        if tw == NONE { break }
+        mut_edge = s.graph.edges[tw.to_u64()].next
+    }
+    if !mut_should_dissolve { to_be_dissolved.clear() }
+    to_be_dissolved
+}
+
+fn st_dissolve_bead_count_region(mut s: SkeletalTrapezoidation, edge_to_start: u32, from_bc: i64, to_bc: i64, depth: u64) {
+    if depth > 64u64 { return }
+    let tn = s.graph.edges[edge_to_start.to_u64()].to
+    if s.graph.nodes[tn.to_u64()].bead_count != from_bc { return }
+    s.graph.nodes[tn.to_u64()].bead_count = to_bc
+    let mut_edge = s.graph.edges[edge_to_start.to_u64()].next
+    let db_guard: u64 = 0
+    while mut_edge != NONE && mut_edge != s.graph.edges[edge_to_start.to_u64()].twin {
+        db_guard += 1
+        if db_guard > 10000u64 { break }
+        if st_edge_is_central(s.graph, mut_edge) {
+            st_dissolve_bead_count_region(mut s, mut_edge, from_bc, to_bc, depth + 1)
+        }
+        let tw = s.graph.edges[mut_edge.to_u64()].twin
+        if tw == NONE { break }
+        mut_edge = s.graph.edges[tw.to_u64()].next
+    }
+}
+
+fn st_filter_end_of_central_transition(mut s: SkeletalTrapezoidation, edge_to_start: u32, traveled_dist: i64, max_dist: i64, replacing_bc: i64, depth: u64) -> bool {
+    if traveled_dist > max_dist || depth > 64u64 { return false }
+    let mut_is_end = true
+    let mut_should = false
+    let mut_next = s.graph.edges[edge_to_start.to_u64()].next
+    let fc_guard: u64 = 0
+    while mut_next != NONE && mut_next != s.graph.edges[edge_to_start.to_u64()].twin {
+        fc_guard += 1
+        if fc_guard > 10000u64 { break }
+        if st_edge_is_central(s.graph, mut_next) {
+            let length = st_edge_len(s.graph, mut_next)
+            if st_filter_end_of_central_transition(mut s, mut_next, traveled_dist + length, max_dist, replacing_bc, depth + 1) { mut_should = true }
+            mut_is_end = false
+        }
+        let tw = s.graph.edges[mut_next.to_u64()].twin
+        if tw == NONE { break }
+        mut_next = s.graph.edges[tw.to_u64()].next
+    }
+    if mut_is_end && traveled_dist < max_dist { mut_should = true }
+    if mut_should {
+        let tn = s.graph.edges[edge_to_start.to_u64()].to
+        s.graph.nodes[tn.to_u64()].bead_count = replacing_bc
+    }
+    mut_should
+}
+
+fn st_filter_transition_mids(mut s: SkeletalTrapezoidation) {
+    let arena = s.arena.clone()
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if !st_has_transitions(s.graph, e) { continue }
+        let ti = s.graph.edges[ei].transitions
+        let ab_size = st_edge_len(s.graph, e)
+        let back_idx = st_trans_back(s.graph, ti)
+        if back_idx == NONE { continue }
+        let back = s.graph.transitions[ti.to_u64()][back_idx.to_u64()]
+        let to_dissolve_back = st_dissolve_nearby_transitions(mut s, e, back, ab_size - back.pos, s.transition_filter_dist, true, 0)
+        let mut_should_dissolve_back = to_dissolve_back.len() > 0
+        for ri in 0..to_dissolve_back.len() {
+            let rf = to_dissolve_back[ri]
+            st_dissolve_bead_count_region(mut s, e, back.lower_bead_count + 1, back.lower_bead_count, 0)
+            st_trans_mark_dead(mut s.graph, rf.edge, rf.idx)
+        }
+        let trans_bc = back.lower_bead_count
+        let upper_half = ((1.0 - transition_anchor_pos(arena, s.strat, trans_bc)) * transitioning_length(arena, s.strat, trans_bc).to_f64()).to_i64()
+        if st_filter_end_of_central_transition(mut s, e, ab_size - back.pos, upper_half, trans_bc, 0) {
+            mut_should_dissolve_back = true
+        }
+        if mut_should_dissolve_back {
+            st_trans_pop_back(mut s.graph, ti)
+        }
+        if st_trans_live_count(s.graph, ti) == 0 { continue }
+        let front_idx = st_trans_front(s.graph, ti)
+        if front_idx == NONE { continue }
+        let front = s.graph.transitions[ti.to_u64()][front_idx.to_u64()]
+        let twin = s.graph.edges[ei].twin
+        if twin == NONE { continue }
+        let to_dissolve_front = st_dissolve_nearby_transitions(mut s, twin, front, front.pos, s.transition_filter_dist, false, 0)
+        let mut_should_dissolve_front = to_dissolve_front.len() > 0
+        for ri in 0..to_dissolve_front.len() {
+            let rf = to_dissolve_front[ri]
+            st_dissolve_bead_count_region(mut s, twin, front.lower_bead_count, front.lower_bead_count + 1, 0)
+            st_trans_mark_dead(mut s.graph, rf.edge, rf.idx)
+        }
+        let trans_bc2 = front.lower_bead_count
+        let lower_half = (transition_anchor_pos(arena, s.strat, trans_bc2) * transitioning_length(arena, s.strat, trans_bc2).to_f64()).to_i64()
+        if st_filter_end_of_central_transition(mut s, twin, front.pos, lower_half, trans_bc2 + 1, 0) {
+            mut_should_dissolve_front = true
+        }
+        if mut_should_dissolve_front {
+            st_trans_pop_front(mut s.graph, ti)
+        }
+    }
+}
+
+fn st_generate_all_transition_ends(mut s: SkeletalTrapezoidation) {
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if !st_has_transitions(s.graph, e) { continue }
+        let ti = s.graph.edges[ei].transitions
+        let tv = s.graph.transitions[ti.to_u64()].clone()
+        for k in 0..tv.len() {
+            if tv[k].dead { continue }
+            st_generate_transition_ends(mut s, e, tv[k].pos, tv[k].lower_bead_count)
+        }
+    }
+}
+
+fn st_generate_transition_ends(mut s: SkeletalTrapezoidation, edge: u32, mid_pos: i64, lower_bc: i64) {
+    let arena = s.arena.clone()
+    let ab_size = st_edge_len(s.graph, edge)
+    let transition_length = transitioning_length(arena, s.strat, lower_bc)
+    let transition_mid_position = transition_anchor_pos(arena, s.strat, lower_bc)
+    let mid_rest = transition_mid_position
+    let twin = s.graph.edges[edge.to_u64()].twin
+    let start_pos = ab_size - mid_pos
+    let half_len = (transition_mid_position * transition_length.to_f64()).to_i64()
+    let end_pos = start_pos + half_len
+    st_generate_transition_end(mut s, twin, start_pos, end_pos, half_len, mid_rest, 0.0, lower_bc)
+    let start_pos2 = mid_pos
+    let half_len2 = ((1.0 - transition_mid_position) * transition_length.to_f64()).to_i64()
+    let end_pos2 = mid_pos + half_len2
+    let _ = st_generate_transition_end(mut s, edge, start_pos2, end_pos2, half_len2, mid_rest, 1.0, lower_bc)
+}
+
+fn st_generate_transition_end(mut s: SkeletalTrapezoidation, edge: u32, start_pos: i64, end_pos: i64, transition_half_length: i64, start_rest: f64, end_rest: f64, lower_bc: i64) -> bool {
+    let ab_size = st_edge_len(s.graph, edge)
+    let going_up = end_rest > start_rest
+    if !st_edge_is_central(s.graph, edge) { return false }
+    if end_pos > ab_size {
+        let rest = end_rest - (start_rest - end_rest) * (end_pos - ab_size).to_f64() / (start_pos - end_pos).to_f64()
+        let mut_central_edge_count: i64 = 0
+        let mut_out = s.graph.edges[edge.to_u64()].next
+        while mut_out != NONE && mut_out != s.graph.edges[edge.to_u64()].twin {
+            if st_edge_is_central(s.graph, mut_out) { mut_central_edge_count += 1 }
+            let tw = s.graph.edges[mut_out.to_u64()].twin
+            if tw == NONE { break }
+            mut_out = s.graph.edges[tw.to_u64()].next
+        }
+        let mut_is_only_going_down = true
+        let mut_has_recursed = false
+        let mut_out2 = s.graph.edges[edge.to_u64()].next
+        while mut_out2 != NONE && mut_out2 != s.graph.edges[edge.to_u64()].twin {
+            let tw = s.graph.edges[mut_out2.to_u64()].twin
+            let next = if tw != NONE { s.graph.edges[tw.to_u64()].next } else { NONE }
+            if !st_edge_is_central(s.graph, mut_out2) {
+                mut_out2 = next
+                continue
+            }
+            if mut_central_edge_count > 1 && going_up && st_is_going_down(s.graph, mut_out2, 0, end_pos - ab_size + transition_half_length, lower_bc) {
+                mut_out2 = next
+                continue
+            }
+            let is_going_down = st_generate_transition_end(mut s, mut_out2, 0, end_pos - ab_size, transition_half_length, rest, end_rest, lower_bc)
+            mut_is_only_going_down = mut_is_only_going_down && is_going_down
+            mut_out2 = next
+            mut_has_recursed = true
+        }
+        if !going_up || (mut_has_recursed && !mut_is_only_going_down) {
+            let tn = s.graph.edges[edge.to_u64()].to
+            s.graph.nodes[tn.to_u64()].transition_ratio = rest
+            s.graph.nodes[tn.to_u64()].bead_count = lower_bc
+        }
+        return mut_is_only_going_down
+    } else {
+        let is_lower_end = end_rest == 0.0
+        let mut_upward_edge = NONE
+        let mut_pos: i64 = -1
+        if st_is_upward(s.graph, edge) {
+            mut_upward_edge = edge
+            mut_pos = end_pos
+        } else {
+            mut_upward_edge = s.graph.edges[edge.to_u64()].twin
+            mut_pos = ab_size - end_pos
+        }
+        if mut_upward_edge == NONE { return false }
+        if !st_has_transition_ends(s.graph, mut_upward_edge) {
+            let tei = s.graph.transition_ends.len().to_u32()
+            s.graph.transition_ends.push(Vec.new())
+            s.graph.edges[mut_upward_edge.to_u64()].transition_ends = tei
+        }
+        let tei = s.graph.edges[mut_upward_edge.to_u64()].transition_ends
+        let tv = s.graph.transition_ends[tei.to_u64()].clone()
+        let te = TransitionEnd { pos: mut_pos, lower_bead_count: lower_bc, is_lower_end: is_lower_end }
+        if tv.len() == 0 || mut_pos < tv[0].pos {
+            let nv: Vec<TransitionEnd> = Vec.new()
+            nv.push(te)
+            for k in 0..tv.len() { nv.push(tv[k].clone()) }
+            s.graph.transition_ends[tei.to_u64()] = nv
+        } else {
+            tv.push(te)
+            s.graph.transition_ends[tei.to_u64()] = tv
+        }
+        return false
+    }
+}
+
+fn st_is_going_down(g: STGraph, outgoing: u32, traveled_dist: i64, max_dist: i64, lower_bc: i64) -> bool {
+    let ed = g.edges[outgoing.to_u64()]
+    let to_r = g.nodes[ed.to.to_u64()].distance_to_boundary
+    if to_r == 0 { return true }
+    let from_r = g.nodes[ed.from.to_u64()].distance_to_boundary
+    let is_upward = to_r >= from_r
+    let upward_edge = if is_upward { outgoing } else { ed.twin }
+    let to_bc = g.nodes[ed.to.to_u64()].bead_count
+    if to_bc > lower_bc + 1 { return false }
+    let length = st_edge_len(g, outgoing)
+    if st_has_transitions(g, upward_edge) {
+        let ti = g.edges[upward_edge.to_u64()].transitions
+        let mid_idx = if is_upward { st_trans_front(g, ti) } else { st_trans_back(g, ti) }
+        if mid_idx != NONE {
+            let mid = g.transitions[ti.to_u64()][mid_idx.to_u64()]
+            if mid.lower_bead_count == lower_bc && ((is_upward && mid.pos + traveled_dist < max_dist) || (!is_upward && length - mid.pos + traveled_dist < max_dist)) {
+                return true
+            }
+        }
+    }
+    if traveled_dist + length > max_dist { return false }
+    if to_bc <= lower_bc && !(to_bc == lower_bc && g.nodes[ed.to.to_u64()].transition_ratio > 0.0) { return true }
+    let mut_is_only_going_down = true
+    let mut_has_recursed = false
+    let mut_next = ed.next
+    while mut_next != NONE && mut_next != ed.twin {
+        if st_edge_is_central(g, mut_next) {
+            let is_going_down = st_is_going_down(g, mut_next, traveled_dist + length, max_dist, lower_bc)
+            mut_is_only_going_down = mut_is_only_going_down && is_going_down
+            mut_has_recursed = true
+        }
+        let tw = g.edges[mut_next.to_u64()].twin
+        if tw == NONE { break }
+        mut_next = g.edges[tw.to_u64()].next
+    }
+    mut_has_recursed && mut_is_only_going_down
+}
+
+fn st_apply_transitions(mut s: SkeletalTrapezoidation) {
+    let snap = scaled_mm(0.02)
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        let tw = s.graph.edges[ei].twin
+        if tw == NONE { continue }
+        if st_has_transition_ends(s.graph, tw) {
+            let length = st_edge_len(s.graph, e)
+            let twin_tei = s.graph.edges[tw.to_u64()].transition_ends
+            let twin_ends = s.graph.transition_ends[twin_tei.to_u64()].clone()
+            if !st_has_transition_ends(s.graph, e) {
+                let tei = s.graph.transition_ends.len().to_u32()
+                s.graph.transition_ends.push(Vec.new())
+                s.graph.edges[ei].transition_ends = tei
+            }
+            let tei = s.graph.edges[ei].transition_ends
+            let tv = s.graph.transition_ends[tei.to_u64()].clone()
+            for k in 0..twin_ends.len() {
+                tv.push(TransitionEnd { pos: length - twin_ends[k].pos, lower_bead_count: twin_ends[k].lower_bead_count, is_lower_end: twin_ends[k].is_lower_end })
+            }
+            s.graph.transition_ends[tei.to_u64()] = tv
+            s.graph.transition_ends[twin_tei.to_u64()] = Vec.new()
+        }
+    }
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if !st_has_transition_ends(s.graph, e) { continue }
+        let tei = s.graph.edges[ei].transition_ends
+        let tv = s.graph.transition_ends[tei.to_u64()].clone()
+        let m = tv.len()
+        for i in 1..m {
+            let k = tv[i]
+            let j = i
+            while j > 0 && tv[j - 1].pos > k.pos {
+                tv[j] = tv[j - 1]
+                j -= 1
+            }
+            tv[j] = k
+        }
+        let from = s.graph.edges[ei].from
+        let to = s.graph.edges[ei].to
+        let a = s.graph.nodes[from.to_u64()].p
+        let b = s.graph.nodes[to.to_u64()].p
+        let ab = ip_sub(b, a)
+        let ab_size = ip_norm(ab)
+        let mut_last = e
+        for k in 0..m {
+            let te = tv[k]
+            let new_bc = if te.is_lower_end { te.lower_bead_count } else { te.lower_bead_count + 1 }
+            let end_pos = te.pos
+            let close_node = if end_pos < ab_size / 2 { from } else { to }
+            if (end_pos < snap || end_pos > ab_size - snap) && s.graph.nodes[close_node.to_u64()].bead_count == new_bc {
+                s.graph.nodes[close_node.to_u64()].transition_ratio = 0.0
+                continue
+            }
+            let mid = ip_add(a, normal_dir(ab, end_pos))
+            mut_last = st_insert_node(mut s.graph, mut_last, mid, new_bc)
+        }
+    }
+}
+
+fn st_generate_transitioning_ribs(mut s: SkeletalTrapezoidation) {
+    st_generate_transition_mids(mut s)
+    st_filter_transition_mids(mut s)
+    st_generate_all_transition_ends(mut s)
+    st_apply_transitions(mut s)
+    ()
+}
+
+fn st_generate_extra_ribs(mut s: SkeletalTrapezoidation) {
+    let arena = s.arena.clone()
+    let snap = scaled_mm(0.02)
+    let i: u64 = 0
+    while i < s.graph.edges.len() {
+        if s.graph.edges[i].dead { i += 1; continue }
+        let e = i.to_u32()
+        let ed = s.graph.edges[i]
+        if !st_edge_is_central(s.graph, e) || shorter_then(ip_sub(s.graph.nodes[ed.to.to_u64()].p, s.graph.nodes[ed.from.to_u64()].p), s.discretization_step_size) || s.graph.nodes[ed.from.to_u64()].distance_to_boundary >= s.graph.nodes[ed.to.to_u64()].distance_to_boundary {
+            i += 1
+            continue
+        }
+        let rib_thicknesses = nonlinear_thicknesses(arena, s.strat, s.graph.nodes[ed.from.to_u64()].bead_count)
+        if rib_thicknesses.len() == 0 { i += 1; continue }
+        let from = ed.from
+        let to = ed.to
+        let a = s.graph.nodes[from.to_u64()].p
+        let b = s.graph.nodes[to.to_u64()].p
+        let ab = ip_sub(b, a)
+        let ab_size = ip_norm(ab)
+        let a_R = s.graph.nodes[from.to_u64()].distance_to_boundary
+        let b_R = s.graph.nodes[to.to_u64()].distance_to_boundary
+        let mut_last = e
+        for k in 0..rib_thicknesses.len() {
+            let rib_thickness = rib_thicknesses[k]
+            if rib_thickness / 2 <= a_R { continue }
+            if rib_thickness / 2 >= b_R { break }
+            let fbc = s.graph.nodes[from.to_u64()].bead_count
+            let tbc = s.graph.nodes[to.to_u64()].bead_count
+            let new_bc = if fbc < tbc { fbc } else { tbc }
+            let end_pos = ab_size * (rib_thickness / 2 - a_R) / (b_R - a_R)
+            let close_node = if end_pos < ab_size / 2 { from } else { to }
+            if (end_pos < snap || end_pos > ab_size - snap) && s.graph.nodes[close_node.to_u64()].bead_count == new_bc {
+                s.graph.nodes[close_node.to_u64()].transition_ratio = 0.0
+                continue
+            }
+            let mid = ip_add(a, normal_dir(ab, end_pos))
+            mut_last = st_insert_node(mut s.graph, mut_last, mid, new_bc)
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toolpath generation
+// ---------------------------------------------------------------------------
+
+fn st_edge_less(g: STGraph, a: u32, b: u32) -> bool {
+    let ea = g.edges[a.to_u64()]
+    let eb = g.edges[b.to_u64()]
+    let a_to = g.nodes[ea.to.to_u64()].distance_to_boundary
+    let b_to = g.nodes[eb.to.to_u64()].distance_to_boundary
+    if a_to == b_to {
+        let a_from = g.nodes[ea.from.to_u64()].distance_to_boundary
+        let b_from = g.nodes[eb.from.to_u64()].distance_to_boundary
+        if a_from == a_to && b_from == b_to {
+            let max: i64 = 9223372036854775807
+            let a1 = st_dist_to_go_up(g, a, 0, mut [10000u64]) ?? max
+            let a2 = st_dist_to_go_up(g, ea.twin, 0, mut [10000u64]) ?? max
+            let mut_a = if a1 < a2 { a1 } else { a2 }
+            let a_dist = mut_a - ip_norm(ip_sub(g.nodes[ea.to.to_u64()].p, g.nodes[ea.from.to_u64()].p))
+            let b1 = st_dist_to_go_up(g, b, 0, mut [10000u64]) ?? max
+            let b2 = st_dist_to_go_up(g, eb.twin, 0, mut [10000u64]) ?? max
+            let mut_b = if b1 < b2 { b1 } else { b2 }
+            let b_dist = mut_b - ip_norm(ip_sub(g.nodes[eb.to.to_u64()].p, g.nodes[eb.from.to_u64()].p))
+            return a_dist < b_dist
+        } else if a_from == a_to {
+            return true
+        } else if b_from == b_to {
+            return false
+        }
+    }
+    a_to > b_to
+}
+
+fn st_interpolate_3(arena: StrategyArena, strat: u32, left: Beading, ratio_left: f64, right: Beading) -> Beading {
+    let ratio_right = 1.0 - ratio_left
+    let mut_ret = if left.total_thickness > right.total_thickness { left.clone() } else { right.clone() }
+    let mut_n = left.bead_widths.len()
+    if right.bead_widths.len() < mut_n { mut_n = right.bead_widths.len() }
+    for i in 0..mut_n {
+        let lw = left.bead_widths[i]
+        let rw = right.bead_widths[i]
+        if lw == 0 || rw == 0 {
+            mut_ret.bead_widths[i] = 0
+        } else {
+            mut_ret.bead_widths[i] = (ratio_left * lw.to_f64() + ratio_right * rw.to_f64()).to_i64()
+        }
+        mut_ret.toolpath_locations[i] = (ratio_left * left.toolpath_locations[i].to_f64() + ratio_right * right.toolpath_locations[i].to_f64()).to_i64()
+    }
+    mut_ret
+}
+
+fn st_interpolate_4(arena: StrategyArena, strat: u32, left: Beading, ratio_left: f64, right: Beading, switching_radius: i64) -> Beading {
+    let ret = st_interpolate_3(arena, strat, left.clone(), ratio_left, right.clone())
+    let mut_next_idx: i64 = left.toolpath_locations.len().to_i64() - 1
+    while mut_next_idx >= 0 {
+        if switching_radius > left.toolpath_locations[mut_next_idx.to_u64()] { break }
+        mut_next_idx -= 1
+    }
+    if mut_next_idx < 0 { return ret }
+    if mut_next_idx + 1 == left.toolpath_locations.len().to_i64() { return ret }
+    if mut_next_idx >= ret.toolpath_locations.len().to_i64() { return ret }
+    if ret.toolpath_locations[mut_next_idx.to_u64()] > switching_radius {
+        let lv = left.toolpath_locations[mut_next_idx.to_u64()]
+        let rv = right.toolpath_locations[mut_next_idx.to_u64()]
+        let mut_new_ratio = (switching_radius - rv).to_f64() / (lv - rv).to_f64()
+        if mut_new_ratio + 0.1 < 1.0 { mut_new_ratio = mut_new_ratio + 0.1 } else { mut_new_ratio = 1.0 }
+        return st_interpolate_3(arena, strat, left, mut_new_ratio, right)
+    }
+    ret
+}
+
+fn st_get_nearest_beading(mut s: SkeletalTrapezoidation, node: u32, max_dist: i64) -> u32 {
+    let heap: Vec<(i64, u32)> = Vec.new()
+    let inc = s.graph.nodes[node.to_u64()].incident_edge
+    if inc != NONE {
+        let mut_e = inc
+        let mut_first = true
+        let inc_guard: u64 = 0
+        while mut_e != NONE && (mut_first || mut_e != inc) {
+            inc_guard += 1
+            if inc_guard > 10000u64 { break }
+            let d = st_edge_len(s.graph, mut_e)
+            heap.push((d, mut_e))
+            mut_first = false
+            let tw = s.graph.edges[mut_e.to_u64()].twin
+            if tw == NONE { break }
+            mut_e = s.graph.edges[tw.to_u64()].next
+        }
+    }
+    let mut_counter: i64 = 0
+    while mut_counter < 1000 {
+        if heap.len() == 0 { return NONE }
+        let mut_best: u64 = 0
+        for k in 1..heap.len() {
+            if heap[k].0 < heap[mut_best].0 { mut_best = k }
+        }
+        let here = heap[mut_best]
+        let last_idx = heap.len() - 1
+        heap[mut_best] = heap[last_idx]
+        heap.truncate(last_idx)
+        if here.0 > max_dist { return NONE }
+        let to = s.graph.edges[here.1.to_u64()].to
+        if st_node_has_beading(s.graph, to) { return s.graph.nodes[to.to_u64()].beading }
+        let mut_fe = s.graph.edges[here.1.to_u64()].next
+        let fe_guard: u64 = 0
+        while mut_fe != NONE && mut_fe != s.graph.edges[here.1.to_u64()].twin {
+            fe_guard += 1
+            if fe_guard > 10000u64 { break }
+            let d = here.0 + st_edge_len(s.graph, mut_fe)
+            heap.push((d, mut_fe))
+            let tw = s.graph.edges[mut_fe.to_u64()].twin
+            if tw == NONE { break }
+            mut_fe = s.graph.edges[tw.to_u64()].next
+        }
+        mut_counter += 1
+    }
+    NONE
+}
+
+fn st_get_or_create_beading(mut s: SkeletalTrapezoidation, node: u32) -> u32 {
+    let arena = s.arena.clone()
+    if !st_node_has_beading(s.graph, node) {
+        if s.graph.nodes[node.to_u64()].bead_count == -1 {
+            let nearby_dist = scaled_mm(0.1)
+            let nb = st_get_nearest_beading(mut s, node, nearby_dist)
+            if nb != NONE { return nb }
+            let mut_dist: i64 = 9223372036854775807
+            let inc = s.graph.nodes[node.to_u64()].incident_edge
+            if inc != NONE {
+                let mut_e = inc
+                let mut_first = true
+                let inc_guard: u64 = 0
+                while mut_e != NONE && (mut_first || mut_e != inc) {
+                    inc_guard += 1
+                    if inc_guard > 10000u64 { break }
+                    let ed = s.graph.edges[mut_e.to_u64()]
+                    let d = s.graph.nodes[ed.to.to_u64()].distance_to_boundary + st_edge_len(s.graph, mut_e)
+                    if d < mut_dist { mut_dist = d }
+                    mut_first = false
+                    let tw = ed.twin
+                    if tw == NONE { break }
+                    mut_e = s.graph.edges[tw.to_u64()].next
+                }
+            }
+            let bc = optimal_bead_count(arena, s.strat, mut_dist * 2)
+            s.graph.nodes[node.to_u64()].bead_count = bc
+        }
+        let bc = s.graph.nodes[node.to_u64()].bead_count
+        let r = s.graph.nodes[node.to_u64()].distance_to_boundary
+        let b = compute(arena, s.strat, r * 2, bc)
+        let bi = s.graph.beadings.len().to_u32()
+        s.graph.beadings.push(BeadingPropagation { beading: b, dist_to_bottom_source: 0, dist_from_top_source: 0, is_upward_propagated_only: false })
+        s.graph.nodes[node.to_u64()].beading = bi
+    }
+    s.graph.nodes[node.to_u64()].beading
+}
+
+fn st_propagate_beadings_upward(mut s: SkeletalTrapezoidation, upward_quad_mids: Vec<u32>) {
+    let m = upward_quad_mids.len()
+    let mut_i: i64 = m.to_i64() - 1
+    while mut_i >= 0 {
+        let upward_edge = upward_quad_mids[mut_i.to_u64()]
+        let ed = s.graph.edges[upward_edge.to_u64()]
+        let to = ed.to
+        let fr = ed.from
+        if s.graph.nodes[to.to_u64()].bead_count >= 0 { mut_i -= 1; continue }
+        if !st_node_has_beading(s.graph, fr) { mut_i -= 1; continue }
+        if st_node_has_beading(s.graph, to) { mut_i -= 1; continue }
+        let length = st_edge_len(s.graph, upward_edge)
+        let lower_bi = s.graph.nodes[fr.to_u64()].beading
+        let lb = s.graph.beadings[lower_bi.to_u64()].clone()
+        let upper = BeadingPropagation { beading: lb.beading.clone(), dist_to_bottom_source: lb.dist_to_bottom_source + length, dist_from_top_source: lb.dist_from_top_source, is_upward_propagated_only: true }
+        let bi = s.graph.beadings.len().to_u32()
+        s.graph.beadings.push(upper)
+        s.graph.nodes[to.to_u64()].beading = bi
+        mut_i -= 1
+    }
+}
+
+fn st_propagate_beadings_downward_rec(mut s: SkeletalTrapezoidation, edge_to_peak: u32) {
+    let arena = s.arena.clone()
+    let length = st_edge_len(s.graph, edge_to_peak)
+    let top_node = s.graph.edges[edge_to_peak.to_u64()].to
+    let from_node = s.graph.edges[edge_to_peak.to_u64()].from
+    let top_bi = st_get_or_create_beading(mut s, top_node)
+    let top = s.graph.beadings[top_bi.to_u64()].clone()
+    if !st_node_has_beading(s.graph, from_node) {
+        let mut_prop = top.clone()
+        mut_prop.dist_from_top_source += length
+        let bi = s.graph.beadings.len().to_u32()
+        s.graph.beadings.push(mut_prop)
+        s.graph.nodes[from_node.to_u64()].beading = bi
+    } else {
+        let bottom_bi = s.graph.nodes[from_node.to_u64()].beading
+        let bottom = s.graph.beadings[bottom_bi.to_u64()].clone()
+        let total_dist = top.dist_from_top_source + length + bottom.dist_to_bottom_source
+        let denom = if total_dist < s.beading_propagation_transition_dist { total_dist } else { s.beading_propagation_transition_dist }
+        let mut_ratio: f64 = 0.0
+        if denom <= 0 {
+            if bottom.dist_to_bottom_source > 0 { mut_ratio = 1.0 } else { mut_ratio = 0.0 }
+        } else {
+            mut_ratio = bottom.dist_to_bottom_source.to_f64() / denom.to_f64()
+            if !(mut_ratio > 0.0) { mut_ratio = 0.0 }
+        }
+        if mut_ratio >= 1.0 {
+            let mut_nb = top.clone()
+            mut_nb.dist_from_top_source += length
+            s.graph.beadings[bottom_bi.to_u64()] = mut_nb
+        } else {
+            let r = s.graph.nodes[from_node.to_u64()].distance_to_boundary
+            let merged = st_interpolate_4(arena, s.strat, top.beading.clone(), mut_ratio, bottom.beading.clone(), r)
+            let nb = BeadingPropagation { beading: merged, dist_to_bottom_source: 0, dist_from_top_source: 0, is_upward_propagated_only: false }
+            s.graph.beadings[bottom_bi.to_u64()] = nb
+        }
+    }
+}
+
+fn st_propagate_beadings_downward(mut s: SkeletalTrapezoidation, upward_quad_mids: Vec<u32>) {
+    for i in 0..upward_quad_mids.len() {
+        let upward_quad_mid = upward_quad_mids[i]
+        if !st_edge_is_central(s.graph, upward_quad_mid) {
+            let ed = s.graph.edges[upward_quad_mid.to_u64()]
+            let fr = ed.from
+            let to = ed.to
+            if s.graph.nodes[fr.to_u64()].distance_to_boundary == s.graph.nodes[to.to_u64()].distance_to_boundary && st_node_has_beading(s.graph, fr) && !st_node_has_beading(s.graph, to) {
+                st_propagate_beadings_downward_rec(mut s, ed.twin)
+            } else {
+                st_propagate_beadings_downward_rec(mut s, upward_quad_mid)
+            }
+        }
+    }
+}
+
+fn st_generate_junctions(mut s: SkeletalTrapezoidation) {
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        let ed = s.graph.edges[ei]
+        let fr = ed.from
+        let to = ed.to
+        let from_R = s.graph.nodes[fr.to_u64()].distance_to_boundary
+        let to_R = s.graph.nodes[to.to_u64()].distance_to_boundary
+        if from_R > to_R { continue }
+        let start_R = to_R
+        let end_R = from_R
+        let fbc = s.graph.nodes[fr.to_u64()].bead_count
+        let tbc = s.graph.nodes[to.to_u64()].bead_count
+        if (fbc == tbc && fbc >= 0) || end_R >= start_R { continue }
+        let bi = st_get_or_create_beading(mut s, to)
+        let beading = s.graph.beadings[bi.to_u64()].beading.clone()
+        let ji = s.graph.junctions.len().to_u32()
+        s.graph.junctions.push(Vec.new())
+        s.graph.edges[ei].junctions = ji
+        let a = s.graph.nodes[to.to_u64()].p
+        let b = s.graph.nodes[fr.to_u64()].p
+        let ab = ip_sub(b, a)
+        let num_junctions = beading.toolpath_locations.len().to_i64()
+        let mut_jidx: i64 = ((if num_junctions > 1 { num_junctions } else { 1 }) - 1) / 2
+        while mut_jidx >= 0 && mut_jidx < num_junctions {
+            let bead_R = beading.toolpath_locations[mut_jidx.to_u64()]
+            if bead_R <= start_R + 1 { break }
+            mut_jidx -= 1
+        }
+        if mut_jidx < 0 {
+            if num_junctions > 0 && beading.toolpath_locations[0] <= start_R + scaled_mm(0.005) && beading.total_thickness < start_R + scaled_mm(0.005) {
+                mut_jidx = 0
+            } else {
+                continue
+            }
+        } else if mut_jidx + 1 < num_junctions && beading.toolpath_locations[(mut_jidx + 1).to_u64()] <= start_R + scaled_mm(0.005) && beading.total_thickness < start_R + scaled_mm(0.005) {
+            mut_jidx += 1
+        }
+        while mut_jidx >= 0 && mut_jidx < num_junctions {
+            let bead_R = beading.toolpath_locations[mut_jidx.to_u64()]
+            if bead_R < end_R { break }
+            let mut_jx = a.x + ab.x * (bead_R - start_R) / (end_R - start_R)
+            let mut_jy = a.y + ab.y * (bead_R - start_R) / (end_R - start_R)
+            if bead_R > start_R - scaled_mm(0.005) {
+                mut_jx = a.x
+                mut_jy = a.y
+            }
+            let j = ExtrusionJunction { p: IPoint { x: mut_jx, y: mut_jy }, w: beading.bead_widths[mut_jidx.to_u64()], perimeter_index: mut_jidx.to_u32() }
+            let jv = s.graph.junctions[ji.to_u64()].clone()
+            jv.push(j)
+            s.graph.junctions[ji.to_u64()] = jv
+            mut_jidx -= 1
+        }
+    }
+}
+
+fn st_edge_has_junctions(g: STGraph, e: u32) -> bool {
+    let ji = g.edges[e.to_u64()].junctions
+    if ji == NONE { return false }
+    g.junctions[ji.to_u64()].len() > 0
+}
+
+fn st_edge_junctions_clone(g: STGraph, e: u32) -> Vec<ExtrusionJunction> {
+    let ji = g.edges[e.to_u64()].junctions
+    if ji == NONE { return Vec.new() }
+    g.junctions[ji.to_u64()].clone()
+}
+
+fn st_get_quad_max_redge_to(g: STGraph, quad_start: u32) -> u32 {
+    let mut_max_R: i64 = -1
+    let mut_ret: u32 = NONE
+    let mut_e = quad_start
+    while mut_e != NONE {
+        let r = g.nodes[g.edges[mut_e.to_u64()].to.to_u64()].distance_to_boundary
+        if r > mut_max_R {
+            mut_max_R = r
+            mut_ret = mut_e
+        }
+        mut_e = g.edges[mut_e.to_u64()].next
+    }
+    if mut_ret != NONE && g.edges[mut_ret.to_u64()].next == NONE {
+        let ed = g.edges[mut_ret.to_u64()]
+        let to_r = g.nodes[ed.to.to_u64()].distance_to_boundary
+        let from_r = g.nodes[ed.from.to_u64()].distance_to_boundary
+        if to_r - scaled_mm(0.005) < from_r && ed.prev != NONE {
+            mut_ret = ed.prev
+        }
+    }
+    mut_ret
+}
+
+fn st_add_toolpath_segment(mut s: SkeletalTrapezoidation, from: ExtrusionJunction, to: ExtrusionJunction, is_odd: bool, force_new_path: bool, from_is_3way: bool, to_is_3way: bool) {
+    if from.p.x == to.p.x && from.p.y == to.p.y && from.w == to.w && from.perimeter_index == to.perimeter_index { return }
+    let inset_idx = from.perimeter_index
+    if inset_idx.to_u64() >= s.toolpaths.len() {
+        while s.toolpaths.len() <= inset_idx.to_u64() {
+            s.toolpaths.push(Vec.new())
+        }
+    }
+    let mut_force = force_new_path
+    let lines = s.toolpaths[inset_idx.to_u64()].clone()
+    if lines.len() == 0 {
+        mut_force = true
+    } else {
+        let back = lines[lines.len() - 1]
+        if back.is_odd != is_odd || back.junctions[back.junctions.len() - 1].perimeter_index != inset_idx {
+            mut_force = true
+        }
+    }
+    if !mut_force {
+        let back = lines[lines.len() - 1]
+        let last = back.junctions[back.junctions.len() - 1]
+        if shorter_then(ip_sub(last.p, from.p), scaled_mm(0.010)) && (last.w - from.w).abs() < scaled_mm(0.010) && !from_is_3way {
+            let mut_nb = back.clone()
+            mut_nb.junctions.push(to)
+            let mut_nl = lines.clone()
+            mut_nl[mut_nl.len() - 1] = mut_nb
+            s.toolpaths[inset_idx.to_u64()] = mut_nl
+            return
+        }
+        if shorter_then(ip_sub(last.p, to.p), scaled_mm(0.010)) && (last.w - to.w).abs() < scaled_mm(0.010) && !to_is_3way {
+            let mut_nb = back.clone()
+            mut_nb.junctions.push(from)
+            let mut_nl = lines.clone()
+            mut_nl[mut_nl.len() - 1] = mut_nb
+            s.toolpaths[inset_idx.to_u64()] = mut_nl
+            return
+        }
+    }
+    let mut_nl = lines.clone()
+    let mut_line = ExtrusionLine.new(inset_idx, is_odd)
+    mut_line.junctions.push(from)
+    mut_line.junctions.push(to)
+    mut_nl.push(mut_line)
+    s.toolpaths[inset_idx.to_u64()] = mut_nl
+}
+
+fn st_connect_junctions(mut s: SkeletalTrapezoidation) {
+    let n = s.graph.edges.len()
+    let unprocessed: Vec<bool> = Vec.filled(n, false)
+    let passed_odd: Vec<bool> = Vec.filled(n, false)
+    let mut_any = false
+    for ei in 0..n {
+        if !s.graph.edges[ei].dead && s.graph.edges[ei].prev == NONE {
+            unprocessed[ei] = true
+            mut_any = true
+        }
+    }
+    let outer_guard: u64 = 0
+    while mut_any {
+        outer_guard += 1
+        if outer_guard > n + 10u64 { break }
+        let mut_pds: u32 = NONE
+        for ei in 0..n {
+            if unprocessed[ei] { mut_pds = ei.to_u32(); break }
+        }
+        if mut_pds == NONE { break }
+        let poly_domain_start = mut_pds
+        let mut_qs = poly_domain_start
+        let mut_new_domain_start = true
+        let inner_guard: u64 = 0
+        while true {
+            inner_guard += 1
+            if inner_guard > 10000u64 { break }
+            let mut_qe = mut_qs
+            while s.graph.edges[mut_qe.to_u64()].next != NONE { mut_qe = s.graph.edges[mut_qe.to_u64()].next }
+            let edge_to_peak = st_get_quad_max_redge_to(s.graph, mut_qs)
+            if edge_to_peak == NONE { break }
+            let edge_from_peak = s.graph.edges[edge_to_peak.to_u64()].next
+            if edge_from_peak == NONE { break }
+            unprocessed[mut_qs.to_u64()] = false
+            if !st_edge_has_junctions(s.graph, edge_to_peak) {
+                let ji = s.graph.junctions.len().to_u32()
+                s.graph.junctions.push(Vec.new())
+                s.graph.edges[edge_to_peak.to_u64()].junctions = ji
+            }
+            let mut_from_j = s.graph.junctions[s.graph.edges[edge_to_peak.to_u64()].junctions.to_u64()].clone()
+            let eft_twin = s.graph.edges[edge_from_peak.to_u64()].twin
+            if eft_twin == NONE { break }
+            if !st_edge_has_junctions(s.graph, eft_twin) {
+                let ji = s.graph.junctions.len().to_u32()
+                s.graph.junctions.push(Vec.new())
+                s.graph.edges[eft_twin.to_u64()].junctions = ji
+            }
+            let mut_to_j = s.graph.junctions[s.graph.edges[eft_twin.to_u64()].junctions.to_u64()].clone()
+            let prev_peak = s.graph.edges[edge_to_peak.to_u64()].prev
+            if prev_peak != NONE {
+                let pj = st_edge_junctions_clone(s.graph, prev_peak)
+                while mut_from_j.len() > 0 && pj.len() > 0 && mut_from_j[mut_from_j.len() - 1].perimeter_index <= pj[0].perimeter_index {
+                    mut_from_j.truncate(mut_from_j.len() - 1)
+                }
+                for k in 0..pj.len() { mut_from_j.push(pj[k].clone()) }
+            }
+            let next_from_peak = s.graph.edges[edge_from_peak.to_u64()].next
+            if next_from_peak != NONE {
+                let nfp_twin = s.graph.edges[next_from_peak.to_u64()].twin
+                if nfp_twin != NONE {
+                    let nj = st_edge_junctions_clone(s.graph, nfp_twin)
+                    while mut_to_j.len() > 0 && nj.len() > 0 && mut_to_j[mut_to_j.len() - 1].perimeter_index <= nj[0].perimeter_index {
+                        mut_to_j.truncate(mut_to_j.len() - 1)
+                    }
+                    for k in 0..nj.len() { mut_to_j.push(nj[k].clone()) }
+                }
+            }
+            let mut_segment_count = mut_from_j.len()
+            if mut_to_j.len() < mut_segment_count { mut_segment_count = mut_to_j.len() }
+            for jri in 0..mut_segment_count {
+                let from = mut_from_j[mut_from_j.len() - 1 - jri]
+                let to = mut_to_j[mut_to_j.len() - 1 - jri]
+                let qs_to = s.graph.edges[mut_qs.to_u64()].to
+                let qe_from = s.graph.edges[mut_qe.to_u64()].from
+                let qs_to_bc = s.graph.nodes[qs_to.to_u64()].bead_count
+                let qe_from_bc = s.graph.nodes[qe_from.to_u64()].bead_count
+                let from_is_odd = qs_to_bc > 0 && qs_to_bc % 2 == 1 && s.graph.nodes[qs_to.to_u64()].transition_ratio == 0.0 && jri == mut_segment_count - 1 && shorter_then(ip_sub(from.p, s.graph.nodes[qs_to.to_u64()].p), scaled_mm(0.005))
+                let to_is_odd = qe_from_bc > 0 && qe_from_bc % 2 == 1 && s.graph.nodes[qe_from.to_u64()].transition_ratio == 0.0 && jri == mut_segment_count - 1 && shorter_then(ip_sub(to.p, s.graph.nodes[qe_from.to_u64()].p), scaled_mm(0.005))
+                let is_odd_segment = from_is_odd && to_is_odd
+                let qs_next = s.graph.edges[mut_qs.to_u64()].next
+                if qs_next == NONE { continue }
+                let qs_next_twin = s.graph.edges[qs_next.to_u64()].twin
+                if is_odd_segment && qs_next_twin != NONE && passed_odd[qs_next_twin.to_u64()] { continue }
+                let from_is_3way = from_is_odd && st_node_is_multi_intersection(s.graph, qs_to)
+                let to_is_3way = to_is_odd && st_node_is_multi_intersection(s.graph, qe_from)
+                passed_odd[qs_next.to_u64()] = true
+                st_add_toolpath_segment(mut s, from, to, is_odd_segment, mut_new_domain_start, from_is_3way, to_is_3way)
+            }
+            mut_new_domain_start = false
+            let mut_nq = st_get_next_unconnected(s.graph, mut_qs)
+            if mut_nq == NONE || mut_nq == poly_domain_start { break }
+            mut_qs = mut_nq
+        }
+        mut_any = false
+        for ei in 0..n {
+            if unprocessed[ei] { mut_any = true; break }
+        }
+    }
+}
+
+fn st_generate_local_maxima_single_beads(mut s: SkeletalTrapezoidation) {
+    for ni in 0..s.graph.nodes.len() {
+        if s.graph.nodes[ni].dead { continue }
+        if !st_node_has_beading(s.graph, ni.to_u32()) { continue }
+        let bi = s.graph.nodes[ni].beading
+        let beading = s.graph.beadings[bi.to_u64()].beading.clone()
+        let n = ni.to_u32()
+        if beading.bead_widths.len() % 2 == 1 && st_node_is_local_maximum(s.graph, n, true) && !st_node_is_central(s.graph, n) {
+            let inset_index = beading.bead_widths.len() / 2
+            if inset_index >= s.toolpaths.len() {
+                while s.toolpaths.len() <= inset_index {
+                    s.toolpaths.push(Vec.new())
+                }
+            }
+            let mut_line = ExtrusionLine.new(inset_index.to_u32(), true)
+            mut_line.make_dot(s.graph.nodes[ni].p, beading.bead_widths[inset_index])
+            let mut_tp = s.toolpaths[inset_index].clone()
+            mut_tp.push(mut_line)
+            s.toolpaths[inset_index] = mut_tp
+        }
+    }
+}
+
+fn st_generate_segments(mut s: SkeletalTrapezoidation) {
+    let arena = s.arena.clone()
+    let upward_quad_mids: Vec<u32> = Vec.new()
+    for ei in 0..s.graph.edges.len() {
+        if s.graph.edges[ei].dead { continue }
+        let e = ei.to_u32()
+        if s.graph.edges[ei].prev != NONE && s.graph.edges[ei].next != NONE && st_is_upward(s.graph, e) {
+            upward_quad_mids.push(e)
+        }
+    }
+    let m = upward_quad_mids.len()
+    for i in 1..m {
+        let k = upward_quad_mids[i]
+        let mut_j = i
+        while mut_j > 0 && st_edge_less(s.graph, k, upward_quad_mids[mut_j - 1]) {
+            upward_quad_mids[mut_j] = upward_quad_mids[mut_j - 1]
+            mut_j -= 1
+        }
+        upward_quad_mids[mut_j] = k
+    }
+    for ni in 0..s.graph.nodes.len() {
+        if s.graph.nodes[ni].dead { continue }
+        let bc = s.graph.nodes[ni].bead_count
+        if bc <= 0 { continue }
+        let tr = s.graph.nodes[ni].transition_ratio
+        let r = s.graph.nodes[ni].distance_to_boundary
+        let b = if tr == 0.0 {
+            compute(arena, s.strat, r * 2, bc)
+        } else {
+            let low = compute(arena, s.strat, r * 2, bc)
+            let high = compute(arena, s.strat, r * 2, bc + 1)
+            st_interpolate_3(arena, s.strat, low, 1.0 - tr, high)
+        }
+        let bi = s.graph.beadings.len().to_u32()
+        s.graph.beadings.push(BeadingPropagation { beading: b, dist_to_bottom_source: 0, dist_from_top_source: 0, is_upward_propagated_only: false })
+        s.graph.nodes[ni].beading = bi
+    }
+    st_propagate_beadings_upward(mut s, upward_quad_mids.clone())
+    st_propagate_beadings_downward(mut s, upward_quad_mids.clone())
+    st_generate_junctions(mut s)
+    st_connect_junctions(mut s)
+    st_generate_local_maxima_single_beads(mut s)
+    ()
+}
+
+pub fn st_generate_toolpaths(mut s: SkeletalTrapezoidation, filter_outermost_central_edges: bool) {
+    st_update_is_central(mut s)
+    st_filter_central(mut s, scaled_mm(0.02))
+    if filter_outermost_central_edges {
+        st_filter_outer_central(mut s)
+    }
+    st_update_bead_count(mut s)
+    st_filter_noncentral_regions(mut s)
+    st_generate_transitioning_ribs(mut s)
+    st_generate_extra_ribs(mut s)
+    st_generate_segments(mut s)
+    ()
+}
+
+test "skeletal trapezoidation generates wall loops on a square" {
+    let ring: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000), IPoint.new(0, 10_000_000)]
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(ring)
+    let angle = 0.17453292519943295
+    let arena = make_strategy(420_000, 450_000, 400_000, angle, true, 340_000, 100_000, 0.5, 0.5, 4, 0, 1, 0.0)
+    let root = arena.root
+    let s = st_new(rings, arena, root, angle, 800_000, 100_000_000, 100_000, 400_000)
+    st_generate_toolpaths(mut s, false)
+    assert s.toolpaths.len() == 3
+    assert s.toolpaths[0].len() == 1
+    assert s.toolpaths[1].len() == 1
+    assert s.toolpaths[2].len() == 1
+    let outer = s.toolpaths[0][0]
+    assert outer.junctions.len() == 9
+    let j0 = outer.junctions[0]
+    let jl = outer.junctions[outer.junctions.len() - 1]
+    assert j0.p.x == jl.p.x && j0.p.y == jl.p.y
+    assert j0.w == 420_000
+    assert j0.p.x == 9_790_000 && j0.p.y == 210_000
+    let inner = s.toolpaths[1][0]
+    assert inner.junctions[0].w == 450_000
+    assert inner.junctions[0].p.x == 9_355_000 && inner.junctions[0].p.y == 645_000
+    let marker = s.toolpaths[2][0]
+    assert marker.junctions[0].w == 0
+    assert marker.junctions[0].p.x == 9_130_000 && marker.junctions[0].p.y == 870_000
+}
+
+test "st_construct sets distance_to_boundary from medial vertex t" {
+    let ring: Vec<IPoint> = Vec.new()
+    for i in 0..30u64 {
+        let a = i.to_f64() * 2.0 * 3.141592653589793238 / 30.0
+        ring.push(IPoint.new((35.0 * 1_000_000.0 + 15.0 * 1_000_000.0 * std.f64.cos(a)).round().to_i64(), (35.0 * 1_000_000.0 + 15.0 * 1_000_000.0 * std.f64.sin(a)).round().to_i64()))
+    }
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(ring)
+    let g = st_construct(rings, 800_000, 10.0 * 3.141592653589793238 / 180.0)
+    let max_d: i64 = 0
+    for i in 0..g.nodes.len() {
+        let d = g.nodes[i].distance_to_boundary
+        assert d >= 0
+        if d > max_d { max_d = d }
+    }
+    // Center node distance is the 30-gon inradius 15*cos(pi/30) = 14.917mm.
+    assert max_d > 14_900_000 && max_d < 14_930_000
+}

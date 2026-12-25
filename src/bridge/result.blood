@@ -1,0 +1,629 @@
+/// Sectioned result blob encoding for `orca_session_result` and
+/// `orca_support_preview`. Layouts follow the C ABI spec §4.6; the STATS and
+/// OBJECTS sections keep the Phase 0 byte layout (natural C alignment) and are
+/// now filled from the real slicing pipeline.
+namespace orca.bridge
+
+pub fn push_section(mut body: std.bytes.Bytes, id: u16, payload: [u8]) {
+    body.push_u16_le(id)
+    body.push_u16_le(0)
+    body.push_u32_le(payload.len().to_u32())
+    body.push_bytes(payload)
+    while body.len() % 4 != 0 { body.push_byte(0) }
+}
+
+pub fn finish_result(phase: u16, section_count: u32, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20 + body.len())
+    out.push_u32_le(RESULT_MAGIC)
+    out.push_u16_le(RESULT_VERSION)
+    out.push_u16_le(phase)
+    out.push_u32_le(section_count)
+    out.push_u32_le((20 + body.len()).to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(body)
+    out
+}
+
+/// Encode `OrcaWarningRecord { u16 level; u16 message_type; u32 warning_step;
+/// u32 object_index; u32 text_len; } + text` records (spec §4.6.8).
+pub fn encode_warnings(warnings: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..warnings.len() {
+        let w = warnings[i].clone()
+        b.push_u16_le(1)
+        b.push_u16_le(0)
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+        b.push_u32_le(w.len().to_u32())
+        b.push_str(w)
+    }
+    b
+}
+
+/// `OrcaStatsSection` (spec §4.6.1): object/filament counts, per-filament
+/// volume arrays, modes, filament-change counters and travel statistics.
+pub fn build_stats_section(object_count: u32, filament_count: u32, total_volume: f64, model_volume: f64, support_volume: f64, time_s: f64, travel_moves: u64) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(128 + filament_count.to_u64() * 56)
+    let z: f64 = 0.0
+    let zb = z.to_bits()
+    s.push_u32_le(object_count)
+    s.push_u32_le(filament_count)
+    for i in 0..filament_count.to_u64() {
+        s.push_u64_le(total_volume.to_bits())
+        s.push_u64_le(model_volume.to_bits())
+        s.push_u64_le(zb)
+        s.push_u64_le(support_volume.to_bits())
+        s.push_u64_le(zb)
+        s.push_u64_le(zb)
+        s.push_u64_le(zb)
+    }
+    // modes[2][3]: [Normal][time, prepare_time, custom_gcode_time], [Stealth][...]
+    s.push_u64_le(time_s.to_bits())
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u32_le(travel_moves.to_u32())
+    s.push_u32_le(0)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s
+}
+
+/// Packed ExPolygons (spec §4.6.2): `u32 polygon_count`, then per polygon
+/// `u32 point_count` + f64 x,y pairs. Each ExPolygon contributes its contour.
+pub fn pack_expolygons(polys: [orca.geom.ExPolygon]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16 + polys.len() * 64u64)
+    b.push_u32_le(polys.len().to_u32())
+    for i in 0..polys.len() {
+        let e = polys[i].clone()
+        let pts = e.contour.points.clone()
+        b.push_u32_le(pts.len().to_u32())
+        for j in 0..pts.len() {
+            let p = pts[j]
+            b.push_u64_le(p.x.to_bits())
+            b.push_u64_le(p.y.to_bits())
+        }
+    }
+    b
+}
+
+/// `OrcaObjectsSection` (spec §4.6.2): per-object header, layer Z table
+/// (print_z, slice_z, height), support layer Z table (same triple) and the
+/// per-layer `lslices_bytes` table (`u32 len + packed ExPolygons` per layer).
+pub fn build_objects_section(object_count: u32, layer_count: u32, support_layer_count: u32, layer_height: f64, first_layer_height: f64, print_z_max: f64, raft_layers: u32, total_layer_count: u32, layer_table: RawBuf, support_table: RawBuf, lslices: [u8]) -> std.bytes.Bytes needs { std.Unsafe } {
+    let s = std.bytes.Bytes.with_capacity(64 + layer_table.len.to_u64() + support_table.len.to_u64() + lslices.len())
+    for o in 0..object_count.to_u64() {
+        s.push_u32_le(layer_count)
+        s.push_u32_le(support_layer_count)
+        s.push_u64_le(layer_height.to_bits())
+        s.push_u64_le(first_layer_height.to_bits())
+        s.push_u64_le(print_z_max.to_bits())
+        s.push_u32_le(raft_layers)
+        s.push_u32_le(total_layer_count)
+        raw_append_to_bytes(mut s, layer_table)
+        raw_append_to_bytes(mut s, support_table)
+        s.push_bytes(lslices)
+    }
+    s
+}
+
+fn push_u32_vec(mut b: std.bytes.Bytes, xs: Vec<u32>) {
+    b.push_u32_le(xs.len().to_u32())
+    for i in 0..xs.len() { b.push_u32_le(xs[i]) }
+}
+
+fn push_i32_vec(mut b: std.bytes.Bytes, xs: Vec<i32>) {
+    b.push_u32_le(xs.len().to_u32())
+    for i in 0..xs.len() { b.push_u32_le(xs[i].to_u32()) }
+}
+
+/// `ORCA_SEC_FILAMENTS` (spec §4.6.3): filament maps, used filaments, per-layer
+/// extruders, change sequences, mixed-filament state and spiral/support flags.
+pub fn build_filaments_section(info: orca.pipeline.FilamentsInfo) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(128)
+    push_i32_vec(mut s, info.filament_maps)
+    s.push_u32_le(info.limit_filament_maps)
+    s.push_u32_le(info.filament_map_mode)
+    push_u32_vec(mut s, info.slice_used_filaments)
+    push_u32_vec(mut s, info.slice_used_filaments_first_layer)
+    push_u32_vec(mut s, info.slice_used_mixed_filaments)
+    s.push_u32_le(info.layer_filaments.len().to_u32())
+    for i in 0..info.layer_filaments.len() {
+        push_u32_vec(mut s, info.layer_filaments[i])
+    }
+    push_u32_vec(mut s, info.filament_change_sequence)
+    push_u32_vec(mut s, info.nozzle_change_sequence)
+    push_i32_vec(mut s, info.optimal_assignment)
+    push_u32_vec(mut s, info.used_mixed_filaments)
+    s.push_u32_le(info.filament_change_count_map.len().to_u32())
+    for i in 0..info.filament_change_count_map.len() {
+        let e = info.filament_change_count_map[i]
+        s.push_u32_le(e.0.to_u32())
+        s.push_u32_le(e.1.to_u32())
+        s.push_u32_le(e.2.to_u32())
+    }
+    s.push_u32_le(if info.support_used { 1u32 } else { 0u32 })
+    s.push_u32_le(if info.has_spiral_mode { 1u32 } else { 0u32 })
+    s.push_u32_le(if info.spiral_vase_mode { 1u32 } else { 0u32 })
+    s.push_u32_le(if info.precise_z_height_overridden { 1u32 } else { 0u32 })
+    s.push_u32_le(if info.is_dynamic_group_reorder { 1u32 } else { 0u32 })
+    s.push_u32_le(info.sequential_dynamic_orderings.len().to_u32())
+    for i in 0..info.sequential_dynamic_orderings.len() {
+        let ord = info.sequential_dynamic_orderings[i]
+        s.push_u32_le(i.to_u32())
+        s.push_u32_le(ord.len().to_u32())
+        for k in 0..ord.len() { push_u32_vec(mut s, ord[k]) }
+    }
+    s
+}
+
+fn push_packed_mesh(mut b: std.bytes.Bytes, verts: Vec<f32>, indices: Vec<u32>) {
+    b.push_u32_le((verts.len() / 3u64).to_u32())
+    b.push_u32_le((indices.len() / 3u64).to_u32())
+    for i in 0..verts.len() { b.push_u32_le(verts[i].to_bits()) }
+    for i in 0..indices.len() { b.push_u32_le(indices[i]) }
+}
+
+/// `ORCA_SEC_WIPE_TOWER` (spec §4.6.4): WipeTowerData fields, z/depth pairs and
+/// the two packed triangle meshes (tower + brim).
+pub fn build_wipe_tower_section(info: orca.pipeline.WipeTowerInfo) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(128)
+    s.push_u64_le(info.depth.to_bits())
+    s.push_u64_le(info.width.to_bits())
+    s.push_u64_le(info.brim_width.to_bits())
+    s.push_u64_le(info.height.to_bits())
+    for i in 0..4u64 { s.push_u64_le(info.bbx[i].to_bits()) }
+    s.push_u64_le(info.rib_offset.to_bits())
+    s.push_u32_le(info.number_of_toolchanges)
+    s.push_u32_le(info.used_filament)
+    s.push_u32_le(info.z_and_depth.len().to_u32())
+    for i in 0..info.z_and_depth.len() {
+        let p = info.z_and_depth[i]
+        s.push_u64_le(p.0.to_bits())
+        s.push_u64_le(p.1.to_bits())
+    }
+    push_packed_mesh(mut s, info.mesh_verts, info.mesh_indices)
+    push_packed_mesh(mut s, info.brim_verts, info.brim_indices)
+    s
+}
+
+/// `ORCA_SEC_CONFLICT` (spec §4.6.6): sequential-print conflict records.
+pub fn build_conflict_section(conflicts: Vec<orca.pipeline.ConflictInfo>) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(16)
+    s.push_u32_le(conflicts.len().to_u32())
+    for i in 0..conflicts.len() {
+        let c = conflicts[i].clone()
+        let n1 = c.obj_name1.clone()
+        s.push_u32_le(n1.len().to_u32())
+        s.push_str(n1)
+        let n2 = c.obj_name2.clone()
+        s.push_u32_le(n2.len().to_u32())
+        s.push_str(n2)
+        s.push_u64_le(c.height.to_bits())
+        s.push_u32_le(c.layer)
+        s.push_u32_le(c.obj1_kind)
+        s.push_u32_le(c.obj1_object_id)
+        s.push_u32_le(c.obj1_instance_id)
+        s.push_u32_le(c.obj2_kind)
+        s.push_u32_le(c.obj2_object_id)
+        s.push_u32_le(c.obj2_instance_id)
+    }
+    s
+}
+
+/// ExtrusionRole ordinal matching OrcaSlicer's `ExtrusionRole` enum.
+fn role_to_u8(r: orca.gcode.ExtrusionRole) -> u8 {
+    match r {
+        .None => 0u8
+        .Perimeter => 1u8
+        .ExternalPerimeter => 2u8
+        .OverhangPerimeter => 3u8
+        .InternalInfill => 4u8
+        .SolidInfill => 5u8
+        .TopSolidInfill => 6u8
+        .BottomSurface => 7u8
+        .Ironing => 8u8
+        .BridgeInfill => 9u8
+        .InternalBridgeInfill => 10u8
+        .GapFill => 11u8
+        .Skirt => 12u8
+        .Brim => 13u8
+        .SupportMaterial => 14u8
+        .SupportMaterialInterface => 15u8
+        .SupportTransition => 16u8
+        .WipeTower => 17u8
+        .Custom => 18u8
+        .Mixed => 19u8
+    }
+}
+
+/// Packed extrusion entity (spec §4.6.10): `u8 type` (0 = ExtrusionPath,
+/// 1 = ExtrusionLoop), `u8 role`, `u16 reserved`, f32 width/height/mm3_per_mm,
+/// `u32 point_count` + f32 x,y pairs, `u32 child_count` (0 for paths/loops).
+fn push_extrusion_entity(mut b: std.bytes.Bytes, p: orca.gcode.ExtrusionPath) {
+    let etype: u8 = if p.closed { 1u8 } else { 0u8 }
+    let role = role_to_u8(p.role)
+    let w = p.width.to_f32()
+    let h = p.height.to_f32()
+    let ratio = if p.flow_ratio > 0.0 { p.flow_ratio } else { 1.0 }
+    let mm3 = p.height * (p.width - p.height * (1.0 - 0.25 * 3.141592653589793238)) * ratio
+    b.push_byte(etype)
+    b.push_byte(role)
+    b.push_u16_le(0)
+    b.push_u32_le(w.to_bits())
+    b.push_u32_le(h.to_bits())
+    b.push_u32_le(mm3.to_f32().to_bits())
+    let pts = p.points.clone()
+    b.push_u32_le(pts.len().to_u32())
+    for i in 0..pts.len() {
+        let q = pts[i]
+        b.push_u32_le(q.x.to_f32().to_bits())
+        b.push_u32_le(q.y.to_f32().to_bits())
+    }
+    b.push_u32_le(0)
+}
+
+/// `ORCA_SEC_SKIRT` (spec §4.6.9): packed skirt/brim extrusion entities then
+/// the first-layer convex hull polygon (`u32 point_count` + f64 x,y pairs).
+pub fn build_skirt_section(info: orca.pipeline.SkirtInfo) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(128)
+    s.push_u32_le(info.paths.len().to_u32())
+    for i in 0..info.paths.len() { push_extrusion_entity(mut s, info.paths[i]) }
+    let hull = info.first_layer_convex_hull
+    s.push_u32_le(hull.len().to_u32())
+    for i in 0..hull.len() {
+        let p = hull[i]
+        s.push_u64_le(p.x.to_bits())
+        s.push_u64_le(p.y.to_bits())
+    }
+    s
+}
+
+/// `OrcaExportStats` (spec §4.6.5), 48 bytes.
+pub fn build_export_stats_section(used_extruder_count: u32) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(48)
+    let z: f64 = 0.0
+    let zb = z.to_bits()
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s.push_u64_le(zb)
+    s.push_u64_le(zb)
+    s.push_u32_le(0)
+    s.push_u32_le(used_extruder_count)
+    s.push_u32_le(0)
+    s.push_u32_le(0)
+    s
+}
+
+/// `OrcaGCodeCheck` (spec §4.6.7), 16 bytes: four flag bytes, timelapse
+/// warning code, initial layer time (f32 bits), reserved.
+pub fn build_gcode_check_section(label_object_enabled: bool, spiral_vase_mode: bool, initial_layer_time: f32) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.with_capacity(16)
+    s.push_byte(if label_object_enabled { 1u8 } else { 0u8 })
+    s.push_byte(0)
+    s.push_byte(0)
+    s.push_byte(if spiral_vase_mode { 1u8 } else { 0u8 })
+    s.push_u32_le(0)
+    s.push_u32_le(initial_layer_time.to_bits())
+    s.push_u32_le(0)
+    s
+}
+
+pub fn build_slice_result(object_count: u32, filament_count: u32, total_volume: f64, model_volume: f64, support_volume: f64, time_s: f64, travel_moves: u64, layer_count: u32, support_layer_count: u32, layer_height: f64, first_layer_height: f64, print_z_max: f64, raft_layers: u32, total_layer_count: u32, layer_table: RawBuf, support_table: RawBuf, lslices: [u8], warnings: RawBuf, filaments: orca.pipeline.FilamentsInfo, skirt: orca.pipeline.SkirtInfo, conflicts: Vec<orca.pipeline.ConflictInfo>, wipe_tower: orca.pipeline.WipeTowerInfo) -> std.bytes.Bytes needs { std.Unsafe } {
+    let body = std.bytes.Bytes.with_capacity(512)
+    let stats = build_stats_section(object_count, filament_count, total_volume, model_volume, support_volume, time_s, travel_moves)
+    push_section(mut body, SEC_STATS, stats.view_of())
+    let objs = build_objects_section(object_count, layer_count, support_layer_count, layer_height, first_layer_height, print_z_max, raft_layers, total_layer_count, layer_table, support_table, lslices)
+    push_section(mut body, SEC_OBJECTS, objs.view_of())
+    let fils = build_filaments_section(filaments)
+    push_section(mut body, SEC_FILAMENTS, fils.view_of())
+    let count: u32 = 3
+    if wipe_tower.has_wipe_tower {
+        let wt = build_wipe_tower_section(wipe_tower)
+        push_section(mut body, SEC_WIPE_TOWER, wt.view_of())
+        count += 1
+    }
+    let conf = build_conflict_section(conflicts)
+    push_section(mut body, SEC_CONFLICT, conf.view_of())
+    count += 1
+    let wb = std.bytes.Bytes.with_capacity(warnings.len.to_u64())
+    raw_append_to_bytes(mut wb, warnings)
+    push_section(mut body, SEC_WARNINGS, wb.view_of())
+    count += 1
+    let sk = build_skirt_section(skirt)
+    push_section(mut body, SEC_SKIRT, sk.view_of())
+    count += 1
+    finish_result(RESULT_PHASE_SLICE, count, body.view_of())
+}
+
+pub fn build_export_result(object_count: u32, filament_count: u32, total_volume: f64, model_volume: f64, support_volume: f64, time_s: f64, travel_moves: u64, label_object_enabled: bool, spiral_vase_mode: bool, initial_layer_time: f32, warnings: RawBuf) -> std.bytes.Bytes needs { std.Unsafe } {
+    let body = std.bytes.Bytes.with_capacity(512)
+    let stats = build_stats_section(object_count, filament_count, total_volume, model_volume, support_volume, time_s, travel_moves)
+    push_section(mut body, SEC_STATS, stats.view_of())
+    let estats = build_export_stats_section(filament_count)
+    push_section(mut body, SEC_EXPORT_STATS, estats.view_of())
+    let check = build_gcode_check_section(label_object_enabled, spiral_vase_mode, initial_layer_time)
+    push_section(mut body, SEC_GCODE_CHECK, check.view_of())
+    let wb = std.bytes.Bytes.with_capacity(warnings.len.to_u64())
+    raw_append_to_bytes(mut wb, warnings)
+    push_section(mut body, SEC_WARNINGS, wb.view_of())
+    finish_result(RESULT_PHASE_EXPORT, 4, body.view_of())
+}
+
+/// Support preview result (spec §4.6.10): per support layer print_z, height,
+/// kind, fills_bytes and packed `support_fills` extrusion entities, plus warnings.
+pub fn build_support_preview_result(layers: Vec<orca.pipeline.SupportPreviewLayer>, warnings: Vec<str>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(256)
+    let sl = std.bytes.Bytes.with_capacity(64)
+    sl.push_u32_le(layers.len().to_u32())
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        sl.push_u64_le(l.print_z.to_bits())
+        sl.push_u64_le(l.height.to_bits())
+        sl.push_u32_le(l.kind.to_u32())
+        let fills = std.bytes.Bytes.with_capacity(64)
+        fills.push_u32_le(l.entities.len().to_u32())
+        for k in 0..l.entities.len() { push_extrusion_entity(mut fills, l.entities[k].clone()) }
+        sl.push_u32_le(fills.len().to_u32())
+        sl.push_bytes(fills.view_of())
+    }
+    push_section(mut body, SEC_SUPPORT_LAYERS, sl.view_of())
+    let wp = encode_warnings(warnings)
+    push_section(mut body, SEC_WARNINGS, wp.view_of())
+    finish_result(RESULT_PHASE_SUPPORT_PREVIEW, 2, body.view_of())
+}
+
+fn test_filaments() -> orca.pipeline.FilamentsInfo {
+    let maps: Vec<i32> = []
+    maps.push(1)
+    let used: Vec<u32> = []
+    used.push(0u32)
+    let lf: Vec<Vec<u32>> = []
+    for i in 0..2u64 {
+        let ex: Vec<u32> = []
+        ex.push(0u32)
+        lf.push(ex)
+    }
+    let empty_u32: Vec<u32> = []
+    let empty_i32: Vec<i32> = []
+    let empty_map: Vec<(i32, i32, i32)> = []
+    let empty_ord: Vec<Vec<Vec<u32>>> = []
+    orca.pipeline.FilamentsInfo {
+        filament_maps: maps
+        limit_filament_maps: 0u32
+        filament_map_mode: 0u32
+        slice_used_filaments: used.clone()
+        slice_used_filaments_first_layer: used
+        slice_used_mixed_filaments: empty_u32.clone()
+        layer_filaments: lf
+        filament_change_sequence: empty_u32.clone()
+        nozzle_change_sequence: empty_u32.clone()
+        optimal_assignment: empty_i32
+        used_mixed_filaments: empty_u32
+        filament_change_count_map: empty_map
+        support_used: false
+        has_spiral_mode: false
+        spiral_vase_mode: false
+        precise_z_height_overridden: false
+        is_dynamic_group_reorder: false
+        sequential_dynamic_orderings: empty_ord
+    }
+}
+
+fn test_skirt() -> orca.pipeline.SkirtInfo {
+    let paths: Vec<orca.gcode.ExtrusionPath> = []
+    let pts: Vec<orca.gcode.PathPoint> = []
+    pts.push(orca.gcode.PathPoint { x: 0.0, y: 0.0 })
+    pts.push(orca.gcode.PathPoint { x: 10.0, y: 0.0 })
+    pts.push(orca.gcode.PathPoint { x: 10.0, y: 10.0 })
+    paths.push(orca.gcode.ExtrusionPath { role: .Skirt, points: pts, closed: true, width: 0.46, height: 0.2 })
+    let hull: Vec<orca.core.Point> = []
+    hull.push(orca.core.Point.new(0.0, 0.0))
+    hull.push(orca.core.Point.new(10.0, 0.0))
+    hull.push(orca.core.Point.new(10.0, 10.0))
+    orca.pipeline.SkirtInfo { paths: paths, first_layer_convex_hull: hull }
+}
+
+fn test_wipe_tower(has: bool) -> orca.pipeline.WipeTowerInfo {
+    let zd: Vec<(f64, f64)> = []
+    zd.push((0.2, 2.5))
+    let mv: Vec<f32> = []
+    let mi: Vec<u32> = []
+    let bv: Vec<f32> = []
+    let bi: Vec<u32> = []
+    orca.pipeline.WipeTowerInfo {
+        has_wipe_tower: has
+        depth: 2.5
+        width: 60.0
+        brim_width: 3.0
+        height: 10.0
+        bbx: [15.0, 220.0, 75.0, 222.5]
+        rib_offset: 0.0
+        number_of_toolchanges: 0u32
+        used_filament: 0u32
+        z_and_depth: zd
+        mesh_verts: mv
+        mesh_indices: mi
+        brim_verts: bv
+        brim_indices: bi
+    }
+}
+
+test "slice result header and sections parse" {
+    provide { std.Unsafe } {
+    let ltb = raw_empty()
+    let stb = raw_empty()
+    let lsb: [u8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let wb = raw_empty()
+    let conflicts: Vec<orca.pipeline.ConflictInfo> = []
+    let res = build_slice_result(2, 1, 10.0, 8.0, 2.0, 12.5, 7, 2, 0, 0.2, 0.2, 0.4, 0, 2, ltb, stb, lsb, wb, test_filaments(), test_skirt(), conflicts, test_wipe_tower(false))
+    let d = res.view_of()
+    assert d.len() >= 20
+    assert read_u32_slice(d, 0) == RESULT_MAGIC
+    assert read_u16_slice(d, 4) == 1
+    assert read_u16_slice(d, 6) == RESULT_PHASE_SLICE.to_u32()
+    assert read_u32_slice(d, 8) == 6
+    assert read_u32_slice(d, 12) == d.len().to_u32()
+    let off: u64 = 20
+    let seen: u32 = 0
+    while off + 8 <= d.len() {
+        let id = read_u16_slice(d, off)
+        let len = read_u32_slice(d, off + 4)
+        if id == SEC_STATS.to_u32() {
+            assert read_u32_slice(d, off + 8) == 2
+            assert read_u32_slice(d, off + 12) == 1
+            assert len == 184
+            seen += 1
+        }
+        if id == SEC_OBJECTS.to_u32() {
+            assert read_u32_slice(d, off + 8) == 2
+            assert len == 2 * (40 + 2 * 4)
+            seen += 1
+        }
+        if id == SEC_FILAMENTS.to_u32() {
+            assert read_u32_slice(d, off + 8) == 1
+            assert read_u32_slice(d, off + 12) == 1
+            seen += 1
+        }
+        if id == SEC_CONFLICT.to_u32() {
+            assert len == 4
+            assert read_u32_slice(d, off + 8) == 0
+            seen += 1
+        }
+        if id == SEC_SKIRT.to_u32() {
+            assert read_u32_slice(d, off + 8) == 1
+            seen += 1
+        }
+        off += 8 + len.to_u64()
+        while off % 4 != 0 { off += 1 }
+    }
+    assert seen == 5
+    }
+}
+
+test "wipe tower section is emitted only when present" {
+    provide { std.Unsafe } {
+    let ltb = raw_empty()
+    let stb = raw_empty()
+    let lsb: [u8] = []
+    let wb = raw_empty()
+    let conflicts: Vec<orca.pipeline.ConflictInfo> = []
+    let res = build_slice_result(1, 2, 10.0, 8.0, 2.0, 12.5, 7, 2, 0, 0.2, 0.2, 0.4, 0, 2, ltb, stb, lsb, wb, test_filaments(), test_skirt(), conflicts, test_wipe_tower(true))
+    let d = res.view_of()
+    assert read_u32_slice(d, 8) == 7
+    let off: u64 = 20
+    let found: bool = false
+    while off + 8 <= d.len() {
+        let id = read_u16_slice(d, off)
+        let len = read_u32_slice(d, off + 4)
+        if id == SEC_WIPE_TOWER.to_u32() {
+            found = true
+            assert read_f64_slice(d, off + 8) == 2.5
+            assert read_f64_slice(d, off + 16) == 60.0
+            assert read_f64_slice(d, off + 24) == 3.0
+            assert read_f64_slice(d, off + 32) == 10.0
+            assert read_f64_slice(d, off + 40) == 15.0
+            assert read_f64_slice(d, off + 48) == 220.0
+            assert read_f64_slice(d, off + 56) == 75.0
+            assert read_f64_slice(d, off + 64) == 222.5
+            assert read_f64_slice(d, off + 72) == 0.0
+            assert read_u32_slice(d, off + 80) == 0
+            assert read_u32_slice(d, off + 84) == 0
+            assert read_u32_slice(d, off + 88) == 1
+            assert read_f64_slice(d, off + 92) == 0.2
+            assert read_f64_slice(d, off + 100) == 2.5
+        }
+        off += 8 + len.to_u64()
+        while off % 4 != 0 { off += 1 }
+    }
+    assert found
+    }
+}
+
+test "filaments section encodes maps and layer extruders" {
+    let f = build_filaments_section(test_filaments())
+    let d = f.view_of()
+    assert read_u32_slice(d, 0) == 1
+    assert read_i32_slice(d, 4) == 1
+    assert read_u32_slice(d, 8) == 0
+    assert read_u32_slice(d, 12) == 0
+    assert read_u32_slice(d, 16) == 1
+    assert read_u32_slice(d, 20) == 0
+    assert read_u32_slice(d, 24) == 1
+    assert read_u32_slice(d, 28) == 0
+    assert read_u32_slice(d, 32) == 0
+    assert read_u32_slice(d, 36) == 2
+    assert read_u32_slice(d, 40) == 1
+    assert read_u32_slice(d, 44) == 0
+    assert read_u32_slice(d, 48) == 1
+    assert read_u32_slice(d, 52) == 0
+}
+
+test "support preview packs extrusion entities" {
+    provide { std.Unsafe } {
+    let layers: Vec<orca.pipeline.SupportPreviewLayer> = []
+    let ents: Vec<orca.gcode.ExtrusionPath> = []
+    let pts: Vec<orca.gcode.PathPoint> = []
+    pts.push(orca.gcode.PathPoint { x: 1.0, y: 2.0 })
+    pts.push(orca.gcode.PathPoint { x: 3.0, y: 4.0 })
+    ents.push(orca.gcode.ExtrusionPath { role: .SupportMaterialInterface, points: pts, closed: false, width: 0.4, height: 0.2 })
+    layers.push(orca.pipeline.SupportPreviewLayer { print_z: 0.2, height: 0.2, kind: 1u64, entities: ents })
+    let warns: Vec<str> = []
+    let p = build_support_preview_result(layers, warns)
+    let d = p.view_of()
+    assert read_u16_slice(d, 6) == RESULT_PHASE_SUPPORT_PREVIEW.to_u32()
+    let off: u64 = 20
+    assert read_u16_slice(d, off) == SEC_SUPPORT_LAYERS.to_u32()
+    let len = read_u32_slice(d, off + 4)
+    let p0 = off + 8
+    assert read_u32_slice(d, p0) == 1
+    assert read_f64_slice(d, p0 + 4) == 0.2
+    assert read_f64_slice(d, p0 + 12) == 0.2
+    assert read_u32_slice(d, p0 + 20) == 1
+    let fills_bytes = read_u32_slice(d, p0 + 24)
+    let e0 = p0 + 28
+    assert read_u32_slice(d, e0) == 1
+    assert d[e0 + 4] == 0
+    assert d[e0 + 5] == 15
+    let w_exp: f32 = 0.4
+    let h_exp: f32 = 0.2
+    let x0_exp: f32 = 1.0
+    let y0_exp: f32 = 2.0
+    let x1_exp: f32 = 3.0
+    let y1_exp: f32 = 4.0
+    assert read_u32_slice(d, e0 + 8) == w_exp.to_bits()
+    assert read_u32_slice(d, e0 + 12) == h_exp.to_bits()
+    assert read_u32_slice(d, e0 + 20) == 2
+    assert read_u32_slice(d, e0 + 24) == x0_exp.to_bits()
+    assert read_u32_slice(d, e0 + 28) == y0_exp.to_bits()
+    assert read_u32_slice(d, e0 + 32) == x1_exp.to_bits()
+    assert read_u32_slice(d, e0 + 36) == y1_exp.to_bits()
+    assert read_u32_slice(d, e0 + 40) == 0
+    assert fills_bytes == 44
+    assert len == 4 + 24 + fills_bytes
+    }
+}
+
+test "export and support preview results carry their phase" {
+    provide { std.Unsafe } {
+    let wb = raw_empty()
+    let e = build_export_result(1, 1, 10.0, 10.0, 0.0, 5.0, 3, true, false, 1.5, wb)
+    assert read_u16_slice(e.view_of(), 6) == RESULT_PHASE_EXPORT.to_u32()
+    let layers: Vec<orca.pipeline.SupportPreviewLayer> = []
+    let warns: Vec<str> = []
+    let p = build_support_preview_result(layers, warns)
+    assert read_u16_slice(p.view_of(), 6) == RESULT_PHASE_SUPPORT_PREVIEW.to_u32()
+    }
+}

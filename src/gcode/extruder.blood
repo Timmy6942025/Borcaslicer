@@ -1,0 +1,361 @@
+/// Extruder state and E-axis math, ported from libslic3r/Extruder.cpp.
+namespace orca.gcode
+
+pub const EPSILON: f64 = 1e-4
+pub const PI: f64 = 3.14159265358979323846
+
+pub struct Extruder {
+    id: u32
+    config_index: u32
+    e: f64
+    absolute_e: f64
+    retracted: f64
+    restart_extra: f64
+    e_rounding_carry: f64
+    e_per_mm3: f64
+    share_extruder: bool
+    share_e: Vec<f64>
+    share_retracted: Vec<f64>
+}
+
+pub fn Extruder.new(id: u32, cfg: GCodeConfig) -> Extruder {
+    let ex = Extruder {
+        id: id
+        config_index: id
+        e: 0.0
+        absolute_e: 0.0
+        retracted: 0.0
+        restart_extra: 0.0
+        e_rounding_carry: 0.0
+        e_per_mm3: 0.0
+        share_extruder: cfg.single_extruder_multi_material
+        share_e: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        share_retracted: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+    ex.e_per_mm3 = ex.filament_flow_ratio(cfg) / ex.filament_crossection(cfg)
+    ex
+}
+
+pub fn Extruder.reset(mut ex: Extruder, cfg: GCodeConfig) {
+    if ex.share_extruder {
+        let i = 0
+        while i < ex.share_e.len() {
+            ex.share_e[i] = 0.0
+            ex.share_retracted[i] = 0.0
+            i = i + 1
+        }
+    } else {
+        ex.e = 0.0
+        ex.retracted = 0.0
+    }
+    ex.restart_extra = 0.0
+    ex.absolute_e = 0.0
+    ex.e_rounding_carry = 0.0
+}
+
+pub fn Extruder.set_config_index(mut ex: Extruder, idx: i64, cfg: GCodeConfig) {
+    ex.config_index = if idx < 0 { ex.id } else { idx.to_u32() }
+    ex.e_per_mm3 = ex.filament_flow_ratio(cfg) / ex.filament_crossection(cfg)
+}
+
+pub fn Extruder.extruder_id(ex: Extruder, cfg: GCodeConfig) -> u32 {
+    if (ex.id.to_u64()) < cfg.filament_map.len() {
+        let v = cfg.filament_map[ex.id.to_u64()]
+        if v > 0 { v - 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+pub fn Extruder.retracted_slot_id(ex: Extruder, cfg: GCodeConfig) -> u32 {
+    if cfg.handle_hotend_as_extruder && (ex.id.to_u64()) < cfg.filament_nozzle_map.len() {
+        let n = cfg.filament_nozzle_map[ex.id.to_u64()]
+        if n >= 0 {
+            return n.to_u32()
+        }
+    }
+    ex.extruder_id(cfg)
+}
+
+pub fn Extruder.ensure_slot(mut ex: Extruder, slot: u32) {
+    let need = (slot.to_u64()) + 1
+    while ex.share_retracted.len() < need {
+        ex.share_retracted.push(0.0)
+    }
+    while ex.share_e.len() < need {
+        ex.share_e.push(0.0)
+    }
+}
+
+pub fn Extruder.share_retracted_at(ex: Extruder, slot: u32) -> f64 {
+    if (slot.to_u64()) < ex.share_retracted.len() { ex.share_retracted[slot.to_u64()] } else { 0.0 }
+}
+
+pub fn Extruder.share_e_at(ex: Extruder, slot: u32) -> f64 {
+    if (slot.to_u64()) < ex.share_e.len() { ex.share_e[slot.to_u64()] } else { 0.0 }
+}
+
+pub fn Extruder.extrude(mut ex: Extruder, d_e: f64, cfg: GCodeConfig) -> f64 {
+    if ex.share_extruder {
+        let slot = ex.extruder_id(cfg)
+        ex.ensure_slot(slot)
+        if cfg.use_relative_e_distances {
+            ex.share_e[slot.to_u64()] = 0.0
+        }
+        ex.share_e[slot.to_u64()] = ex.share_e[slot.to_u64()] + d_e
+        ex.absolute_e = ex.absolute_e + d_e
+        if d_e < 0.0 {
+            let rslot = ex.retracted_slot_id(cfg)
+            ex.ensure_slot(rslot)
+            ex.share_retracted[rslot.to_u64()] = ex.share_retracted[rslot.to_u64()] - d_e
+        }
+    } else {
+        if cfg.use_relative_e_distances {
+            ex.e = 0.0
+        }
+        ex.e = ex.e + d_e
+        ex.absolute_e = ex.absolute_e + d_e
+        if d_e < 0.0 {
+            ex.retracted = ex.retracted - d_e
+        }
+    }
+    d_e
+}
+
+pub fn Extruder.E(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    if ex.share_extruder {
+        ex.share_e_at(ex.extruder_id(cfg))
+    } else {
+        ex.e
+    }
+}
+
+/// E() plus extra, as written to the G-code for the current move.
+/// High precision relative E carries the rounding error into the next move.
+pub fn Extruder.E_to_emit(mut ex: Extruder, high_precision: bool, extra: f64, cfg: GCodeConfig) -> f64 {
+    let e = ex.E(cfg) + extra
+    if !cfg.use_relative_e_distances || !high_precision {
+        return e
+    }
+    let carried = e + ex.e_rounding_carry
+    let emitted = quantize_e(carried, true)
+    ex.e_rounding_carry = carried - emitted
+    emitted
+}
+
+pub fn Extruder.reset_E(mut ex: Extruder, cfg: GCodeConfig) {
+    ex.e = 0.0
+    if ex.share_extruder {
+        let slot = ex.extruder_id(cfg)
+        ex.ensure_slot(slot)
+        ex.share_e[slot.to_u64()] = 0.0
+    }
+}
+
+pub fn Extruder.retract(mut ex: Extruder, length: f64, restart_extra: f64, cfg: GCodeConfig) -> f64 {
+    if ex.share_extruder {
+        let slot = ex.extruder_id(cfg)
+        let rslot = ex.retracted_slot_id(cfg)
+        ex.ensure_slot(slot)
+        ex.ensure_slot(rslot)
+        if cfg.use_relative_e_distances {
+            ex.share_e[slot.to_u64()] = 0.0
+        }
+        let already = ex.share_retracted[rslot.to_u64()]
+        let to_retract = std.f64.max(0.0, length - already)
+        if to_retract > 0.0 {
+            ex.share_e[slot.to_u64()] = ex.share_e[slot.to_u64()] - to_retract
+            ex.absolute_e = ex.absolute_e - to_retract
+            ex.share_retracted[rslot.to_u64()] = ex.share_retracted[rslot.to_u64()] + to_retract
+        }
+        if length > EPSILON {
+            ex.restart_extra = restart_extra
+        }
+        to_retract
+    } else {
+        if cfg.use_relative_e_distances {
+            ex.e = 0.0
+        }
+        let to_retract = std.f64.max(0.0, length - ex.retracted)
+        if to_retract > 0.0 {
+            ex.e = ex.e - to_retract
+            ex.absolute_e = ex.absolute_e - to_retract
+            ex.retracted = ex.retracted + to_retract
+        }
+        if length > EPSILON {
+            ex.restart_extra = restart_extra
+        }
+        to_retract
+    }
+}
+
+pub fn Extruder.unretract(mut ex: Extruder, cfg: GCodeConfig) -> f64 {
+    if ex.share_extruder {
+        let rslot = ex.retracted_slot_id(cfg)
+        ex.ensure_slot(rslot)
+        let d_e = ex.share_retracted[rslot.to_u64()] + ex.restart_extra
+        ex.extrude(d_e, cfg)
+        ex.share_retracted[rslot.to_u64()] = 0.0
+        ex.restart_extra = 0.0
+        d_e
+    } else {
+        let d_e = ex.retracted + ex.restart_extra
+        ex.extrude(d_e, cfg)
+        ex.retracted = 0.0
+        ex.restart_extra = 0.0
+        d_e
+    }
+}
+
+pub fn Extruder.set_retracted(mut ex: Extruder, retracted: f64, restart_extra: f64) {
+    if retracted > EPSILON {
+        ex.retracted = retracted
+        ex.restart_extra = if restart_extra < EPSILON { 0.0 } else { restart_extra }
+    } else {
+        ex.retracted = 0.0
+        ex.restart_extra = 0.0
+    }
+}
+
+pub fn Extruder.used_filament(ex: Extruder) -> f64 {
+    if ex.share_extruder {
+        ex.absolute_e
+    } else {
+        ex.absolute_e + ex.retracted
+    }
+}
+
+pub fn Extruder.extruded_volume(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    ex.used_filament() * ex.filament_crossection(cfg)
+}
+
+pub fn Extruder.filament_diameter(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    at_f64(cfg.filament_diameter, ex.id.to_u64())
+}
+
+pub fn Extruder.filament_crossection(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    let d = ex.filament_diameter(cfg)
+    d * d * 0.25 * PI
+}
+
+pub fn Extruder.filament_density(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    at_f64(cfg.filament_density, ex.id.to_u64())
+}
+
+pub fn Extruder.filament_cost(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    at_f64(cfg.filament_cost, ex.id.to_u64())
+}
+
+pub fn Extruder.filament_flow_ratio(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    at_f64(cfg.filament_flow_ratio, ex.config_index.to_u64())
+}
+
+pub fn Extruder.e_per_mm(ex: Extruder, mm3_per_mm: f64) -> f64 {
+    mm3_per_mm * ex.e_per_mm3
+}
+
+pub fn Extruder.e_per_mm3(ex: Extruder) -> f64 {
+    ex.e_per_mm3
+}
+
+pub fn Extruder.retract_before_wipe(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    let v = cfg.eff_retract_before_wipe(ex.config_index.to_u64()) * 0.01
+    std.f64.min(std.f64.max(v, 0.0), 1.0)
+}
+
+pub fn Extruder.retract_after_wipe(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    let v = cfg.eff_retract_after_wipe(ex.config_index.to_u64()) * 0.01
+    let clamped = std.f64.min(std.f64.max(v, 0.0), 1.0)
+    std.f64.min(clamped, 1.0 - ex.retract_before_wipe(cfg))
+}
+
+pub fn Extruder.retraction_length(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    cfg.eff_retraction_length(ex.config_index.to_u64())
+}
+
+pub fn Extruder.retract_lift(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    cfg.eff_z_hop(ex.config_index.to_u64())
+}
+
+pub fn Extruder.retract_speed(ex: Extruder, cfg: GCodeConfig) -> i64 {
+    std.f64.floor(cfg.eff_retraction_speed(ex.config_index.to_u64()) + 0.5).to_i64()
+}
+
+pub fn Extruder.deretract_speed(ex: Extruder, cfg: GCodeConfig) -> i64 {
+    let speed = std.f64.floor(cfg.eff_deretraction_speed(ex.config_index.to_u64()) + 0.5).to_i64()
+    if speed > 0 { speed } else { ex.retract_speed(cfg) }
+}
+
+pub fn Extruder.retract_restart_extra(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    cfg.eff_retract_restart_extra(ex.config_index.to_u64())
+}
+
+pub fn Extruder.retract_length_toolchange(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    at_f64(cfg.retract_length_toolchange, ex.config_index.to_u64())
+}
+
+pub fn Extruder.retract_restart_extra_toolchange(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    at_f64(cfg.retract_restart_extra_toolchange, ex.config_index.to_u64())
+}
+
+pub fn Extruder.travel_slope(ex: Extruder, cfg: GCodeConfig) -> f64 {
+    cfg.travel_slope * PI / 180.0
+}
+
+pub fn Extruder.use_firmware_retraction(ex: Extruder, cfg: GCodeConfig) -> bool {
+    cfg.use_firmware_retraction
+}
+
+test "cube20 extrusion math matches golden E values" {
+    let cfg = GCodeConfig.cube20_standard()
+    let ex = Extruder.new(0, cfg)
+    // Layer 1 inner wall: width 0.46, height 0.2, flow 0.95, d 1.75, 18.62 mm
+    let mm3_per_mm = 0.2 * (0.46 - 0.2 * (1.0 - PI / 4.0))
+    let e = ex.e_per_mm(mm3_per_mm) * 18.62
+    assert std.f64.abs(e - 0.61346) < 0.00001
+    // Layer 1 outer wall: same width 0.46, 19.54 mm -> .64377
+    let e2 = ex.e_per_mm(mm3_per_mm) * 19.54
+    assert std.f64.abs(e2 - 0.64377) < 0.00001
+    // Layer 2 inner wall: width 0.45, 18.71 mm -> .60165
+    let mm3_l2 = 0.2 * (0.45 - 0.2 * (1.0 - PI / 4.0))
+    let e3 = ex.e_per_mm(mm3_l2) * 18.71
+    assert std.f64.abs(e3 - 0.60165) < 0.00001
+    // Layer 2 outer wall: width 0.42, 19.58 mm -> .58322
+    let mm3_l2o = 0.2 * (0.42 - 0.2 * (1.0 - PI / 4.0))
+    let e4 = ex.e_per_mm(mm3_l2o) * 19.58
+    assert std.f64.abs(e4 - 0.58322) < 0.00001
+}
+
+test "retract and unretract state" {
+    let cfg = GCodeConfig.cube20_standard()
+    let ex = Extruder.new(0, cfg)
+    assert ex.retraction_length(cfg) == 1.0
+    assert ex.retract_speed(cfg) == 40
+    assert ex.deretract_speed(cfg) == 30
+    assert std.f64.abs(ex.retract_before_wipe(cfg) - 0.7) < 1e-9
+    assert ex.retract_after_wipe(cfg) == 0.0
+    let r = ex.retract(0.7, 0.0, cfg)
+    assert std.f64.abs(r - 0.7) < 1e-9
+    assert std.f64.abs(ex.E(cfg) + 0.7) < 1e-9
+    ex.extrude(-0.3, cfg)
+    assert std.f64.abs(ex.E(cfg) + 0.3) < 1e-9
+    assert std.f64.abs(ex.used_filament() + 1.0) < 1e-9
+    let u = ex.unretract(cfg)
+    assert std.f64.abs(u - 1.0) < 1e-9
+    assert std.f64.abs(ex.E(cfg) - 1.0) < 1e-9
+    assert std.f64.abs(ex.used_filament()) < 1e-9
+}
+
+test "relative E resets per move and high precision carry" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.high_precision_gcode = true
+    let ex = Extruder.new(0, cfg)
+    ex.extrude(0.1234567, cfg)
+    let e1 = ex.E_to_emit(true, 0.0, cfg)
+    assert e1 == 0.123457
+    ex.extrude(0.1234567, cfg)
+    let e2 = ex.E_to_emit(true, 0.0, cfg)
+    // carry keeps the sum within half a unit of the last digit
+    assert std.f64.abs((e1 + e2) - 0.2469134) < 0.000001
+    assert std.f64.abs(ex.used_filament() - 0.2469134) < 1e-9
+}

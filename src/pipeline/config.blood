@@ -1,0 +1,2213 @@
+/// Config JSON -> pipeline configs (orca.slice.PrintConfig + orca.gcode.GCodeConfig
+/// + infill/arachne/support extras). Parses Orca's flattened preset JSON with
+/// std.json.Cursor (zero-copy) and falls back to the golden Creality defaults for
+/// keys absent from the JSON.
+namespace orca.pipeline
+
+pub struct PipelineConfig {
+    pub gcode: orca.gcode.GCodeConfig
+    pub slice: orca.slice.PrintConfig
+    pub wall_generator: str
+    pub sparse_infill_pattern: u32
+    pub top_surface_pattern: u32
+    pub bottom_surface_pattern: u32
+    pub internal_solid_infill_pattern: u32
+    pub infill_direction_deg: f64
+    pub solid_infill_direction_deg: f64
+    pub infill_anchor_mm: f64
+    pub infill_anchor_max_mm: f64
+    pub detect_narrow_internal_solid_infill: bool
+    pub enable_support: bool
+    pub support_style: str
+    pub support_type: str
+    pub support_params: orca.support.SupportParams
+    pub arachne: orca.arachne.ArachneConfig
+    pub filament_count: u64
+    pub filament_flow_ratio: f64
+    pub filament_diameter: f64
+    pub filament_density: f64
+    pub filament_cost: f64
+    pub filament_max_volumetric_speed: f64
+    pub layer_height: f64
+    pub first_layer_height: f64
+    pub nozzle_diameter: f64
+    pub outer_wall_line_width: f64
+    pub inner_wall_line_width: f64
+    pub sparse_infill_line_width: f64
+    pub internal_solid_infill_line_width: f64
+    pub top_surface_line_width: f64
+    pub initial_layer_line_width: f64
+    pub line_width: f64
+    pub bridge_line_width: f64
+    pub bridge_flow: f64
+    pub internal_bridge_flow: f64
+    pub bridge_speed: f64
+    pub internal_bridge_speed: f64
+    pub support_line_width: f64
+    pub support_interface_spacing: f64
+    pub support_base_pattern_spacing: f64
+    pub support_speed: f64
+    pub support_interface_speed: f64
+    pub support_flow_ratio: f64
+    pub support_interface_flow_ratio: f64
+    pub top_shell_layers: u64
+    pub bottom_shell_layers: u64
+    pub top_shell_thickness: f64
+    pub bottom_shell_thickness: f64
+    pub wall_loops: u64
+    pub wall_sequence_inner_outer: bool
+    pub precise_outer_wall: bool
+    pub detect_overhang_wall: bool
+    pub detect_thin_wall: bool
+    pub gap_fill_enabled: bool
+    pub filter_out_gap_fill: f64
+    pub infill_wall_overlap_percent: f64
+    pub top_bottom_infill_wall_overlap_percent: f64
+    pub wall_direction_ccw: bool
+    pub resolution: f64
+    pub slice_closing_radius: f64
+    pub ensure_vertical_shell_thickness_all: bool
+    pub minimum_sparse_infill_area: f64
+    pub raft_layers: u64
+    pub only_one_wall_top: bool
+    pub only_one_wall_first_layer: bool
+    pub spiral_mode: bool
+    pub alternate_extra_wall: bool
+    pub overhang_reverse: bool
+    pub enable_prime_tower: bool
+    pub skirt_loops: u64
+    pub skirt_distance: f64
+    pub skirt_height: u64
+    pub brim_type: str
+    pub brim_width: f64
+    pub brim_object_gap: f64
+    pub filament_start_gcode: str
+    pub filament_end_gcode: str
+    pub machine_start_gcode: str
+    pub machine_end_gcode: str
+    pub before_layer_change_gcode: str
+    pub layer_change_gcode: str
+    pub file_start_gcode: str
+    pub gcode_flavor: str
+    pub gcode_comments: bool
+    pub gcode_label_objects: bool
+    pub use_relative_e_distances: bool
+    pub enable_arc_fitting: bool
+    pub seam_position: str
+    pub seam_gap: f64
+    pub z_hop_types: str
+    pub retract_after_outer_wall: bool
+    pub role_based_wipe_speed: bool
+    pub wipe_speed: f64
+    pub retraction_length: f64
+    pub retraction_speed: f64
+    pub deretraction_speed: f64
+    pub z_hop: f64
+    pub filament_retraction_length: f64
+    pub filament_z_hop: f64
+    pub filament_z_hop_types: str
+    pub filament_retract_before_wipe: f64
+    pub filament_retract_after_wipe: f64
+    pub filament_wipe: bool
+    pub filament_wipe_distance: f64
+    pub filament_retract_when_changing_layer: bool
+    pub filament_retraction_minimum_travel: f64
+    pub filament_deretraction_speed: f64
+    pub filament_retraction_speed: f64
+    pub filament_retract_restart_extra: f64
+    pub filament_retract_lift_above: f64
+    pub filament_retract_lift_below: f64
+    pub filament_retract_lift_enforce: str
+    pub filament_max_external_volumetric_speed: f64
+    pub filament_is_support: bool
+    pub print_flow_ratio: f64
+    pub first_layer_flow_ratio: f64
+    pub top_solid_infill_flow_ratio: f64
+    pub bottom_solid_infill_flow_ratio: f64
+    pub brim_flow_ratio: f64
+    pub set_other_flow_ratios: bool
+    pub outer_wall_flow_ratio: f64
+    pub inner_wall_flow_ratio: f64
+    pub overhang_flow_ratio: f64
+    pub sparse_infill_flow_ratio: f64
+    pub internal_solid_infill_flow_ratio: f64
+    pub gap_fill_flow_ratio: f64
+    pub enable_volumetric_speeds: bool
+    pub wall_transition_length: f64
+    pub wall_transition_angle: f64
+    pub wall_transition_filter_deviation: f64
+    pub wall_distribution_count: i64
+    pub min_feature_size: f64
+    pub min_bead_width: f64
+    pub wall_maximum_resolution: f64
+    pub wall_maximum_deviation: f64
+    pub support_interface_top_layers: u64
+    pub support_interface_bottom_layers: i64
+    pub support_top_z_distance: f64
+    pub support_bottom_z_distance: f64
+    pub support_threshold_angle: f64
+    pub support_expansion: f64
+    pub support_object_xy_distance: f64
+    pub support_object_first_layer_gap: f64
+    pub support_remove_small_overhang: bool
+    pub support_ironing: bool
+    pub support_bottom_interface_spacing: f64
+    pub support_angle_deg: f64
+    pub raft_first_layer_density: f64
+    pub raft_first_layer_expansion: f64
+    pub thick_bridges: bool
+    pub independent_support_layer_height: bool
+    pub min_layer_height: f64
+    pub max_layer_height: f64
+    pub enforce_support_layers: u64
+    pub tree_support_wall_count: u64
+    pub tree_support_branch_diameter_organic: f64
+    pub tree_support_branch_distance_organic: f64
+    pub tree_support_branch_angle_organic_deg: f64
+    pub tree_support_tip_diameter: f64
+    pub tree_support_top_rate: f64
+    pub tree_support_branch_diameter: f64
+    pub tree_support_branch_angle_deg: f64
+    pub tree_support_branch_distance: f64
+    pub tree_support_angle_slow_deg: f64
+    pub tree_support_branch_diameter_angle_deg: f64
+    pub tree_support_bp_diameter: f64
+    pub tree_support_auto_brim: bool
+    pub tree_support_brim_width: f64
+    pub filament_type: str
+    pub filament_colour: str
+    pub nozzle_temperature: f64
+    pub nozzle_temperature_initial_layer: f64
+    pub hot_plate_temp: f64
+    pub hot_plate_temp_initial_layer: f64
+    pub cool_plate_temp: Vec<f64>
+    pub cool_plate_temp_initial_layer: Vec<f64>
+    pub eng_plate_temp: Vec<f64>
+    pub eng_plate_temp_initial_layer: Vec<f64>
+    pub textured_plate_temp: Vec<f64>
+    pub textured_plate_temp_initial_layer: Vec<f64>
+    pub textured_cool_plate_temp: Vec<f64>
+    pub textured_cool_plate_temp_initial_layer: Vec<f64>
+    pub supertack_plate_temp: Vec<f64>
+    pub supertack_plate_temp_initial_layer: Vec<f64>
+    pub chamber_temperature: f64
+    pub printable_height: f64
+    pub printable_area: Vec<f64>
+    pub extruder_offset_x: f64
+    pub extruder_offset_y: f64
+    pub machine_max_acceleration_extruding: f64
+    pub machine_max_acceleration_retracting: f64
+    pub machine_max_acceleration_travel: f64
+    pub machine_max_acceleration_x: f64
+    pub machine_max_acceleration_y: f64
+    pub machine_max_acceleration_z: f64
+    pub machine_max_acceleration_e: f64
+    pub machine_max_speed_x: f64
+    pub machine_max_speed_y: f64
+    pub machine_max_speed_z: f64
+    pub machine_max_speed_e: f64
+    pub machine_max_jerk_x: f64
+    pub machine_max_jerk_y: f64
+    pub machine_max_jerk_z: f64
+    pub machine_max_jerk_e: f64
+    pub machine_max_junction_deviation: f64
+    pub machine_load_filament_time: f64
+    pub machine_unload_filament_time: f64
+    pub machine_tool_change_time: f64
+    pub accel_to_decel_enable: bool
+    pub accel_to_decel_factor: f64
+    pub travel_speed: f64
+    pub initial_layer_travel_speed: f64
+    pub travel_speed_z: f64
+    pub outer_wall_speed: f64
+    pub inner_wall_speed: f64
+    pub sparse_infill_speed: f64
+    pub internal_solid_infill_speed: f64
+    pub top_surface_speed: f64
+    pub initial_layer_speed: f64
+    pub initial_layer_infill_speed: f64
+    pub gap_infill_speed: f64
+    pub small_perimeter_speed: f64
+    pub small_perimeter_threshold: f64
+    pub small_support_perimeter_speed: f64
+    pub small_support_perimeter_threshold: f64
+    pub filament_shrink: f64
+    pub enable_overhang_speed: bool
+    pub allow_overhang_speedup: bool
+    pub overhang_1_4_speed: f64
+    pub overhang_2_4_speed: f64
+    pub overhang_3_4_speed: f64
+    pub overhang_4_4_speed: f64
+    pub wave_bridge_speed: f64
+    pub default_acceleration: f64
+    pub outer_wall_acceleration: f64
+    pub inner_wall_acceleration: f64
+    pub initial_layer_acceleration: f64
+    pub travel_acceleration: f64
+    pub initial_layer_travel_acceleration: f64
+    pub bridge_acceleration: f64
+    pub sparse_infill_acceleration: f64
+    pub internal_solid_infill_acceleration: f64
+    pub top_surface_acceleration: f64
+    pub default_jerk: f64
+    pub outer_wall_jerk: f64
+    pub inner_wall_jerk: f64
+    pub initial_layer_jerk: f64
+    pub travel_jerk: f64
+    pub initial_layer_travel_jerk: f64
+    pub infill_jerk: f64
+    pub top_surface_jerk: f64
+    pub default_junction_deviation: f64
+    pub retract_restart_extra: f64
+    pub retract_before_wipe: f64
+    pub retract_after_wipe: f64
+    pub retract_length_toolchange: f64
+    pub retract_restart_extra_toolchange: f64
+    pub retract_lift_above: f64
+    pub retract_lift_below: f64
+    pub retract_lift_enforce: str
+    pub retract_when_changing_layer: bool
+    pub retraction_minimum_travel: f64
+    pub wipe: bool
+    pub wipe_distance: f64
+    pub wipe_on_loops: bool
+    pub wipe_before_external_loop: bool
+    pub wipe_inward: bool
+    pub wipe_inward_distance: f64
+    pub travel_slope: f64
+    pub slow_down_for_layer_cooling: bool
+    pub slow_down_layer_time: f64
+    pub slow_down_min_speed: f64
+    pub fan_cooling_layer_time: f64
+    pub full_fan_speed_layer: u64
+    pub close_fan_the_first_x_layers: u64
+    pub fan_max_speed: f64
+    pub fan_min_speed: f64
+    pub fan_always_on: bool
+    pub reduce_fan_stop_start_freq: bool
+    pub disable_fan_first_layers: u64
+    pub overhang_fan_speed: f64
+    pub overhang_fan_threshold: f64
+    pub bridge_fan_speed: f64
+    pub internal_bridge_fan_speed: f64
+    pub support_fan_speed: f64
+    pub support_material_interface_fan_speed: f64
+    pub ironing_fan_speed: f64
+    pub ironing_type: str
+    pub ironing_pattern: str
+    pub ironing_flow: f64
+    pub ironing_spacing: f64
+    pub ironing_inset: f64
+    pub ironing_speed: f64
+    pub ironing_angle: f64
+    pub ironing_angle_fixed: bool
+    pub ironing_expansion: f64
+    pub top_layer_direction: f64
+    pub top_surface_filament_id: u64
+    pub filament_ironing_flow: Vec<f64>
+    pub filament_ironing_spacing: Vec<f64>
+    pub filament_ironing_inset: Vec<f64>
+    pub filament_ironing_speed: Vec<f64>
+    pub fuzzy_skin: str
+    pub fuzzy_skin_thickness: f64
+    pub fuzzy_skin_point_distance: f64
+    pub fuzzy_skin_first_layer: bool
+    pub fuzzy_skin_mode: str
+    pub fuzzy_skin_noise_type: str
+    pub fuzzy_skin_scale: f64
+    pub fuzzy_skin_octaves: u64
+    pub fuzzy_skin_persistence: f64
+    pub fuzzy_skin_ripples_per_layer: f64
+    pub fuzzy_skin_ripple_offset: f64
+    pub fuzzy_skin_layers_between_ripple_offset: u64
+    pub additional_cooling_fan_speed: u64
+    pub initial_layer_fan_speed: f64
+    pub dont_slow_down_outer_wall: bool
+    pub enable_overhang_bridge_fan: bool
+    pub enable_pressure_advance: bool
+    pub pressure_advance: f64
+    pub max_volumetric_extrusion_rate_slope: f64
+    pub max_volumetric_extrusion_rate_slope_segment_length: f64
+    pub extrusion_rate_smoothing_external_perimeter_only: bool
+    pub small_area_infill_flow_compensation: bool
+    pub enable_prime_tower_gcode: bool
+    pub prime_tower_width: f64
+    pub wipe_tower_x: f64
+    pub wipe_tower_y: f64
+    pub spiral_mode_smooth: bool
+    pub spiral_mode_max_xy_smoothing: f64
+    pub spiral_finishing_flow_ratio: f64
+    pub spiral_starting_flow_ratio: f64
+    pub spiral_mode_filter_short_extrusions: bool
+    pub arc_fitting_tolerance: f64
+    pub reduce_crossing_wall: bool
+    pub max_travel_detour_distance: f64
+    pub seam_slope_type: str
+    pub seam_slope_conditional: bool
+    pub seam_slope_inner_walls: bool
+    pub scarf_angle_threshold: f64
+    pub scarf_overhang_threshold: f64
+    pub staggered_inner_seams: bool
+    pub seam_placement_strategy: u64
+    pub seam_preferred_direction: f64
+    pub seam_preferred_direction_jitter: f64
+    pub print_sequence: u64
+    pub first_layer_infill_first: bool
+    pub is_infill_first: bool
+    pub wall_direction: str
+    pub high_precision_gcode: bool
+    pub use_firmware_retraction: bool
+    pub gcode_skip_config_block: bool
+    pub exclude_object: bool
+    pub enable_power_loss_recovery: u64
+    pub enable_pre_heating: bool
+    pub support_air_filtration: bool
+    pub activate_chamber_temp_control: bool
+    pub auxiliary_fan: bool
+    pub part_cooling_fan_min_pwm: u64
+    pub single_extruder_multi_material: bool
+    pub manual_filament_change: bool
+    pub is_imex: bool
+    pub filament_map: Vec<u32>
+    pub physical_extruder_map: Vec<u32>
+    pub filament_nozzle_map: Vec<i64>
+    pub handle_hotend_as_extruder: bool
+    pub curr_bed_type: u64
+    pub bed_temperature_formula: u64
+    pub scan_first_layer: bool
+    pub is_bbl_machine: bool
+    pub prime_volume_mode: u64
+    pub filament_flush_temp: Vec<f64>
+    pub filament_flush_temp_fast: Vec<f64>
+    pub filament_flush_volumetric_speed: Vec<f64>
+    pub nozzle_temperature_range_high: Vec<f64>
+    pub z_offset: f64
+    pub change_filament_gcode: str
+    pub change_extrusion_role_gcode: str
+    pub process_change_extrusion_role_gcode: str
+    pub printing_by_object_gcode: str
+    pub machine_pause_gcode: str
+    pub template_custom_gcode: str
+    pub time_lapse_gcode: str
+    pub gcode_overhangs: bool
+    pub enable_timelapse: bool
+    pub timelapse_type: u64
+    pub gcode_thumbnails: bool
+    pub thumbnails_format: u64
+    pub enable_wrapping_detection: bool
+    pub wrapping_detection_layers: u64
+    pub wrapping_detection_gcode: str
+    pub wrapping_exclude_area: str
+    pub bed_shape: str
+    pub filament_change_extrusion_role_gcode: str
+    pub filament_retract_lift_enforce_str: str
+    pub filament_retract_when_changing_layer_set: bool
+    pub filament_retraction_minimum_travel_set: bool
+    pub filament_wipe_set: bool
+    pub filament_wipe_distance_set: bool
+    pub filament_retract_before_wipe_set: bool
+    pub filament_retract_after_wipe_set: bool
+    pub filament_deretraction_speed_set: bool
+    pub filament_retraction_speed_set: bool
+    pub filament_retract_restart_extra_set: bool
+    pub filament_retract_lift_above_set: bool
+    pub filament_retract_lift_below_set: bool
+    pub filament_z_hop_set: bool
+    pub filament_z_hop_types_set: bool
+    pub filament_retraction_length_set: bool
+    pub filament_max_external_volumetric_speed_set: bool
+    pub filament_is_support_set: bool
+    pub filament_shrink_set: bool
+    pub filament_start_gcode_set: bool
+    pub filament_end_gcode_set: bool
+    pub filament_type_set: bool
+    pub filament_colour_set: bool
+    pub filament_diameter_set: bool
+    pub filament_density_set: bool
+    pub filament_cost_set: bool
+    pub filament_flow_ratio_set: bool
+    pub filament_max_volumetric_speed_set: bool
+    pub nozzle_temperature_set: bool
+    pub nozzle_temperature_initial_layer_set: bool
+    pub hot_plate_temp_set: bool
+    pub hot_plate_temp_initial_layer_set: bool
+    pub chamber_temperature_set: bool
+    pub nozzle_diameter_set: bool
+    pub filament_count_set: bool
+}
+
+fn cfg_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn json_val_str(v: std.json.Cursor) -> Option<str> {
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        .Str => {
+            let s = try { v.as_str()? } catch { std.json.Bad { .. } => return .None }
+            .Some(s.clone())
+        },
+        .Number => {
+            let raw = try { v.raw()? } catch { std.json.Bad { .. } => return .None }
+            .Some(std.text.from_utf8_slice(raw) ?? "")
+        }
+        .Bool => {
+            let b = try { v.as_bool()? } catch { std.json.Bad { .. } => return .None }
+            .Some(if b { "1" } else { "0" })
+        }
+        .Array => {
+            let e = try { v.index(0)? } catch { std.json.Bad { .. } => return .None }
+            json_val_str(e)
+        }
+        _ => .None,
+    }
+}
+
+pub fn cfg_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match cfg_field(c, key) {
+        .None => .None,
+        .Some(v) => json_val_str(v),
+    }
+}
+
+fn parse_num_str(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.len() == 0 || t == "nil" { return .None }
+    if std.text.ends_with(t, "%") {
+        let body = t[0..(t.len() - 1u64)]
+        let y = try { std.num.parse_f64(body)? } catch { std.Malformed { .. } => return .None }
+        return .Some(y)
+    }
+    let x = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    .Some(x)
+}
+
+pub fn cfg_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match cfg_str(c, key) {
+        .None => .None,
+        .Some(s) => parse_num_str(s),
+    }
+}
+
+fn cfg_f64_over(c: std.json.Cursor, key: str, base: f64) -> Option<f64> {
+    match cfg_str(c, key) {
+        .None => .None,
+        .Some(s) => {
+            let t = s.trim()
+            if t.len() == 0 || t == "nil" { return .None }
+            if std.text.ends_with(t, "%") {
+                let body = t[0..(t.len() - 1u64)]
+                let v = try { std.num.parse_f64(body)? } catch { std.Malformed { .. } => return .None }
+                return .Some(v * 0.01 * base)
+            }
+            let x = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+            .Some(x)
+        }
+    }
+}
+
+pub fn cfg_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match cfg_str(c, key) {
+        .None => .None,
+        .Some(s) => {
+            let t = s.trim()
+            if t == "1" || t == "true" || t == "True" || t == "yes" || t == "enabled" { return .Some(true) }
+            if t == "0" || t == "false" || t == "False" || t == "no" || t == "disabled" { return .Some(false) }
+            .None
+        }
+    }
+}
+
+pub fn cfg_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match cfg_f64(c, key) {
+        .None => .None,
+        .Some(v) => if v < 0.0 { .None } else { .Some(v.to_u64()) },
+    }
+}
+
+pub fn cfg_f64_vec(c: std.json.Cursor, key: str) -> Option<Vec<f64>> {
+    let v = match cfg_field(c, key) {
+        .None => return .None,
+        .Some(x) => x,
+    }
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => return .None }
+    let out: Vec<f64> = []
+    if k is .Array {
+        let cur = v
+        loop {
+            let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match e {
+                .None => break,
+                .Some(el) => {
+                    match json_val_str(el) {
+                        .None => {}
+                        .Some(s) => {
+                            match parse_num_str(s) {
+                                .None => {}
+                                .Some(x) => out.push(x),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match json_val_str(v) {
+            .None => {}
+            .Some(s) => {
+                match parse_num_str(s) {
+                    .None => {}
+                    .Some(x) => out.push(x),
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn cfg_f64_vec_nil(c: std.json.Cursor, key: str) -> Option<Vec<f64>> {
+    match cfg_str_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<f64> = []
+            for s in xs {
+                let t = s.trim()
+                if t == "nil" || t.len() == 0 {
+                    out.push(-1.0)
+                } else {
+                    match parse_num_str(t) {
+                        .Some(v) => out.push(v),
+                        .None => out.push(-1.0),
+                    }
+                }
+            }
+            .Some(out)
+        }
+    }
+}
+
+pub fn cfg_str_vec(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let v = match cfg_field(c, key) {
+        .None => return .None,
+        .Some(x) => x,
+    }
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => return .None }
+    let out: Vec<str> = []
+    if k is .Array {
+        let cur = v
+        loop {
+            let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match e {
+                .None => break,
+                .Some(el) => {
+                    match json_val_str(el) {
+                        .None => {}
+                        .Some(s) => out.push(s),
+                    }
+                }
+            }
+        }
+    } else {
+        match json_val_str(v) {
+            .None => {}
+            .Some(s) => out.push(s),
+        }
+    }
+    .Some(out)
+}
+
+pub fn cfg_bool_vec(c: std.json.Cursor, key: str) -> Option<Vec<bool>> {
+    match cfg_str_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<bool> = []
+            for s in xs {
+                let t = s.trim()
+                if t == "1" || t == "true" { out.push(true) }
+                else if t == "0" || t == "false" { out.push(false) }
+            }
+            .Some(out)
+        }
+    }
+}
+
+pub fn cfg_u32_vec(c: std.json.Cursor, key: str) -> Option<Vec<u32>> {
+    match cfg_f64_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<u32> = []
+            for x in xs { out.push(x.to_u32()) }
+            .Some(out)
+        }
+    }
+}
+
+pub fn cfg_i64_vec(c: std.json.Cursor, key: str) -> Option<Vec<i64>> {
+    match cfg_f64_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<i64> = []
+            for x in xs { out.push(x.to_i64()) }
+            .Some(out)
+        }
+    }
+}
+
+fn set_f64(mut dst: Vec<f64>, c: std.json.Cursor, key: str) {
+    match cfg_f64_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn set_str(mut dst: Vec<str>, c: std.json.Cursor, key: str) {
+    match cfg_str_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn set_bool(mut dst: Vec<bool>, c: std.json.Cursor, key: str) {
+    match cfg_bool_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn set_u32(mut dst: Vec<u32>, c: std.json.Cursor, key: str) {
+    match cfg_u32_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn set_i64(mut dst: Vec<i64>, c: std.json.Cursor, key: str) {
+    match cfg_i64_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn parse_bed_type(s: str) -> u64 {
+    let t = s.trim()
+    if t == "Engineering Plate" || t == "2" { return 2u64 }
+    if t == "High Temp Plate" || t == "3" { return 3u64 }
+    if t == "Textured PEI Plate" || t == "4" { return 4u64 }
+    if t == "Textured Cool Plate" || t == "5" { return 5u64 }
+    if t == "Supertack Plate" || t == "6" { return 6u64 }
+    1u64
+}
+
+fn parse_bed_temp_formula(s: str) -> u64 {
+    let t = s.trim()
+    if t == "by_highest_temp" || t == "1" { return 1u64 }
+    0u64
+}
+
+fn parse_prime_volume_mode(s: str) -> u64 {
+    let t = s.trim()
+    if t == "Saving" || t == "1" { return 1u64 }
+    if t == "Fast" || t == "2" { return 2u64 }
+    0u64
+}
+
+fn parse_zhop(s: str) -> orca.gcode.ZHopType {
+    let t = s.trim()
+    if t == "Spiral Lift" || t == "spiral_lift" { return .Spiral }
+    if t == "Slope Lift" || t == "slope_lift" { return .Slope }
+    if t == "Normal Lift" || t == "normal_lift" { return .Normal }
+    if t == "Auto Lift" || t == "auto_lift" { return .Auto }
+    .Auto
+}
+
+fn parse_lift_enforce(s: str) -> orca.gcode.RetractLiftEnforceType {
+    let t = s.trim()
+    if t == "All Surfaces" || t == "all_surfaces" { return .AllSurfaces }
+    if t == "Top Only" || t == "top_only" { return .TopOnly }
+    if t == "Bottom Only" || t == "bottom_only" { return .BottomOnly }
+    if t == "Top and Bottom" || t == "top_and_bottom" { return .TopAndBottom }
+    .AllSurfaces
+}
+
+fn parse_wall_sequence(s: str) -> orca.gcode.WallSequence {
+    let t = s.trim()
+    if t == "outer wall/inner wall" || t == "outer" { return .OuterInner }
+    if t == "inner wall/outer wall/inner wall" || t == "inner_outer_inner" { return .InnerOuterInner }
+    .InnerOuter
+}
+
+fn parse_wall_direction(s: str) -> orca.gcode.WallDirection {
+    let t = s.trim()
+    if t == "cw" || t == "clockwise" { return .Clockwise }
+    .CounterClockwise
+}
+
+pub fn parse_seam_position(s: str) -> orca.gcode.SeamPosition {
+    let t = s.trim()
+    if t == "nearest" { return .Nearest }
+    if t == "rear" { return .Rear }
+    if t == "random" { return .Random }
+    if t == "aligned_back" { return .AlignedBack }
+    .Aligned
+}
+
+fn parse_infill_pattern(s: str) -> u32 {
+    orca.infill.pattern_id_from_name(s.trim())
+}
+
+fn parse_flavor(s: str) -> orca.gcode.GCodeFlavor {
+    let t = s.trim()
+    if t == "marlin2" { return .MarlinFirmware }
+    if t == "marlin" { return .MarlinLegacy }
+    if t == "klipper" { return .Klipper }
+    if t == "reprapfirmware" { return .RepRapFirmware }
+    if t == "repetier" { return .Repetier }
+    if t == "sprinter" { return .RepRapSprinter }
+    if t == "teacup" { return .Teacup }
+    if t == "makerware" { return .MakerWare }
+    if t == "sailfish" { return .Sailfish }
+    if t == "mach3" { return .Mach3 }
+    if t == "machinekit" { return .Machinekit }
+    if t == "smoothie" { return .Smoothie }
+    if t == "no_extrusion" { return .NoExtrusion }
+    .MarlinFirmware
+}
+
+fn parse_support_style(s: str) -> orca.support.SupportStyle {
+    let t = s.trim()
+    if t == "snug" { return .Snug }
+    if t == "grid" { return .Grid }
+    if t == "tree" || t == "organic" || t == "default" { return .TreeOrganic }
+    .Grid
+}
+
+fn parse_support_type(s: str) -> orca.support.SupportType {
+    let t = s.trim()
+    if std.text.starts_with(t, "tree") { return .TreeAuto }
+    .NormalAuto
+}
+
+/// Parse the flattened Orca preset JSON into the pipeline configs.
+pub fn parse_config(config_json: [u8]) -> PipelineConfig {
+    let gc = orca.gcode.GCodeConfig.cube20_standard()
+    let sc = orca.slice.default_print_config()
+    let root = std.json.Cursor.new(config_json)
+    let cfg = PipelineConfig {
+        gcode: gc
+        slice: sc
+        wall_generator: "classic"
+        sparse_infill_pattern: orca.infill.IP_GRID
+        top_surface_pattern: orca.infill.IP_MONOTONIC_LINE
+        bottom_surface_pattern: orca.infill.IP_MONOTONIC
+        internal_solid_infill_pattern: orca.infill.IP_MONOTONIC
+        infill_direction_deg: 45.0
+        solid_infill_direction_deg: 45.0
+        infill_anchor_mm: 1.6283185307179586
+        infill_anchor_max_mm: 20.0
+        detect_narrow_internal_solid_infill: true
+        enable_support: false
+        support_style: "grid"
+        support_type: "normal(auto)"
+        support_params: orca.support.SupportParams.creality(.Grid, .NormalAuto)
+        arachne: orca.arachne.default_arachne_config()
+        filament_count: 1u64
+        filament_flow_ratio: 0.95
+        filament_diameter: 1.75
+        filament_density: 1.25
+        filament_cost: 25.0
+        filament_max_volumetric_speed: 12.0
+        layer_height: 0.2
+        first_layer_height: 0.2
+        nozzle_diameter: 0.4
+        outer_wall_line_width: 0.42
+        inner_wall_line_width: 0.45
+        sparse_infill_line_width: 0.45
+        internal_solid_infill_line_width: 0.42
+        top_surface_line_width: 0.42
+        initial_layer_line_width: 0.46
+        line_width: 0.46
+        bridge_line_width: 0.4
+        bridge_flow: 0.95
+        internal_bridge_flow: 1.0
+        bridge_speed: 100.0
+        internal_bridge_speed: 150.0
+        support_line_width: 0.38
+        support_interface_spacing: 0.5
+        support_base_pattern_spacing: 2.5
+        support_speed: 50.0
+        support_interface_speed: 80.0
+        support_flow_ratio: 1.0
+        support_interface_flow_ratio: 1.0
+        top_shell_layers: 4u64
+        bottom_shell_layers: 4u64
+        top_shell_thickness: 0.8
+        bottom_shell_thickness: 0.0
+        wall_loops: 2u64
+        wall_sequence_inner_outer: true
+        precise_outer_wall: true
+        detect_overhang_wall: true
+        detect_thin_wall: true
+        gap_fill_enabled: true
+        filter_out_gap_fill: 0.0
+        infill_wall_overlap_percent: 15.0
+        top_bottom_infill_wall_overlap_percent: 25.0
+        wall_direction_ccw: true
+        resolution: 0.012
+        slice_closing_radius: 0.049
+        ensure_vertical_shell_thickness_all: true
+        minimum_sparse_infill_area: 10.0
+        raft_layers: 0u64
+        only_one_wall_top: false
+        only_one_wall_first_layer: false
+        spiral_mode: false
+        alternate_extra_wall: false
+        overhang_reverse: false
+        enable_prime_tower: true
+        skirt_loops: 0u64
+        skirt_distance: 2.0
+        skirt_height: 2u64
+        brim_type: "no_brim"
+        brim_width: 5.0
+        brim_object_gap: 0.1
+        filament_start_gcode: ";filament start gcode"
+        filament_end_gcode: ";filament end gcode "
+        machine_start_gcode: ""
+        machine_end_gcode: ""
+        before_layer_change_gcode: ""
+        layer_change_gcode: ""
+        file_start_gcode: ""
+        gcode_flavor: "marlin2"
+        gcode_comments: true
+        gcode_label_objects: true
+        use_relative_e_distances: true
+        enable_arc_fitting: false
+        seam_position: "aligned"
+        seam_gap: 0.04
+        z_hop_types: "Spiral Lift"
+        retract_after_outer_wall: true
+        role_based_wipe_speed: true
+        wipe_speed: 120.0
+        retraction_length: 1.2
+        retraction_speed: 40.0
+        deretraction_speed: 30.0
+        z_hop: 0.4
+        filament_retraction_length: 1.0
+        filament_z_hop: 0.2
+        filament_z_hop_types: "Slope Lift"
+        filament_retract_before_wipe: -1.0
+        filament_retract_after_wipe: -1.0
+        filament_wipe: true
+        filament_wipe_distance: -1.0
+        filament_retract_when_changing_layer: true
+        filament_retraction_minimum_travel: -1.0
+        filament_deretraction_speed: -1.0
+        filament_retraction_speed: 40.0
+        filament_retract_restart_extra: -1.0
+        filament_retract_lift_above: 0.0
+        filament_retract_lift_below: 0.0
+        filament_retract_lift_enforce: "All Surfaces"
+        filament_max_external_volumetric_speed: 0.0
+        filament_is_support: false
+        print_flow_ratio: 1.0
+        first_layer_flow_ratio: 1.0
+        top_solid_infill_flow_ratio: 1.0
+        bottom_solid_infill_flow_ratio: 1.0
+        brim_flow_ratio: 1.0
+        set_other_flow_ratios: false
+        outer_wall_flow_ratio: 1.0
+        inner_wall_flow_ratio: 1.0
+        overhang_flow_ratio: 1.0
+        sparse_infill_flow_ratio: 1.0
+        internal_solid_infill_flow_ratio: 1.0
+        gap_fill_flow_ratio: 1.0
+        enable_volumetric_speeds: false
+        wall_transition_length: 0.4
+        wall_transition_angle: 10.0
+        wall_transition_filter_deviation: 0.1
+        wall_distribution_count: 1i64
+        min_feature_size: 0.1
+        min_bead_width: 0.34
+        wall_maximum_resolution: 0.5
+        wall_maximum_deviation: 0.025
+        support_interface_top_layers: 2u64
+        support_interface_bottom_layers: -1i64
+        support_top_z_distance: 0.15
+        support_bottom_z_distance: 0.2
+        support_threshold_angle: 30.0
+        support_expansion: 0.0
+        support_object_xy_distance: 0.35
+        support_object_first_layer_gap: 0.2
+        support_remove_small_overhang: true
+        support_ironing: false
+        support_bottom_interface_spacing: 0.5
+        support_angle_deg: 0.0
+        raft_first_layer_density: 0.9
+        raft_first_layer_expansion: 2.0
+        thick_bridges: false
+        independent_support_layer_height: true
+        min_layer_height: 0.08
+        max_layer_height: 0.32
+        enforce_support_layers: 0u64
+        tree_support_wall_count: 2u64
+        tree_support_branch_diameter_organic: 2.0
+        tree_support_branch_distance_organic: 1.0
+        tree_support_branch_angle_organic_deg: 40.0
+        tree_support_tip_diameter: 0.8
+        tree_support_top_rate: 30.0
+        tree_support_branch_diameter: 5.0
+        tree_support_branch_angle_deg: 40.0
+        tree_support_branch_distance: 5.0
+        tree_support_angle_slow_deg: 25.0
+        tree_support_branch_diameter_angle_deg: 5.0
+        tree_support_bp_diameter: 7.5
+        tree_support_auto_brim: true
+        tree_support_brim_width: 3.0
+        filament_type: "PLA"
+        filament_colour: "#F2754E"
+        nozzle_temperature: 190.0
+        nozzle_temperature_initial_layer: 190.0
+        hot_plate_temp: 50.0
+        hot_plate_temp_initial_layer: 50.0
+        cool_plate_temp: [35.0]
+        cool_plate_temp_initial_layer: [35.0]
+        eng_plate_temp: [45.0]
+        eng_plate_temp_initial_layer: [45.0]
+        textured_plate_temp: [45.0]
+        textured_plate_temp_initial_layer: [45.0]
+        textured_cool_plate_temp: [40.0]
+        textured_cool_plate_temp_initial_layer: [40.0]
+        supertack_plate_temp: [35.0]
+        supertack_plate_temp_initial_layer: [35.0]
+        chamber_temperature: 0.0
+        printable_height: 250.0
+        printable_area: [0.0, 0.0, 220.0, 0.0, 220.0, 220.0, 0.0, 220.0]
+        extruder_offset_x: 0.0
+        extruder_offset_y: 0.0
+        machine_max_acceleration_extruding: 2500.0
+        machine_max_acceleration_retracting: 500.0
+        machine_max_acceleration_travel: 2500.0
+        machine_max_acceleration_x: 2500.0
+        machine_max_acceleration_y: 2500.0
+        machine_max_acceleration_z: 500.0
+        machine_max_acceleration_e: 5000.0
+        machine_max_speed_x: 250.0
+        machine_max_speed_y: 250.0
+        machine_max_speed_z: 5.0
+        machine_max_speed_e: 40.0
+        machine_max_jerk_x: 10.0
+        machine_max_jerk_y: 10.0
+        machine_max_jerk_z: 0.4
+        machine_max_jerk_e: 5.0
+        machine_max_junction_deviation: 0.1
+        machine_load_filament_time: 0.0
+        machine_unload_filament_time: 0.0
+        machine_tool_change_time: 0.0
+        accel_to_decel_enable: true
+        accel_to_decel_factor: 50.0
+        travel_speed: 150.0
+        initial_layer_travel_speed: 150.0
+        travel_speed_z: 0.0
+        outer_wall_speed: 60.0
+        inner_wall_speed: 90.0
+        sparse_infill_speed: 180.0
+        internal_solid_infill_speed: 180.0
+        top_surface_speed: 50.0
+        initial_layer_speed: 30.0
+        initial_layer_infill_speed: 80.0
+        gap_infill_speed: 50.0
+        small_perimeter_speed: 30.0
+        small_perimeter_threshold: 0.0
+        small_support_perimeter_speed: 25.0
+        small_support_perimeter_threshold: 0.0
+        filament_shrink: 100.0
+        enable_overhang_speed: true
+        allow_overhang_speedup: false
+        overhang_1_4_speed: 0.0
+        overhang_2_4_speed: 20.0
+        overhang_3_4_speed: 15.0
+        overhang_4_4_speed: 10.0
+        wave_bridge_speed: 7.0
+        default_acceleration: 2500.0
+        outer_wall_acceleration: 1000.0
+        inner_wall_acceleration: 2000.0
+        initial_layer_acceleration: 500.0
+        travel_acceleration: 2500.0
+        initial_layer_travel_acceleration: 2500.0
+        bridge_acceleration: 500.0
+        sparse_infill_acceleration: 2500.0
+        internal_solid_infill_acceleration: 2500.0
+        top_surface_acceleration: 2500.0
+        default_jerk: 0.0
+        outer_wall_jerk: 9.0
+        inner_wall_jerk: 9.0
+        initial_layer_jerk: 9.0
+        travel_jerk: 12.0
+        initial_layer_travel_jerk: 12.0
+        infill_jerk: 9.0
+        top_surface_jerk: 9.0
+        default_junction_deviation: 0.0
+        retract_restart_extra: 0.0
+        retract_before_wipe: 70.0
+        retract_after_wipe: 0.0
+        retract_length_toolchange: 10.0
+        retract_restart_extra_toolchange: 0.0
+        retract_lift_above: 0.0
+        retract_lift_below: 0.0
+        retract_lift_enforce: "All Surfaces"
+        retract_when_changing_layer: true
+        retraction_minimum_travel: 2.0
+        wipe: true
+        wipe_distance: 1.0
+        wipe_on_loops: false
+        wipe_before_external_loop: false
+        wipe_inward: false
+        wipe_inward_distance: 50.0
+        travel_slope: 3.0
+        slow_down_for_layer_cooling: true
+        slow_down_layer_time: 6.0
+        slow_down_min_speed: 20.0
+        fan_cooling_layer_time: 100.0
+        full_fan_speed_layer: 0u64
+        close_fan_the_first_x_layers: 1u64
+        fan_max_speed: 100.0
+        fan_min_speed: 100.0
+        fan_always_on: false
+        reduce_fan_stop_start_freq: false
+        disable_fan_first_layers: 0u64
+        overhang_fan_speed: 100.0
+        overhang_fan_threshold: 50.0
+        bridge_fan_speed: 100.0
+        internal_bridge_fan_speed: -1.0
+        support_fan_speed: -1.0
+        support_material_interface_fan_speed: -1.0
+        ironing_fan_speed: -1.0
+        ironing_type: "no ironing"
+        ironing_pattern: "rectilinear"
+        ironing_flow: 10.0
+        ironing_spacing: 0.1
+        ironing_inset: 0.0
+        ironing_speed: 20.0
+        ironing_angle: 0.0
+        ironing_angle_fixed: false
+        ironing_expansion: 0.0
+        top_layer_direction: -1.0
+        top_surface_filament_id: 0u64
+        filament_ironing_flow: []
+        filament_ironing_spacing: []
+        filament_ironing_inset: []
+        filament_ironing_speed: []
+        fuzzy_skin: "disabled_fuzzy"
+        fuzzy_skin_thickness: 0.2
+        fuzzy_skin_point_distance: 0.3
+        fuzzy_skin_first_layer: false
+        fuzzy_skin_mode: "displacement"
+        fuzzy_skin_noise_type: "classic"
+        fuzzy_skin_scale: 1.0
+        fuzzy_skin_octaves: 4u64
+        fuzzy_skin_persistence: 0.5
+        fuzzy_skin_ripples_per_layer: 15.0
+        fuzzy_skin_ripple_offset: 50.0
+        fuzzy_skin_layers_between_ripple_offset: 1u64
+        additional_cooling_fan_speed: 0u64
+        initial_layer_fan_speed: -1.0
+        dont_slow_down_outer_wall: false
+        enable_overhang_bridge_fan: true
+        enable_pressure_advance: false
+        pressure_advance: 0.02
+        max_volumetric_extrusion_rate_slope: 0.0
+        max_volumetric_extrusion_rate_slope_segment_length: 2.0
+        extrusion_rate_smoothing_external_perimeter_only: false
+        small_area_infill_flow_compensation: false
+        enable_prime_tower_gcode: false
+        prime_tower_width: 60.0
+        wipe_tower_x: 15.0
+        wipe_tower_y: 220.0
+        spiral_mode_smooth: false
+        spiral_mode_max_xy_smoothing: 200.0
+        spiral_finishing_flow_ratio: 0.5
+        spiral_starting_flow_ratio: 0.5
+        spiral_mode_filter_short_extrusions: true
+        arc_fitting_tolerance: 0.025
+        reduce_crossing_wall: false
+        max_travel_detour_distance: 0.0
+        seam_slope_type: "none"
+        seam_slope_conditional: false
+        seam_slope_inner_walls: false
+        scarf_angle_threshold: 155.0
+        scarf_overhang_threshold: 25.0
+        staggered_inner_seams: false
+        seam_placement_strategy: 0u64
+        seam_preferred_direction: 0.0
+        seam_preferred_direction_jitter: 0.0
+        print_sequence: 0u64
+        first_layer_infill_first: false
+        is_infill_first: false
+        wall_direction: "ccw"
+        high_precision_gcode: false
+        use_firmware_retraction: false
+        gcode_skip_config_block: false
+        exclude_object: false
+        enable_power_loss_recovery: 0u64
+        enable_pre_heating: false
+        support_air_filtration: false
+        activate_chamber_temp_control: false
+        auxiliary_fan: false
+        part_cooling_fan_min_pwm: 0u64
+        single_extruder_multi_material: true
+        manual_filament_change: true
+        is_imex: false
+        filament_map: [1u32]
+        physical_extruder_map: [0u32]
+        filament_nozzle_map: [0i64]
+        handle_hotend_as_extruder: false
+        curr_bed_type: 0u64
+        bed_temperature_formula: 0u64
+        scan_first_layer: false
+        is_bbl_machine: false
+        prime_volume_mode: 0u64
+        filament_flush_temp: [0.0]
+        filament_flush_temp_fast: [0.0]
+        filament_flush_volumetric_speed: [0.0]
+        nozzle_temperature_range_high: [240.0]
+        z_offset: 0.0
+        change_filament_gcode: ""
+        change_extrusion_role_gcode: ""
+        process_change_extrusion_role_gcode: ""
+        printing_by_object_gcode: ""
+        machine_pause_gcode: ""
+        template_custom_gcode: ""
+        time_lapse_gcode: ""
+        gcode_overhangs: false
+        enable_timelapse: false
+        timelapse_type: 0u64
+        gcode_thumbnails: false
+        thumbnails_format: 0u64
+        enable_wrapping_detection: false
+        wrapping_detection_layers: 20u64
+        wrapping_detection_gcode: ""
+        wrapping_exclude_area: ""
+        bed_shape: "0x0,220x0,220x220,0x220"
+        filament_change_extrusion_role_gcode: ""
+        filament_retract_lift_enforce_str: "All Surfaces"
+        filament_retract_when_changing_layer_set: false
+        filament_retraction_minimum_travel_set: false
+        filament_wipe_set: false
+        filament_wipe_distance_set: false
+        filament_retract_before_wipe_set: false
+        filament_retract_after_wipe_set: false
+        filament_deretraction_speed_set: false
+        filament_retraction_speed_set: false
+        filament_retract_restart_extra_set: false
+        filament_retract_lift_above_set: false
+        filament_retract_lift_below_set: false
+        filament_z_hop_set: false
+        filament_z_hop_types_set: false
+        filament_retraction_length_set: false
+        filament_max_external_volumetric_speed_set: false
+        filament_is_support_set: false
+        filament_shrink_set: false
+        filament_start_gcode_set: false
+        filament_end_gcode_set: false
+        filament_type_set: false
+        filament_colour_set: false
+        filament_diameter_set: false
+        filament_density_set: false
+        filament_cost_set: false
+        filament_flow_ratio_set: false
+        filament_max_volumetric_speed_set: false
+        nozzle_temperature_set: false
+        nozzle_temperature_initial_layer_set: false
+        hot_plate_temp_set: false
+        hot_plate_temp_initial_layer_set: false
+        chamber_temperature_set: false
+        nozzle_diameter_set: false
+        filament_count_set: false
+    }
+    apply_config(mut cfg, root)
+    cfg
+}
+
+fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
+    // ---- scalar strings ----
+    match cfg_str(root, "wall_generator") { .Some(v) => cfg.wall_generator = v, .None => {} }
+    match cfg_str(root, "sparse_infill_pattern") { .Some(v) => cfg.sparse_infill_pattern = parse_infill_pattern(v), .None => {} }
+    match cfg_str(root, "top_surface_pattern") { .Some(v) => cfg.top_surface_pattern = parse_infill_pattern(v), .None => {} }
+    match cfg_str(root, "bottom_surface_pattern") { .Some(v) => cfg.bottom_surface_pattern = parse_infill_pattern(v), .None => {} }
+    match cfg_str(root, "internal_solid_infill_pattern") { .Some(v) => cfg.internal_solid_infill_pattern = parse_infill_pattern(v), .None => {} }
+    match cfg_str(root, "support_style") { .Some(v) => cfg.support_style = v, .None => {} }
+    match cfg_str(root, "support_type") { .Some(v) => cfg.support_type = v, .None => {} }
+    match cfg_str(root, "brim_type") { .Some(v) => cfg.brim_type = v, .None => {} }
+    match cfg_str(root, "filament_start_gcode") { .Some(v) => { cfg.filament_start_gcode = v; cfg.filament_start_gcode_set = true }, .None => {} }
+    match cfg_str(root, "filament_end_gcode") { .Some(v) => { cfg.filament_end_gcode = v; cfg.filament_end_gcode_set = true }, .None => {} }
+    match cfg_str(root, "machine_start_gcode") { .Some(v) => cfg.machine_start_gcode = v, .None => {} }
+    match cfg_str(root, "machine_end_gcode") { .Some(v) => cfg.machine_end_gcode = v, .None => {} }
+    match cfg_str(root, "before_layer_change_gcode") { .Some(v) => cfg.before_layer_change_gcode = v, .None => {} }
+    match cfg_str(root, "layer_change_gcode") { .Some(v) => cfg.layer_change_gcode = v, .None => {} }
+    match cfg_str(root, "file_start_gcode") { .Some(v) => cfg.file_start_gcode = v, .None => {} }
+    match cfg_str(root, "gcode_flavor") { .Some(v) => cfg.gcode_flavor = v, .None => {} }
+    match cfg_str(root, "seam_position") { .Some(v) => cfg.seam_position = v, .None => {} }
+    match cfg_str(root, "z_hop_types") { .Some(v) => cfg.z_hop_types = v, .None => {} }
+    match cfg_str(root, "filament_z_hop_types") { .Some(v) => { cfg.filament_z_hop_types = v; cfg.filament_z_hop_types_set = true }, .None => {} }
+    match cfg_str(root, "retract_lift_enforce") { .Some(v) => cfg.retract_lift_enforce = v, .None => {} }
+    match cfg_str(root, "filament_retract_lift_enforce") { .Some(v) => { cfg.filament_retract_lift_enforce = v.clone(); cfg.filament_retract_lift_enforce_str = v }, .None => {} }
+    match cfg_str(root, "seam_slope_type") { .Some(v) => cfg.seam_slope_type = v, .None => {} }
+    match cfg_str(root, "wall_direction") { .Some(v) => cfg.wall_direction = v, .None => {} }
+    match cfg_str(root, "filament_type") { .Some(v) => { cfg.filament_type = v; cfg.filament_type_set = true }, .None => {} }
+    match cfg_str(root, "filament_colour") { .Some(v) => { cfg.filament_colour = v; cfg.filament_colour_set = true }, .None => {} }
+    match cfg_str(root, "change_filament_gcode") { .Some(v) => cfg.change_filament_gcode = v, .None => {} }
+    match cfg_str(root, "change_extrusion_role_gcode") { .Some(v) => cfg.change_extrusion_role_gcode = v, .None => {} }
+    match cfg_str(root, "process_change_extrusion_role_gcode") { .Some(v) => cfg.process_change_extrusion_role_gcode = v, .None => {} }
+    match cfg_str(root, "printing_by_object_gcode") { .Some(v) => cfg.printing_by_object_gcode = v, .None => {} }
+    match cfg_str(root, "machine_pause_gcode") { .Some(v) => cfg.machine_pause_gcode = v, .None => {} }
+    match cfg_str(root, "template_custom_gcode") { .Some(v) => cfg.template_custom_gcode = v, .None => {} }
+    match cfg_str(root, "time_lapse_gcode") { .Some(v) => cfg.time_lapse_gcode = v, .None => {} }
+    match cfg_str(root, "wrapping_detection_gcode") { .Some(v) => cfg.wrapping_detection_gcode = v, .None => {} }
+    match cfg_str(root, "wrapping_exclude_area") { .Some(v) => cfg.wrapping_exclude_area = v, .None => {} }
+    match cfg_str(root, "bed_shape") { .Some(v) => cfg.bed_shape = v, .None => {} }
+    match cfg_str(root, "filament_change_extrusion_role_gcode") { .Some(v) => cfg.filament_change_extrusion_role_gcode = v, .None => {} }
+    match cfg_str(root, "prime_volume_mode") { .Some(v) => cfg.prime_volume_mode = parse_prime_volume_mode(v), .None => {} }
+    match cfg_str(root, "curr_bed_type") { .Some(v) => cfg.curr_bed_type = parse_bed_type(v), .None => {} }
+    match cfg_str(root, "bed_temperature_formula") { .Some(v) => cfg.bed_temperature_formula = parse_bed_temp_formula(v), .None => {} }
+    let pm = cfg_str(root, "printer_model") ?? ""
+    if pm.len() > 0 {
+        cfg.is_bbl_machine = std.text.starts_with(pm, "Bambu Lab")
+    } else {
+        let ps = cfg_str(root, "printer_settings_id") ?? ""
+        if ps.len() > 0 { cfg.is_bbl_machine = std.text.starts_with(ps, "Bambu Lab") }
+    }
+
+    // ---- scalar floats ----
+    match cfg_f64(root, "sparse_infill_density") { .Some(v) => cfg.gcode.sparse_infill_density = v / 100.0, .None => {} }
+    match cfg_f64(root, "infill_direction") { .Some(v) => cfg.infill_direction_deg = v, .None => {} }
+    match cfg_f64(root, "solid_infill_direction") { .Some(v) => cfg.solid_infill_direction_deg = v, .None => {} }
+    match cfg_str(root, "infill_anchor") { .Some(sv) => {
+        match cfg_f64(root, "infill_anchor") {
+            .None => {}
+            .Some(v) => {
+                if std.text.ends_with(sv.trim(), "%") {
+                    cfg.infill_anchor_mm = v / 100.0 * orca.infill.flow_spacing(cfg.sparse_infill_line_width, cfg.layer_height)
+                } else {
+                    cfg.infill_anchor_mm = v
+                }
+            }
+        }
+    }, .None => {} }
+    match cfg_str(root, "infill_anchor_max") { .Some(sv) => {
+        match cfg_f64(root, "infill_anchor_max") {
+            .None => {}
+            .Some(v) => {
+                if std.text.ends_with(sv.trim(), "%") {
+                    cfg.infill_anchor_max_mm = v / 100.0 * orca.infill.flow_spacing(cfg.sparse_infill_line_width, cfg.layer_height)
+                } else {
+                    cfg.infill_anchor_max_mm = v
+                }
+            }
+        }
+    }, .None => {} }
+    match cfg_f64(root, "filament_flow_ratio") { .Some(v) => { cfg.filament_flow_ratio = v; cfg.filament_flow_ratio_set = true }, .None => {} }
+    match cfg_f64(root, "filament_diameter") { .Some(v) => { cfg.filament_diameter = v; cfg.filament_diameter_set = true }, .None => {} }
+    match cfg_f64(root, "filament_density") { .Some(v) => { cfg.filament_density = v; cfg.filament_density_set = true }, .None => {} }
+    match cfg_f64(root, "filament_cost") { .Some(v) => { cfg.filament_cost = v; cfg.filament_cost_set = true }, .None => {} }
+    match cfg_f64(root, "filament_max_volumetric_speed") { .Some(v) => { cfg.filament_max_volumetric_speed = v; cfg.filament_max_volumetric_speed_set = true }, .None => {} }
+    match cfg_f64(root, "layer_height") { .Some(v) => cfg.layer_height = v, .None => {} }
+    match cfg_f64(root, "initial_layer_print_height") { .Some(v) => cfg.first_layer_height = v, .None => {} }
+    match cfg_f64(root, "nozzle_diameter") { .Some(v) => { cfg.nozzle_diameter = v; cfg.nozzle_diameter_set = true }, .None => {} }
+    match cfg_f64_over(root, "outer_wall_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.outer_wall_line_width = v, .None => {} }
+    match cfg_f64_over(root, "inner_wall_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.inner_wall_line_width = v, .None => {} }
+    match cfg_f64_over(root, "sparse_infill_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.sparse_infill_line_width = v, .None => {} }
+    match cfg_f64_over(root, "internal_solid_infill_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.internal_solid_infill_line_width = v, .None => {} }
+    match cfg_f64_over(root, "top_surface_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.top_surface_line_width = v, .None => {} }
+    match cfg_f64_over(root, "initial_layer_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.initial_layer_line_width = v, .None => {} }
+    match cfg_f64_over(root, "line_width", cfg.nozzle_diameter) { .Some(v) => cfg.line_width = v, .None => {} }
+    match cfg_f64_over(root, "bridge_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.bridge_line_width = v, .None => {} }
+    match cfg_f64(root, "bridge_flow") { .Some(v) => cfg.bridge_flow = v, .None => {} }
+    match cfg_f64(root, "internal_bridge_flow") { .Some(v) => cfg.internal_bridge_flow = v, .None => {} }
+    match cfg_f64(root, "bridge_speed") { .Some(v) => cfg.bridge_speed = v, .None => {} }
+    match cfg_f64_over(root, "internal_bridge_speed", cfg.bridge_speed) { .Some(v) => cfg.internal_bridge_speed = v, .None => {} }
+    match cfg_f64_over(root, "support_line_width", cfg.nozzle_diameter) { .Some(v) => cfg.support_line_width = v, .None => {} }
+    match cfg_f64(root, "support_interface_spacing") { .Some(v) => cfg.support_interface_spacing = v, .None => {} }
+    match cfg_f64(root, "support_base_pattern_spacing") { .Some(v) => cfg.support_base_pattern_spacing = v, .None => {} }
+    match cfg_f64(root, "support_speed") { .Some(v) => cfg.support_speed = v, .None => {} }
+    match cfg_f64(root, "support_interface_speed") { .Some(v) => cfg.support_interface_speed = v, .None => {} }
+    match cfg_f64(root, "support_flow_ratio") { .Some(v) => cfg.support_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "support_interface_flow_ratio") { .Some(v) => cfg.support_interface_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "top_shell_thickness") { .Some(v) => cfg.top_shell_thickness = v, .None => {} }
+    match cfg_f64(root, "bottom_shell_thickness") { .Some(v) => cfg.bottom_shell_thickness = v, .None => {} }
+    match cfg_f64(root, "filter_out_gap_fill") { .Some(v) => cfg.filter_out_gap_fill = v, .None => {} }
+    match cfg_f64(root, "infill_wall_overlap") { .Some(v) => cfg.infill_wall_overlap_percent = v, .None => {} }
+    match cfg_f64(root, "top_bottom_infill_wall_overlap") { .Some(v) => cfg.top_bottom_infill_wall_overlap_percent = v, .None => {} }
+    match cfg_f64(root, "resolution") { .Some(v) => cfg.resolution = v, .None => {} }
+    match cfg_f64(root, "slice_closing_radius") { .Some(v) => cfg.slice_closing_radius = v, .None => {} }
+    match cfg_f64(root, "minimum_sparse_infill_area") { .Some(v) => cfg.minimum_sparse_infill_area = v, .None => {} }
+    match cfg_f64(root, "skirt_distance") { .Some(v) => cfg.skirt_distance = v, .None => {} }
+    match cfg_f64(root, "brim_width") { .Some(v) => cfg.brim_width = v, .None => {} }
+    match cfg_f64(root, "brim_object_gap") { .Some(v) => cfg.brim_object_gap = v, .None => {} }
+    match cfg_f64_over(root, "seam_gap", cfg.nozzle_diameter) { .Some(v) => cfg.seam_gap = v, .None => {} }
+    match cfg_f64_over(root, "wipe_speed", cfg.travel_speed) { .Some(v) => cfg.wipe_speed = v, .None => {} }
+    match cfg_f64(root, "retraction_length") { .Some(v) => cfg.retraction_length = v, .None => {} }
+    match cfg_f64(root, "retraction_speed") { .Some(v) => cfg.retraction_speed = v, .None => {} }
+    match cfg_f64(root, "deretraction_speed") { .Some(v) => cfg.deretraction_speed = v, .None => {} }
+    match cfg_f64(root, "z_hop") { .Some(v) => cfg.z_hop = v, .None => {} }
+    match cfg_f64(root, "filament_retraction_length") { .Some(v) => { cfg.filament_retraction_length = v; cfg.filament_retraction_length_set = true }, .None => {} }
+    match cfg_f64(root, "filament_z_hop") { .Some(v) => { cfg.filament_z_hop = v; cfg.filament_z_hop_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retract_before_wipe") { .Some(v) => { cfg.filament_retract_before_wipe = v; cfg.filament_retract_before_wipe_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retract_after_wipe") { .Some(v) => { cfg.filament_retract_after_wipe = v; cfg.filament_retract_after_wipe_set = true }, .None => {} }
+    match cfg_f64(root, "filament_wipe_distance") { .Some(v) => { cfg.filament_wipe_distance = v; cfg.filament_wipe_distance_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retraction_minimum_travel") { .Some(v) => { cfg.filament_retraction_minimum_travel = v; cfg.filament_retraction_minimum_travel_set = true }, .None => {} }
+    match cfg_f64(root, "filament_deretraction_speed") { .Some(v) => { cfg.filament_deretraction_speed = v; cfg.filament_deretraction_speed_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retraction_speed") { .Some(v) => { cfg.filament_retraction_speed = v; cfg.filament_retraction_speed_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retract_restart_extra") { .Some(v) => { cfg.filament_retract_restart_extra = v; cfg.filament_retract_restart_extra_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retract_lift_above") { .Some(v) => { cfg.filament_retract_lift_above = v; cfg.filament_retract_lift_above_set = true }, .None => {} }
+    match cfg_f64(root, "filament_retract_lift_below") { .Some(v) => { cfg.filament_retract_lift_below = v; cfg.filament_retract_lift_below_set = true }, .None => {} }
+    match cfg_f64(root, "filament_max_external_volumetric_speed") { .Some(v) => { cfg.filament_max_external_volumetric_speed = v; cfg.filament_max_external_volumetric_speed_set = true }, .None => {} }
+    match cfg_f64(root, "print_flow_ratio") { .Some(v) => cfg.print_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "first_layer_flow_ratio") { .Some(v) => cfg.first_layer_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "top_solid_infill_flow_ratio") { .Some(v) => cfg.top_solid_infill_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "bottom_solid_infill_flow_ratio") { .Some(v) => cfg.bottom_solid_infill_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "brim_flow_ratio") { .Some(v) => cfg.brim_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "outer_wall_flow_ratio") { .Some(v) => cfg.outer_wall_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "inner_wall_flow_ratio") { .Some(v) => cfg.inner_wall_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "overhang_flow_ratio") { .Some(v) => cfg.overhang_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "sparse_infill_flow_ratio") { .Some(v) => cfg.sparse_infill_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "internal_solid_infill_flow_ratio") { .Some(v) => cfg.internal_solid_infill_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "gap_fill_flow_ratio") { .Some(v) => cfg.gap_fill_flow_ratio = v, .None => {} }
+    match cfg_f64_over(root, "wall_transition_length", cfg.nozzle_diameter) { .Some(v) => cfg.wall_transition_length = v, .None => {} }
+    match cfg_f64(root, "wall_transition_angle") { .Some(v) => cfg.wall_transition_angle = v, .None => {} }
+    match cfg_f64_over(root, "wall_transition_filter_deviation", cfg.nozzle_diameter) { .Some(v) => cfg.wall_transition_filter_deviation = v, .None => {} }
+    match cfg_f64_over(root, "min_feature_size", cfg.nozzle_diameter) { .Some(v) => cfg.min_feature_size = v, .None => {} }
+    match cfg_f64_over(root, "min_bead_width", cfg.nozzle_diameter) { .Some(v) => cfg.min_bead_width = v, .None => {} }
+    match cfg_f64(root, "wall_maximum_resolution") { .Some(v) => cfg.wall_maximum_resolution = v, .None => {} }
+    match cfg_f64(root, "wall_maximum_deviation") { .Some(v) => cfg.wall_maximum_deviation = v, .None => {} }
+    match cfg_f64(root, "support_top_z_distance") { .Some(v) => cfg.support_top_z_distance = v, .None => {} }
+    match cfg_f64(root, "support_bottom_z_distance") { .Some(v) => cfg.support_bottom_z_distance = v, .None => {} }
+    match cfg_f64(root, "support_threshold_angle") { .Some(v) => cfg.support_threshold_angle = v, .None => {} }
+    match cfg_f64(root, "support_expansion") { .Some(v) => cfg.support_expansion = v, .None => {} }
+    match cfg_f64(root, "support_object_xy_distance") { .Some(v) => cfg.support_object_xy_distance = v, .None => {} }
+    match cfg_f64(root, "support_object_first_layer_gap") { .Some(v) => cfg.support_object_first_layer_gap = v, .None => {} }
+    match cfg_f64(root, "support_bottom_interface_spacing") { .Some(v) => cfg.support_bottom_interface_spacing = v, .None => {} }
+    match cfg_f64(root, "support_angle") { .Some(v) => cfg.support_angle_deg = v, .None => {} }
+    match cfg_f64_over(root, "raft_first_layer_density", 1.0) { .Some(v) => cfg.raft_first_layer_density = v, .None => {} }
+    match cfg_f64(root, "raft_first_layer_expansion") { .Some(v) => cfg.raft_first_layer_expansion = v, .None => {} }
+    match cfg_f64(root, "min_layer_height") { .Some(v) => cfg.min_layer_height = v, .None => {} }
+    match cfg_f64(root, "max_layer_height") { .Some(v) => cfg.max_layer_height = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_diameter_organic") { .Some(v) => cfg.tree_support_branch_diameter_organic = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_distance_organic") { .Some(v) => cfg.tree_support_branch_distance_organic = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_angle_organic") { .Some(v) => cfg.tree_support_branch_angle_organic_deg = v, .None => {} }
+    match cfg_f64(root, "tree_support_tip_diameter") { .Some(v) => cfg.tree_support_tip_diameter = v, .None => {} }
+    match cfg_f64(root, "tree_support_top_rate") { .Some(v) => cfg.tree_support_top_rate = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_diameter") { .Some(v) => cfg.tree_support_branch_diameter = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_angle") { .Some(v) => cfg.tree_support_branch_angle_deg = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_distance") { .Some(v) => cfg.tree_support_branch_distance = v, .None => {} }
+    match cfg_f64(root, "tree_support_angle_slow") { .Some(v) => cfg.tree_support_angle_slow_deg = v, .None => {} }
+    match cfg_f64(root, "tree_support_branch_diameter_angle") { .Some(v) => cfg.tree_support_branch_diameter_angle_deg = v, .None => {} }
+    match cfg_f64(root, "tree_support_bp_diameter") { .Some(v) => cfg.tree_support_bp_diameter = v, .None => {} }
+    match cfg_f64(root, "tree_support_brim_width") { .Some(v) => cfg.tree_support_brim_width = v, .None => {} }
+    match cfg_f64(root, "nozzle_temperature") { .Some(v) => { cfg.nozzle_temperature = v; cfg.nozzle_temperature_set = true }, .None => {} }
+    match cfg_f64(root, "nozzle_temperature_initial_layer") { .Some(v) => { cfg.nozzle_temperature_initial_layer = v; cfg.nozzle_temperature_initial_layer_set = true }, .None => {} }
+    match cfg_f64(root, "hot_plate_temp") { .Some(v) => { cfg.hot_plate_temp = v; cfg.hot_plate_temp_set = true }, .None => {} }
+    match cfg_f64(root, "hot_plate_temp_initial_layer") { .Some(v) => { cfg.hot_plate_temp_initial_layer = v; cfg.hot_plate_temp_initial_layer_set = true }, .None => {} }
+    match cfg_f64(root, "chamber_temperature") { .Some(v) => { cfg.chamber_temperature = v; cfg.chamber_temperature_set = true }, .None => {} }
+    match cfg_f64(root, "printable_height") { .Some(v) => cfg.printable_height = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_extruding") { .Some(v) => cfg.machine_max_acceleration_extruding = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_retracting") { .Some(v) => cfg.machine_max_acceleration_retracting = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_travel") { .Some(v) => cfg.machine_max_acceleration_travel = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_x") { .Some(v) => cfg.machine_max_acceleration_x = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_y") { .Some(v) => cfg.machine_max_acceleration_y = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_z") { .Some(v) => cfg.machine_max_acceleration_z = v, .None => {} }
+    match cfg_f64(root, "machine_max_acceleration_e") { .Some(v) => cfg.machine_max_acceleration_e = v, .None => {} }
+    match cfg_f64(root, "machine_max_speed_x") { .Some(v) => cfg.machine_max_speed_x = v, .None => {} }
+    match cfg_f64(root, "machine_max_speed_y") { .Some(v) => cfg.machine_max_speed_y = v, .None => {} }
+    match cfg_f64(root, "machine_max_speed_z") { .Some(v) => cfg.machine_max_speed_z = v, .None => {} }
+    match cfg_f64(root, "machine_max_speed_e") { .Some(v) => cfg.machine_max_speed_e = v, .None => {} }
+    match cfg_f64(root, "machine_max_jerk_x") { .Some(v) => cfg.machine_max_jerk_x = v, .None => {} }
+    match cfg_f64(root, "machine_max_jerk_y") { .Some(v) => cfg.machine_max_jerk_y = v, .None => {} }
+    match cfg_f64(root, "machine_max_jerk_z") { .Some(v) => cfg.machine_max_jerk_z = v, .None => {} }
+    match cfg_f64(root, "machine_max_jerk_e") { .Some(v) => cfg.machine_max_jerk_e = v, .None => {} }
+    match cfg_f64(root, "machine_max_junction_deviation") { .Some(v) => cfg.machine_max_junction_deviation = v, .None => {} }
+    match cfg_f64(root, "machine_load_filament_time") { .Some(v) => cfg.machine_load_filament_time = v, .None => {} }
+    match cfg_f64(root, "machine_unload_filament_time") { .Some(v) => cfg.machine_unload_filament_time = v, .None => {} }
+    match cfg_f64(root, "machine_tool_change_time") { .Some(v) => cfg.machine_tool_change_time = v, .None => {} }
+    match cfg_f64(root, "accel_to_decel_factor") { .Some(v) => cfg.accel_to_decel_factor = v, .None => {} }
+    match cfg_f64(root, "travel_speed") { .Some(v) => cfg.travel_speed = v, .None => {} }
+    match cfg_f64_over(root, "initial_layer_travel_speed", cfg.travel_speed) { .Some(v) => cfg.initial_layer_travel_speed = v, .None => {} }
+    match cfg_f64(root, "travel_speed_z") { .Some(v) => cfg.travel_speed_z = v, .None => {} }
+    match cfg_f64(root, "outer_wall_speed") { .Some(v) => cfg.outer_wall_speed = v, .None => {} }
+    match cfg_f64(root, "inner_wall_speed") { .Some(v) => cfg.inner_wall_speed = v, .None => {} }
+    match cfg_f64(root, "sparse_infill_speed") { .Some(v) => cfg.sparse_infill_speed = v, .None => {} }
+    match cfg_f64(root, "internal_solid_infill_speed") { .Some(v) => cfg.internal_solid_infill_speed = v, .None => {} }
+    match cfg_f64(root, "top_surface_speed") { .Some(v) => cfg.top_surface_speed = v, .None => {} }
+    match cfg_f64(root, "initial_layer_speed") { .Some(v) => cfg.initial_layer_speed = v, .None => {} }
+    match cfg_f64(root, "initial_layer_infill_speed") { .Some(v) => cfg.initial_layer_infill_speed = v, .None => {} }
+    match cfg_f64(root, "gap_infill_speed") { .Some(v) => cfg.gap_infill_speed = v, .None => {} }
+    match cfg_f64(root, "small_perimeter_speed") { .Some(v) => cfg.small_perimeter_speed = v, .None => {} }
+    match cfg_f64(root, "small_perimeter_threshold") { .Some(v) => cfg.small_perimeter_threshold = v, .None => {} }
+    match cfg_f64_over(root, "small_support_perimeter_speed", cfg.support_speed) { .Some(v) => cfg.small_support_perimeter_speed = v, .None => {} }
+    match cfg_f64(root, "small_support_perimeter_threshold") { .Some(v) => cfg.small_support_perimeter_threshold = v, .None => {} }
+    match cfg_f64(root, "filament_shrink") { .Some(v) => { cfg.filament_shrink = v; cfg.filament_shrink_set = true }, .None => {} }
+    match cfg_f64(root, "overhang_1_4_speed") { .Some(v) => cfg.overhang_1_4_speed = v, .None => {} }
+    match cfg_f64(root, "overhang_2_4_speed") { .Some(v) => cfg.overhang_2_4_speed = v, .None => {} }
+    match cfg_f64(root, "overhang_3_4_speed") { .Some(v) => cfg.overhang_3_4_speed = v, .None => {} }
+    match cfg_f64(root, "overhang_4_4_speed") { .Some(v) => cfg.overhang_4_4_speed = v, .None => {} }
+    match cfg_f64(root, "wave_bridge_speed") { .Some(v) => cfg.wave_bridge_speed = v, .None => {} }
+    match cfg_f64(root, "default_acceleration") { .Some(v) => cfg.default_acceleration = v, .None => {} }
+    match cfg_f64(root, "outer_wall_acceleration") { .Some(v) => cfg.outer_wall_acceleration = v, .None => {} }
+    match cfg_f64(root, "inner_wall_acceleration") { .Some(v) => cfg.inner_wall_acceleration = v, .None => {} }
+    match cfg_f64(root, "initial_layer_acceleration") { .Some(v) => cfg.initial_layer_acceleration = v, .None => {} }
+    match cfg_f64(root, "travel_acceleration") { .Some(v) => cfg.travel_acceleration = v, .None => {} }
+    match cfg_f64_over(root, "initial_layer_travel_acceleration", cfg.travel_acceleration) { .Some(v) => cfg.initial_layer_travel_acceleration = v, .None => {} }
+    match cfg_f64_over(root, "bridge_acceleration", cfg.outer_wall_acceleration) { .Some(v) => cfg.bridge_acceleration = v, .None => {} }
+    match cfg_f64_over(root, "sparse_infill_acceleration", cfg.default_acceleration) { .Some(v) => cfg.sparse_infill_acceleration = v, .None => {} }
+    match cfg_f64_over(root, "internal_solid_infill_acceleration", cfg.default_acceleration) { .Some(v) => cfg.internal_solid_infill_acceleration = v, .None => {} }
+    match cfg_f64(root, "top_surface_acceleration") { .Some(v) => cfg.top_surface_acceleration = v, .None => {} }
+    match cfg_f64(root, "default_jerk") { .Some(v) => cfg.default_jerk = v, .None => {} }
+    match cfg_f64(root, "outer_wall_jerk") { .Some(v) => cfg.outer_wall_jerk = v, .None => {} }
+    match cfg_f64(root, "inner_wall_jerk") { .Some(v) => cfg.inner_wall_jerk = v, .None => {} }
+    match cfg_f64(root, "initial_layer_jerk") { .Some(v) => cfg.initial_layer_jerk = v, .None => {} }
+    match cfg_f64(root, "travel_jerk") { .Some(v) => cfg.travel_jerk = v, .None => {} }
+    match cfg_f64_over(root, "initial_layer_travel_jerk", cfg.travel_jerk) { .Some(v) => cfg.initial_layer_travel_jerk = v, .None => {} }
+    match cfg_f64(root, "infill_jerk") { .Some(v) => cfg.infill_jerk = v, .None => {} }
+    match cfg_f64(root, "top_surface_jerk") { .Some(v) => cfg.top_surface_jerk = v, .None => {} }
+    match cfg_f64(root, "default_junction_deviation") { .Some(v) => cfg.default_junction_deviation = v, .None => {} }
+    match cfg_f64(root, "retract_restart_extra") { .Some(v) => cfg.retract_restart_extra = v, .None => {} }
+    match cfg_f64(root, "retract_before_wipe") { .Some(v) => cfg.retract_before_wipe = v, .None => {} }
+    match cfg_f64(root, "retract_after_wipe") { .Some(v) => cfg.retract_after_wipe = v, .None => {} }
+    match cfg_f64(root, "retract_length_toolchange") { .Some(v) => cfg.retract_length_toolchange = v, .None => {} }
+    match cfg_f64(root, "retract_restart_extra_toolchange") { .Some(v) => cfg.retract_restart_extra_toolchange = v, .None => {} }
+    match cfg_f64(root, "retract_lift_above") { .Some(v) => cfg.retract_lift_above = v, .None => {} }
+    match cfg_f64(root, "retract_lift_below") { .Some(v) => cfg.retract_lift_below = v, .None => {} }
+    match cfg_f64(root, "retraction_minimum_travel") { .Some(v) => cfg.retraction_minimum_travel = v, .None => {} }
+    match cfg_f64(root, "wipe_distance") { .Some(v) => cfg.wipe_distance = v, .None => {} }
+    match cfg_f64(root, "wipe_inward_distance") { .Some(v) => cfg.wipe_inward_distance = v, .None => {} }
+    match cfg_f64(root, "travel_slope") { .Some(v) => cfg.travel_slope = v, .None => {} }
+    match cfg_f64(root, "slow_down_layer_time") { .Some(v) => cfg.slow_down_layer_time = v, .None => {} }
+    match cfg_f64(root, "slow_down_min_speed") { .Some(v) => cfg.slow_down_min_speed = v, .None => {} }
+    match cfg_f64(root, "fan_cooling_layer_time") { .Some(v) => cfg.fan_cooling_layer_time = v, .None => {} }
+    match cfg_f64(root, "fan_max_speed") { .Some(v) => cfg.fan_max_speed = v, .None => {} }
+    match cfg_f64(root, "fan_min_speed") { .Some(v) => cfg.fan_min_speed = v, .None => {} }
+    match cfg_f64(root, "overhang_fan_speed") { .Some(v) => cfg.overhang_fan_speed = v, .None => {} }
+    match cfg_f64(root, "overhang_fan_threshold") { .Some(v) => cfg.overhang_fan_threshold = v, .None => {} }
+    match cfg_f64(root, "bridge_fan_speed") { .Some(v) => cfg.bridge_fan_speed = v, .None => {} }
+    match cfg_f64(root, "internal_bridge_fan_speed") { .Some(v) => cfg.internal_bridge_fan_speed = v, .None => {} }
+    match cfg_f64(root, "support_fan_speed") { .Some(v) => cfg.support_fan_speed = v, .None => {} }
+    match cfg_f64(root, "support_material_interface_fan_speed") { .Some(v) => cfg.support_material_interface_fan_speed = v, .None => {} }
+    match cfg_f64(root, "ironing_fan_speed") { .Some(v) => cfg.ironing_fan_speed = v, .None => {} }
+    match cfg_f64(root, "ironing_flow") { .Some(v) => cfg.ironing_flow = v, .None => {} }
+    match cfg_f64(root, "ironing_spacing") { .Some(v) => cfg.ironing_spacing = v, .None => {} }
+    match cfg_f64(root, "ironing_inset") { .Some(v) => cfg.ironing_inset = v, .None => {} }
+    match cfg_f64(root, "ironing_speed") { .Some(v) => cfg.ironing_speed = v, .None => {} }
+    match cfg_f64(root, "ironing_angle") { .Some(v) => cfg.ironing_angle = v, .None => {} }
+    match cfg_f64(root, "ironing_expansion") { .Some(v) => cfg.ironing_expansion = v, .None => {} }
+    match cfg_f64(root, "top_layer_direction") { .Some(v) => cfg.top_layer_direction = v, .None => {} }
+    match cfg_f64(root, "fuzzy_skin_thickness") { .Some(v) => cfg.fuzzy_skin_thickness = v, .None => {} }
+    match cfg_f64(root, "fuzzy_skin_point_distance") { .Some(v) => cfg.fuzzy_skin_point_distance = v, .None => {} }
+    match cfg_f64(root, "fuzzy_skin_scale") { .Some(v) => cfg.fuzzy_skin_scale = v, .None => {} }
+    match cfg_f64(root, "fuzzy_skin_persistence") { .Some(v) => cfg.fuzzy_skin_persistence = v, .None => {} }
+    match cfg_f64(root, "fuzzy_skin_ripples_per_layer") { .Some(v) => cfg.fuzzy_skin_ripples_per_layer = v, .None => {} }
+    match cfg_f64(root, "fuzzy_skin_ripple_offset") { .Some(v) => cfg.fuzzy_skin_ripple_offset = v, .None => {} }
+    match cfg_f64(root, "initial_layer_fan_speed") { .Some(v) => cfg.initial_layer_fan_speed = v, .None => {} }
+    match cfg_f64(root, "pressure_advance") { .Some(v) => cfg.pressure_advance = v, .None => {} }
+    match cfg_f64(root, "max_volumetric_extrusion_rate_slope") { .Some(v) => cfg.max_volumetric_extrusion_rate_slope = v, .None => {} }
+    match cfg_f64(root, "max_volumetric_extrusion_rate_slope_segment_length") { .Some(v) => cfg.max_volumetric_extrusion_rate_slope_segment_length = v, .None => {} }
+    match cfg_f64(root, "prime_tower_width") { .Some(v) => cfg.prime_tower_width = v, .None => {} }
+    match cfg_f64(root, "wipe_tower_x") { .Some(v) => cfg.wipe_tower_x = v, .None => {} }
+    match cfg_f64(root, "wipe_tower_y") { .Some(v) => cfg.wipe_tower_y = v, .None => {} }
+    match cfg_f64(root, "spiral_mode_max_xy_smoothing") { .Some(v) => cfg.spiral_mode_max_xy_smoothing = v, .None => {} }
+    match cfg_f64(root, "spiral_finishing_flow_ratio") { .Some(v) => cfg.spiral_finishing_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "spiral_starting_flow_ratio") { .Some(v) => cfg.spiral_starting_flow_ratio = v, .None => {} }
+    match cfg_f64(root, "arc_fitting_tolerance") { .Some(v) => cfg.arc_fitting_tolerance = v, .None => {} }
+    match cfg_f64(root, "max_travel_detour_distance") { .Some(v) => cfg.max_travel_detour_distance = v, .None => {} }
+    match cfg_f64(root, "scarf_angle_threshold") { .Some(v) => cfg.scarf_angle_threshold = v, .None => {} }
+    match cfg_f64(root, "scarf_overhang_threshold") { .Some(v) => cfg.scarf_overhang_threshold = v, .None => {} }
+    match cfg_f64(root, "seam_preferred_direction") { .Some(v) => cfg.seam_preferred_direction = v, .None => {} }
+    match cfg_f64(root, "seam_preferred_direction_jitter") { .Some(v) => cfg.seam_preferred_direction_jitter = v, .None => {} }
+    match cfg_f64(root, "z_offset") { .Some(v) => cfg.z_offset = v, .None => {} }
+    match cfg_f64_vec_nil(root, "filament_ironing_flow") { .Some(v) => cfg.filament_ironing_flow = v, .None => {} }
+    match cfg_f64_vec_nil(root, "filament_ironing_spacing") { .Some(v) => cfg.filament_ironing_spacing = v, .None => {} }
+    match cfg_f64_vec_nil(root, "filament_ironing_inset") { .Some(v) => cfg.filament_ironing_inset = v, .None => {} }
+    match cfg_f64_vec_nil(root, "filament_ironing_speed") { .Some(v) => cfg.filament_ironing_speed = v, .None => {} }
+
+    // ---- bools ----
+    match cfg_bool(root, "detect_narrow_internal_solid_infill") { .Some(v) => cfg.detect_narrow_internal_solid_infill = v, .None => {} }
+    match cfg_bool(root, "enable_support") { .Some(v) => cfg.enable_support = v, .None => {} }
+    match cfg_str(root, "ironing_type") { .Some(v) => cfg.ironing_type = v, .None => {} }
+    match cfg_str(root, "ironing_pattern") { .Some(v) => cfg.ironing_pattern = v, .None => {} }
+    match cfg_str(root, "fuzzy_skin") { .Some(v) => cfg.fuzzy_skin = v, .None => {} }
+    match cfg_str(root, "fuzzy_skin_mode") { .Some(v) => cfg.fuzzy_skin_mode = v, .None => {} }
+    match cfg_str(root, "fuzzy_skin_noise_type") { .Some(v) => cfg.fuzzy_skin_noise_type = v, .None => {} }
+    match cfg_str(root, "wall_sequence") { .Some(v) => cfg.wall_sequence_inner_outer = !(v == "outer wall/inner wall" || v == "outer"), .None => {} }
+    match cfg_bool(root, "precise_outer_wall") { .Some(v) => cfg.precise_outer_wall = v, .None => {} }
+    match cfg_bool(root, "detect_overhang_wall") { .Some(v) => cfg.detect_overhang_wall = v, .None => {} }
+    match cfg_bool(root, "detect_thin_wall") { .Some(v) => cfg.detect_thin_wall = v, .None => {} }
+    match cfg_str(root, "wall_direction") { .Some(v) => cfg.wall_direction_ccw = !(v == "cw" || v == "clockwise"), .None => {} }
+    match cfg_str(root, "ensure_vertical_shell_thickness") { .Some(v) => cfg.ensure_vertical_shell_thickness_all = (v == "ensure_all"), .None => {} }
+    match cfg_bool(root, "only_one_wall_top") { .Some(v) => cfg.only_one_wall_top = v, .None => {} }
+    match cfg_bool(root, "only_one_wall_first_layer") { .Some(v) => cfg.only_one_wall_first_layer = v, .None => {} }
+    match cfg_bool(root, "spiral_mode") { .Some(v) => cfg.spiral_mode = v, .None => {} }
+    match cfg_bool(root, "ironing_angle_fixed") { .Some(v) => cfg.ironing_angle_fixed = v, .None => {} }
+    match cfg_bool(root, "fuzzy_skin_first_layer") { .Some(v) => cfg.fuzzy_skin_first_layer = v, .None => {} }
+    match cfg_bool(root, "alternate_extra_wall") { .Some(v) => cfg.alternate_extra_wall = v, .None => {} }
+    match cfg_bool(root, "overhang_reverse") { .Some(v) => cfg.overhang_reverse = v, .None => {} }
+    match cfg_bool(root, "enable_prime_tower") { .Some(v) => cfg.enable_prime_tower = v, .None => {} }
+    match cfg_bool(root, "gcode_comments") { .Some(v) => cfg.gcode_comments = v, .None => {} }
+    match cfg_bool(root, "gcode_label_objects") { .Some(v) => cfg.gcode_label_objects = v, .None => {} }
+    match cfg_bool(root, "use_relative_e_distances") { .Some(v) => cfg.use_relative_e_distances = v, .None => {} }
+    match cfg_bool(root, "enable_arc_fitting") { .Some(v) => cfg.enable_arc_fitting = v, .None => {} }
+    match cfg_bool(root, "retract_after_outer_wall") { .Some(v) => cfg.retract_after_outer_wall = v, .None => {} }
+    match cfg_bool(root, "role_based_wipe_speed") { .Some(v) => cfg.role_based_wipe_speed = v, .None => {} }
+    match cfg_bool(root, "filament_wipe") { .Some(v) => { cfg.filament_wipe = v; cfg.filament_wipe_set = true }, .None => {} }
+    match cfg_bool(root, "filament_retract_when_changing_layer") { .Some(v) => { cfg.filament_retract_when_changing_layer = v; cfg.filament_retract_when_changing_layer_set = true }, .None => {} }
+    match cfg_bool(root, "filament_is_support") { .Some(v) => { cfg.filament_is_support = v; cfg.filament_is_support_set = true }, .None => {} }
+    match cfg_bool(root, "set_other_flow_ratios") { .Some(v) => cfg.set_other_flow_ratios = v, .None => {} }
+    match cfg_bool(root, "enable_volumetric_speeds") { .Some(v) => cfg.enable_volumetric_speeds = v, .None => {} }
+    match cfg_bool(root, "support_remove_small_overhang") { .Some(v) => cfg.support_remove_small_overhang = v, .None => {} }
+    match cfg_bool(root, "support_ironing") { .Some(v) => cfg.support_ironing = v, .None => {} }
+    match cfg_bool(root, "thick_bridges") { .Some(v) => cfg.thick_bridges = v, .None => {} }
+    match cfg_bool(root, "independent_support_layer_height") { .Some(v) => cfg.independent_support_layer_height = v, .None => {} }
+    match cfg_bool(root, "tree_support_auto_brim") { .Some(v) => cfg.tree_support_auto_brim = v, .None => {} }
+    match cfg_bool(root, "accel_to_decel_enable") { .Some(v) => cfg.accel_to_decel_enable = v, .None => {} }
+    match cfg_bool(root, "enable_overhang_speed") { .Some(v) => cfg.enable_overhang_speed = v, .None => {} }
+    match cfg_bool(root, "allow_overhang_speedup") { .Some(v) => cfg.allow_overhang_speedup = v, .None => {} }
+    match cfg_bool(root, "retract_when_changing_layer") { .Some(v) => cfg.retract_when_changing_layer = v, .None => {} }
+    match cfg_bool(root, "wipe") { .Some(v) => cfg.wipe = v, .None => {} }
+    match cfg_bool(root, "wipe_on_loops") { .Some(v) => cfg.wipe_on_loops = v, .None => {} }
+    match cfg_bool(root, "wipe_before_external_loop") { .Some(v) => cfg.wipe_before_external_loop = v, .None => {} }
+    match cfg_bool(root, "wipe_inward") { .Some(v) => cfg.wipe_inward = v, .None => {} }
+    match cfg_bool(root, "slow_down_for_layer_cooling") { .Some(v) => cfg.slow_down_for_layer_cooling = v, .None => {} }
+    match cfg_bool(root, "fan_always_on") { .Some(v) => cfg.fan_always_on = v, .None => {} }
+    match cfg_bool(root, "reduce_fan_stop_start_freq") { .Some(v) => cfg.reduce_fan_stop_start_freq = v, .None => {} }
+    match cfg_bool(root, "dont_slow_down_outer_wall") { .Some(v) => cfg.dont_slow_down_outer_wall = v, .None => {} }
+    match cfg_bool(root, "enable_overhang_bridge_fan") { .Some(v) => cfg.enable_overhang_bridge_fan = v, .None => {} }
+    match cfg_bool(root, "enable_pressure_advance") { .Some(v) => cfg.enable_pressure_advance = v, .None => {} }
+    match cfg_bool(root, "extrusion_rate_smoothing_external_perimeter_only") { .Some(v) => cfg.extrusion_rate_smoothing_external_perimeter_only = v, .None => {} }
+    match cfg_bool(root, "small_area_infill_flow_compensation") { .Some(v) => cfg.small_area_infill_flow_compensation = v, .None => {} }
+    match cfg_bool(root, "spiral_mode_smooth") { .Some(v) => cfg.spiral_mode_smooth = v, .None => {} }
+    match cfg_bool(root, "spiral_mode_filter_short_extrusions") { .Some(v) => cfg.spiral_mode_filter_short_extrusions = v, .None => {} }
+    match cfg_bool(root, "reduce_crossing_wall") { .Some(v) => cfg.reduce_crossing_wall = v, .None => {} }
+    match cfg_bool(root, "seam_slope_conditional") { .Some(v) => cfg.seam_slope_conditional = v, .None => {} }
+    match cfg_bool(root, "seam_slope_inner_walls") { .Some(v) => cfg.seam_slope_inner_walls = v, .None => {} }
+    match cfg_bool(root, "staggered_inner_seams") { .Some(v) => cfg.staggered_inner_seams = v, .None => {} }
+    match cfg_bool(root, "first_layer_infill_first") { .Some(v) => cfg.first_layer_infill_first = v, .None => {} }
+    match cfg_bool(root, "is_infill_first") { .Some(v) => cfg.is_infill_first = v, .None => {} }
+    match cfg_bool(root, "high_precision_gcode") { .Some(v) => cfg.high_precision_gcode = v, .None => {} }
+    match cfg_bool(root, "use_firmware_retraction") { .Some(v) => cfg.use_firmware_retraction = v, .None => {} }
+    match cfg_bool(root, "gcode_skip_config_block") { .Some(v) => cfg.gcode_skip_config_block = v, .None => {} }
+    match cfg_bool(root, "exclude_object") { .Some(v) => cfg.exclude_object = v, .None => {} }
+    match cfg_bool(root, "enable_pre_heating") { .Some(v) => cfg.enable_pre_heating = v, .None => {} }
+    match cfg_bool(root, "support_air_filtration") { .Some(v) => cfg.support_air_filtration = v, .None => {} }
+    match cfg_bool(root, "activate_chamber_temp_control") { .Some(v) => cfg.activate_chamber_temp_control = v, .None => {} }
+    match cfg_bool(root, "auxiliary_fan") { .Some(v) => cfg.auxiliary_fan = v, .None => {} }
+    match cfg_bool(root, "single_extruder_multi_material") { .Some(v) => cfg.single_extruder_multi_material = v, .None => {} }
+    match cfg_bool(root, "manual_filament_change") { .Some(v) => cfg.manual_filament_change = v, .None => {} }
+    match cfg_bool(root, "is_imex") { .Some(v) => cfg.is_imex = v, .None => {} }
+    match cfg_bool(root, "handle_hotend_as_extruder") { .Some(v) => cfg.handle_hotend_as_extruder = v, .None => {} }
+    match cfg_bool(root, "gcode_overhangs") { .Some(v) => cfg.gcode_overhangs = v, .None => {} }
+    match cfg_bool(root, "enable_timelapse") { .Some(v) => cfg.enable_timelapse = v, .None => {} }
+    match cfg_bool(root, "gcode_thumbnails") { .Some(v) => cfg.gcode_thumbnails = v, .None => {} }
+    match cfg_bool(root, "enable_wrapping_detection") { .Some(v) => cfg.enable_wrapping_detection = v, .None => {} }
+    match cfg_bool(root, "scan_first_layer") { .Some(v) => cfg.scan_first_layer = v, .None => {} }
+
+    // ---- u64 ----
+    match cfg_u64(root, "top_shell_layers") { .Some(v) => cfg.top_shell_layers = v, .None => {} }
+    match cfg_u64(root, "top_surface_filament_id") { .Some(v) => cfg.top_surface_filament_id = v, .None => {} }
+    match cfg_u64(root, "fuzzy_skin_octaves") { .Some(v) => cfg.fuzzy_skin_octaves = v, .None => {} }
+    match cfg_u64(root, "fuzzy_skin_layers_between_ripple_offset") { .Some(v) => cfg.fuzzy_skin_layers_between_ripple_offset = v, .None => {} }
+    match cfg_u64(root, "bottom_shell_layers") { .Some(v) => cfg.bottom_shell_layers = v, .None => {} }
+    match cfg_u64(root, "wall_loops") { .Some(v) => cfg.wall_loops = v, .None => {} }
+    match cfg_u64(root, "raft_layers") { .Some(v) => cfg.raft_layers = v, .None => {} }
+    match cfg_u64(root, "skirt_loops") { .Some(v) => cfg.skirt_loops = v, .None => {} }
+    match cfg_u64(root, "skirt_height") { .Some(v) => cfg.skirt_height = v, .None => {} }
+    match cfg_u64(root, "support_interface_top_layers") { .Some(v) => cfg.support_interface_top_layers = v, .None => {} }
+    match cfg_u64(root, "enforce_support_layers") { .Some(v) => cfg.enforce_support_layers = v, .None => {} }
+    match cfg_u64(root, "tree_support_wall_count") { .Some(v) => cfg.tree_support_wall_count = v, .None => {} }
+    match cfg_u64(root, "full_fan_speed_layer") { .Some(v) => cfg.full_fan_speed_layer = v, .None => {} }
+    match cfg_u64(root, "close_fan_the_first_x_layers") { .Some(v) => cfg.close_fan_the_first_x_layers = v, .None => {} }
+    match cfg_u64(root, "disable_fan_first_layers") { .Some(v) => cfg.disable_fan_first_layers = v, .None => {} }
+    match cfg_u64(root, "additional_cooling_fan_speed") { .Some(v) => cfg.additional_cooling_fan_speed = v, .None => {} }
+    match cfg_u64(root, "part_cooling_fan_min_pwm") { .Some(v) => cfg.part_cooling_fan_min_pwm = v, .None => {} }
+    match cfg_u64(root, "seam_placement_strategy") { .Some(v) => cfg.seam_placement_strategy = v, .None => {} }
+    match cfg_u64(root, "print_sequence") { .Some(v) => cfg.print_sequence = v, .None => {} }
+    match cfg_u64(root, "timelapse_type") { .Some(v) => cfg.timelapse_type = v, .None => {} }
+    match cfg_u64(root, "wrapping_detection_layers") { .Some(v) => cfg.wrapping_detection_layers = v, .None => {} }
+    match cfg_u64(root, "curr_bed_type") { .Some(v) => cfg.curr_bed_type = v, .None => {} }
+    match cfg_u64(root, "bed_temperature_formula") { .Some(v) => cfg.bed_temperature_formula = v, .None => {} }
+    match cfg_u64(root, "enable_power_loss_recovery") { .Some(v) => cfg.enable_power_loss_recovery = v, .None => {} }
+    match cfg_u64(root, "wall_distribution_count") { .Some(v) => cfg.wall_distribution_count = v.to_i64(), .None => {} }
+
+    // ---- vectors ----
+    match cfg_f64_vec(root, "printable_area") { .Some(v) => cfg.printable_area = v, .None => {} }
+    match cfg_f64_vec(root, "extruder_offset") { .Some(v) => if v.len() >= 2 { cfg.extruder_offset_x = v[0]; cfg.extruder_offset_y = v[1] }, .None => {} }
+    match cfg_u32_vec(root, "filament_map") { .Some(v) => cfg.filament_map = v, .None => {} }
+    match cfg_u32_vec(root, "physical_extruder_map") { .Some(v) => cfg.physical_extruder_map = v, .None => {} }
+    match cfg_i64_vec(root, "filament_nozzle_map") { .Some(v) => cfg.filament_nozzle_map = v, .None => {} }
+    match cfg_f64_vec(root, "filament_diameter") { .Some(v) => if v.len() > 0 { cfg.filament_count = v.len() }, .None => {} }
+    match cfg_f64_vec(root, "cool_plate_temp") { .Some(v) => cfg.cool_plate_temp = v, .None => {} }
+    match cfg_f64_vec(root, "cool_plate_temp_initial_layer") { .Some(v) => cfg.cool_plate_temp_initial_layer = v, .None => {} }
+    match cfg_f64_vec(root, "eng_plate_temp") { .Some(v) => cfg.eng_plate_temp = v, .None => {} }
+    match cfg_f64_vec(root, "eng_plate_temp_initial_layer") { .Some(v) => cfg.eng_plate_temp_initial_layer = v, .None => {} }
+    match cfg_f64_vec(root, "textured_plate_temp") { .Some(v) => cfg.textured_plate_temp = v, .None => {} }
+    match cfg_f64_vec(root, "textured_plate_temp_initial_layer") { .Some(v) => cfg.textured_plate_temp_initial_layer = v, .None => {} }
+    match cfg_f64_vec(root, "textured_cool_plate_temp") { .Some(v) => cfg.textured_cool_plate_temp = v, .None => {} }
+    match cfg_f64_vec(root, "textured_cool_plate_temp_initial_layer") { .Some(v) => cfg.textured_cool_plate_temp_initial_layer = v, .None => {} }
+    match cfg_f64_vec(root, "supertack_plate_temp") { .Some(v) => cfg.supertack_plate_temp = v, .None => {} }
+    match cfg_f64_vec(root, "supertack_plate_temp_initial_layer") { .Some(v) => cfg.supertack_plate_temp_initial_layer = v, .None => {} }
+    match cfg_f64_vec(root, "filament_flush_temp") { .Some(v) => cfg.filament_flush_temp = v, .None => {} }
+    match cfg_f64_vec(root, "filament_flush_temp_fast") { .Some(v) => cfg.filament_flush_temp_fast = v, .None => {} }
+    match cfg_f64_vec(root, "filament_flush_volumetric_speed") { .Some(v) => cfg.filament_flush_volumetric_speed = v, .None => {} }
+    match cfg_f64_vec(root, "nozzle_temperature_range_high") { .Some(v) => cfg.nozzle_temperature_range_high = v, .None => {} }
+
+    // ---- support bottom interface layers (can be -1) ----
+    match cfg_f64(root, "support_interface_bottom_layers") { .Some(v) => cfg.support_interface_bottom_layers = v.to_i64(), .None => {} }
+
+    cfg.arachne = arachne_config_for_layer(cfg, 1u64, cfg.layer_height, false)
+    cfg.support_params = build_support_params(cfg)
+}
+
+/// Build orca.support.SupportParams from the parsed pipeline config.
+pub fn build_support_params(cfg: PipelineConfig) -> orca.support.SupportParams {
+    let style = parse_support_style(cfg.support_style)
+    let stype = parse_support_type(cfg.support_type)
+    let p = orca.support.SupportParams.creality(style, stype)
+    p.layer_height = cfg.layer_height
+    p.first_layer_height = cfg.first_layer_height
+    p.line_width = cfg.line_width
+    p.outer_wall_line_width = cfg.outer_wall_line_width
+    p.inner_wall_line_width = cfg.inner_wall_line_width
+    p.support_line_width = cfg.support_line_width
+    p.initial_layer_line_width = cfg.initial_layer_line_width
+    p.nozzle_diameter = cfg.nozzle_diameter
+    p.support_top_z_distance = cfg.support_top_z_distance
+    p.support_bottom_z_distance = cfg.support_bottom_z_distance
+    p.support_interface_top_layers = cfg.support_interface_top_layers
+    p.support_interface_bottom_layers = cfg.support_interface_bottom_layers
+    p.support_base_pattern_spacing = cfg.support_base_pattern_spacing
+    p.support_interface_spacing = cfg.support_interface_spacing
+    p.support_bottom_interface_spacing = cfg.support_bottom_interface_spacing
+    p.support_angle_deg = cfg.support_angle_deg
+    p.support_threshold_angle = cfg.support_threshold_angle
+    p.support_expansion = cfg.support_expansion
+    p.support_object_xy_distance = cfg.support_object_xy_distance
+    p.support_object_first_layer_gap = cfg.support_object_first_layer_gap
+    p.support_remove_small_overhang = cfg.support_remove_small_overhang
+    p.raft_first_layer_density = cfg.raft_first_layer_density
+    p.raft_first_layer_expansion = cfg.raft_first_layer_expansion
+    p.raft_layers = cfg.raft_layers
+    p.bridge_flow_ratio = cfg.bridge_flow
+    p.thick_bridges = cfg.thick_bridges
+    p.support_ironing = cfg.support_ironing
+    p.independent_support_layer_height = cfg.independent_support_layer_height
+    p.min_layer_height = cfg.min_layer_height
+    p.max_layer_height = cfg.max_layer_height
+    p.enforce_support_layers = cfg.enforce_support_layers
+    p.tree_support_wall_count = cfg.tree_support_wall_count
+    p.tree_support_branch_diameter_organic = cfg.tree_support_branch_diameter_organic
+    p.tree_support_branch_distance_organic = cfg.tree_support_branch_distance_organic
+    p.tree_support_branch_angle_organic_deg = cfg.tree_support_branch_angle_organic_deg
+    p.tree_support_tip_diameter = cfg.tree_support_tip_diameter
+    p.tree_support_top_rate = cfg.tree_support_top_rate
+    p.tree_support_branch_diameter = cfg.tree_support_branch_diameter
+    p.tree_support_branch_angle_deg = cfg.tree_support_branch_angle_deg
+    p.tree_support_branch_distance = cfg.tree_support_branch_distance
+    p.tree_support_angle_slow_deg = cfg.tree_support_angle_slow_deg
+    p.tree_support_branch_diameter_angle_deg = cfg.tree_support_branch_diameter_angle_deg
+    p.tree_support_bp_diameter = cfg.tree_support_bp_diameter
+    p.tree_support_auto_brim = cfg.tree_support_auto_brim
+    p.tree_support_brim_width = cfg.tree_support_brim_width
+    p.filament_flow_ratio = cfg.filament_flow_ratio
+    p.support_style = style
+    p.support_type = stype
+    p
+}
+
+/// Build the per-layer Arachne config from the parsed pipeline config.
+/// Mirrors PerimeterGenerator::process_arachne: first layer uses
+/// initial_layer_line_width for every flow; later layers use the role widths.
+pub fn arachne_config_for_layer(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, is_top_or_bottom: bool) -> orca.arachne.ArachneConfig {
+    let first = layer_idx == 0u64
+    let ext_width = if first { cfg.initial_layer_line_width } else { cfg.outer_wall_line_width }
+    let per_width = if first { cfg.initial_layer_line_width } else { cfg.inner_wall_line_width }
+    let ext_spacing = orca.infill.flow_spacing(ext_width, layer_height)
+    let per_spacing = orca.infill.flow_spacing(per_width, layer_height)
+    let precise = cfg.precise_outer_wall && cfg.wall_sequence_inner_outer
+    let wall_0_inset = if precise { -(ext_width * 0.5 - ext_spacing * 0.5) } else { 0.0 }
+    orca.arachne.ArachneConfig {
+        bead_width_0: ext_spacing
+        bead_width_x: per_spacing
+        inset_count: cfg.wall_loops.to_i64()
+        wall_0_inset: wall_0_inset
+        layer_height: layer_height
+        min_bead_width: cfg.min_bead_width
+        min_feature_size: cfg.min_feature_size
+        min_length_factor: 0.5
+        wall_transition_length: cfg.wall_transition_length
+        wall_transition_angle: cfg.wall_transition_angle
+        wall_transition_filter_deviation: cfg.wall_transition_filter_deviation
+        wall_distribution_count: cfg.wall_distribution_count
+        is_top_or_bottom_layer: is_top_or_bottom
+        keep_last_printed_line: false
+        wall_maximum_resolution: cfg.wall_maximum_resolution
+        wall_maximum_deviation: cfg.wall_maximum_deviation
+    }
+}
+
+fn parse_brim_type(s: str) -> orca.slice.BrimType {
+    let t = s.trim()
+    if t == "no_brim" { return .NoBrim }
+    if t == "outer_only" { return .OuterOnly }
+    if t == "inner_only" { return .InnerOnly }
+    if t == "outer_and_inner" { return .OuterAndInner }
+    if t == "auto_brim" { return .AutoBrim }
+    if t == "brim_ears" { return .BrimEars }
+    if t == "painted" { return .Painted }
+    if t == "leading_edge_only" { return .OuterOnly }
+    .OuterOnly
+}
+
+fn material_adhesion(filament_type: str) -> f64 {
+    let t = filament_type.trim()
+    if t == "TPU" || t == "FLEX" || t == "TPS" { return 0.5 }
+    if t == "PET" || t == "PETG" || t == "PCTG" || t == "PET-CF" || t == "PET-GF" || t == "PETG-CF" || t == "PETG-GF" { return 2.0 }
+    1.0
+}
+
+fn material_thermal_length(filament_type: str) -> f64 {
+    let t = filament_type.trim()
+    if t == "TPU" || t == "FLEX" || t == "TPS" { return 1000.0 }
+    if t == "PC" || t == "PC-ABS" || t == "PC-CF" || t == "PC-PBT" { return 40.0 }
+    if t == "ABS" || t == "ABS-CF" || t == "ABS-GF" || t == "ASA" || t == "ASA-CF" || t == "ASA-GF" || t == "ASA-AERO" || t == "PET" || t == "PET-CF" || t == "PET-GF" || t == "PETG" || t == "PETG-CF" || t == "PETG-GF" || t == "PA" || t == "PA-CF" || t == "PA-GF" || t == "PA6" || t == "PA6-CF" || t == "PA6-GF" || t == "PA11" || t == "PA11-CF" || t == "PA11-GF" || t == "PA12" || t == "PA12-CF" || t == "PA12-GF" { return 100.0 }
+    200.0
+}
+
+fn max_print_speed(cfg: PipelineConfig) -> f64 {
+    let m = cfg.inner_wall_speed
+    if cfg.outer_wall_speed > m { m = cfg.outer_wall_speed }
+    if cfg.sparse_infill_speed > m { m = cfg.sparse_infill_speed }
+    if cfg.internal_solid_infill_speed > m { m = cfg.internal_solid_infill_speed }
+    if cfg.top_surface_speed > m { m = cfg.top_surface_speed }
+    if cfg.support_speed > m { m = cfg.support_speed }
+    m
+}
+
+/// Build the slice PrintConfig from the parsed pipeline config.
+pub fn slice_config(cfg: PipelineConfig) -> orca.slice.PrintConfig {
+    let sb = orca.slice.SkirtBrimConfig {
+        skirt_loops: cfg.skirt_loops
+        skirt_distance: cfg.skirt_distance
+        skirt_height: cfg.skirt_height
+        skirt_type: .Combined
+        skirt_start_angle: -135.0
+        min_skirt_length: 0.0
+        brim_type: parse_brim_type(cfg.brim_type)
+        brim_width: cfg.brim_width
+        brim_object_gap: cfg.brim_object_gap
+        brim_flow_ratio: cfg.brim_flow_ratio
+        initial_layer_line_width: cfg.initial_layer_line_width
+        line_width: cfg.line_width
+        nozzle_diameter: cfg.nozzle_diameter
+        first_layer_height: cfg.first_layer_height
+        layer_height: cfg.layer_height
+        resolution: cfg.resolution
+        model_height: 0.0
+        filament_adhesion: material_adhesion(cfg.filament_type)
+        thermal_length: material_thermal_length(cfg.filament_type)
+        max_speed: max_print_speed(cfg)
+    }
+    let wt = orca.slice.WipeTowerConfig {
+        wipe_tower_x: cfg.wipe_tower_x
+        wipe_tower_y: cfg.wipe_tower_y
+        prime_tower_width: cfg.prime_tower_width
+        wipe_tower_rotation_angle: 0.0
+        prime_tower_brim_width: 3.0
+        prime_tower_infill_gap_percent: 150.0
+        wipe_tower_rib_width: 8.0
+        wipe_tower_extra_rib_length: 0.0
+        wipe_tower_cone_angle: 30.0
+        prime_tower_flat_ironing: false
+        prime_tower_line_width: 0.0
+        nozzle_diameter: cfg.nozzle_diameter
+        layer_height: cfg.layer_height
+        first_layer_height: cfg.first_layer_height
+        wipe_tower_height: 0.0
+        prime_volume: 45.0
+        wipe_tower_wall_type_rib: true
+        wipe_tower_fillet_wall: true
+        wipe_tower_skip_points: true
+        wipe_tower_bridging: 10.0
+        prime_tower_enable_framework: false
+        wipe_tower_extra_flow: 1.0
+        wipe_tower_max_purge_speed: 90.0
+    }
+    orca.slice.PrintConfig {
+        layer_height: cfg.layer_height
+        first_layer_height: cfg.first_layer_height
+        nozzle_diameter: cfg.nozzle_diameter
+        line_width: cfg.line_width
+        initial_layer_line_width: cfg.initial_layer_line_width
+        outer_wall_line_width: cfg.outer_wall_line_width
+        inner_wall_line_width: cfg.inner_wall_line_width
+        internal_solid_infill_line_width: cfg.internal_solid_infill_line_width
+        top_surface_line_width: cfg.top_surface_line_width
+        wall_loops: cfg.wall_loops
+        precise_outer_wall: cfg.precise_outer_wall
+        wall_sequence_inner_outer: cfg.wall_sequence_inner_outer
+        detect_overhang_wall: cfg.detect_overhang_wall
+        detect_thin_wall: cfg.detect_thin_wall
+        gap_fill_enabled: cfg.gap_fill_enabled
+        filter_out_gap_fill: cfg.filter_out_gap_fill
+        infill_wall_overlap_percent: cfg.infill_wall_overlap_percent
+        top_bottom_infill_wall_overlap_percent: cfg.top_bottom_infill_wall_overlap_percent
+        wall_direction_ccw: cfg.wall_direction_ccw
+        resolution: cfg.resolution
+        sparse_infill_density: cfg.gcode.sparse_infill_density * 100.0
+        raft_layers: cfg.raft_layers
+        only_one_wall_top: cfg.only_one_wall_top
+        only_one_wall_first_layer: cfg.only_one_wall_first_layer
+        spiral_mode: cfg.spiral_mode
+        alternate_extra_wall: cfg.alternate_extra_wall
+        overhang_reverse: cfg.overhang_reverse
+        bridge_line_width: cfg.bridge_line_width
+        bridge_flow: cfg.bridge_flow
+        top_shell_layers: cfg.top_shell_layers
+        bottom_shell_layers: cfg.bottom_shell_layers
+        top_shell_thickness: cfg.top_shell_thickness
+        bottom_shell_thickness: cfg.bottom_shell_thickness
+        ensure_vertical_shell_thickness_all: cfg.ensure_vertical_shell_thickness_all
+        minimum_sparse_infill_area: cfg.minimum_sparse_infill_area
+        slice_closing_radius: cfg.slice_closing_radius
+        skirt_brim: sb
+        wipe_tower: wt
+        enable_prime_tower: cfg.enable_prime_tower
+        enable_support: cfg.enable_support
+        filament_count: cfg.filament_count
+        filament_flow_ratio: cfg.filament_flow_ratio
+        fuzzy: orca.slice.FuzzySkinConfig {
+            skin_type: cfg.fuzzy_skin.clone()
+            thickness: cfg.fuzzy_skin_thickness
+            point_distance: cfg.fuzzy_skin_point_distance
+            first_layer: cfg.fuzzy_skin_first_layer
+            mode: cfg.fuzzy_skin_mode.clone()
+            noise_type: cfg.fuzzy_skin_noise_type.clone()
+            noise_scale: cfg.fuzzy_skin_scale
+            noise_octaves: cfg.fuzzy_skin_octaves
+            noise_persistence: cfg.fuzzy_skin_persistence
+            ripples_per_layer: cfg.fuzzy_skin_ripples_per_layer
+            ripple_offset: cfg.fuzzy_skin_ripple_offset
+            layers_between_ripple_offset: cfg.fuzzy_skin_layers_between_ripple_offset
+            layer_id: 0i64
+        }
+    }
+}
+
+/// Build the GCodeConfig from the parsed pipeline config.
+pub fn gcode_config(move cfg: PipelineConfig) -> orca.gcode.GCodeConfig {
+    let gc = move cfg.gcode
+    gc.gcode_flavor = parse_flavor(cfg.gcode_flavor)
+    gc.is_bbl_machine = cfg.is_bbl_machine
+    gc.scan_first_layer = cfg.scan_first_layer
+    gc.use_relative_e_distances = cfg.use_relative_e_distances
+    gc.high_precision_gcode = cfg.high_precision_gcode
+    gc.gcode_comments = cfg.gcode_comments
+    gc.resolution = cfg.resolution
+    gc.z_offset = cfg.z_offset
+    gc.use_firmware_retraction = cfg.use_firmware_retraction
+    gc.emit_machine_limits_to_gcode = true
+    gc.gcode_label_objects = cfg.gcode_label_objects
+    gc.gcode_skip_config_block = cfg.gcode_skip_config_block
+    gc.exclude_object = cfg.exclude_object
+    gc.enable_power_loss_recovery = cfg.enable_power_loss_recovery.to_u32()
+    gc.enable_pre_heating = cfg.enable_pre_heating
+    gc.support_air_filtration = cfg.support_air_filtration
+    gc.activate_chamber_temp_control = cfg.activate_chamber_temp_control
+    gc.chamber_temperature = [cfg.chamber_temperature]
+    gc.auxiliary_fan = cfg.auxiliary_fan
+    gc.part_cooling_fan_min_pwm = cfg.part_cooling_fan_min_pwm.to_u32()
+    gc.single_extruder_multi_material = cfg.single_extruder_multi_material
+    gc.manual_filament_change = cfg.manual_filament_change
+    gc.is_imex = cfg.is_imex
+    gc.filament_map = cfg.filament_map
+    gc.physical_extruder_map = cfg.physical_extruder_map
+    gc.filament_nozzle_map = cfg.filament_nozzle_map
+    gc.handle_hotend_as_extruder = cfg.handle_hotend_as_extruder
+    gc.curr_bed_type = cfg.curr_bed_type.to_u32()
+    gc.bed_temperature_formula = cfg.bed_temperature_formula.to_u32()
+    gc.hot_plate_temp = [cfg.hot_plate_temp]
+    gc.hot_plate_temp_initial_layer = [cfg.hot_plate_temp_initial_layer]
+    gc.cool_plate_temp = cfg.cool_plate_temp
+    gc.cool_plate_temp_initial_layer = cfg.cool_plate_temp_initial_layer
+    gc.eng_plate_temp = cfg.eng_plate_temp
+    gc.eng_plate_temp_initial_layer = cfg.eng_plate_temp_initial_layer
+    gc.textured_plate_temp = cfg.textured_plate_temp
+    gc.textured_plate_temp_initial_layer = cfg.textured_plate_temp_initial_layer
+    gc.textured_cool_plate_temp = cfg.textured_cool_plate_temp
+    gc.textured_cool_plate_temp_initial_layer = cfg.textured_cool_plate_temp_initial_layer
+    gc.supertack_plate_temp = cfg.supertack_plate_temp
+    gc.supertack_plate_temp_initial_layer = cfg.supertack_plate_temp_initial_layer
+    gc.nozzle_temperature = [cfg.nozzle_temperature]
+    gc.nozzle_temperature_initial_layer = [cfg.nozzle_temperature_initial_layer]
+    gc.printable_area = cfg.printable_area
+    gc.printable_height = cfg.printable_height
+    gc.extruder_offset_x = [cfg.extruder_offset_x]
+    gc.extruder_offset_y = [cfg.extruder_offset_y]
+    gc.machine_max_acceleration_extruding = [cfg.machine_max_acceleration_extruding]
+    gc.machine_max_acceleration_retracting = [cfg.machine_max_acceleration_retracting]
+    gc.machine_max_acceleration_travel = [cfg.machine_max_acceleration_travel]
+    gc.machine_max_acceleration_x = [cfg.machine_max_acceleration_x]
+    gc.machine_max_acceleration_y = [cfg.machine_max_acceleration_y]
+    gc.machine_max_acceleration_z = [cfg.machine_max_acceleration_z]
+    gc.machine_max_acceleration_e = [cfg.machine_max_acceleration_e]
+    gc.machine_max_speed_x = [cfg.machine_max_speed_x]
+    gc.machine_max_speed_y = [cfg.machine_max_speed_y]
+    gc.machine_max_speed_z = [cfg.machine_max_speed_z]
+    gc.machine_max_speed_e = [cfg.machine_max_speed_e]
+    gc.machine_max_jerk_x = [cfg.machine_max_jerk_x]
+    gc.machine_max_jerk_y = [cfg.machine_max_jerk_y]
+    gc.machine_max_jerk_z = [cfg.machine_max_jerk_z]
+    gc.machine_max_jerk_e = [cfg.machine_max_jerk_e]
+    gc.machine_max_junction_deviation = [cfg.machine_max_junction_deviation]
+    gc.machine_load_filament_time = cfg.machine_load_filament_time
+    gc.machine_unload_filament_time = cfg.machine_unload_filament_time
+    gc.machine_tool_change_time = cfg.machine_tool_change_time
+    gc.accel_to_decel_enable = cfg.accel_to_decel_enable
+    gc.accel_to_decel_factor = cfg.accel_to_decel_factor
+    gc.travel_speed = [cfg.travel_speed]
+    gc.initial_layer_travel_speed = [cfg.initial_layer_travel_speed]
+    gc.travel_speed_z = [cfg.travel_speed_z]
+    gc.outer_wall_speed = [cfg.outer_wall_speed]
+    gc.inner_wall_speed = [cfg.inner_wall_speed]
+    gc.sparse_infill_speed = [cfg.sparse_infill_speed]
+    gc.internal_solid_infill_speed = [cfg.internal_solid_infill_speed]
+    gc.top_surface_speed = [cfg.top_surface_speed]
+    gc.initial_layer_speed = [cfg.initial_layer_speed]
+    gc.initial_layer_infill_speed = [cfg.initial_layer_infill_speed]
+    gc.gap_infill_speed = [cfg.gap_infill_speed]
+    gc.bridge_speed = [cfg.bridge_speed]
+    gc.support_speed = [cfg.support_speed]
+    gc.support_interface_speed = [cfg.support_interface_speed]
+    gc.small_perimeter_speed = [cfg.small_perimeter_speed]
+    gc.small_perimeter_threshold = [cfg.small_perimeter_threshold]
+    gc.small_support_perimeter_speed = [cfg.small_support_perimeter_speed]
+    gc.small_support_perimeter_threshold = [cfg.small_support_perimeter_threshold]
+    gc.internal_bridge_speed = [cfg.internal_bridge_speed]
+    gc.filament_shrink = [cfg.filament_shrink]
+    gc.enable_overhang_speed = [cfg.enable_overhang_speed]
+    gc.allow_overhang_speedup = [cfg.allow_overhang_speedup]
+    gc.overhang_1_4_speed = [cfg.overhang_1_4_speed]
+    gc.overhang_2_4_speed = [cfg.overhang_2_4_speed]
+    gc.overhang_3_4_speed = [cfg.overhang_3_4_speed]
+    gc.overhang_4_4_speed = [cfg.overhang_4_4_speed]
+    gc.wave_bridge_speed = [cfg.wave_bridge_speed]
+    gc.default_acceleration = [cfg.default_acceleration]
+    gc.outer_wall_acceleration = [cfg.outer_wall_acceleration]
+    gc.inner_wall_acceleration = [cfg.inner_wall_acceleration]
+    gc.initial_layer_acceleration = [cfg.initial_layer_acceleration]
+    gc.travel_acceleration = [cfg.travel_acceleration]
+    gc.initial_layer_travel_acceleration = [cfg.initial_layer_travel_acceleration]
+    gc.bridge_acceleration = [cfg.bridge_acceleration]
+    gc.sparse_infill_acceleration = [cfg.sparse_infill_acceleration]
+    gc.internal_solid_infill_acceleration = [cfg.internal_solid_infill_acceleration]
+    gc.top_surface_acceleration = [cfg.top_surface_acceleration]
+    gc.default_jerk = [cfg.default_jerk]
+    gc.outer_wall_jerk = [cfg.outer_wall_jerk]
+    gc.inner_wall_jerk = [cfg.inner_wall_jerk]
+    gc.initial_layer_jerk = [cfg.initial_layer_jerk]
+    gc.travel_jerk = [cfg.travel_jerk]
+    gc.initial_layer_travel_jerk = [cfg.initial_layer_travel_jerk]
+    gc.infill_jerk = [cfg.infill_jerk]
+    gc.top_surface_jerk = [cfg.top_surface_jerk]
+    gc.default_junction_deviation = [cfg.default_junction_deviation]
+    gc.retraction_length = [cfg.retraction_length]
+    gc.retraction_speed = [cfg.retraction_speed]
+    gc.deretraction_speed = [cfg.deretraction_speed]
+    gc.retract_restart_extra = [cfg.retract_restart_extra]
+    gc.retract_before_wipe = [cfg.retract_before_wipe]
+    gc.retract_after_wipe = [cfg.retract_after_wipe]
+    gc.retract_length_toolchange = [cfg.retract_length_toolchange]
+    gc.retract_restart_extra_toolchange = [cfg.retract_restart_extra_toolchange]
+    gc.retract_lift_above = [cfg.retract_lift_above]
+    gc.retract_lift_below = [cfg.retract_lift_below]
+    gc.retract_lift_enforce = [parse_lift_enforce(cfg.retract_lift_enforce)]
+    gc.z_hop = [cfg.z_hop]
+    gc.z_hop_types = [parse_zhop(cfg.z_hop_types)]
+    gc.retract_when_changing_layer = [cfg.retract_when_changing_layer]
+    gc.retraction_minimum_travel = [cfg.retraction_minimum_travel]
+    gc.retract_after_outer_wall = cfg.retract_after_outer_wall
+    gc.reduce_infill_retraction = true
+    gc.wipe = [cfg.wipe]
+    gc.wipe_distance = [cfg.wipe_distance]
+    gc.wipe_speed = cfg.wipe_speed
+    gc.wipe_on_loops = cfg.wipe_on_loops
+    gc.wipe_before_external_loop = cfg.wipe_before_external_loop
+    gc.wipe_inward = cfg.wipe_inward
+    gc.wipe_inward_distance = cfg.wipe_inward_distance
+    gc.role_based_wipe_speed = cfg.role_based_wipe_speed
+    gc.travel_slope = cfg.travel_slope
+    gc.filament_retraction_length = if cfg.filament_retraction_length_set { [cfg.filament_retraction_length] } else { [-1.0] }
+    gc.filament_retraction_speed = if cfg.filament_retraction_speed_set { [cfg.filament_retraction_speed] } else { [-1.0] }
+    gc.filament_deretraction_speed = if cfg.filament_deretraction_speed_set { [cfg.filament_deretraction_speed] } else { [-1.0] }
+    gc.filament_retract_restart_extra = if cfg.filament_retract_restart_extra_set { [cfg.filament_retract_restart_extra] } else { [-1.0] }
+    gc.filament_retract_before_wipe = if cfg.filament_retract_before_wipe_set { [cfg.filament_retract_before_wipe] } else { [-1.0] }
+    gc.filament_retract_after_wipe = if cfg.filament_retract_after_wipe_set { [cfg.filament_retract_after_wipe] } else { [-1.0] }
+    gc.filament_retract_lift_above = if cfg.filament_retract_lift_above_set { [cfg.filament_retract_lift_above] } else { [-1.0] }
+    gc.filament_retract_lift_below = if cfg.filament_retract_lift_below_set { [cfg.filament_retract_lift_below] } else { [-1.0] }
+    gc.filament_retract_lift_enforce = [parse_lift_enforce(cfg.filament_retract_lift_enforce)]
+    gc.filament_z_hop = if cfg.filament_z_hop_set { [cfg.filament_z_hop] } else { [-1.0] }
+    gc.filament_z_hop_types = if cfg.filament_z_hop_types_set { [parse_zhop(cfg.filament_z_hop_types)] } else { [.Auto] }
+    gc.filament_retract_when_changing_layer = if cfg.filament_retract_when_changing_layer_set { [cfg.filament_retract_when_changing_layer] } else { [] }
+    gc.filament_retraction_minimum_travel = if cfg.filament_retraction_minimum_travel_set { [cfg.filament_retraction_minimum_travel] } else { [-1.0] }
+    gc.filament_wipe = if cfg.filament_wipe_set { [cfg.filament_wipe] } else { [] }
+    gc.filament_wipe_distance = if cfg.filament_wipe_distance_set { [cfg.filament_wipe_distance] } else { [-1.0] }
+    gc.filament_diameter = [cfg.filament_diameter]
+    gc.filament_flow_ratio = [cfg.filament_flow_ratio]
+    gc.filament_density = [cfg.filament_density]
+    gc.filament_cost = [cfg.filament_cost]
+    gc.filament_type = [cfg.filament_type]
+    gc.filament_colour = [cfg.filament_colour]
+    gc.filament_max_volumetric_speed = [cfg.filament_max_volumetric_speed]
+    gc.filament_max_external_volumetric_speed = [cfg.filament_max_external_volumetric_speed]
+    gc.filament_flush_temp = cfg.filament_flush_temp
+    gc.filament_flush_temp_fast = cfg.filament_flush_temp_fast
+    gc.filament_flush_volumetric_speed = cfg.filament_flush_volumetric_speed
+    gc.nozzle_temperature_range_high = cfg.nozzle_temperature_range_high
+    gc.prime_volume_mode = cfg.prime_volume_mode.to_u32()
+    gc.filament_start_gcode = [cfg.filament_start_gcode]
+    gc.filament_end_gcode = [cfg.filament_end_gcode]
+    gc.filament_change_extrusion_role_gcode = [cfg.filament_change_extrusion_role_gcode]
+    gc.filament_is_support = [cfg.filament_is_support]
+    gc.print_flow_ratio = cfg.print_flow_ratio
+    gc.first_layer_flow_ratio = cfg.first_layer_flow_ratio
+    gc.top_solid_infill_flow_ratio = cfg.top_solid_infill_flow_ratio
+    gc.bottom_solid_infill_flow_ratio = cfg.bottom_solid_infill_flow_ratio
+    gc.internal_bridge_flow = cfg.internal_bridge_flow
+    gc.brim_flow_ratio = cfg.brim_flow_ratio
+    gc.bridge_flow = cfg.bridge_flow
+    gc.set_other_flow_ratios = cfg.set_other_flow_ratios
+    gc.outer_wall_flow_ratio = cfg.outer_wall_flow_ratio
+    gc.inner_wall_flow_ratio = cfg.inner_wall_flow_ratio
+    gc.overhang_flow_ratio = cfg.overhang_flow_ratio
+    gc.sparse_infill_flow_ratio = cfg.sparse_infill_flow_ratio
+    gc.internal_solid_infill_flow_ratio = cfg.internal_solid_infill_flow_ratio
+    gc.gap_fill_flow_ratio = cfg.gap_fill_flow_ratio
+    gc.support_flow_ratio = cfg.support_flow_ratio
+    gc.support_interface_flow_ratio = cfg.support_interface_flow_ratio
+    gc.enable_volumetric_speeds = cfg.enable_volumetric_speeds
+    gc.nozzle_diameter = [cfg.nozzle_diameter]
+    gc.line_width = cfg.line_width
+    gc.outer_wall_line_width = cfg.outer_wall_line_width
+    gc.inner_wall_line_width = cfg.inner_wall_line_width
+    gc.sparse_infill_line_width = cfg.sparse_infill_line_width
+    gc.internal_solid_infill_line_width = cfg.internal_solid_infill_line_width
+    gc.top_surface_line_width = cfg.top_surface_line_width
+    gc.initial_layer_line_width = cfg.initial_layer_line_width
+    gc.layer_height = cfg.layer_height
+    gc.initial_layer_print_height = cfg.first_layer_height
+    gc.sparse_infill_density = gc.sparse_infill_density
+    gc.sparse_infill_pattern = parse_gcode_pattern(cfg.sparse_infill_pattern)
+    gc.wall_generator = if cfg.wall_generator == "arachne" { 1u32 } else { 0u32 }
+    gc.wall_sequence = parse_wall_sequence(if cfg.wall_sequence_inner_outer { "inner wall/outer wall" } else { "outer wall/inner wall" })
+    gc.wall_loops = cfg.wall_loops.to_u32()
+    gc.wall_direction = parse_wall_direction(cfg.wall_direction)
+    gc.first_layer_infill_first = cfg.first_layer_infill_first
+    gc.is_infill_first = cfg.is_infill_first
+    gc.print_sequence = cfg.print_sequence.to_u32()
+    gc.enable_prime_tower = cfg.enable_prime_tower
+    gc.prime_tower_width = cfg.prime_tower_width
+    gc.wipe_tower_x = cfg.wipe_tower_x
+    gc.wipe_tower_y = cfg.wipe_tower_y
+    gc.spiral_mode = cfg.spiral_mode
+    gc.spiral_mode_smooth = cfg.spiral_mode_smooth
+    gc.spiral_mode_max_xy_smoothing = cfg.spiral_mode_max_xy_smoothing
+    gc.spiral_finishing_flow_ratio = cfg.spiral_finishing_flow_ratio
+    gc.spiral_starting_flow_ratio = cfg.spiral_starting_flow_ratio
+    gc.spiral_mode_filter_short_extrusions = cfg.spiral_mode_filter_short_extrusions
+    gc.enable_arc_fitting = cfg.enable_arc_fitting
+    gc.arc_fitting_tolerance = cfg.arc_fitting_tolerance
+    gc.reduce_crossing_wall = cfg.reduce_crossing_wall
+    gc.max_travel_detour_distance = cfg.max_travel_detour_distance
+    gc.seam_position = parse_seam_position(cfg.seam_position)
+    gc.seam_gap = cfg.seam_gap
+    gc.seam_slope_type = .None
+    gc.seam_slope_conditional = cfg.seam_slope_conditional
+    gc.seam_slope_inner_walls = cfg.seam_slope_inner_walls
+    gc.scarf_angle_threshold = cfg.scarf_angle_threshold
+    gc.scarf_overhang_threshold = cfg.scarf_overhang_threshold
+    gc.staggered_inner_seams = cfg.staggered_inner_seams
+    gc.seam_placement_strategy = cfg.seam_placement_strategy.to_u32()
+    gc.seam_preferred_direction = cfg.seam_preferred_direction
+    gc.seam_preferred_direction_jitter = cfg.seam_preferred_direction_jitter
+    gc.slow_down_for_layer_cooling = [cfg.slow_down_for_layer_cooling]
+    gc.slow_down_layer_time = [cfg.slow_down_layer_time]
+    gc.slow_down_min_speed = [cfg.slow_down_min_speed]
+    gc.fan_cooling_layer_time = [cfg.fan_cooling_layer_time]
+    gc.full_fan_speed_layer = [cfg.full_fan_speed_layer.to_u32()]
+    gc.close_fan_the_first_x_layers = [cfg.close_fan_the_first_x_layers.to_u32()]
+    gc.fan_max_speed = [cfg.fan_max_speed]
+    gc.fan_min_speed = [cfg.fan_min_speed]
+    gc.fan_always_on = cfg.fan_always_on
+    gc.reduce_fan_stop_start_freq = [cfg.reduce_fan_stop_start_freq]
+    gc.disable_fan_first_layers = [cfg.disable_fan_first_layers.to_u32()]
+    gc.overhang_fan_speed = [cfg.overhang_fan_speed]
+    gc.overhang_fan_threshold = cfg.overhang_fan_threshold.to_u32()
+    gc.bridge_fan_speed = [cfg.bridge_fan_speed]
+    gc.internal_bridge_fan_speed = [cfg.internal_bridge_fan_speed]
+    gc.support_fan_speed = [cfg.support_fan_speed]
+    gc.support_material_interface_fan_speed = [cfg.support_material_interface_fan_speed]
+    gc.ironing_fan_speed = [cfg.ironing_fan_speed]
+    gc.ironing_speed = [cfg.ironing_speed]
+    gc.additional_cooling_fan_speed = [cfg.additional_cooling_fan_speed.to_u32()]
+    gc.initial_layer_fan_speed = [cfg.initial_layer_fan_speed]
+    gc.dont_slow_down_outer_wall = [cfg.dont_slow_down_outer_wall]
+    gc.enable_overhang_bridge_fan = cfg.enable_overhang_bridge_fan
+    gc.enable_pressure_advance = [cfg.enable_pressure_advance]
+    gc.pressure_advance = [cfg.pressure_advance]
+    gc.max_volumetric_extrusion_rate_slope = cfg.max_volumetric_extrusion_rate_slope
+    gc.max_volumetric_extrusion_rate_slope_segment_length = cfg.max_volumetric_extrusion_rate_slope_segment_length
+    gc.extrusion_rate_smoothing_external_perimeter_only = cfg.extrusion_rate_smoothing_external_perimeter_only
+    gc.small_area_infill_flow_compensation = cfg.small_area_infill_flow_compensation
+    gc.machine_start_gcode = cfg.machine_start_gcode
+    gc.machine_end_gcode = cfg.machine_end_gcode
+    gc.before_layer_change_gcode = cfg.before_layer_change_gcode
+    gc.layer_change_gcode = cfg.layer_change_gcode
+    gc.change_filament_gcode = cfg.change_filament_gcode
+    gc.change_extrusion_role_gcode = cfg.change_extrusion_role_gcode
+    gc.process_change_extrusion_role_gcode = cfg.process_change_extrusion_role_gcode
+    gc.printing_by_object_gcode = cfg.printing_by_object_gcode
+    gc.machine_pause_gcode = cfg.machine_pause_gcode
+    gc.template_custom_gcode = cfg.template_custom_gcode
+    gc.time_lapse_gcode = cfg.time_lapse_gcode
+    gc.file_start_gcode = cfg.file_start_gcode
+    gc.gcode_overhangs = cfg.gcode_overhangs
+    gc.enable_timelapse = cfg.enable_timelapse
+    gc.timelapse_type = cfg.timelapse_type.to_u32()
+    gc.gcode_thumbnails = cfg.gcode_thumbnails
+    gc.thumbnails_format = cfg.thumbnails_format.to_u32()
+    gc.enable_wrapping_detection = cfg.enable_wrapping_detection
+    gc.wrapping_detection_layers = cfg.wrapping_detection_layers.to_u32()
+    gc.wrapping_detection_gcode = cfg.wrapping_detection_gcode
+    gc.wrapping_exclude_area = cfg.wrapping_exclude_area
+    gc.bed_shape = cfg.bed_shape
+    gc
+}
+
+fn parse_gcode_pattern(id: u32) -> orca.gcode.InfillPattern {
+    match id {
+        0 => .Monotonic
+        1 => .MonotonicLine
+        2 => .Rectilinear
+        3 => .AlignedRectilinear
+        8 => .Grid
+        9 => .Triangles
+        11 => .Cubic
+        15 => .Lightning
+        16 => .Honeycomb
+        17 => .Honeycomb
+        18 => .Honeycomb
+        20 => .CrossHatch
+        23 => .Gyroid
+        24 => .Concentric
+        25 => .Concentric
+        26 => .Concentric
+        27 => .HilbertCurve
+        32 => .Rectilinear
+        34 => .Concentric
+        _ => .Other
+    }
+}

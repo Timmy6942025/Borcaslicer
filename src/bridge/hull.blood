@@ -1,0 +1,52 @@
+/// Convex hull bridge: packs the 3D convex hull result into the C ABI blob
+/// [u32 vertex_count][u32 index_count][f32 vertices x,y,z][u32 indices].
+/// Returns the required byte count; the caller retries with a larger buffer
+/// when it exceeds out.len(). Returns HULL_FAILED on malformed input.
+namespace orca.bridge
+
+pub const HULL_FAILED: u32 = 0xFFFFFFFF
+
+priv fn hull_write_u32(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 0xFF).to_u8()
+    out[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    out[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    out[at + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+pub fn convex_hull_build(pts: [f32], mut out: [u8]) -> u32 {
+    if pts.len() % 3 != 0 { return HULL_FAILED }
+    let hull = orca.geom.convex_hull_3d(pts)
+    let nv = hull.vertices.len() / 3
+    let ni = hull.indices.len()
+    let need = 8 + nv * 12 + ni * 4
+    if need > 0xFFFFFFF0 { return HULL_FAILED }
+    if out.len() < need { return need.to_u32() }
+    hull_write_u32(mut out, 0, nv.to_u32())
+    hull_write_u32(mut out, 4, ni.to_u32())
+    let at: u64 = 8
+    for i in 0..hull.vertices.len() {
+        hull_write_u32(mut out, at + i * 4, hull.vertices[i].to_bits())
+    }
+    let base = 8 + hull.vertices.len() * 4
+    for i in 0..ni {
+        hull_write_u32(mut out, base + i * 4, hull.indices[i])
+    }
+    need.to_u32()
+}
+
+test "convex hull bridge blob" {
+    let pts: [f32] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+    let small = std.bytes.Bytes.zeroed(8)
+    let need = convex_hull_build(pts, mut small.slice_mut(0, 8))
+    assert need == 8 + 4 * 12 + 12 * 4
+    let b = std.bytes.Bytes.zeroed(need.to_u64())
+    let n = convex_hull_build(pts, mut b.slice_mut(0, need.to_u64()))
+    assert n == need
+    let buf = b.view_of()
+    assert buf[0] == 4 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0
+    assert buf[4] == 12 && buf[5] == 0 && buf[6] == 0 && buf[7] == 0
+    let bad: [f32] = [0.0, 0.0]
+    assert convex_hull_build(bad, mut small.slice_mut(0, 8)) == HULL_FAILED
+}

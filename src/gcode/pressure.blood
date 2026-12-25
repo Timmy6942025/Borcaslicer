@@ -1,0 +1,362 @@
+/// Pressure equalizer: smooths volumetric extrusion rate across continuous
+/// extrusion segments, ported from libslic3r/GCode/PressureEqualizer.cpp (core).
+namespace orca.gcode
+
+pub const MAX_LOOK_BACK_LIMIT: i64 = 128
+pub const MAX_IGNORED_GAP_BETWEEN_EXTRUDING_SEGMENTS: f64 = 3.0
+
+pub struct PEQLine {
+    raw: str
+    is_g1: bool
+    has_x: bool
+    x: f64
+    has_y: bool
+    y: f64
+    has_z: bool
+    z: f64
+    has_e: bool
+    e: f64
+    has_f: bool
+    f: f64
+    comment: str
+    extruding: bool
+    dist_xy: f64
+    dist_z: f64
+    feedrate: f64
+    mm3_per_mm: f64
+    rate: f64
+    new_e: f64
+}
+
+fn parse_peq_line(s: str, cur_x: f64, cur_y: f64, cur_z: f64, cur_f: f64) -> PEQLine {
+    let l = PEQLine {
+        raw: s.clone()
+        is_g1: false
+        has_x: false
+        x: 0.0
+        has_y: false
+        y: 0.0
+        has_z: false
+        z: 0.0
+        has_e: false
+        e: 0.0
+        has_f: false
+        f: 0.0
+        comment: ""
+        extruding: false
+        dist_xy: 0.0
+        dist_z: 0.0
+        feedrate: cur_f
+        mm3_per_mm: 0.0
+        rate: 0.0
+        new_e: 0.0
+    }
+    if !std.text.starts_with(s, "G1 ") && s != "G1" {
+        return l
+    }
+    l.is_g1 = true
+    let i: u64 = 2
+    let n = s.len()
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 59u8 {
+            l.comment = s[i..n].clone()
+            break
+        }
+        if b == 32u8 || b == 9u8 {
+            i = i + 1
+            continue
+        }
+        let axis = b
+        i = i + 1
+        let start = i
+        while i < n {
+            let c = std.text.byte(s, i)
+            if c == 32u8 || c == 9u8 || c == 59u8 { break }
+            i = i + 1
+        }
+        let tok = ""
+        let k = start
+        while k < i {
+            std.text.push_byte(mut tok, std.text.byte(s, k))
+            k = k + 1
+        }
+        let v = std.num.parse_f64(tok) ?? 0.0
+        if axis == 88u8 { l.has_x = true; l.x = v }
+        else if axis == 89u8 { l.has_y = true; l.y = v }
+        else if axis == 90u8 { l.has_z = true; l.z = v }
+        else if axis == 69u8 { l.has_e = true; l.e = v }
+        else if axis == 70u8 { l.has_f = true; l.f = v }
+    }
+    let nx = if l.has_x { l.x } else { cur_x }
+    let ny = if l.has_y { l.y } else { cur_y }
+    let nz = if l.has_z { l.z } else { cur_z }
+    l.dist_xy = std.f64.sqrt((nx - cur_x) * (nx - cur_x) + (ny - cur_y) * (ny - cur_y))
+    l.dist_z = nz - cur_z
+    l.feedrate = if l.has_f { l.f / 60.0 } else { cur_f }
+    l.extruding = l.has_e && l.e > 0.0 && l.dist_xy > 0.0
+    l.new_e = l.e
+    l
+}
+
+fn format_peq_line(l: PEQLine, high_precision: bool) -> str {
+    if !l.is_g1 {
+        return l.raw.clone()
+    }
+    let xd = xyz_digits(high_precision)
+    let ed = e_digits(high_precision)
+    let s = "G1"
+    if l.has_x { std.text.push(mut s, emit_axis("X", l.x, xd)) }
+    if l.has_y { std.text.push(mut s, emit_axis("Y", l.y, xd)) }
+    if l.has_z { std.text.push(mut s, emit_axis("Z", l.z, xd)) }
+    if l.has_e { std.text.push(mut s, emit_axis("E", l.new_e, ed)) }
+    if l.has_f { std.text.push(mut s, emit_axis("F", l.f, F_EXPORT_DIGITS)) }
+    if l.comment.len() > 0 {
+        std.text.push(mut s, " ")
+        std.text.push(mut s, l.comment)
+    }
+    s
+}
+
+pub struct PressureEqualizer {
+    cfg: GCodeConfig
+    use_relative_e: bool
+    high_precision: bool
+    cross_section: f64
+    slope_positive: f64
+    slope_negative: f64
+    max_segment_length: f64
+    external_only: bool
+    cur_x: f64
+    cur_y: f64
+    cur_z: f64
+    cur_f: f64
+}
+
+pub fn PressureEqualizer.new(cfg: GCodeConfig) -> PressureEqualizer {
+    let d = at_f64(cfg.filament_diameter, 0)
+    let cs = 0.25 * PI * d * d
+    let slope_pos = 0.0
+    let slope_neg = 0.0
+    let max_seg = 2.0
+    let ext_only = false
+    if cfg.max_volumetric_extrusion_rate_slope > 0.0 {
+        slope_pos = cfg.max_volumetric_extrusion_rate_slope * 60.0 * 60.0
+        slope_neg = slope_pos
+        max_seg = cfg.max_volumetric_extrusion_rate_slope_segment_length
+        ext_only = cfg.extrusion_rate_smoothing_external_perimeter_only
+    }
+    PressureEqualizer {
+        cfg: cfg.clone()
+        use_relative_e: cfg.use_relative_e_distances
+        high_precision: cfg.high_precision_gcode
+        cross_section: cs
+        slope_positive: slope_pos
+        slope_negative: slope_neg
+        max_segment_length: max_seg
+        external_only: ext_only
+        cur_x: 0.0
+        cur_y: 0.0
+        cur_z: 0.0
+        cur_f: 0.0
+    }
+}
+
+/// Adjusts the E values of one extrusion segment so the volumetric rate changes
+/// by at most the configured slope per second.
+fn adjust_segment(mut lines: Vec<PEQLine>, slope_pos: f64, slope_neg: f64, cross_section: f64, external_only: bool) -> Vec<PEQLine> {
+    let n = lines.len()
+    if n == 0 { return lines.clone() }
+    // Compute volumetric rate (mm^3/min) for each extruding line.
+    let i: u64 = 0
+    while i < n {
+        let l = lines[i]
+        if l.extruding && l.dist_xy > 0.0 {
+            let mm3_per_mm = l.e * cross_section / l.dist_xy
+            let rate = mm3_per_mm * l.feedrate * 60.0
+            lines[i].mm3_per_mm = mm3_per_mm
+            lines[i].rate = rate
+        }
+        i = i + 1
+    }
+    // Forward pass: limit positive acceleration of the rate.
+    let prev_rate = 0.0
+    let have_prev = false
+    i = 0
+    while i < n {
+        let l = lines[i]
+        if l.extruding && l.dist_xy > 0.0 {
+            let rate = l.rate
+            if have_prev && slope_pos > 0.0 {
+                let dt = l.dist_xy / std.f64.max(l.feedrate, 1e-6)
+                let max_rate = prev_rate + slope_pos * dt
+                if rate > max_rate { rate = max_rate }
+            }
+            if slope_neg > 0.0 && have_prev {
+                let dt = l.dist_xy / std.f64.max(l.feedrate, 1e-6)
+                let min_rate = prev_rate - slope_neg * dt
+                if rate < min_rate { rate = min_rate }
+            }
+            lines[i].rate = rate
+            prev_rate = rate
+            have_prev = true
+        }
+        i = i + 1
+    }
+    // Backward pass: limit deceleration of the rate.
+    let next_rate = 0.0
+    let have_next = false
+    let j: i64 = n.to_i64() - 1
+    while j >= 0 {
+        let idx = j.to_u64()
+        let l = lines[idx]
+        if l.extruding && l.dist_xy > 0.0 {
+            let rate = l.rate
+            if have_next && slope_neg > 0.0 {
+                let dt = l.dist_xy / std.f64.max(l.feedrate, 1e-6)
+                let max_rate = next_rate + slope_neg * dt
+                if rate > max_rate { rate = max_rate }
+            }
+            if have_next && slope_pos > 0.0 {
+                let dt = l.dist_xy / std.f64.max(l.feedrate, 1e-6)
+                let min_rate = next_rate - slope_pos * dt
+                if rate < min_rate { rate = min_rate }
+            }
+            lines[idx].rate = rate
+            next_rate = rate
+            have_next = true
+        }
+        j = j - 1
+    }
+    // Scale E to the smoothed rate.
+    i = 0
+    while i < n {
+        let l = lines[i]
+        if l.extruding && l.dist_xy > 0.0 && l.rate > 0.0 && l.mm3_per_mm > 0.0 {
+            let new_mm3_per_mm = l.rate / (std.f64.max(l.feedrate, 1e-6) * 60.0)
+            lines[i].new_e = new_mm3_per_mm * l.dist_xy / cross_section
+        }
+        i = i + 1
+    }
+    lines.clone()
+}
+
+pub fn PressureEqualizer.process_layer(mut pe: PressureEqualizer, gcode: str) -> str {
+    let raw_lines = std.text.split(gcode, "\n")
+    let lines: Vec<PEQLine> = []
+    let cx = pe.cur_x
+    let cy = pe.cur_y
+    let cz = pe.cur_z
+    let cf = pe.cur_f
+    for raw in raw_lines {
+        let l = parse_peq_line(raw, cx, cy, cz, cf)
+        if l.is_g1 {
+            if l.has_x { cx = l.x }
+            if l.has_y { cy = l.y }
+            if l.has_z { cz = l.z }
+            if l.has_f { cf = l.f / 60.0 }
+        }
+        lines.push(l)
+    }
+    pe.cur_x = cx
+    pe.cur_y = cy
+    pe.cur_z = cz
+    pe.cur_f = cf
+    if pe.slope_positive <= 0.0 && pe.slope_negative <= 0.0 {
+        let out = ""
+        let k: u64 = 0
+        while k < lines.len() {
+            std.text.push(mut out, lines[k].raw)
+            if k + 1 < lines.len() { std.text.push(mut out, "\n") }
+            k = k + 1
+        }
+        return out
+    }
+    // Split into continuous extrusion segments, bridging small travel gaps.
+    let n = lines.len()
+    let out = ""
+    let idx: u64 = 0
+    while idx < n {
+        if !lines[idx].extruding {
+            std.text.push(mut out, lines[idx].raw)
+            if idx + 1 < n { std.text.push(mut out, "\n") }
+            idx = idx + 1
+            continue
+        }
+        // Find segment end: extend over small travel gaps.
+        let seg_end = idx
+        let scan = idx
+        while scan < n {
+            if lines[scan].extruding {
+                seg_end = scan
+                scan = scan + 1
+                continue
+            }
+            // look ahead for next extrusion within gap limit
+            let gap = 0.0
+            let k = scan
+            let found: i64 = -1
+            while k < n {
+                if lines[k].extruding {
+                    found = k.to_i64()
+                    break
+                }
+                gap = gap + lines[k].dist_xy
+                if gap > MAX_IGNORED_GAP_BETWEEN_EXTRUDING_SEGMENTS { break }
+                k = k + 1
+            }
+            if found >= 0 {
+                scan = found.to_u64()
+            } else {
+                break
+            }
+        }
+        let seg_len = seg_end - idx + 1
+        let seg: Vec<PEQLine> = []
+        let k = idx
+        while k <= seg_end {
+            seg.push(lines[k].clone())
+            k = k + 1
+        }
+        let adjusted = adjust_segment(mut seg, pe.slope_positive, pe.slope_negative, pe.cross_section, pe.external_only)
+        let m: u64 = 0
+        while m < adjusted.len() {
+            std.text.push(mut out, format_peq_line(adjusted[m], pe.high_precision))
+            if idx + m + 1 < n { std.text.push(mut out, "\n") }
+            m = m + 1
+        }
+        idx = seg_end + 1
+    }
+    out
+}
+
+test "pressure equalizer disabled leaves gcode unchanged" {
+    let cfg = GCodeConfig.cube20_standard()
+    let pe = PressureEqualizer.new(cfg)
+    let g = "G1 X10 Y0 E1 ; perimeter\nG1 X20 Y0 E1 ; perimeter\n"
+    assert pe.process_layer(g) == g
+}
+
+test "pressure equalizer ramps volumetric rate on speed jump" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.max_volumetric_extrusion_rate_slope = 1.0
+    cfg.max_volumetric_extrusion_rate_slope_segment_length = 2.0
+    let pe = PressureEqualizer.new(cfg)
+    // 10 mm at 20 mm/s (F1200) then 10 mm at 100 mm/s (F6000), both E1.
+    let g = "G1 X10 Y0 E1 F1200 ; slow\nG1 X20 Y0 E1 F6000 ; fast\nG1 X30 Y0 E1 ; fast\n"
+    let out = pe.process_layer(g)
+    // The slow line is unchanged; the fast lines are reduced because the rate can only rise by slope*dt.
+    assert out.contains("G1 X10 Y0 E1 F1200 ; slow\n")
+    assert !out.contains("G1 X20 Y0 E1 F6000 ; fast\n")
+    assert out.contains("G1 X20 Y0 E")
+}
+
+test "pressure equalizer bridges small travel gaps" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.max_volumetric_extrusion_rate_slope = 1.0
+    let pe = PressureEqualizer.new(cfg)
+    let g = "G1 X10 Y0 E1 F1200 ; a\nG1 X10.5 Y0 F9000 ; tiny travel\nG1 X20 Y0 E1 F6000 ; b\n"
+    let out = pe.process_layer(g)
+    assert out.contains("G1 X10.5 Y0 F9000 ; tiny travel\n")
+    assert out.contains("G1 X20 Y0 E")
+}

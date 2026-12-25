@@ -1,0 +1,159 @@
+/// Ironing (OrcaSlicer Layer::choose_ironing_extruder + Layer::make_ironing):
+/// generates erIroning extrusion paths over top surfaces (or all solid
+/// surfaces) using the rectilinear or concentric infill generator.
+namespace orca.pipeline
+
+const IRON_PI: f64 = 3.141592653589793238
+const IRONING_SPACING_MIN: f64 = 0.05
+
+/// Returns the filament id (1-based) the region is ironed with, or -1 when the
+/// region is not ironed.
+pub fn choose_ironing_extruder(cfg: PipelineConfig, spiral_mode: bool, is_topmost: bool) -> i64 {
+    if cfg.ironing_type == "no ironing" { return -1i64 }
+    let gate = cfg.ironing_type == "solid" || ((cfg.top_shell_layers > 0u64 || (spiral_mode && cfg.bottom_shell_layers > 1u64)) && (cfg.ironing_type == "top" || (cfg.ironing_type == "topmost" && is_topmost)))
+    if !gate { return -1i64 }
+    cfg.top_surface_filament_id.to_i64()
+}
+
+fn append_expolygon_polys(mut dst: Vec<orca.geom.Polygon>, ex: orca.geom.ExPolygon) {
+    dst.push(orca.geom.Polygon { points: ex.contour.points.clone() })
+    for h in ex.holes {
+        dst.push(orca.geom.Polygon { points: h.points.clone() })
+    }
+}
+
+/// Generate the ironing extrusion paths for one layer.
+pub fn make_ironing_paths(cfg: PipelineConfig, layer_idx: u64, print_z: f64, is_topmost: bool, slices: Vec<orca.geom.ExPolygon>, typed_slices: Vec<orca.slice.Surface>, fill_surfaces: Vec<orca.slice.Surface>, object_bbox: orca.core.BBox) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    let extruder = choose_ironing_extruder(cfg, cfg.spiral_mode, is_topmost)
+    if extruder < 0i64 { return out }
+    let extruder_idx = if extruder > 0i64 { (extruder - 1i64).to_u64() } else { 0u64 }
+    let has_override = extruder > 0i64 && extruder_idx < cfg.filament_ironing_spacing.len()
+    let line_spacing = if has_override && cfg.filament_ironing_spacing[extruder_idx] >= 0.0 {
+        std.f64.max(IRONING_SPACING_MIN, cfg.filament_ironing_spacing[extruder_idx])
+    } else {
+        std.f64.max(IRONING_SPACING_MIN, cfg.ironing_spacing)
+    }
+    let inset = if has_override && extruder_idx < cfg.filament_ironing_inset.len() && cfg.filament_ironing_inset[extruder_idx] >= 0.0 {
+        cfg.filament_ironing_inset[extruder_idx]
+    } else {
+        cfg.ironing_inset
+    }
+    let flow_pct = if has_override && extruder_idx < cfg.filament_ironing_flow.len() && cfg.filament_ironing_flow[extruder_idx] >= 0.0 {
+        cfg.filament_ironing_flow[extruder_idx]
+    } else {
+        cfg.ironing_flow
+    }
+    let speed_override = if has_override && extruder_idx < cfg.filament_ironing_speed.len() && cfg.filament_ironing_speed[extruder_idx] >= 0.0 {
+        cfg.filament_ironing_speed[extruder_idx]
+    } else {
+        -1.0
+    }
+    let height = cfg.layer_height * 0.01 * flow_pct
+    let top_layer_direction_set = cfg.top_layer_direction >= 0.0
+    let top_layer_base_angle = if top_layer_direction_set {
+        cfg.top_layer_direction * IRON_PI / 180.0
+    } else {
+        cfg.solid_infill_direction_deg * IRON_PI / 180.0
+    }
+    let ironing_angle = (if cfg.ironing_angle_fixed { 0.0 } else { top_layer_base_angle }) + cfg.ironing_angle * IRON_PI / 180.0
+    let fixed_angle = cfg.ironing_angle_fixed || top_layer_direction_set
+    let iron_everything = cfg.ironing_type == "solid"
+    let iron_completely = iron_everything
+    if iron_everything {
+        let internal_infill_solid = cfg.gcode.sparse_infill_density > 0.95
+        for si in 0..fill_surfaces.len() {
+            let st = fill_surfaces[si].surface_type
+            if (!internal_infill_solid && st is .Internal) || st is .InternalBridge || st is .InternalVoid {
+                iron_completely = false
+                break
+            }
+        }
+    }
+    let polys: Vec<orca.geom.Polygon> = []
+    let infills: Vec<orca.geom.Polygon> = []
+    if iron_completely {
+        for si in 0..typed_slices.len() {
+            append_expolygon_polys(mut polys, typed_slices[si].expolygon.clone())
+        }
+    } else {
+        for si in 0..typed_slices.len() {
+            let st = typed_slices[si].surface_type
+            if (st is .Top && (cfg.top_shell_layers > 0u64 || cfg.spiral_mode)) || (iron_everything && st is .Bottom && cfg.bottom_shell_layers > 0u64) {
+                append_expolygon_polys(mut polys, typed_slices[si].expolygon.clone())
+            }
+        }
+    }
+    if iron_everything && !iron_completely {
+        for si in 0..fill_surfaces.len() {
+            if fill_surfaces[si].surface_type is .InternalSolid {
+                append_expolygon_polys(mut infills, fill_surfaces[si].expolygon.clone())
+            }
+        }
+    }
+    if infills.len() > 0u64 {
+        for pi in 0..infills.len() { polys.push(infills[pi].clone()) }
+        polys = orca.geom.union_safety_offset(polys)
+    }
+    if polys.len() == 0u64 { return out }
+    let lslices_polys: Vec<orca.geom.Polygon> = []
+    for si in 0..slices.len() { append_expolygon_polys(mut lslices_polys, slices[si].clone()) }
+    let offset_delta = if inset == 0.0 { -0.5 * cfg.nozzle_diameter } else { -inset }
+    let clipped = orca.geom.offset(lslices_polys, offset_delta)
+    let ironing_areas = orca.geom.intersection_ex(polys, clipped)
+    if ironing_areas.len() == 0u64 { return out }
+    let extrusion_height = height * line_spacing / cfg.nozzle_diameter
+    let extrusion_width = cfg.nozzle_diameter + extrusion_height * (1.0 - 0.25 * IRON_PI)
+    let pattern = if cfg.ironing_pattern == "concentric" { orca.infill.IP_CONCENTRIC } else { orca.infill.IP_RECTILINEAR }
+    let job = orca.infill.FillJob {
+        pattern: pattern
+        density: 1.0
+        spacing: line_spacing
+        angle: ironing_angle
+        fixed_angle: fixed_angle
+        layer_id: layer_idx.to_u32()
+        has_layer_id: true
+        thickness_layers: 1u32
+        z: print_z
+        overlap: 0.0
+        multiline: 1u32
+        dont_adjust: true
+        monotonic: true
+        anchor_length: 1000.0
+        anchor_length_max: 1000.0
+        link_max_length: 3.0 * line_spacing
+        resolution: cfg.resolution
+        layer_height: cfg.layer_height
+        nozzle_diameter: cfg.nozzle_diameter
+        loop_clipping: 0.0
+        has_bbox: true
+        bbox_min_x: object_bbox.min.x
+        bbox_min_y: object_bbox.min.y
+        bbox_max_x: object_bbox.max.x
+        bbox_max_y: object_bbox.max.y
+    }
+    let layer_angle = orca.infill.default_layer_angle(layer_idx.to_u32())
+    for ai in 0..ironing_areas.len() {
+        let ex = to_infill_ex(ironing_areas[ai].clone())
+        let pls = if pattern == orca.infill.IP_CONCENTRIC {
+            orca.infill.fill_concentric(ex, job.clone())
+        } else {
+            orca.infill.fill_surface_by_lines(ex, job.clone(), 0.0, 0.0, layer_angle, true)
+        }
+        for pi in 0..pls.len() {
+            let pl = pls[pi].clone()
+            if pl.points.len() < 2u64 { continue }
+            let path = orca.gcode.ExtrusionPath {
+                role: .Ironing
+                points: to_gcode_points(pl.points)
+                closed: false
+                width: extrusion_width
+                height: extrusion_height
+                flow_ratio: 0.0
+            }
+            if speed_override >= 0.0 { path.speed = speed_override }
+            out.push(path)
+        }
+    }
+    out
+}

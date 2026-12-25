@@ -1,0 +1,122 @@
+/// Painted seam overrides for closed perimeter loops: pick the seam point from
+/// the painted enforcer/blocker region (orca.gcode.pick_painted_seam_point) and
+/// insert it into the loop so the G-code generator starts the loop there.
+namespace orca.pipeline
+
+fn seam_path_with_point(path: orca.gcode.ExtrusionPath, sx: f64, sy: f64) -> orca.gcode.ExtrusionPath {
+    orca.gcode.ExtrusionPath {
+        role: path.role
+        points: path.points.clone()
+        closed: path.closed
+        width: path.width
+        height: path.height
+        speed: path.speed
+        acceleration: path.acceleration
+        flow_ratio: path.flow_ratio
+        wipe: path.wipe
+        seam_x: sx
+        seam_y: sy
+        has_seam: path.has_seam
+        seam_gap: path.seam_gap
+        comment: path.comment.clone()
+    }
+}
+
+/// Insert (sx, sy) into the closed loop path at the nearest edge and point the
+/// path seam at it.
+pub fn apply_painted_seam_at(path: orca.gcode.ExtrusionPath, sx: f64, sy: f64) -> orca.gcode.ExtrusionPath {
+    if !path.closed || path.points.len() < 3u64 { return path.clone() }
+    let n = path.points.len()
+    let best_i: u64 = 0u64
+    let best_t: f64 = 0.0
+    let best_d2 = 1.0e300
+    for i in 0..n {
+        let ax = path.points[i].x
+        let ay = path.points[i].y
+        let bx = path.points[(i + 1u64) % n].x
+        let by = path.points[(i + 1u64) % n].y
+        let dx = bx - ax
+        let dy = by - ay
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0 { ((sx - ax) * dx + (sy - ay) * dy) / l2 } else { 0.0 }
+        let tc = t.max(0.0).min(1.0)
+        let qx = ax + dx * tc
+        let qy = ay + dy * tc
+        let d2 = (sx - qx) * (sx - qx) + (sy - qy) * (sy - qy)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_i = i
+            best_t = tc
+        }
+    }
+    let ax = path.points[best_i].x
+    let ay = path.points[best_i].y
+    let bx = path.points[(best_i + 1u64) % n].x
+    let by = path.points[(best_i + 1u64) % n].y
+    let qx = ax + (bx - ax) * best_t
+    let qy = ay + (by - ay) * best_t
+    let da = (qx - ax) * (qx - ax) + (qy - ay) * (qy - ay)
+    let db = (qx - bx) * (qx - bx) + (qy - by) * (qy - by)
+    if da < 1.0e-12 { return seam_path_with_point(path, ax, ay) }
+    if db < 1.0e-12 { return seam_path_with_point(path, bx, by) }
+    let pts: Vec<orca.gcode.PathPoint> = Vec.with_capacity(n + 1u64)
+    for i in 0..n {
+        pts.push(orca.gcode.PathPoint { x: path.points[i].x, y: path.points[i].y })
+        if i == best_i {
+            pts.push(orca.gcode.PathPoint { x: qx, y: qy })
+        }
+    }
+    orca.gcode.ExtrusionPath {
+        role: path.role
+        points: pts
+        closed: path.closed
+        width: path.width
+        height: path.height
+        speed: path.speed
+        acceleration: path.acceleration
+        flow_ratio: path.flow_ratio
+        wipe: path.wipe
+        seam_x: qx
+        seam_y: qy
+        has_seam: path.has_seam
+        seam_gap: path.seam_gap
+        comment: path.comment.clone()
+    }
+}
+
+/// Pick the painted seam point for a closed loop and insert it. Returns the
+/// path unchanged when the loop has no paint override (so unpainted slices stay
+/// byte-identical).
+pub fn apply_painted_seam(path: orca.gcode.ExtrusionPath, z: f64, setup: orca.gcode.SeamPosition, enforcers: [f64], blockers: [f64], nozzle_diameter: f64) -> orca.gcode.ExtrusionPath {
+    if enforcers.len() == 0u64 && blockers.len() == 0u64 { return path.clone() }
+    if !path.closed || path.points.len() < 3u64 { return path.clone() }
+    let n = path.points.len()
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    let ys: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        xs.push(path.points[i].x)
+        ys.push(path.points[i].y)
+    }
+    let width = if path.width > 0.0 { path.width } else { nozzle_diameter }
+    let (sx, sy, has) = orca.gcode.pick_painted_seam_point(xs, ys, z, width, setup, enforcers, blockers, nozzle_diameter)
+    if !has { return path.clone() }
+    apply_painted_seam_at(path, sx, sy)
+}
+
+/// Point the path seam at the loop vertex nearest to (ax, ay): inner walls
+/// follow the painted outer wall seam (aligned strategy).
+pub fn align_seam_to_point(path: orca.gcode.ExtrusionPath, ax: f64, ay: f64) -> orca.gcode.ExtrusionPath {
+    if !path.closed || path.points.len() < 3u64 { return path.clone() }
+    let best_i: u64 = 0u64
+    let best_d = 1.0e300
+    for i in 0..path.points.len() {
+        let dx = path.points[i].x - ax
+        let dy = path.points[i].y - ay
+        let d = dx * dx + dy * dy
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    seam_path_with_point(path, path.points[best_i].x, path.points[best_i].y)
+}

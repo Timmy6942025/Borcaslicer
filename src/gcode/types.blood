@@ -1,0 +1,1055 @@
+/// Shared G-code types and configuration for the OrcaSlicer → Blood port.
+/// Ported from libslic3r/PrintConfig.hpp, ExtrusionEntity.hpp, GCodeWriter.hpp.
+namespace orca.gcode
+
+/// G-code flavor (PrintConfig.hpp:52).
+@derive(Copy, Eq)
+pub enum GCodeFlavor {
+    MarlinLegacy
+    Klipper
+    RepRapFirmware
+    Repetier
+    MarlinFirmware
+    RepRapSprinter
+    Teacup
+    MakerWare
+    Sailfish
+    Mach3
+    Machinekit
+    Smoothie
+    NoExtrusion
+}
+
+pub fn GCodeFlavor.is_marlin2(f: GCodeFlavor) -> bool {
+    f is .MarlinFirmware
+}
+
+pub fn GCodeFlavor.uses_machine_limits(f: GCodeFlavor) -> bool {
+    f is .MarlinLegacy || f is .MarlinFirmware || f is .Klipper || f is .RepRapFirmware
+}
+
+pub fn GCodeFlavor.supports_separate_travel_acceleration(f: GCodeFlavor) -> bool {
+    f is .Repetier || f is .MarlinFirmware || f is .RepRapFirmware
+}
+
+/// BBL/Bambu-style G-code conventions (tags, preamble, M-codes). The Bambu Lab
+/// printer profiles select the legacy Marlin flavor; generic Marlin profiles do not.
+pub fn GCodeFlavor.is_bbl(f: GCodeFlavor) -> bool {
+    f is .MarlinLegacy
+}
+
+pub fn GCodeFlavor.uses_relative_e(f: GCodeFlavor) -> bool {
+    f is .RepRapSprinter || f is .RepRapFirmware || f is .MarlinLegacy || f is .MarlinFirmware || f is .Teacup || f is .Repetier || f is .Smoothie || f is .Klipper
+}
+
+/// Extrusion role (ExtrusionEntity.hpp:28). Drives `;TYPE:` comments, speeds and flow.
+@derive(Copy, Eq)
+pub enum ExtrusionRole {
+    None
+    Perimeter
+    ExternalPerimeter
+    OverhangPerimeter
+    InternalInfill
+    SolidInfill
+    TopSolidInfill
+    BottomSurface
+    Ironing
+    BridgeInfill
+    InternalBridgeInfill
+    GapFill
+    Skirt
+    Brim
+    SupportMaterial
+    SupportMaterialInterface
+    SupportTransition
+    WipeTower
+    Custom
+    Mixed
+}
+
+pub fn ExtrusionRole.to_string(r: ExtrusionRole) -> str {
+    match r {
+        .None => "Undefined"
+        .Perimeter => "Inner wall"
+        .ExternalPerimeter => "Outer wall"
+        .OverhangPerimeter => "Overhang wall"
+        .InternalInfill => "Sparse infill"
+        .SolidInfill => "Internal solid infill"
+        .TopSolidInfill => "Top surface"
+        .BottomSurface => "Bottom surface"
+        .Ironing => "Ironing"
+        .BridgeInfill => "Bridge"
+        .InternalBridgeInfill => "Internal Bridge"
+        .GapFill => "Gap infill"
+        .Skirt => "Skirt"
+        .Brim => "Brim"
+        .SupportMaterial => "Support"
+        .SupportMaterialInterface => "Support interface"
+        .SupportTransition => "Support transition"
+        .WipeTower => "Prime tower"
+        .Custom => "Custom"
+        .Mixed => "Multiple"
+    }
+}
+
+pub fn ExtrusionRole.is_perimeter(r: ExtrusionRole) -> bool {
+    r is .Perimeter || r is .ExternalPerimeter || r is .OverhangPerimeter
+}
+
+pub fn ExtrusionRole.is_internal_perimeter(r: ExtrusionRole) -> bool {
+    r is .Perimeter
+}
+
+pub fn ExtrusionRole.is_external_perimeter(r: ExtrusionRole) -> bool {
+    r is .ExternalPerimeter
+}
+
+pub fn ExtrusionRole.is_infill(r: ExtrusionRole) -> bool {
+    r is .BridgeInfill || r is .InternalBridgeInfill || r is .InternalInfill || r is .SolidInfill || r is .TopSolidInfill || r is .BottomSurface || r is .Ironing
+}
+
+pub fn ExtrusionRole.is_bridge(r: ExtrusionRole) -> bool {
+    r is .BridgeInfill || r is .InternalBridgeInfill
+}
+
+pub fn ExtrusionRole.is_support(r: ExtrusionRole) -> bool {
+    r is .SupportMaterial || r is .SupportMaterialInterface || r is .SupportTransition
+}
+
+pub fn ExtrusionRole.is_top_surface(r: ExtrusionRole) -> bool {
+    r is .TopSolidInfill
+}
+
+/// Z-hop lift strategy (PrintConfig.hpp:473).
+@derive(Copy, Eq)
+pub enum LiftType {
+    NormalLift
+    SpiralLift
+    SlopeLift
+}
+
+/// Configured z-hop type (PrintConfig.hpp:632).
+@derive(Copy, Eq)
+pub enum ZHopType {
+    Auto
+    Normal
+    Slope
+    Spiral
+}
+
+pub fn ZHopType.to_lift_type(z: ZHopType) -> LiftType {
+    match z {
+        .Normal => .NormalLift
+        .Slope => .SlopeLift
+        .Spiral => .SpiralLift
+        .Auto => .NormalLift
+    }
+}
+
+/// Seam placement strategy (PrintConfig.hpp:438).
+@derive(Copy, Eq)
+pub enum SeamPosition {
+    Nearest
+    Aligned
+    AlignedBack
+    Rear
+    Random
+}
+
+/// Retract lift enforcement (PrintConfig.hpp:640).
+@derive(Copy, Eq)
+pub enum RetractLiftEnforceType {
+    AllSurfaces
+    TopOnly
+    BottomOnly
+    TopAndBottom
+}
+
+/// Wall print order (PrintConfig.hpp:289).
+@derive(Copy, Eq)
+pub enum WallSequence {
+    InnerOuter
+    OuterInner
+    InnerOuterInner
+}
+
+/// Wall loop direction (PrintConfig.hpp:297).
+@derive(Copy, Eq)
+pub enum WallDirection {
+    CounterClockwise
+    Clockwise
+}
+
+/// Scarf joint type (PrintConfig.hpp:443).
+@derive(Copy, Eq)
+pub enum SeamScarfType {
+    None
+    External
+    All
+}
+
+/// Infill pattern subset used by the G-code seam.
+@derive(Copy, Eq)
+pub enum InfillPattern {
+    Rectilinear
+    AlignedRectilinear
+    Monotonic
+    MonotonicLine
+    Grid
+    Concentric
+    HilbertCurve
+    CrossHatch
+    Gyroid
+    Honeycomb
+    Triangles
+    Cubic
+    Lightning
+    Other
+}
+
+/// Per-filament configuration columns. Each vector is indexed by filament id
+/// (clamped to the last entry, matching ConfigOption::get_at).
+pub struct GCodeConfig {
+    // Flavor and formatting
+    gcode_flavor: GCodeFlavor = .MarlinFirmware
+    is_bbl_machine: bool = false
+    scan_first_layer: bool = false
+    use_relative_e_distances: bool = true
+    high_precision_gcode: bool = false
+    gcode_comments: bool = true
+    resolution: f64 = 0.012
+    z_offset: f64 = 0.0
+    use_firmware_retraction: bool = false
+    emit_machine_limits_to_gcode: bool = true
+    gcode_label_objects: bool = true
+    gcode_skip_config_block: bool = false
+    exclude_object: bool = false
+    enable_power_loss_recovery: u32 = 0
+    enable_pre_heating: bool = false
+    support_air_filtration: bool = false
+    activate_chamber_temp_control: bool = false
+    chamber_temperature: Vec<f64> = [0.0]
+    auxiliary_fan: bool = false
+    part_cooling_fan_min_pwm: u32 = 0
+    single_extruder_multi_material: bool = false
+    manual_filament_change: bool = false
+    is_imex: bool = false
+    filament_map: Vec<u32> = [1]
+    physical_extruder_map: Vec<u32> = [0]
+    filament_nozzle_map: Vec<i64> = [0]
+    handle_hotend_as_extruder: bool = false
+    curr_bed_type: u32 = 1
+    bed_temperature_formula: u32 = 1
+    cool_plate_temp: Vec<f64> = [35.0]
+    cool_plate_temp_initial_layer: Vec<f64> = [35.0]
+    eng_plate_temp: Vec<f64> = [45.0]
+    eng_plate_temp_initial_layer: Vec<f64> = [45.0]
+    hot_plate_temp: Vec<f64> = [45.0]
+    hot_plate_temp_initial_layer: Vec<f64> = [45.0]
+    textured_plate_temp: Vec<f64> = [45.0]
+    textured_plate_temp_initial_layer: Vec<f64> = [45.0]
+    textured_cool_plate_temp: Vec<f64> = [40.0]
+    textured_cool_plate_temp_initial_layer: Vec<f64> = [40.0]
+    supertack_plate_temp: Vec<f64> = [35.0]
+    supertack_plate_temp_initial_layer: Vec<f64> = [35.0]
+    nozzle_temperature: Vec<f64> = [190.0]
+    nozzle_temperature_initial_layer: Vec<f64> = [190.0]
+    printable_area: Vec<f64> = [0.0, 0.0, 220.0, 0.0, 220.0, 220.0, 0.0, 220.0]
+    printable_height: f64 = 250.0
+    extruder_offset_x: Vec<f64> = [0.0]
+    extruder_offset_y: Vec<f64> = [0.0]
+
+    // Machine limits
+    machine_max_acceleration_extruding: Vec<f64> = [2500.0]
+    machine_max_acceleration_retracting: Vec<f64> = [500.0]
+    machine_max_acceleration_travel: Vec<f64> = [2500.0]
+    machine_max_acceleration_x: Vec<f64> = [2500.0]
+    machine_max_acceleration_y: Vec<f64> = [2500.0]
+    machine_max_acceleration_z: Vec<f64> = [500.0]
+    machine_max_acceleration_e: Vec<f64> = [5000.0]
+    machine_max_speed_x: Vec<f64> = [250.0]
+    machine_max_speed_y: Vec<f64> = [250.0]
+    machine_max_speed_z: Vec<f64> = [5.0]
+    machine_max_speed_e: Vec<f64> = [40.0]
+    machine_max_jerk_x: Vec<f64> = [10.0]
+    machine_max_jerk_y: Vec<f64> = [10.0]
+    machine_max_jerk_z: Vec<f64> = [0.4]
+    machine_max_jerk_e: Vec<f64> = [5.0]
+    machine_max_junction_deviation: Vec<f64> = [0.1]
+    machine_min_extruding_rate: Vec<f64> = [0.0]
+    machine_min_travel_rate: Vec<f64> = [0.0]
+    machine_load_filament_time: f64 = 0.0
+    machine_unload_filament_time: f64 = 0.0
+    machine_tool_change_time: f64 = 0.0
+    accel_to_decel_enable: bool = true
+    accel_to_decel_factor: f64 = 50.0
+
+    // Speeds (mm/s)
+    travel_speed: Vec<f64> = [150.0]
+    initial_layer_travel_speed: Vec<f64> = [100.0]
+    travel_speed_z: Vec<f64> = [0.0]
+    outer_wall_speed: Vec<f64> = [60.0]
+    inner_wall_speed: Vec<f64> = [90.0]
+    sparse_infill_speed: Vec<f64> = [180.0]
+    internal_solid_infill_speed: Vec<f64> = [180.0]
+    top_surface_speed: Vec<f64> = [50.0]
+    initial_layer_speed: Vec<f64> = [30.0]
+    initial_layer_infill_speed: Vec<f64> = [80.0]
+    gap_infill_speed: Vec<f64> = [50.0]
+    bridge_speed: Vec<f64> = [100.0]
+    support_speed: Vec<f64> = [50.0]
+    support_interface_speed: Vec<f64> = [100.0]
+    small_perimeter_speed: Vec<f64> = [0.0]
+    small_perimeter_threshold: Vec<f64> = [0.0]
+    small_support_perimeter_speed: Vec<f64> = [0.0]
+    internal_bridge_speed: Vec<f64> = [150.0]
+    filament_shrink: Vec<f64> = [100.0]
+    small_support_perimeter_threshold: Vec<f64> = [0.0]
+    enable_overhang_speed: Vec<bool> = [true]
+    allow_overhang_speedup: Vec<bool> = [true]
+    overhang_1_4_speed: Vec<f64> = [0.0]
+    overhang_2_4_speed: Vec<f64> = [20.0]
+    overhang_3_4_speed: Vec<f64> = [15.0]
+    overhang_4_4_speed: Vec<f64> = [10.0]
+    wave_bridge_speed: Vec<f64> = [7.0]
+
+    // Accelerations (mm/s^2)
+    default_acceleration: Vec<f64> = [2500.0]
+    outer_wall_acceleration: Vec<f64> = [1000.0]
+    inner_wall_acceleration: Vec<f64> = [2000.0]
+    initial_layer_acceleration: Vec<f64> = [500.0]
+    travel_acceleration: Vec<f64> = [2500.0]
+    initial_layer_travel_acceleration: Vec<f64> = [2500.0]
+    bridge_acceleration: Vec<f64> = [0.0]
+    sparse_infill_acceleration: Vec<f64> = [100.0]
+    internal_solid_infill_acceleration: Vec<f64> = [100.0]
+    top_surface_acceleration: Vec<f64> = [2500.0]
+
+    // Jerks (mm/s)
+    default_jerk: Vec<f64> = [10.0]
+    outer_wall_jerk: Vec<f64> = [10.0]
+    inner_wall_jerk: Vec<f64> = [10.0]
+    initial_layer_jerk: Vec<f64> = [10.0]
+    travel_jerk: Vec<f64> = [10.0]
+    initial_layer_travel_jerk: Vec<f64> = [10.0]
+    infill_jerk: Vec<f64> = [10.0]
+    top_surface_jerk: Vec<f64> = [10.0]
+    default_junction_deviation: Vec<f64> = [0.0]
+
+    // Retraction / z-hop / wipe
+    retraction_length: Vec<f64> = [0.8]
+    retraction_speed: Vec<f64> = [40.0]
+    deretraction_speed: Vec<f64> = [30.0]
+    retract_restart_extra: Vec<f64> = [0.0]
+    retract_before_wipe: Vec<f64> = [70.0]
+    retract_after_wipe: Vec<f64> = [0.0]
+    retract_length_toolchange: Vec<f64> = [10.0]
+    retract_restart_extra_toolchange: Vec<f64> = [0.0]
+    retract_lift_above: Vec<f64> = [0.0]
+    retract_lift_below: Vec<f64> = [0.0]
+    retract_lift_enforce: Vec<RetractLiftEnforceType> = [.AllSurfaces]
+    z_hop: Vec<f64> = [0.4]
+    z_hop_types: Vec<ZHopType> = [.Auto]
+    retract_when_changing_layer: Vec<bool> = [true]
+    retraction_minimum_travel: Vec<f64> = [2.0]
+    retract_after_outer_wall: bool = false
+    reduce_infill_retraction: bool = true
+    wipe: Vec<bool> = [true]
+    wipe_distance: Vec<f64> = [1.0]
+    wipe_speed: f64 = 80.0
+    wipe_on_loops: bool = false
+    wipe_before_external_loop: bool = false
+    wipe_inward: bool = false
+    wipe_inward_distance: f64 = 50.0
+    role_based_wipe_speed: bool = false
+    travel_slope: f64 = 3.0
+
+    // Filament overrides (nil in profiles means "use the process value")
+    filament_retraction_length: Vec<f64> = [-1.0]
+    filament_retraction_speed: Vec<f64> = [-1.0]
+    filament_deretraction_speed: Vec<f64> = [-1.0]
+    filament_retract_restart_extra: Vec<f64> = [-1.0]
+    filament_retract_before_wipe: Vec<f64> = [-1.0]
+    filament_retract_after_wipe: Vec<f64> = [-1.0]
+    filament_retract_lift_above: Vec<f64> = [-1.0]
+    filament_retract_lift_below: Vec<f64> = [-1.0]
+    filament_retract_lift_enforce: Vec<RetractLiftEnforceType> = [.AllSurfaces]
+    filament_z_hop: Vec<f64> = [-1.0]
+    filament_z_hop_types: Vec<ZHopType> = [.Auto]
+    filament_retract_when_changing_layer: Vec<bool> = [true]
+    filament_retraction_minimum_travel: Vec<f64> = [-1.0]
+    filament_wipe: Vec<bool> = [true]
+    filament_wipe_distance: Vec<f64> = [-1.0]
+    filament_diameter: Vec<f64> = [1.75]
+    filament_flow_ratio: Vec<f64> = [1.0]
+    filament_density: Vec<f64> = [1.25]
+    filament_cost: Vec<f64> = [25.0]
+    filament_type: Vec<str> = ["PLA"]
+    filament_colour: Vec<str> = ["#F2754E"]
+    filament_max_volumetric_speed: Vec<f64> = [12.0]
+    filament_max_external_volumetric_speed: Vec<f64> = [0.0]
+    filament_flush_temp: Vec<f64> = [0.0]
+    filament_flush_temp_fast: Vec<f64> = [0.0]
+    filament_flush_volumetric_speed: Vec<f64> = [0.0]
+    nozzle_temperature_range_high: Vec<f64> = [240.0]
+    prime_volume_mode: u32 = 0
+    filament_start_gcode: Vec<str> = [""]
+    filament_end_gcode: Vec<str> = [""]
+    filament_change_extrusion_role_gcode: Vec<str> = [""]
+    filament_is_support: Vec<bool> = [false]
+
+    // Flow
+    print_flow_ratio: f64 = 1.0
+    first_layer_flow_ratio: f64 = 1.0
+    top_solid_infill_flow_ratio: f64 = 1.0
+    bottom_solid_infill_flow_ratio: f64 = 1.0
+    internal_bridge_flow: f64 = 1.0
+    brim_flow_ratio: f64 = 1.0
+    bridge_flow: f64 = 1.0
+    set_other_flow_ratios: bool = false
+    outer_wall_flow_ratio: f64 = 1.0
+    inner_wall_flow_ratio: f64 = 1.0
+    overhang_flow_ratio: f64 = 1.0
+    sparse_infill_flow_ratio: f64 = 1.0
+    internal_solid_infill_flow_ratio: f64 = 1.0
+    gap_fill_flow_ratio: f64 = 1.0
+    support_flow_ratio: f64 = 1.0
+    support_interface_flow_ratio: f64 = 1.0
+    enable_volumetric_speeds: bool = false
+
+    // Widths and layers
+    nozzle_diameter: Vec<f64> = [0.4]
+    line_width: f64 = 0.42
+    outer_wall_line_width: f64 = 0.42
+    inner_wall_line_width: f64 = 0.45
+    sparse_infill_line_width: f64 = 0.45
+    internal_solid_infill_line_width: f64 = 0.42
+    top_surface_line_width: f64 = 0.42
+    initial_layer_line_width: f64 = 0.46
+    layer_height: f64 = 0.2
+    initial_layer_print_height: f64 = 0.2
+    sparse_infill_density: f64 = 0.15
+    sparse_infill_pattern: InfillPattern = .Grid
+    wall_generator: u32 = 0
+    wall_sequence: WallSequence = .InnerOuter
+    wall_loops: u32 = 2
+    wall_direction: WallDirection = .CounterClockwise
+    first_layer_infill_first: bool = false
+    is_infill_first: bool = false
+    print_sequence: u32 = 0
+    enable_prime_tower: bool = false
+    prime_tower_width: f64 = 60.0
+    wipe_tower_x: f64 = 15.0
+    wipe_tower_y: f64 = 220.0
+    spiral_mode: bool = false
+    spiral_mode_smooth: bool = false
+    spiral_mode_max_xy_smoothing: f64 = 200.0
+    spiral_finishing_flow_ratio: f64 = 0.5
+    spiral_starting_flow_ratio: f64 = 0.5
+    spiral_mode_filter_short_extrusions: bool = true
+    enable_arc_fitting: bool = false
+    arc_fitting_tolerance: f64 = 0.025
+    reduce_crossing_wall: bool = false
+    max_travel_detour_distance: f64 = 0.0
+
+    // Seam
+    seam_position: SeamPosition = .Aligned
+    seam_gap: f64 = 0.0
+    seam_slope_type: SeamScarfType = .None
+    seam_slope_conditional: bool = false
+    seam_slope_inner_walls: bool = false
+    scarf_angle_threshold: f64 = 155.0
+    scarf_overhang_threshold: f64 = 25.0
+    staggered_inner_seams: bool = false
+    seam_placement_strategy: u32 = 0
+    seam_preferred_direction: f64 = 0.0
+    seam_preferred_direction_jitter: f64 = 0.0
+
+    // Cooling
+    slow_down_for_layer_cooling: Vec<bool> = [true]
+    slow_down_layer_time: Vec<f64> = [6.0]
+    slow_down_min_speed: Vec<f64> = [20.0]
+    fan_cooling_layer_time: Vec<f64> = [100.0]
+    full_fan_speed_layer: Vec<u32> = [0]
+    close_fan_the_first_x_layers: Vec<u32> = [1]
+    fan_max_speed: Vec<f64> = [100.0]
+    fan_min_speed: Vec<f64> = [100.0]
+    fan_always_on: bool = false
+    reduce_fan_stop_start_freq: Vec<bool> = [false]
+    disable_fan_first_layers: Vec<u32> = [0]
+    overhang_fan_speed: Vec<f64> = [100.0]
+    overhang_fan_threshold: u32 = 0
+    bridge_fan_speed: Vec<f64> = [100.0]
+    internal_bridge_fan_speed: Vec<f64> = [-1.0]
+    support_fan_speed: Vec<f64> = [-1.0]
+    support_material_interface_fan_speed: Vec<f64> = [-1.0]
+    ironing_fan_speed: Vec<f64> = [-1.0]
+    ironing_speed: Vec<f64> = [20.0]
+    additional_cooling_fan_speed: Vec<u32> = [0]
+    initial_layer_fan_speed: Vec<f64> = [-1.0]
+    dont_slow_down_outer_wall: Vec<bool> = [false]
+    resonance_avoidance: bool = false
+    min_resonance_avoidance_speed: f64 = 0.0
+    max_resonance_avoidance_speed: f64 = 0.0
+    enable_overhang_bridge_fan: bool = true
+    fan_speedup_time: f64 = 0.0
+    fan_kickstart: f64 = 0.0
+    fan_speedup_overhangs: bool = true
+    slow_down_layers: u32 = 0
+
+    // Pressure advance / equalizer
+    enable_pressure_advance: Vec<bool> = [false]
+    pressure_advance: Vec<f64> = [0.0]
+    max_volumetric_extrusion_rate_slope: f64 = 0.0
+    max_volumetric_extrusion_rate_slope_segment_length: f64 = 2.0
+    extrusion_rate_smoothing_external_perimeter_only: bool = false
+    small_area_infill_flow_compensation: bool = false
+
+    // Custom G-code templates
+    machine_start_gcode: str = ""
+    machine_end_gcode: str = ""
+    before_layer_change_gcode: str = ""
+    layer_change_gcode: str = ""
+    change_filament_gcode: str = ""
+    change_extrusion_role_gcode: str = ""
+    process_change_extrusion_role_gcode: str = ""
+    printing_by_object_gcode: str = ""
+    machine_pause_gcode: str = ""
+    template_custom_gcode: str = ""
+    time_lapse_gcode: str = ""
+    file_start_gcode: str = ""
+    gcode_overhangs: bool = false
+    enable_timelapse: bool = false
+    timelapse_type: u32 = 0
+    gcode_thumbnails: bool = false
+    thumbnails_format: u32 = 0
+    enable_wrapping_detection: bool = false
+    wrapping_detection_layers: u32 = 20
+    wrapping_detection_gcode: str = ""
+    wrapping_exclude_area: str = ""
+    bed_shape: str = "0x0,220x0,220x220,0x220"
+}
+
+pub fn GCodeConfig.defaults() -> GCodeConfig {
+    GCodeConfig { }
+}
+
+/// Resolved settings for the oracle `cube20__standard` run (Creality Ender-3 V3 SE,
+/// 0.20mm Standard, CR-PLA). Values from golden/manifest.json resolved_settings and
+/// the profile JSONs (filament overrides applied).
+pub fn GCodeConfig.cube20_standard() -> GCodeConfig {
+    GCodeConfig {
+        gcode_flavor: .MarlinFirmware
+        use_relative_e_distances: true
+        high_precision_gcode: false
+        gcode_comments: true
+        resolution: 0.012
+        z_offset: 0.0
+        use_firmware_retraction: false
+        emit_machine_limits_to_gcode: true
+        gcode_label_objects: true
+        single_extruder_multi_material: true
+        manual_filament_change: true
+        filament_map: [1]
+        physical_extruder_map: [0]
+        curr_bed_type: 1
+        bed_temperature_formula: 1
+        cool_plate_temp: [50.0]
+        cool_plate_temp_initial_layer: [50.0]
+        eng_plate_temp: [45.0]
+        eng_plate_temp_initial_layer: [45.0]
+        hot_plate_temp: [50.0]
+        hot_plate_temp_initial_layer: [50.0]
+        textured_plate_temp: [50.0]
+        textured_plate_temp_initial_layer: [50.0]
+        textured_cool_plate_temp: [40.0]
+        textured_cool_plate_temp_initial_layer: [40.0]
+        supertack_plate_temp: [35.0]
+        supertack_plate_temp_initial_layer: [35.0]
+        nozzle_temperature: [190.0]
+        nozzle_temperature_initial_layer: [190.0]
+        printable_area: [0.0, 0.0, 220.0, 0.0, 220.0, 220.0, 0.0, 220.0]
+        printable_height: 250.0
+        machine_max_acceleration_extruding: [2500.0, 2500.0]
+        machine_max_acceleration_retracting: [500.0, 500.0]
+        machine_max_acceleration_travel: [2500.0, 2500.0]
+        machine_max_acceleration_x: [2500.0, 2500.0]
+        machine_max_acceleration_y: [2500.0, 2500.0]
+        machine_max_acceleration_z: [500.0, 500.0]
+        machine_max_acceleration_e: [5000.0, 5000.0]
+        machine_max_speed_x: [250.0, 250.0]
+        machine_max_speed_y: [250.0, 250.0]
+        machine_max_speed_z: [5.0, 5.0]
+        machine_max_speed_e: [40.0, 40.0]
+        machine_max_jerk_x: [10.0, 10.0]
+        machine_max_jerk_y: [10.0, 10.0]
+        machine_max_jerk_z: [0.4, 0.4]
+        machine_max_jerk_e: [5.0, 5.0]
+        machine_max_junction_deviation: [0.1, 0.0]
+        machine_load_filament_time: 11.0
+        machine_unload_filament_time: 0.0
+        machine_tool_change_time: 0.0
+        accel_to_decel_enable: true
+        accel_to_decel_factor: 50.0
+        travel_speed: [150.0]
+        initial_layer_travel_speed: [150.0]
+        travel_speed_z: [0.0]
+        outer_wall_speed: [60.0]
+        inner_wall_speed: [90.0]
+        sparse_infill_speed: [180.0]
+        internal_solid_infill_speed: [180.0]
+        top_surface_speed: [50.0]
+        initial_layer_speed: [30.0]
+        initial_layer_infill_speed: [80.0]
+        gap_infill_speed: [50.0]
+        bridge_speed: [100.0]
+        support_speed: [50.0]
+        support_interface_speed: [80.0]
+        enable_overhang_speed: [true]
+        allow_overhang_speedup: [false]
+        overhang_1_4_speed: [0.0]
+        overhang_2_4_speed: [20.0]
+        overhang_3_4_speed: [15.0]
+        overhang_4_4_speed: [10.0]
+        default_acceleration: [2500.0]
+        outer_wall_acceleration: [1000.0]
+        inner_wall_acceleration: [2000.0]
+        initial_layer_acceleration: [500.0]
+        travel_acceleration: [2500.0]
+        initial_layer_travel_acceleration: [2500.0]
+        bridge_acceleration: [500.0]
+        sparse_infill_acceleration: [2500.0]
+        internal_solid_infill_acceleration: [2500.0]
+        top_surface_acceleration: [2500.0]
+        default_jerk: [0.0]
+        outer_wall_jerk: [9.0]
+        inner_wall_jerk: [9.0]
+        initial_layer_jerk: [9.0]
+        travel_jerk: [12.0]
+        initial_layer_travel_jerk: [12.0]
+        infill_jerk: [9.0]
+        top_surface_jerk: [9.0]
+        default_junction_deviation: [0.0]
+        retraction_length: [1.2]
+        retraction_speed: [40.0]
+        deretraction_speed: [30.0]
+        retract_restart_extra: [0.0]
+        retract_before_wipe: [70.0]
+        retract_after_wipe: [0.0]
+        retract_length_toolchange: [10.0]
+        retract_restart_extra_toolchange: [0.0]
+        retract_lift_above: [0.0]
+        retract_lift_below: [0.0]
+        retract_lift_enforce: [.AllSurfaces]
+        z_hop: [0.4]
+        z_hop_types: [.Spiral]
+        retract_when_changing_layer: [true]
+        retraction_minimum_travel: [2.0]
+        retract_after_outer_wall: true
+        reduce_infill_retraction: true
+        wipe: [true]
+        wipe_distance: [1.0]
+        wipe_speed: 120.0
+        wipe_on_loops: false
+        wipe_before_external_loop: false
+        wipe_inward: false
+        wipe_inward_distance: 50.0
+        role_based_wipe_speed: true
+        travel_slope: 3.0
+        filament_retraction_length: [1.0]
+        filament_retraction_speed: [40.0]
+        filament_deretraction_speed: []
+        filament_retract_restart_extra: []
+        filament_retract_before_wipe: []
+        filament_retract_after_wipe: []
+        filament_retract_lift_above: []
+        filament_retract_lift_below: []
+        filament_retract_lift_enforce: [.AllSurfaces]
+        filament_z_hop: [0.2]
+        filament_z_hop_types: [.Slope]
+        filament_retract_when_changing_layer: []
+        filament_retraction_minimum_travel: []
+        filament_wipe: []
+        filament_wipe_distance: []
+        filament_diameter: [1.75]
+        filament_flow_ratio: [0.95]
+        filament_density: [1.25]
+        filament_cost: [25.0]
+        filament_type: ["PLA"]
+        filament_colour: ["#F2754E"]
+        filament_max_volumetric_speed: [12.0]
+        filament_max_external_volumetric_speed: [0.0]
+        filament_flush_temp: [0.0]
+        filament_flush_temp_fast: [0.0]
+        filament_flush_volumetric_speed: [0.0]
+        nozzle_temperature_range_high: [240.0]
+        prime_volume_mode: 0
+        filament_start_gcode: [";filament start gcode"]
+        filament_end_gcode: [";filament end gcode "]
+        print_flow_ratio: 1.0
+        first_layer_flow_ratio: 1.0
+        top_solid_infill_flow_ratio: 1.0
+        bottom_solid_infill_flow_ratio: 1.0
+        internal_bridge_flow: 1.0
+        brim_flow_ratio: 1.0
+        bridge_flow: 0.95
+        enable_volumetric_speeds: false
+        nozzle_diameter: [0.4]
+        line_width: 0.46
+        outer_wall_line_width: 0.42
+        inner_wall_line_width: 0.45
+        sparse_infill_line_width: 0.45
+        internal_solid_infill_line_width: 0.42
+        top_surface_line_width: 0.42
+        initial_layer_line_width: 0.46
+        layer_height: 0.2
+        initial_layer_print_height: 0.2
+        sparse_infill_density: 0.15
+        small_perimeter_speed: [30.0]
+        small_support_perimeter_speed: [25.0]
+        internal_bridge_speed: [150.0]
+        filament_shrink: [100.0]
+        sparse_infill_pattern: .Grid
+        wall_generator: 0
+        wall_sequence: .InnerOuter
+        wall_loops: 2
+        wall_direction: .CounterClockwise
+        enable_prime_tower: false
+        prime_tower_width: 60.0
+        wipe_tower_x: 15.0
+        wipe_tower_y: 220.0
+        spiral_mode: false
+        enable_arc_fitting: false
+        seam_position: .Aligned
+        seam_gap: 0.04
+        seam_slope_type: .None
+        slow_down_for_layer_cooling: [true]
+        slow_down_layer_time: [6.0]
+        slow_down_min_speed: [20.0]
+        fan_cooling_layer_time: [100.0]
+        full_fan_speed_layer: [0]
+        close_fan_the_first_x_layers: [1]
+        fan_max_speed: [100.0]
+        fan_min_speed: [100.0]
+        overhang_fan_speed: [100.0]
+        overhang_fan_threshold: 50
+        additional_cooling_fan_speed: [0]
+        enable_pressure_advance: [false]
+        pressure_advance: [0.02]
+        machine_start_gcode: "M220 S100 ;Reset Feedrate \nM221 S100 ;Reset Flowrate \n \nG90 ;Absolute positioning \nM82 ;Absolute extrusion mode \n \nM104 S[nozzle_temperature_initial_layer] ;Set final nozzle temp \nM190 S[bed_temperature_initial_layer_single] ;Set and wait for bed temp to stabilize \nG28 ;Home \nG92 E0 ;Reset Extruder \nG1 Z2.0 F3000 ;Move Z Axis up \nG1 X-2.1 Y20 Z0.28 F5000.0 ;Move to start position \nM109 S[nozzle_temperature_initial_layer] ;Wait for nozzle temp to stabilize \nG1 X-2.1 Y145.0 Z0.28 F1500.0 E15 ;Draw the first line \nG1 X-2.4 Y145.0 Z0.28 F5000.0 ;Move to side a little \nG1 X-2.4 Y20 Z0.28 F1500.0 E30 ;Draw the second line \nG92 E0  ;Reset Extruder \nG1 E-1.0000 F1800 ;Retract a bit \nG1 Z2.0 F3000 ;Move Z Axis up \nG1 E0.0000 F1800"
+        machine_end_gcode: "G91 ;Relative positionning \nG1 E-2 F2700 ;Retract a bit \nG1 E-2 Z0.2 F2400 ;Retract and raise Z \nG1 X5 Y5 F3000 ;Wipe out \nG1 Z10 ;Raise Z more \nG90 ;Absolute positionning \n \nG1 X0 Y220 ;Present print \nM106 S0 ;Turn-off fan \nM104 S0 ;Turn-off hotend \nM140 S0 ;Turn-off bed \n \nM84 X Y E ;Disable all steppers but Z"
+        before_layer_change_gcode: ";BEFORE_LAYER_CHANGE\n;[layer_z]\nG92 E0\n"
+        layer_change_gcode: ""
+        file_start_gcode: ";FLAVOR:Marlin\n;TIME:{print_time_total_sec}\n;Filament used:{used_filament_length}m\n;Layer height:{layer_height}"
+        bed_shape: "0x0,220x0,220x220,0x220"
+    }
+}
+
+/// Clamped per-filament accessors (ConfigOption::get_at semantics).
+pub fn at_f64(v: Vec<f64>, i: u64) -> f64 {
+    if v.is_empty() { return 0.0 }
+    let k = if i < v.len() { i } else { v.len() - 1 }
+    v[k]
+}
+
+pub fn at_u32(v: Vec<u32>, i: u64) -> u32 {
+    if v.is_empty() { return 0 }
+    let k = if i < v.len() { i } else { v.len() - 1 }
+    v[k]
+}
+
+pub fn at_bool(v: Vec<bool>, i: u64) -> bool {
+    if v.is_empty() { return false }
+    let k = if i < v.len() { i } else { v.len() - 1 }
+    v[k]
+}
+
+pub fn at_str(v: Vec<str>, i: u64) -> str {
+    if v.is_empty() { return "" }
+    let k = if i < v.len() { i } else { v.len() - 1 }
+    v[k].clone()
+}
+
+pub fn GCodeConfig.bed_temp_vec(c: GCodeConfig) -> Vec<f64> {
+    match c.curr_bed_type {
+        2 => c.eng_plate_temp.clone(),
+        3 => c.hot_plate_temp.clone(),
+        4 => c.textured_plate_temp.clone(),
+        5 => c.textured_cool_plate_temp.clone(),
+        6 => c.supertack_plate_temp.clone(),
+        _ => c.cool_plate_temp.clone(),
+    }
+}
+
+pub fn GCodeConfig.bed_temp_initial_layer_vec(c: GCodeConfig) -> Vec<f64> {
+    match c.curr_bed_type {
+        2 => c.eng_plate_temp_initial_layer.clone(),
+        3 => c.hot_plate_temp_initial_layer.clone(),
+        4 => c.textured_plate_temp_initial_layer.clone(),
+        5 => c.textured_cool_plate_temp_initial_layer.clone(),
+        6 => c.supertack_plate_temp_initial_layer.clone(),
+        _ => c.cool_plate_temp_initial_layer.clone(),
+    }
+}
+
+pub fn GCodeConfig.bed_temperature_initial_layer_single(c: GCodeConfig) -> f64 {
+    let v = c.bed_temp_initial_layer_vec()
+    if c.bed_temperature_formula == 1u32 {
+        let m = 0.0
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i] > m { m = v[i] }
+            i = i + 1
+        }
+        m
+    } else {
+        at_f64(v, 0)
+    }
+}
+
+pub fn GCodeConfig.curr_bed_type_name(c: GCodeConfig) -> str {
+    match c.curr_bed_type {
+        2 => "Engineering Plate",
+        3 => "High Temp Plate",
+        4 => "Textured PEI Plate",
+        5 => "Textured Cool Plate",
+        6 => "Supertack Plate",
+        _ => "Cool Plate",
+    }
+}
+
+pub fn GCodeConfig.flush_temperatures(c: GCodeConfig) -> Vec<f64> {
+    let use_fast = c.prime_volume_mode == 2u32
+    let src = if use_fast { c.filament_flush_temp_fast } else { c.filament_flush_temp }
+    let n = if src.len() > c.nozzle_temperature_range_high.len() { src.len() } else { c.nozzle_temperature_range_high.len() }
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < n {
+        let t = at_f64(src, i)
+        out.push(if t > 0.0 { t } else { at_f64(c.nozzle_temperature_range_high, i) })
+        i = i + 1
+    }
+    if out.len() == 0 { out.push(240.0) }
+    out
+}
+
+pub fn GCodeConfig.flush_volumetric_speeds(c: GCodeConfig) -> Vec<f64> {
+    let src = c.filament_flush_volumetric_speed
+    let n = if src.len() > c.filament_max_volumetric_speed.len() { src.len() } else { c.filament_max_volumetric_speed.len() }
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < n {
+        let s = at_f64(src, i)
+        out.push(if s > 0.0 { s } else { at_f64(c.filament_max_volumetric_speed, i) })
+        i = i + 1
+    }
+    if out.len() == 0 { out.push(12.0) }
+    out
+}
+
+pub fn at_zhop(v: Vec<ZHopType>, i: u64) -> ZHopType {
+    if v.is_empty() { return .Auto }
+    let k = if i < v.len() { i } else { v.len() - 1 }
+    v[k]
+}
+
+pub fn at_lift_enforce(v: Vec<RetractLiftEnforceType>, i: u64) -> RetractLiftEnforceType {
+    if v.is_empty() { return .AllSurfaces }
+    let k = if i < v.len() { i } else { v.len() - 1 }
+    v[k]
+}
+
+/// Effective per-filament value: a non-negative filament override wins over the process value.
+pub fn override_f64(filament: Vec<f64>, process: Vec<f64>, i: u64) -> f64 {
+    if filament.is_empty() { return at_f64(process, i) }
+    let f = at_f64(filament, i)
+    if f >= 0.0 { f } else { at_f64(process, i) }
+}
+
+pub fn override_bool(filament: Vec<bool>, process: Vec<bool>, i: u64) -> bool {
+    if filament.is_empty() { at_bool(process, i) } else { at_bool(filament, i) }
+}
+
+pub fn override_zhop(filament: Vec<ZHopType>, process: Vec<ZHopType>, i: u64) -> ZHopType {
+    let f = at_zhop(filament, i)
+    if f is .Auto { at_zhop(process, i) } else { f }
+}
+
+pub fn override_lift_enforce(filament: Vec<RetractLiftEnforceType>, process: Vec<RetractLiftEnforceType>, i: u64) -> RetractLiftEnforceType {
+    if filament.is_empty() { at_lift_enforce(process, i) } else { at_lift_enforce(filament, i) }
+}
+
+/// Effective per-filament values after the filament profile overrides the process values.
+pub fn GCodeConfig.eff_retraction_length(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retraction_length, c.retraction_length, i)
+}
+
+pub fn GCodeConfig.eff_retraction_speed(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retraction_speed, c.retraction_speed, i)
+}
+
+pub fn GCodeConfig.eff_deretraction_speed(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_deretraction_speed, c.deretraction_speed, i)
+}
+
+pub fn GCodeConfig.eff_retract_restart_extra(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retract_restart_extra, c.retract_restart_extra, i)
+}
+
+pub fn GCodeConfig.eff_retract_before_wipe(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retract_before_wipe, c.retract_before_wipe, i)
+}
+
+pub fn GCodeConfig.eff_retract_after_wipe(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retract_after_wipe, c.retract_after_wipe, i)
+}
+
+pub fn GCodeConfig.eff_retract_lift_above(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retract_lift_above, c.retract_lift_above, i)
+}
+
+pub fn GCodeConfig.eff_retract_lift_below(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retract_lift_below, c.retract_lift_below, i)
+}
+
+pub fn GCodeConfig.eff_z_hop(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_z_hop, c.z_hop, i)
+}
+
+pub fn GCodeConfig.eff_z_hop_type(c: GCodeConfig, i: u64) -> ZHopType {
+    override_zhop(c.filament_z_hop_types, c.z_hop_types, i)
+}
+
+pub fn GCodeConfig.eff_retract_when_changing_layer(c: GCodeConfig, i: u64) -> bool {
+    override_bool(c.filament_retract_when_changing_layer, c.retract_when_changing_layer, i)
+}
+
+pub fn GCodeConfig.eff_retraction_minimum_travel(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_retraction_minimum_travel, c.retraction_minimum_travel, i)
+}
+
+pub fn GCodeConfig.eff_wipe(c: GCodeConfig, i: u64) -> bool {
+    override_bool(c.filament_wipe, c.wipe, i)
+}
+
+pub fn GCodeConfig.eff_wipe_distance(c: GCodeConfig, i: u64) -> f64 {
+    override_f64(c.filament_wipe_distance, c.wipe_distance, i)
+}
+
+pub fn GCodeConfig.eff_retract_lift_enforce(c: GCodeConfig, i: u64) -> RetractLiftEnforceType {
+    override_lift_enforce(c.filament_retract_lift_enforce, c.retract_lift_enforce, i)
+}
+
+
+pub fn ZHopType.to_string(z: ZHopType) -> str {
+    match z {
+        .Auto => "Auto Lift"
+        .Normal => "Normal Lift"
+        .Slope => "Slope Lift"
+        .Spiral => "Spiral Lift"
+    }
+}
+
+pub fn SeamPosition.to_string(p: SeamPosition) -> str {
+    match p {
+        .Nearest => "nearest"
+        .Aligned => "aligned"
+        .AlignedBack => "aligned_back"
+        .Rear => "rear"
+        .Random => "random"
+    }
+}
+
+pub fn RetractLiftEnforceType.to_string(t: RetractLiftEnforceType) -> str {
+    match t {
+        .AllSurfaces => "All Surfaces"
+        .TopOnly => "Top Only"
+        .BottomOnly => "Bottom Only"
+        .TopAndBottom => "Top and Bottom"
+    }
+}
+
+pub fn WallSequence.to_string(w: WallSequence) -> str {
+    match w {
+        .InnerOuter => "inner wall/outer wall"
+        .OuterInner => "outer wall/inner wall"
+        .InnerOuterInner => "inner wall/outer wall/inner wall"
+    }
+}
+
+pub fn WallDirection.to_string(w: WallDirection) -> str {
+    match w {
+        .CounterClockwise => "ccw"
+        .Clockwise => "cw"
+    }
+}
+
+pub fn InfillPattern.to_string(p: InfillPattern) -> str {
+    match p {
+        .Rectilinear => "rectilinear"
+        .AlignedRectilinear => "aligned_rectilinear"
+        .Monotonic => "monotonic"
+        .MonotonicLine => "monotonicline"
+        .Grid => "grid"
+        .Concentric => "concentric"
+        .HilbertCurve => "hilbertcurve"
+        .CrossHatch => "crosshatch"
+        .Gyroid => "gyroid"
+        .Honeycomb => "honeycomb"
+        .Triangles => "triangles"
+        .Cubic => "cubic"
+        .Lightning => "lightning"
+        _ => "unknown"
+    }
+}
+
+test "flavor helpers match OrcaSlicer" {
+    assert GCodeFlavor.MarlinFirmware.is_marlin2()
+    assert GCodeFlavor.MarlinFirmware.uses_machine_limits()
+    assert !GCodeFlavor.Klipper.is_marlin2()
+    assert GCodeFlavor.Klipper.uses_machine_limits()
+    assert GCodeFlavor.MarlinFirmware.supports_separate_travel_acceleration()
+    assert !GCodeFlavor.Klipper.supports_separate_travel_acceleration()
+    assert GCodeFlavor.MarlinFirmware.uses_relative_e()
+    assert !GCodeFlavor.MakerWare.uses_relative_e()
+}
+
+test "extrusion role names and predicates" {
+    assert ExtrusionRole.Perimeter.to_string() == "Inner wall"
+    assert ExtrusionRole.ExternalPerimeter.to_string() == "Outer wall"
+    assert ExtrusionRole.TopSolidInfill.to_string() == "Top surface"
+    assert ExtrusionRole.InternalBridgeInfill.to_string() == "Internal Bridge"
+    assert ExtrusionRole.Custom.to_string() == "Custom"
+    assert ExtrusionRole.Perimeter.is_perimeter()
+    assert ExtrusionRole.ExternalPerimeter.is_external_perimeter()
+    assert !ExtrusionRole.ExternalPerimeter.is_internal_perimeter()
+    assert ExtrusionRole.InternalInfill.is_infill()
+    assert ExtrusionRole.BridgeInfill.is_bridge()
+    assert ExtrusionRole.SupportMaterial.is_support()
+    assert ExtrusionRole.TopSolidInfill.is_top_surface()
+}
+
+test "config defaults and cube20 preset" {
+    let c = GCodeConfig.defaults()
+    assert c.gcode_flavor is .MarlinFirmware
+    assert c.use_relative_e_distances
+    assert c.layer_height == 0.2
+    let k = GCodeConfig.cube20_standard()
+    assert k.filament_flow_ratio[0] == 0.95
+    assert k.filament_retraction_length[0] == 1.0
+    assert k.filament_z_hop[0] == 0.2
+    assert k.outer_wall_line_width == 0.42
+    assert k.inner_wall_line_width == 0.45
+    assert k.machine_start_gcode.contains("[nozzle_temperature_initial_layer]")
+}
+
+test "per-filament accessors clamp and override" {
+    let v: Vec<f64> = [1.0, 2.0]
+    assert at_f64(v, 0) == 1.0
+    assert at_f64(v, 5) == 2.0
+    assert at_f64([], 0) == 0.0
+    assert override_f64([-1.0], [0.8], 0) == 0.8
+    assert override_f64([1.0], [0.8], 0) == 1.0
+    assert override_zhop([.Slope], [.Spiral], 0) is .Slope
+    assert override_zhop([.Auto], [.Spiral], 0) is .Spiral
+}

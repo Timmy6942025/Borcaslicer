@@ -1,0 +1,309 @@
+/// Overhang and contact detection (port of SupportMaterial.cpp detect_overhangs,
+/// detect_contacts and PrintObject::detect_overhangs_for_lift).
+namespace orca.support
+
+/// Overhang polygons of one object layer (snug overhang polygons).
+pub fn detect_overhangs_layer(layer: Vec<Vec<orca.core.Point>>, lower: Vec<Vec<orca.core.Point>>, layer_id: u64, p: SupportParams) -> Vec<Vec<orca.core.Point>> {
+    if layer_id == 0 {
+        let out: Vec<Vec<orca.core.Point>> = []
+        for r in layer {
+            out.push(r.clone())
+        }
+        return out
+    }
+    let fw = p.external_perimeter_width()
+    let thresh_angle = if p.support_threshold_angle > 0.0 {
+        std.f64.min(p.support_threshold_angle + 1.0, 89.0)
+    } else {
+        0.0
+    }
+    let threshold_rad = thresh_angle * PI / 180.0
+    let lower_layer_offset = if layer_id < p.enforce_support_layers {
+        0.0
+    } else if threshold_rad > 0.0 {
+        p.layer_height / std.f64.tan(threshold_rad)
+    } else {
+        fw - 0.5 * fw
+    }
+    let diff_polygons: Vec<Vec<orca.core.Point>> = []
+    if lower_layer_offset == 0.0 {
+        let d = diff_polys(layer, lower)
+        for r in move d {
+            diff_polygons.push(r)
+        }
+    } else {
+        let expanded_lower = offset_polys(lower, lower_layer_offset, .Square, 0.0)
+        let d = diff_polys(layer, expanded_lower)
+        if d.len() > 0 {
+            let e = offset_polys(d, lower_layer_offset, .Square, 0.0)
+            let i = intersect_polys(e, layer)
+            let d2 = diff_polys(i, lower)
+            for r in move d2 {
+                diff_polygons.push(r)
+            }
+        }
+    }
+    // Sharp tails: thin slices not overlapping the lower layer.
+    for expoly in layer {
+        let grown = offset_poly(expoly, 0.5 * fw, .Miter, 3.0)
+        let overlaps_lower = intersect_polys(grown, lower).len() > 0
+        if !overlaps_lower {
+            if offset_poly(expoly, -0.5 * fw, .Miter, 3.0).len() == 0 {
+                continue
+            }
+            let is_sharp_tail = std.f64.abs(ring_area(expoly)) < 36.0 && offset_poly(expoly, -0.1 * fw, .Miter, 3.0).len() > 0
+            if is_sharp_tail {
+                let one: Vec<Vec<orca.core.Point>> = []
+                one.push(expoly.clone())
+                let ov = diff_polys(one, lower)
+                let ov2 = offset_polys(ov, 0.05 * fw, .Miter, 3.0)
+                for r in move ov2 {
+                    diff_polygons.push(r)
+                }
+            }
+        }
+    }
+    if diff_polygons.len() == 0 {
+        return []
+    }
+    let result: Vec<Vec<orca.core.Point>> = []
+    if p.support_expansion > 0.0 {
+        // expand_overhangs_inside_walls: grow in 0.5mm steps, dropping pieces
+        // that do not overlap what they grew from.
+        let step = 0.5
+        let grown = union_polys(diff_polygons)
+        let done: f64 = 0.0
+        while done < p.support_expansion && grown.len() > 0 {
+            let s = std.f64.min(step, p.support_expansion - done)
+            let ex = offset_polys(grown, s, .Square, 0.0)
+            let reached = diff_polys(ex, lower)
+            let next: Vec<Vec<orca.core.Point>> = []
+            for piece in move reached {
+                let one: Vec<Vec<orca.core.Point>> = []
+                one.push(piece.clone())
+                if intersect_polys(one, grown).len() > 0 {
+                    next.push(piece)
+                }
+            }
+            grown = next
+            done += step
+        }
+        for r in move grown {
+            result.push(r)
+        }
+    } else if p.support_expansion < 0.0 {
+        let shrunk = offset_polys(diff_polygons, p.support_expansion, .Square, 0.0)
+        for r in move shrunk {
+            result.push(r)
+        }
+    } else {
+        for r in move diff_polygons {
+            result.push(r)
+        }
+    }
+    if result.len() == 0 || offset_polys(result, -0.1 * fw, .Miter, 3.0).len() == 0 {
+        return []
+    }
+    union_polys(result)
+}
+
+/// Cantilever polygons of one layer (farthest point > 3mm from the base
+/// boundary of the overhang).
+pub fn detect_cantilevers_layer(overhang: Vec<Vec<orca.core.Point>>, lower: Vec<Vec<orca.core.Point>>, layer_id: u64, p: SupportParams) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    if layer_id == 0 || overhang.len() == 0 {
+        return out
+    }
+    let fw = p.external_perimeter_width()
+    let thresh_angle = if p.support_threshold_angle > 0.0 {
+        std.f64.min(p.support_threshold_angle + 1.0, 89.0)
+    } else {
+        0.0
+    }
+    let threshold_rad = thresh_angle * PI / 180.0
+    let lower_layer_offset = if threshold_rad > 0.0 {
+        p.layer_height / std.f64.tan(threshold_rad)
+    } else {
+        0.5 * fw
+    }
+    let expanded = offset_polys(lower, std.f64.max(fw, lower_layer_offset) + 0.1, .Miter, 3.0)
+    for poly in overhang {
+        let one: Vec<Vec<orca.core.Point>> = []
+        one.push(poly.clone())
+        let boundary = intersect_polys(one, expanded)
+        if boundary.len() == 0 {
+            continue
+        }
+        let dist_max: f64 = 0.0
+        for pt0 in poly {
+            let d = point_polys_dist(pt0, boundary)
+            if d > dist_max {
+                dist_max = d
+            }
+        }
+        if dist_max > 3.0 {
+            out.push(poly.clone())
+        }
+    }
+    out
+}
+
+/// Overhang polygons for all layers, including small-overhang cluster removal
+/// (support_remove_small_overhang).
+pub fn detect_overhangs_all(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -> Vec<Vec<Vec<orca.core.Point>>> {
+    let n = layers.len()
+    let overhangs: Vec<Vec<Vec<orca.core.Point>>> = []
+    let empty: Vec<Vec<orca.core.Point>> = []
+    for i in 0..n {
+        if i == 0 && p.raft_layers == 0 {
+            overhangs.push(empty.clone())
+            continue
+        }
+        let lower = if i == 0 { empty.clone() } else { layers[i - 1].clone() }
+        overhangs.push(detect_overhangs_layer(layers[i], lower, i, p))
+    }
+    if !p.support_remove_small_overhang {
+        return overhangs
+    }
+    let fw = p.external_perimeter_width()
+    // Cluster overhangs across adjacent layers by overlap of dilated polygons.
+    let cluster_of: Vec<Vec<i64>> = []
+    let cluster_layers: Vec<Vec<u64>> = []
+    let cluster_polys: Vec<Vec<Vec<Vec<orca.core.Point>>>> = []
+    let cluster_merged: Vec<Vec<Vec<orca.core.Point>>> = []
+    let cluster_cantilever: Vec<bool> = []
+    let cluster_min: Vec<u64> = []
+    let cluster_max: Vec<u64> = []
+    for i in 0..n {
+        let row: Vec<i64> = []
+        let lower = if i == 0 { empty.clone() } else { layers[i - 1].clone() }
+        let cants = detect_cantilevers_layer(overhangs[i], lower, i, p)
+        for poly in overhangs[i] {
+            let one: Vec<Vec<orca.core.Point>> = []
+            one.push(poly.clone())
+            let dilated = offset_polys(one, fw, .Miter, 3.0)
+            let found: i64 = -1
+            for c in 0..cluster_polys.len() {
+                if i < cluster_min[c] || i > cluster_max[c] + 1 {
+                    continue
+                }
+                if intersect_polys(dilated, cluster_merged[c].clone()).len() > 0 {
+                    found = c.to_i64()
+                    break
+                }
+            }
+            if found < 0 {
+                let c = cluster_polys.len()
+                let polys: Vec<Vec<Vec<orca.core.Point>>> = []
+                polys.push(dilated.clone())
+                cluster_polys.push(polys)
+                cluster_merged.push(dilated.clone())
+                cluster_min.push(i)
+                cluster_max.push(i)
+                cluster_cantilever.push(false)
+                row.push(c.to_i64())
+                // cantilever check
+                let one2: Vec<Vec<orca.core.Point>> = []
+                one2.push(poly.clone())
+                if intersect_polys(one2, cants).len() > 0 {
+                    cluster_cantilever[c] = true
+                }
+            } else {
+                let c = found.to_u64()
+                cluster_polys[c].push(dilated.clone())
+                let mut_merged: Vec<Vec<orca.core.Point>> = []
+                for r in cluster_merged[c].clone() { mut_merged.push(r.clone()) }
+                for r in dilated.clone() { mut_merged.push(r.clone()) }
+                cluster_merged[c] = union_polys(mut_merged)
+                if i < cluster_min[c] {
+                    cluster_min[c] = i
+                }
+                if i > cluster_max[c] {
+                    cluster_max[c] = i
+                }
+                row.push(found)
+                let one2: Vec<Vec<orca.core.Point>> = []
+                one2.push(poly.clone())
+                if intersect_polys(one2, cants).len() > 0 {
+                    cluster_cantilever[c] = true
+                }
+            }
+        }
+        cluster_of.push(row)
+    }
+    let remove: Vec<bool> = []
+    for c in 0..cluster_polys.len() {
+        let small = false
+        if !cluster_cantilever[c] {
+            let merged = union_polys(flatten_polys(cluster_polys[c]))
+            let erode1 = offset_polys(merged, -fw, .Miter, 3.0)
+            if erode1.len() == 0 {
+                small = true
+            } else {
+                let (minx, miny, maxx, maxy) = polys_bbox(erode1)
+                if maxx - minx < 2.0 * fw || maxy - miny < 2.0 * fw {
+                    small = true
+                }
+            }
+        }
+        remove.push(small)
+    }
+    let out: Vec<Vec<Vec<orca.core.Point>>> = []
+    for i in 0..n {
+        let row: Vec<Vec<orca.core.Point>> = []
+        for k in 0..overhangs[i].len() {
+            let c = cluster_of[i][k]
+            if c >= 0 && !remove[c.to_u64()] {
+                row.push(overhangs[i][k].clone())
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Contact polygons for a layer: overhang minus the lower layer polygons
+/// (detect_contacts with lower_layer_offset == 0).
+pub fn detect_contacts(overhang: Vec<Vec<orca.core.Point>>, lower: Vec<Vec<orca.core.Point>>, layer_id: u64, p: SupportParams) -> Vec<Vec<orca.core.Point>> {
+    if layer_id == 0 {
+        if p.raft_layers > 0 && p.raft_first_layer_expansion > 0.0 {
+            return offset_polys(overhang, p.raft_first_layer_expansion, .Miter, 3.0)
+        }
+        return overhang.clone()
+    }
+    diff_polys(overhang, lower)
+}
+
+/// PrintObject::detect_overhangs_for_lift: overhangs used by tree support.
+pub fn detect_overhangs_for_lift(layer: Vec<Vec<orca.core.Point>>, lower: Vec<Vec<orca.core.Point>>, line_width: f64) -> Vec<Vec<orca.core.Point>> {
+    let min_overlap = line_width * 0.3
+    let expanded_lower = offset_polys(lower, min_overlap, .Miter, 3.0)
+    let overhangs = diff_polys(layer, expanded_lower)
+    if overhangs.len() == 0 {
+        return []
+    }
+    let a = offset_polys(overhangs, -0.1 * line_width, .Miter, 3.0)
+    offset_polys(a, 0.1 * line_width, .Miter, 3.0)
+}
+
+test "overhang detection on rectangles" {
+    let p = SupportParams.creality(.Snug, .NormalAuto)
+    let lower: Vec<Vec<orca.core.Point>> = []
+    lower.push(make_rect(20.0, 20.0, 60.0, 60.0))
+    let layer: Vec<Vec<orca.core.Point>> = []
+    layer.push(make_rect(40.0, 20.0, 80.0, 60.0))
+    let ov = detect_overhangs_layer(layer, lower, 20, p)
+    // overhang x 60..80, y 20..60
+    let (minx, miny, maxx, maxy) = polys_bbox(ov)
+    assert std.f64.abs(minx - 60.0) < 1e-6
+    assert std.f64.abs(maxx - 80.0) < 1e-6
+    assert std.f64.abs(miny - 20.0) < 1e-6
+    assert std.f64.abs(maxy - 60.0) < 1e-6
+    assert std.f64.abs(polys_area(ov) - 800.0) < 1e-6
+    let contact = detect_contacts(ov, lower, 20, p)
+    assert std.f64.abs(polys_area(contact) - 800.0) < 1e-6
+    let lift = detect_overhangs_for_lift(layer, lower, 0.42)
+    let (lminx, _, lmaxx, _) = polys_bbox(lift)
+    assert lminx > 60.0 && lminx < 60.2
+    assert lmaxx > 79.9 && lmaxx < 80.0 + 1e-9
+}

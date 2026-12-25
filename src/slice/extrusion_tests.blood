@@ -1,0 +1,102 @@
+/// Flow, extrusion entity, variable-width gap fill and chaining tests.
+namespace orca.slice
+
+priv fn pt(x: f64, y: f64) -> orca.core.Point {
+    orca.core.Point.new(x, y)
+}
+
+test "flow formulas match golden extrusion" {
+    let f = Flow.new(0.45, 0.2, 0.4)
+    assert (f.spacing - 0.407079646).abs() < 1.0e-6
+    assert (f.mm3_per_mm() - 0.0814159292).abs() < 1.0e-7
+    // E per mm with 1.75mm filament and 0.95 flow ratio (golden cube layer 2 inner wall).
+    let filament_area = 3.141592653589793238 * (1.75 * 0.5) * (1.75 * 0.5)
+    let e_per_mm = f.mm3_per_mm() / filament_area * 0.95
+    assert (e_per_mm - 0.0321564).abs() < 1.0e-5
+    assert (e_per_mm * 18.71 - 0.60165).abs() < 1.0e-3
+    let g = Flow.new(0.42, 0.2, 0.4)
+    assert (g.mm3_per_mm() - 0.0754159292).abs() < 1.0e-7
+    let b = Flow.bridging_flow(0.4, 0.4)
+    assert b.bridge
+    assert (b.spacing - 0.45).abs() < 1.0e-12
+    assert (b.mm3_per_mm() - 0.125663706).abs() < 1.0e-6
+    let w = f.with_width(0.5)
+    assert (w.width - 0.5).abs() < 1.0e-12
+    assert (w.spacing - 0.457079646).abs() < 1.0e-6
+}
+
+test "variable width sets path flow from average width" {
+    let tp = ThickPolyline {
+        points: [pt(0.0, 0.0), pt(1.0, 0.0), pt(2.0, 0.0)],
+        widths: [0.5, 0.5, 0.5, 0.5],
+    }
+    let flow = Flow.new(0.42, 0.2, 0.4)
+    let ents = variable_width([tp], .GapFill, flow)
+    assert ents.len() == 1
+    match ents[0] {
+        .Path(p) => {
+            assert p.points.len() == 3
+            assert (p.width - (0.5 + 0.2 * (1.0 - 0.25 * 3.141592653589793238))).abs() < 1.0e-6
+            assert (p.mm3_per_mm - 0.1).abs() < 1.0e-6
+            assert p.role is .GapFill
+        }
+        .Loop(_) => { assert false }
+    }
+}
+
+test "variable width splits steep width changes" {
+    // Width ramps 0.2 -> 0.6 over 2mm: delta 0.4 > 0.05 tolerance, so it subdivides.
+    let tp = ThickPolyline {
+        points: [pt(0.0, 0.0), pt(2.0, 0.0)],
+        widths: [0.2, 0.6],
+    }
+    let flow = Flow.new(0.42, 0.2, 0.4)
+    let ents = variable_width([tp], .GapFill, flow)
+    assert ents.len() >= 1
+    let total_len = 0.0
+    for i in 0..ents.len() {
+        match ents[i] {
+            .Path(p) => {
+                total_len += p.length()
+                assert p.width > 0.2 && p.width < 0.7
+            }
+            .Loop(_) => { assert false }
+        }
+    }
+    assert (total_len - 2.0).abs() < 0.05
+}
+
+test "chain extrusion entities picks nearest order and reversal" {
+    let a = ExtrusionPath { role: .Perimeter, points: [pt(0.0, 0.0), pt(10.0, 0.0)], mm3_per_mm: 0.1, width: 0.45, height: 0.2 }
+    let b = ExtrusionPath { role: .Perimeter, points: [pt(10.0, 0.0), pt(10.0, 10.0)], mm3_per_mm: 0.1, width: 0.45, height: 0.2 }
+    let ents: Vec<ExtrusionEntity> = [.Path(a.clone()), .Path(b.clone())]
+    let c1 = chain_extrusion_entities(ents.clone(), pt(0.0, 0.0), true)
+    assert c1.len() == 2
+    assert c1[0].0 == 0u64 && c1[0].1 == false
+    assert c1[1].0 == 1u64 && c1[1].1 == false
+    let c2 = chain_extrusion_entities(ents, pt(10.0, 10.0), true)
+    assert c2[0].0 == 1u64 && c2[0].1 == true
+    assert c2[1].0 == 0u64 && c2[1].1 == true
+}
+
+test "extrusion loop polygon orientation and reversal" {
+    let sq: Vec<orca.core.Point> = [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0), pt(0.0, 0.0)]
+    let path = ExtrusionPath { role: .ExternalPerimeter, points: sq, mm3_per_mm: 0.08, width: 0.42, height: 0.2 }
+    let l = ExtrusionLoop.new([path], .Default)
+    let poly = l.polygon()
+    assert poly.len() == 4
+    assert ring_signed_area(poly) > 0.0
+    assert (l.length() - 40.0).abs() < 1.0e-9
+    let l2 = l.clone()
+    l2.reverse()
+    assert ring_signed_area(l2.polygon()) < 0.0
+    let changed = l2.make_counter_clockwise()
+    assert changed
+    assert ring_signed_area(l2.polygon()) > 0.0
+    let c = ExtrusionEntityCollection.new()
+    c.append_entity(.Loop(l.clone()))
+    let covered = c.polygons_covered_by_width(0.0)
+    assert covered.len() == 1
+    // 10x10 square grown by 0.21 on each side: 10.42^2 = 108.5764
+    assert (expoly_area(covered[0]) - 108.5764).abs() < 0.01
+}

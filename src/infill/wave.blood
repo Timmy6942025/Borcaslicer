@@ -1,0 +1,187 @@
+/// Wave overhang bridge infill (FillWave.cpp), simplified: fronts expand from
+/// the supported region (or the surface edge) and are clipped to the surface.
+namespace orca.infill
+
+pub fn polygons_area(polys: Vec<Polygon>) -> f64 {
+    let a = 0.0
+    for p in polys { a += p.area() }
+    a
+}
+
+pub fn expolygons_area(exs: Vec<ExPolygon>) -> f64 {
+    let a = 0.0
+    for e in exs { a += e.area() }
+    a
+}
+
+pub fn vec_remove_polyline(mut v: Vec<Polyline>, idx: u64) -> Polyline {
+    let n = v.len()
+    let out = v[idx].clone()
+    for i in idx..(n - 1) {
+        v[i] = v[i + 1].clone()
+    }
+    v.pop() ?? out
+}
+
+pub fn fill_wave_impl(ex: ExPolygon, job: FillJob, zig_zag: bool) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let distance = job.spacing / job.density
+    if distance < 1e-9 { return out }
+    let touching = 0.01 * distance
+    let min_growth = 0.05 * distance * distance
+    for e in expp {
+        let mut_inside: Vec<Polygon> = []
+        let inside_ex = offset_expolygon(e, -touching)
+        if inside_ex.len() > 0 {
+            for ie in inside_ex {
+                mut_inside.push(Polygon { points: ie.contour.points.clone() })
+                for h in ie.holes { mut_inside.push(Polygon { points: h.points.clone() }) }
+            }
+        } else {
+            mut_inside = expolygon_rings(e)
+        }
+        let mut_lower: Vec<ExPolygon> = []
+        if job.has_lower_slices {
+            for ls in job.lower_slices { mut_lower.push(ls.clone()) }
+        }
+        let sliver = 0.25 * distance
+        let mut_air: Vec<ExPolygon> = []
+        let mut_held: Vec<ExPolygon> = []
+        for _ in 0..20 {
+            let diff_sl = diff_expolygons([e.clone()], mut_lower)
+            mut_air = opening_expolygons(diff_sl, sliver)
+            let inter = intersection_expolygons([e.clone()], mut_lower)
+            let grown = offset_expolygons(inter, sliver)
+            let inter2 = intersection_expolygons(grown, [e.clone()])
+            let diff_air = diff_expolygons(inter2, mut_air)
+            mut_held = opening_expolygons(diff_air, 5.0 * touching)
+            if mut_lower.len() == 0 || expolygons_area(mut_held) > min_growth { break }
+            mut_lower = offset_expolygons(mut_lower, 0.5 * distance)
+        }
+        let air_area = expolygons_area(mut_air)
+        let held_area = expolygons_area(mut_held)
+        let mut_covered: Vec<ExPolygon> = []
+        let mut_reach = 0.0
+        if air_area > min_growth && held_area > min_growth {
+            let bb = e.bbox()
+            let mut_step = 0.5 * max_f(bb.width(), bb.height())
+            let mut_r = 0.0
+            let guard: u64 = 0
+            while mut_step > 0.05 * distance && guard < 100 {
+                guard += 1
+                let probe = mut_r - mut_step - 5.0 * touching
+                let reg = if probe > 0.0 {
+                    intersection_expolygons(offset_expolygons(mut_held, probe), [e.clone()])
+                } else {
+                    diff_expolygons(mut_held, offset_expolygons(mut_air, -probe))
+                }
+                if expolygons_area(reg) > min_growth {
+                    mut_r -= mut_step
+                }
+                mut_step *= 0.5
+            }
+            mut_reach = mut_r
+            if mut_reach > 0.0 {
+                mut_covered = intersection_expolygons(offset_expolygons(mut_held, mut_reach), [e.clone()])
+            } else {
+                mut_covered = diff_expolygons(mut_held, offset_expolygons(mut_air, -mut_reach))
+            }
+        } else {
+            let grown = offset_expolygons([e.clone()], 3.0 * touching)
+            let shrunk = offset_expolygons([e.clone()], -3.0 * touching)
+            mut_covered = diff_expolygons(intersection_expolygons(grown, [e.clone()]), shrunk)
+            mut_reach = distance
+        }
+        let mut_fronts: Vec<Polyline> = []
+        let guard: u64 = 0
+        while mut_covered.len() > 0 && guard < 1000 {
+            guard += 1
+            let covered_polys: Vec<Polygon> = expolygons_to_polygons(mut_covered)
+            let covered_pls: Vec<Polyline> = []
+            for p in covered_polys {
+                let pl = Polyline.new()
+                for q in p.points { pl.points.push(q) }
+                if p.points.len() > 0 { pl.points.push(p.points[0]) }
+                covered_pls.push(pl)
+            }
+            let mut_front = clip_polylines_to_polygons(covered_pls, mut_inside)
+            for pl in mut mut_front {
+                let tol = min_f(0.05 * distance, job.resolution)
+                pl.simplify(tol)
+            }
+            let joined = join_close_ends(mut_front, 2.0 * touching, true)
+            for pl in move joined {
+                if pl.length() >= distance { mut_fronts.push(move pl) }
+            }
+            mut_reach += distance
+            let next = if mut_reach < distance {
+                if mut_reach > 0.0 {
+                    intersection_expolygons(offset_expolygons(mut_held, mut_reach), [e.clone()])
+                } else {
+                    diff_expolygons(mut_held, offset_expolygons(mut_air, -mut_reach))
+                }
+            } else {
+                intersection_expolygons(offset_expolygons(mut_covered, distance), [e.clone()])
+            }
+            if expolygons_area(next) < expolygons_area(mut_covered) + min_growth { break }
+            mut_covered = next
+        }
+        // Order fronts nearest-first into lines.
+        let mut_pending: Vec<Polyline> = []
+        for pl in move mut_fronts { mut_pending.push(move pl) }
+        let mut_prev = e.contour.points[0]
+        let mut_lines: Vec<Polyline> = []
+        while mut_pending.len() > 0 {
+            let best: u64 = 0
+            let best_flip = false
+            let best_d = 1e30
+            for i in 0..mut_pending.len() {
+                let d0 = dist(mut_pending[i].first_point(), mut_prev)
+                if d0 < best_d { best_d = d0; best = i; best_flip = false }
+                let d1 = dist(mut_pending[i].last_point(), mut_prev)
+                if d1 < best_d { best_d = d1; best = i; best_flip = true }
+            }
+            let line = vec_remove_polyline(mut mut_pending, best)
+            if best_flip { line.reverse() }
+            if line.points.len() < 2 { continue }
+            mut_prev = if zig_zag { line.last_point() } else { line.first_point() }
+            if zig_zag && mut_lines.len() > 0 && best_d < 1.5 * distance {
+                mut_lines[mut_lines.len() - 1].append(move line)
+            } else {
+                mut_lines.push(move line)
+            }
+        }
+        for pl in move mut_lines { out.push(move pl) }
+    }
+    out
+}
+
+pub fn fill_wave(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_wave_impl(ex, job, false)
+}
+
+pub fn fill_wave_zigzag(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_wave_impl(ex, job, true)
+}
+
+test "wave fills a square without lower slices" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_WAVE
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_WAVE, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 50.0
+}

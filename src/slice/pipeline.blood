@@ -1,0 +1,426 @@
+/// Print::process orchestration: slice -> make_perimeters -> prepare_infill
+/// (detect_surfaces_type -> prepare_fill_surfaces -> discover_vertical_shells ->
+/// discover_horizontal_shells -> process_external_surfaces -> clip_fill_surfaces ->
+/// bridge_over_infill -> combine_infill) -> infill (BORC-11) -> ironing ->
+/// supports (BORC-12) -> skirt/brim/wipe tower -> export_gcode (BORC-13).
+namespace orca.slice
+
+pub struct PrintConfig {
+    pub layer_height: f64
+    pub first_layer_height: f64
+    pub nozzle_diameter: f64
+    pub line_width: f64
+    pub initial_layer_line_width: f64
+    pub outer_wall_line_width: f64
+    pub inner_wall_line_width: f64
+    pub internal_solid_infill_line_width: f64
+    pub top_surface_line_width: f64
+    pub wall_loops: u64
+    pub precise_outer_wall: bool
+    pub wall_sequence_inner_outer: bool
+    pub detect_overhang_wall: bool
+    pub detect_thin_wall: bool
+    pub gap_fill_enabled: bool
+    pub filter_out_gap_fill: f64
+    pub infill_wall_overlap_percent: f64
+    pub top_bottom_infill_wall_overlap_percent: f64
+    pub wall_direction_ccw: bool
+    pub resolution: f64
+    pub sparse_infill_density: f64
+    pub raft_layers: u64
+    pub only_one_wall_top: bool
+    pub only_one_wall_first_layer: bool
+    pub spiral_mode: bool
+    pub alternate_extra_wall: bool
+    pub overhang_reverse: bool
+    pub bridge_line_width: f64
+    pub bridge_flow: f64
+    pub top_shell_layers: u64
+    pub bottom_shell_layers: u64
+    pub top_shell_thickness: f64
+    pub bottom_shell_thickness: f64
+    pub ensure_vertical_shell_thickness_all: bool
+    pub minimum_sparse_infill_area: f64
+    pub slice_closing_radius: f64
+    pub skirt_brim: SkirtBrimConfig
+    pub wipe_tower: WipeTowerConfig
+    pub enable_prime_tower: bool
+    pub enable_support: bool
+    pub filament_count: u64
+    pub filament_flow_ratio: f64
+    pub fuzzy: FuzzySkinConfig = FuzzySkinConfig { }
+}
+
+/// Creality Ender-3 V3 SE 0.20mm Standard resolved settings (golden profile).
+pub fn default_print_config() -> PrintConfig {
+    PrintConfig {
+        layer_height: 0.2,
+        first_layer_height: 0.2,
+        nozzle_diameter: 0.4,
+        line_width: 0.46,
+        initial_layer_line_width: 0.46,
+        outer_wall_line_width: 0.42,
+        inner_wall_line_width: 0.45,
+        internal_solid_infill_line_width: 0.42,
+        top_surface_line_width: 0.42,
+        wall_loops: 2u64,
+        precise_outer_wall: true,
+        wall_sequence_inner_outer: true,
+        detect_overhang_wall: true,
+        detect_thin_wall: true,
+        gap_fill_enabled: true,
+        filter_out_gap_fill: 0.0,
+        infill_wall_overlap_percent: 15.0,
+        top_bottom_infill_wall_overlap_percent: 25.0,
+        wall_direction_ccw: true,
+        resolution: 0.012,
+        sparse_infill_density: 15.0,
+        raft_layers: 0u64,
+        only_one_wall_top: false,
+        only_one_wall_first_layer: false,
+        spiral_mode: false,
+        alternate_extra_wall: false,
+        overhang_reverse: false,
+        bridge_line_width: 0.4,
+        bridge_flow: 0.95,
+        top_shell_layers: 4u64,
+        bottom_shell_layers: 4u64,
+        top_shell_thickness: 0.8,
+        bottom_shell_thickness: 0.0,
+        ensure_vertical_shell_thickness_all: true,
+        minimum_sparse_infill_area: 10.0,
+        slice_closing_radius: 0.049,
+        skirt_brim: SkirtBrimConfig {
+            skirt_loops: 0u64,
+            skirt_distance: 2.0,
+            skirt_height: 2u64,
+            skirt_type: .Combined,
+            skirt_start_angle: -135.0,
+            min_skirt_length: 0.0,
+            brim_type: .NoBrim,
+            brim_width: 5.0,
+            brim_object_gap: 0.1,
+            brim_flow_ratio: 1.0,
+            initial_layer_line_width: 0.46,
+            line_width: 0.46,
+            nozzle_diameter: 0.4,
+            first_layer_height: 0.2,
+            layer_height: 0.2,
+            resolution: 0.012,
+        },
+        wipe_tower: WipeTowerConfig {
+            wipe_tower_x: 15.0,
+            wipe_tower_y: 220.0,
+            prime_tower_width: 60.0,
+            wipe_tower_rotation_angle: 0.0,
+            prime_tower_brim_width: 3.0,
+            prime_tower_infill_gap_percent: 150.0,
+            wipe_tower_rib_width: 8.0,
+            wipe_tower_extra_rib_length: 0.0,
+            wipe_tower_cone_angle: 30.0,
+            prime_tower_flat_ironing: false,
+            prime_tower_line_width: 0.0,
+            nozzle_diameter: 0.4,
+            layer_height: 0.2,
+            first_layer_height: 0.2,
+            wipe_tower_height: 0.0,
+            prime_volume: 45.0,
+            wipe_tower_wall_type_rib: true,
+            wipe_tower_fillet_wall: true,
+            wipe_tower_skip_points: true,
+            wipe_tower_bridging: 10.0,
+            prime_tower_enable_framework: false,
+            wipe_tower_extra_flow: 1.0,
+            wipe_tower_max_purge_speed: 90.0,
+        },
+        enable_prime_tower: true,
+        enable_support: false,
+        filament_count: 1u64,
+        filament_flow_ratio: 0.95,
+    }
+}
+
+pub fn perimeter_config(cfg: PrintConfig, layer_height: f64, layer_id: u64, first_layer: bool) -> PerimeterConfig {
+    let fz = cfg.fuzzy.clone()
+    fz.layer_id = layer_id.to_i64()
+    PerimeterConfig {
+        slice_z: 0.0,
+        fuzzy: fz,
+        wall_loops: cfg.wall_loops,
+        layer_height: layer_height,
+        layer_id: layer_id,
+        nozzle_diameter: cfg.nozzle_diameter,
+        first_layer: first_layer,
+        initial_layer_line_width: cfg.initial_layer_line_width,
+        outer_wall_line_width: cfg.outer_wall_line_width,
+        inner_wall_line_width: cfg.inner_wall_line_width,
+        internal_solid_infill_line_width: cfg.internal_solid_infill_line_width,
+        top_surface_line_width: cfg.top_surface_line_width,
+        line_width: cfg.line_width,
+        precise_outer_wall: cfg.precise_outer_wall,
+        wall_sequence_inner_outer: cfg.wall_sequence_inner_outer,
+        detect_overhang_wall: cfg.detect_overhang_wall,
+        detect_thin_wall: cfg.detect_thin_wall,
+        gap_fill_enabled: cfg.gap_fill_enabled,
+        filter_out_gap_fill: cfg.filter_out_gap_fill,
+        infill_wall_overlap_percent: cfg.infill_wall_overlap_percent,
+        top_bottom_infill_wall_overlap_percent: cfg.top_bottom_infill_wall_overlap_percent,
+        wall_direction_ccw: cfg.wall_direction_ccw,
+        resolution: cfg.resolution,
+        sparse_infill_density: cfg.sparse_infill_density,
+        raft_layers: cfg.raft_layers,
+        only_one_wall_top: cfg.only_one_wall_top,
+        only_one_wall_first_layer: cfg.only_one_wall_first_layer,
+        spiral_mode: cfg.spiral_mode,
+        alternate_extra_wall: cfg.alternate_extra_wall,
+        overhang_reverse: cfg.overhang_reverse,
+        bridge_line_width: cfg.bridge_line_width,
+        bridge_flow: cfg.bridge_flow,
+    }
+}
+
+pub fn shell_config(cfg: PrintConfig) -> ShellConfig {
+    let p = perimeter_config(cfg, cfg.layer_height, 1u64, false)
+    let ext = region_flow(p, .ExternalPerimeter)
+    let solid = region_flow(p, .SolidInfill)
+    ShellConfig {
+        top_shell_layers: cfg.top_shell_layers,
+        bottom_shell_layers: cfg.bottom_shell_layers,
+        top_shell_thickness: cfg.top_shell_thickness,
+        bottom_shell_thickness: cfg.bottom_shell_thickness,
+        ext_perimeter_width: ext.width,
+        ext_perimeter_spacing: ext.spacing,
+        solid_infill_spacing: solid.spacing,
+    }
+}
+
+pub fn external_surface_config(cfg: PrintConfig) -> ExternalSurfaceConfig {
+    let p = perimeter_config(cfg, cfg.layer_height, 1u64, false)
+    let ext = region_flow(p, .ExternalPerimeter)
+    let per = region_flow(p, .Perimeter)
+    let solid = region_flow(p, .SolidInfill)
+    ExternalSurfaceConfig {
+        wall_loops: cfg.wall_loops,
+        ext_perimeter_width: ext.width,
+        ext_perimeter_spacing: ext.spacing,
+        perimeter_spacing: per.spacing,
+        solid_infill_spacing: solid.spacing,
+        sparse_infill_density: cfg.sparse_infill_density,
+        minimum_sparse_infill_area: cfg.minimum_sparse_infill_area,
+        bridge_angle_deg: 0.0,
+    }
+}
+
+pub struct LayerResult {
+    pub print_z: f64
+    pub height: f64
+    pub slice_z: f64
+    pub slices: Vec<orca.geom.ExPolygon>
+    pub perimeters: ExtrusionEntityCollection
+    pub gap_fill: ExtrusionEntityCollection
+    pub fill_expolygons: Vec<orca.geom.ExPolygon>
+    pub fill_no_overlap: Vec<orca.geom.ExPolygon>
+    pub typed_slices: Vec<Surface>
+    pub fill_surfaces: Vec<Surface>
+}
+
+pub struct PrintStats {
+    pub layer_count: u64
+    pub perimeter_length: f64
+    pub perimeter_volume: f64
+    pub inner_wall_volume: f64
+    pub outer_wall_volume: f64
+    pub overhang_wall_volume: f64
+    pub gap_fill_length: f64
+    pub gap_fill_volume: f64
+    pub fill_area_solid: f64
+    pub fill_area_sparse: f64
+    pub fill_area_bridge: f64
+    pub fill_area_top: f64
+    pub fill_area_bottom: f64
+}
+
+pub struct PrintResult {
+    pub layers: Vec<LayerResult>
+    pub skirt: Vec<Vec<orca.core.Point>>
+    pub brim: BrimResult
+    pub wipe_tower: WipeTowerGeometry
+    pub stats: PrintStats
+}
+
+priv fn sum_surface_area(surfaces: [Surface], types: [SurfaceType]) -> f64 {
+    let a = 0.0
+    for i in 0..surfaces.len() {
+        let st = surfaces[i].surface_type
+        for k in 0..types.len() {
+            if st == types[k] {
+                a += expoly_area(surfaces[i].expolygon)
+            }
+        }
+    }
+    a
+}
+
+/// Run the Print::process pipeline up to prepare_infill (infill, ironing,
+/// supports and G-code export are BORC-11/12/13).
+pub fn run_print(mesh: TriangleMesh, cfg: PrintConfig) -> PrintResult {
+    run_print_profile(mesh, cfg, [])
+}
+
+/// run_print with an object layer height profile (variable layer height):
+/// layer print_z/height/slice_z come from layers_from_profile.
+pub fn run_print_profile(mesh: TriangleMesh, cfg: PrintConfig, layer_profile: [f64]) -> PrintResult {
+    let bb = mesh.bbox()
+    let object_height = bb.max.z - bb.min.z
+    let sp = slicing_parameters_default(cfg.layer_height, cfg.first_layer_height, object_height, cfg.nozzle_diameter)
+    let profile = resolve_layer_profile(sp, layer_profile)
+    let plan = layers_from_profile(sp, profile)
+    let n = plan.len()
+    let zs: Vec<f64> = []
+    let print_z: Vec<f64> = []
+    let bottom_z: Vec<f64> = []
+    for i in 0..n {
+        zs.push(f32_round(plan[i].slice_z))
+        print_z.push(plan[i].print_z)
+        bottom_z.push(plan[i].bottom_z())
+    }
+    // 1. slice
+    // OrcaSlicer slices at 0.0025 mm (PrintObjectSlice.cpp params_base.resolution);
+    // the configured resolution is applied later by the perimeter generator.
+    let slice_res = if cfg.resolution <= 0.001 { 0.0 } else { 0.0025 }
+    let slices = slice_mesh_ex(mesh, zs, cfg.slice_closing_radius, 0.0, .NonZero, slice_res)
+    // 2. make_perimeters (untyped slices)
+    let layers: Vec<LayerResult> = []
+    for i in 0..n {
+        let lower = if i > 0u64 { slices[i - 1u64].clone() } else { [] }
+        let upper = if i + 1u64 < n { slices[i + 1u64].clone() } else { [] }
+        let pcfg = perimeter_config(cfg, plan[i].height, i, i == 0u64)
+        pcfg.slice_z = plan[i].slice_z
+        let out = process_classic(slices[i], lower, i > 0u64, upper, i + 1u64 < n, pcfg)
+        layers.push(LayerResult {
+            print_z: plan[i].print_z,
+            height: plan[i].height,
+            slice_z: plan[i].slice_z,
+            slices: slices[i].clone(),
+            perimeters: out.loops,
+            gap_fill: out.gap_fill,
+            fill_expolygons: out.fill_surfaces,
+            fill_no_overlap: out.fill_no_overlap,
+            typed_slices: [],
+            fill_surfaces: [],
+        })
+    }
+    // 3. prepare_infill
+    // 3a. detect_surfaces_type + slices_to_fill_surfaces_clipped
+    let typed = detect_surfaces_type(slices, cfg.outer_wall_line_width)
+    let ls: Vec<LayerSurfaces> = []
+    for i in 0..n {
+        let l = LayerSurfaces.new()
+        l.slices = typed[i].clone()
+        l.fill_surfaces = slices_to_fill_surfaces_clipped(typed[i], layers[i].fill_expolygons)
+        l.fill_expolygons = layers[i].fill_expolygons.clone()
+        ls.push(l)
+    }
+    // 3b. prepare_fill_surfaces
+    for i in 0..n {
+        prepare_fill_surfaces(mut ls[i].fill_surfaces, cfg.top_shell_layers, cfg.bottom_shell_layers, cfg.sparse_infill_density)
+    }
+    // 3c. discover_vertical_shells
+    let scfg = shell_config(cfg)
+    discover_vertical_shells(mut ls, print_z, bottom_z, scfg)
+    // 3d. discover_horizontal_shells (skipped when ensure_vertical_shell_thickness == All)
+    if !cfg.ensure_vertical_shell_thickness_all {
+        let p = perimeter_config(cfg, cfg.layer_height, 1u64, false)
+        let ext = region_flow(p, .ExternalPerimeter)
+        let solid = region_flow(p, .SolidInfill)
+        ls = discover_horizontal_shells(ls, print_z, bottom_z, cfg.top_shell_layers, cfg.bottom_shell_layers, cfg.top_shell_thickness, cfg.bottom_shell_thickness, ext.width, solid.width)
+    }
+    // 3e. process_external_surfaces
+    let ecfg = external_surface_config(cfg)
+    process_external_surfaces(mut ls, slices, ecfg)
+    // 3f. clip_fill_surfaces: no-op (infill_only_where_needed false)
+    // 3g. bridge_over_infill: not ported (BORC-11)
+    // 3h. combine_infill: no-op (infill_every_layers == 1)
+    let li: u64 = 0u64
+    for l in move ls {
+        layers[li].typed_slices = l.slices
+        layers[li].fill_surfaces = l.fill_surfaces
+        li += 1u64
+    }
+    // 4. skirt / brim
+    let hull_pts: Vec<orca.core.Point> = []
+    let skirt_layers = if cfg.skirt_brim.skirt_height == 0u64 { 0u64 } else if cfg.skirt_brim.skirt_height < n { cfg.skirt_brim.skirt_height } else { n }
+    for i in 0..skirt_layers {
+        for si in 0..slices[i].len() {
+            let c = slices[i][si].contour.points.clone()
+            for k in 0..c.len() { hull_pts.push(c[k]) }
+        }
+    }
+    let hull = convex_hull(hull_pts)
+    let skirt = make_skirt_loops(hull, cfg.skirt_brim)
+    let brim = make_brim(if n > 0u64 { slices[0].clone() } else { [] }, cfg.skirt_brim)
+    // 5. wipe tower geometry (only with multiple filaments)
+    let wt_cfg = cfg.wipe_tower.clone()
+    wt_cfg.wipe_tower_height = if n > 0u64 { print_z[n - 1u64] } else { 0.0 }
+    let layer_heights: Vec<f64> = []
+    for i in 0..n { layer_heights.push(plan[i].height) }
+    let purge_volumes: Vec<f64> = []
+    for _ in 0..n { purge_volumes.push(0.0) }
+    let wipe_tower = plan_wipe_tower(wt_cfg, layer_heights, purge_volumes)
+    // 6. stats
+    let stats = PrintStats {
+        layer_count: n,
+        perimeter_length: 0.0,
+        perimeter_volume: 0.0,
+        inner_wall_volume: 0.0,
+        outer_wall_volume: 0.0,
+        overhang_wall_volume: 0.0,
+        gap_fill_length: 0.0,
+        gap_fill_volume: 0.0,
+        fill_area_solid: 0.0,
+        fill_area_sparse: 0.0,
+        fill_area_bridge: 0.0,
+        fill_area_top: 0.0,
+        fill_area_bottom: 0.0,
+    }
+    for i in 0..n {
+        stats.perimeter_length += layers[i].perimeters.length()
+        stats.perimeter_volume += layers[i].perimeters.total_volume()
+        stats.gap_fill_length += layers[i].gap_fill.length()
+        stats.gap_fill_volume += layers[i].gap_fill.total_volume()
+        // per-role volumes
+        for ei in 0..layers[i].perimeters.entities.len() {
+            match layers[i].perimeters.entities[ei] {
+                .Loop(l) => {
+                    for k in 0..l.paths.len() {
+                        let p = l.paths[k].clone()
+                        let v = p.total_volume()
+                        if p.role is .ExternalPerimeter {
+                            stats.outer_wall_volume += v
+                        } else if p.role is .OverhangPerimeter {
+                            stats.overhang_wall_volume += v
+                        } else {
+                            stats.inner_wall_volume += v
+                        }
+                    }
+                }
+                .Path(p) => {
+                    let v = p.total_volume()
+                    if p.role is .ExternalPerimeter {
+                        stats.outer_wall_volume += v
+                    } else if p.role is .OverhangPerimeter {
+                        stats.overhang_wall_volume += v
+                    } else {
+                        stats.inner_wall_volume += v
+                    }
+                }
+            }
+        }
+        stats.fill_area_solid += sum_surface_area(layers[i].fill_surfaces, [.InternalSolid])
+        stats.fill_area_sparse += sum_surface_area(layers[i].fill_surfaces, [.Internal])
+        stats.fill_area_bridge += sum_surface_area(layers[i].fill_surfaces, [.BottomBridge, .InternalBridge])
+        stats.fill_area_top += sum_surface_area(layers[i].fill_surfaces, [.Top])
+        stats.fill_area_bottom += sum_surface_area(layers[i].fill_surfaces, [.Bottom])
+    }
+    PrintResult { layers: layers, skirt: skirt, brim: brim, wipe_tower: wipe_tower, stats: stats }
+}

@@ -1,0 +1,466 @@
+/// Concentric, contour concentric and spiral inset infill.
+/// Port of FillConcentric.cpp and FillSpiralInset.cpp.
+namespace orca.infill
+
+/// Offset an expolygon list by -a then +b (offset2_ex).
+pub fn offset2_expolygons(exs: Vec<ExPolygon>, a: f64, b: f64) -> Vec<ExPolygon> {
+    let eroded = offset_expolygons(exs, a)
+    if eroded.len() == 0 { return [] }
+    offset_expolygons(eroded, b)
+}
+
+/// Collect the polygons (contours and holes) of a set of expolygons.
+pub fn expolygons_to_polygons(exs: Vec<ExPolygon>) -> Vec<Polygon> {
+    let out: Vec<Polygon> = []
+    for e in exs {
+        out.push(Polygon { points: e.contour.points.clone() })
+        for h in e.holes {
+            out.push(Polygon { points: h.points.clone() })
+        }
+    }
+    out
+}
+
+/// Split a closed loop at the point nearest to `near`, returning a closed polyline.
+pub fn split_loop_at_nearest(lp: Polygon, near: orca.core.Point) -> Polyline {
+    let n = lp.points.len()
+    let pl = Polyline.new()
+    if n == 0 { return pl }
+    let best = 0
+    let best_d = 1e30
+    for i in 0..n {
+        let d = dist2(lp.points[i], near)
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    for k in 0..=n {
+        pl.points.push(lp.points[(best + k) % n])
+    }
+    pl
+}
+
+/// Split a closed loop at a given index.
+pub fn split_loop_at_index(lp: Polygon, idx: u64) -> Polyline {
+    let n = lp.points.len()
+    let pl = Polyline.new()
+    if n == 0 { return pl }
+    let start = idx % n
+    for k in 0..=n {
+        pl.points.push(lp.points[(start + k) % n])
+    }
+    pl
+}
+
+/// Concentric loops of an expolygon (outside-in ordering).
+pub fn concentric_loops(ex: ExPolygon, job: FillJob) -> (Vec<Polygon>, f64) {
+    let loops: Vec<Polygon> = []
+    let min_spacing = job.spacing * job.multiline.to_f64()
+    let mut_distance = min_spacing / job.density
+    if min_spacing <= 0.0 || mut_distance <= 0.0 { return (loops, mut_distance) }
+    if job.density > 0.9999 && !job.dont_adjust {
+        mut_distance = adjust_solid_spacing(ex.bbox().width(), mut_distance)
+    }
+    let contracted = offset_expolygon(ex, -0.5 * (job.multiline.to_f64() - 1.0) * job.spacing)
+    if contracted.len() == 0 { return (loops, mut_distance) }
+    let mut_last = contracted
+    for p in move expolygons_to_polygons(mut_last) { loops.push(move p) }
+    let mut_prev_area = 0.0
+    for e in mut_last { mut_prev_area = mut_prev_area + e.area() }
+    let guard: u64 = 0
+    while mut_last.len() > 0 && guard < 10000 {
+        guard += 1
+        let next = offset2_expolygons(mut_last, -(mut_distance + min_spacing * 0.5), min_spacing * 0.5)
+        if next.len() == 0 { break }
+        let mut_next_area = 0.0
+        for e in next { mut_next_area = mut_next_area + e.area() }
+        if mut_next_area < 1.0e-3 || mut_next_area >= mut_prev_area - 1.0e-6 { break }
+        for p in move expolygons_to_polygons(next) { loops.push(move p) }
+        mut_last = next
+        mut_prev_area = mut_next_area
+    }
+    // Outside-in: sort by absolute area descending.
+    loops.sort_by { a, b => b.area().cmp(a.area()) }
+    (loops, mut_distance)
+}
+
+pub fn fill_concentric(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    for e in expp {
+        let (loops, _) = concentric_loops(e, job)
+        let last_pos = pt(0.0, 0.0)
+        let mut_last = last_pos
+        for lp in loops {
+            let pl = split_loop_at_nearest(lp, mut_last)
+            mut_last = pl.last_point()
+            out.push(pl)
+        }
+    }
+    let multi = multiline_fill(out, job)
+    let clipped: Vec<Polyline> = []
+    for pl in move multi {
+        let mut_pl = move pl
+        if job.loop_clipping > 0.0 { mut_pl.clip_end(job.loop_clipping) }
+        if mut_pl.is_valid() { clipped.push(move mut_pl) }
+    }
+    clipped
+}
+
+pub fn fill_contour_concentric(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    for e in expp {
+        let contour_only = ExPolygon { contour: e.contour.clone(), holes: [] }
+        let (loops, _) = concentric_loops(contour_only, job)
+        let last_pos = pt(0.0, 0.0)
+        let mut_last = last_pos
+        let raw: Vec<Polyline> = []
+        for lp in loops {
+            let pl = split_loop_at_nearest(lp, mut_last)
+            mut_last = pl.last_point()
+            raw.push(pl)
+        }
+        // Cut the loops at the holes.
+        let cut = clip_polylines_to_expolygon(raw, e)
+        for pl in move cut { out.push(move pl) }
+    }
+    out
+}
+
+/// Index of the corner the spiral starts at (FillSpiralInset.cpp).
+pub fn find_spiral_start_corner(lp: Polygon) -> u64 {
+    let n = lp.points.len()
+    if n < 3 { return 0 }
+    let right_angle_cos = 0.08716
+    let straight_cos = -0.99985
+    let convex_turn = if ring_is_ccw(lp.points) { 1.0 } else { -1.0 }
+    let mut_best_right_cos = right_angle_cos
+    let mut_best_right: i64 = -1
+    let mut_best_wide_cos = 1.0
+    let mut_best_wide: i64 = -1
+    for i in 0..n {
+        let p_prev = lp.points[(i + n - 1) % n]
+        let p = lp.points[i]
+        let p_next = lp.points[(i + 1) % n]
+        let e_in_x = p.x - p_prev.x
+        let e_in_y = p.y - p_prev.y
+        let e_out_x = p_next.x - p.x
+        let e_out_y = p_next.y - p.y
+        let len1 = std.f64.hypot(e_in_x, e_in_y)
+        let len2 = std.f64.hypot(e_out_x, e_out_y)
+        if len1 < 1e-6 || len2 < 1e-6 { continue }
+        if convex_turn * (e_in_x * e_out_y - e_in_y * e_out_x) <= 0.0 { continue }
+        let cos_val = -(e_in_x * e_out_x + e_in_y * e_out_y) / (len1 * len2)
+        if std.f64.abs(cos_val) < mut_best_right_cos {
+            mut_best_right_cos = std.f64.abs(cos_val)
+            mut_best_right = i.to_i64()
+        }
+        if cos_val > straight_cos && cos_val < mut_best_wide_cos {
+            mut_best_wide_cos = cos_val
+            mut_best_wide = i.to_i64()
+        }
+    }
+    if mut_best_right >= 0 { return mut_best_right.to_u64() }
+    if mut_best_wide < 0 { 0 } else { mut_best_wide.to_u64() }
+}
+
+/// Length to trim off the end of a loop so it does not overlap the next one.
+pub fn loop_clip_length(loop_path: Polyline, gap: f64) -> f64 {
+    let n = loop_path.points.len()
+    if n < 3 { return gap }
+    let p_prev = loop_path.points[n - 2]
+    let p_last = loop_path.points[n - 1]
+    let p_next = loop_path.points[1]
+    let v1x = p_last.x - p_prev.x
+    let v1y = p_last.y - p_prev.y
+    let v2x = p_next.x - p_last.x
+    let v2y = p_next.y - p_last.y
+    if std.f64.hypot(v1x, v1y) < 1e-6 || std.f64.hypot(v2x, v2y) < 1e-6 { return gap }
+    let alpha = std.f64.atan2(std.f64.abs(v1x * v2y - v1y * v2x), v1x * v2x + v1y * v2y)
+    if alpha > PI / 4.0 && alpha < 2.0 * PI / 3.0 { gap / std.f64.sin(alpha) } else { gap }
+}
+
+pub fn fill_spiral_inset(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    for e in expp {
+        let (loops, distance) = concentric_loops(e, job)
+        if loops.len() == 0 || distance <= 0.0 { continue }
+        let free_hop = 1.5 * distance
+        let max_hop = 4.0 * distance
+        let max_center_stub = 2.0 * distance
+        let spirals: Vec<Polyline> = []
+        let spiral = Polyline.new()
+        let current_pos = pt(0.0, 0.0)
+        let innermost: i64 = -1
+        let mut_innermost = innermost
+        let mut_pos = current_pos
+        for i in 0..loops.len() {
+            let outline = loops[i]
+            if outline.points.len() == 0 { continue }
+            let start_idx = if spiral.points.len() == 0 {
+                find_spiral_start_corner(outline)
+            } else {
+                nearest_point_index(outline.points, mut_pos)
+            }
+            let loop_path = split_loop_at_index(outline, start_idx)
+            if loop_path.points.len() < 3 { continue }
+            let same_island = mut_innermost >= 0 && point_in_ring(loop_path.first_point(), loops[mut_innermost.to_u64()].points)
+            let hop = if spiral.points.len() == 0 { 0.0 } else { dist(spiral.last_point(), loop_path.first_point()) }
+            let reachable = if spiral.points.len() == 0 { true } else { hop <= max_hop && (hop <= free_hop || point_in_expolygon(pt((spiral.last_point().x + loop_path.first_point().x) * 0.5, (spiral.last_point().y + loop_path.first_point().y) * 0.5), e)) }
+            if spiral.points.len() > 0 && (!same_island || !reachable) {
+                flush_spiral(move spiral, mut spirals, mut_innermost, loops, distance, max_center_stub, e)
+                spiral = Polyline.new()
+                mut_innermost = -1
+                mut_pos = pt(0.0, 0.0)
+                let start2 = find_spiral_start_corner(outline)
+                let lp2 = split_loop_at_index(outline, start2)
+                if lp2.points.len() < 3 { continue }
+                let gap = if i + 1 == loops.len() { 0.5 } else { 1.0 } * distance
+                lp2.clip_end(loop_clip_length(lp2, gap))
+                if lp2.points.len() < 2 { continue }
+                spiral.append(move lp2)
+                mut_innermost = i.to_i64()
+                mut_pos = spiral.last_point()
+                continue
+            }
+            let mut_lp = loop_path
+            let gap = if i + 1 == loops.len() { 0.5 } else { 1.0 } * distance
+            mut_lp.clip_end(loop_clip_length(mut_lp, gap))
+            if mut_lp.points.len() < 2 { continue }
+            spiral.append(move mut_lp)
+            mut_innermost = i.to_i64()
+            mut_pos = spiral.last_point()
+        }
+        flush_spiral(move spiral, mut spirals, mut_innermost, loops, distance, max_center_stub, e)
+        if job.fill_order != 2 {
+            for p in mut spirals { p.reverse() }
+            let m = spirals.len()
+            for k in 0..m {
+                out.push(spirals[m - 1 - k].clone())
+            }
+        } else {
+            for p in move spirals { out.push(move p) }
+        }
+    }
+    out
+}
+
+pub fn flush_spiral(move spiral: Polyline, mut spirals: Vec<Polyline>, innermost: i64, loops: Vec<Polygon>, distance: f64, max_center_stub: f64, e: ExPolygon) {
+    if spiral.points.len() == 0 { return }
+    if innermost >= 0 {
+        let inner = loops[innermost.to_u64()]
+        let centroid = inner.centroid()
+        let shrunk = offset_ring(inner.points, -0.5 * distance, 4.0)
+        if shrunk.len() > 0 && centroid != spiral.last_point() && dist(spiral.last_point(), centroid) <= max_center_stub && point_in_ring(centroid, inner.points) {
+            spiral.points.push(centroid)
+        }
+    }
+    spirals.push(spiral)
+}
+
+pub fn nearest_point_index(pts: [orca.core.Point], p: orca.core.Point) -> u64 {
+    let best: u64 = 0
+    let best_d = 1e30
+    for i in 0..pts.len() {
+        let d = dist2(pts[i], p)
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best
+}
+
+test "concentric fills a square with shrinking loops" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_CONCENTRIC
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        layer_id: 0
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_CONCENTRIC, ex, job)
+    assert lines.len() > 10
+    // Outermost loop should be near the 20x20 boundary inset by half spacing.
+    let first = lines[0]
+    let bb = ring_bbox(first.points)
+    assert std.f64.abs(bb.width() - 19.55) < 0.05
+}
+
+test "spiral inset chains loops into spirals" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_SPIRAL_INSET
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        layer_id: 0
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_SPIRAL_INSET, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 500.0
+}
+
+fn concentric_loops_outer(ex: ExPolygon, job: FillJob) -> (Vec<Polygon>, f64) {
+    let loops: Vec<Polygon> = []
+    let min_spacing = job.spacing * job.multiline.to_f64()
+    let mut_distance = min_spacing / job.density
+    if min_spacing <= 0.0 || mut_distance <= 0.0 { return (loops, mut_distance) }
+    let contracted = offset_expolygon(ex, -0.5 * (job.multiline.to_f64() - 1.0) * job.spacing)
+    if contracted.len() == 0 { return (loops, mut_distance) }
+    let mut_last = contracted
+    for e in mut_last {
+        loops.push(Polygon { points: e.contour.points.clone() })
+    }
+    let mut_prev_area = 0.0
+    for e in mut_last { mut_prev_area = mut_prev_area + e.area() }
+    let guard: u64 = 0
+    while mut_last.len() > 0 && guard < 10000 {
+        guard += 1
+        let next = offset2_expolygons(mut_last, -(mut_distance + min_spacing * 0.5), min_spacing * 0.5)
+        if next.len() == 0 { break }
+        let mut_next_area = 0.0
+        for e in next { mut_next_area = mut_next_area + e.area() }
+        if mut_next_area < 1.0e-3 || mut_next_area >= mut_prev_area - 1.0e-6 { break }
+        for e in next {
+            loops.push(Polygon { points: e.contour.points.clone() })
+        }
+        mut_last = next
+        mut_prev_area = mut_next_area
+    }
+    loops.sort_by { a, b => b.area().cmp(a.area()) }
+    (loops, mut_distance)
+}
+
+/// A variable-width polyline from the narrow-region concentric fill.
+pub struct VWPolyline {
+    pub points: Vec<orca.core.Point>
+    pub spacing: f64
+    pub closed: bool
+}
+
+fn vw_ring_perimeter(pts: [orca.core.Point]) -> f64 {
+    let p = 0.0
+    let n = pts.len()
+    if n < 2 { return p }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        p += std.f64.hypot(b.x - a.x, b.y - a.y)
+    }
+    p
+}
+
+/// Variable-width concentric fill for narrow internal solid regions
+/// (FillConcentricInternal with Arachne beading approximated by offset loops).
+pub fn fill_concentric_internal_vw(ex: ExPolygon, job: FillJob) -> Vec<VWPolyline> {
+    let out: Vec<VWPolyline> = []
+    let area = ex.area()
+    if area <= 1.0e-9 { return out }
+    let per = vw_ring_perimeter(ex.contour.points)
+    for h in ex.holes { per += vw_ring_perimeter(h.points) }
+    if per <= 1.0e-9 { return out }
+    let w_avg = 2.0 * area / per
+    let nozzle = job.nozzle_diameter
+    let min_bead = 0.85 * nozzle
+    let min_feature = 0.25 * nozzle
+    if w_avg < min_feature { return out }
+    let ext_w = job.spacing + job.layer_height * (1.0 - PI * 0.25)
+    let mut_split = 2.0 * min_bead / ext_w - 1.0
+    if mut_split < 0.01 { mut_split = 0.01 }
+    if mut_split > 0.99 { mut_split = 0.99 }
+    let mut_add = min_bead / ext_w
+    if mut_add < 0.01 { mut_add = 0.01 }
+    if mut_add > 0.99 { mut_add = 0.99 }
+    let opt_w = job.spacing
+    let naive = std.f64.floor(w_avg / opt_w).to_i64()
+    let remainder = w_avg - naive.to_f64() * opt_w
+    let thr = if (naive & 1i64) == 1i64 { mut_split } else { mut_add }
+    let min_line = opt_w * thr
+    let mut_n = if remainder >= min_line { naive + 1i64 } else { naive }
+    if mut_n < 1i64 { mut_n = 1i64 }
+    let transition1 = (1.0 + mut_split) * opt_w
+    let mut_nbeads = mut_n
+    let mut_s = w_avg / mut_n.to_f64()
+    if w_avg < transition1 && mut_n <= 1i64 {
+        mut_nbeads = 1i64
+        mut_s = if w_avg > min_bead { w_avg } else { min_bead }
+    }
+    let contour_pts = ex.contour.points.clone()
+    for bi in 0..mut_nbeads {
+        let delta = if mut_nbeads == 1i64 { w_avg * 0.5 } else { (bi.to_f64() + 0.5) * mut_s }
+        let loops = offset_ring(contour_pts.clone(), -delta, 4.0)
+        for lp in loops {
+            let n = lp.points.len()
+            if n < 3u64 { continue }
+            let pl = Polyline.new()
+            for p in lp.points { pl.points.push(p.clone()) }
+            pl.points.push(lp.points[0].clone())
+            let pieces = clip_polyline_to_expolygon(pl, ex.clone())
+            for piece in pieces {
+                let m = piece.points.len()
+                if m < 2u64 { continue }
+                let first = piece.points[0]
+                let last = piece.points[m - 1u64]
+                let is_closed = m >= 4u64 && dist(first, last) < 1.0e-6
+                if is_closed {
+                    let mut_best = 0u64
+                    let mut_bd = 1.0e30
+                    for k in 0..(m - 1u64) {
+                        let d = dist2(piece.points[k], pt(0.0, 0.0))
+                        if d < mut_bd { mut_bd = d; mut_best = k }
+                    }
+                    let rot: Vec<orca.core.Point> = []
+                    for k in 0..(m - 1u64) {
+                        rot.push(piece.points[(mut_best + k) % (m - 1u64)])
+                    }
+                    out.push(VWPolyline { points: rot, spacing: mut_s, closed: true })
+                } else {
+                    let mut_pl = piece.clone()
+                    if job.loop_clipping > 0.0 { mut_pl.clip_end(job.loop_clipping) }
+                    if mut_pl.is_valid() {
+                        out.push(VWPolyline { points: mut_pl.points, spacing: mut_s, closed: false })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn fill_concentric_internal(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    for e in expp {
+        let (loops, _) = concentric_loops_outer(e, job)
+        let last_pos = pt(0.0, 0.0)
+        let mut_last = last_pos
+        for lp in loops {
+            let pl = split_loop_at_nearest(lp, mut_last)
+            mut_last = pl.last_point()
+            out.push(pl)
+        }
+    }
+    let multi = multiline_fill(out, job)
+    let clipped: Vec<Polyline> = []
+    for pl in move multi {
+        let mut_pl = move pl
+        if job.loop_clipping > 0.0 { mut_pl.clip_end(job.loop_clipping) }
+        if mut_pl.is_valid() { clipped.push(move mut_pl) }
+    }
+    clipped
+}

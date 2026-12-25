@@ -1,0 +1,611 @@
+/// Gyroid, Schwarz-D (TPMS D) and Fischer-Koch (TPMS FK) infill.
+/// Port of FillGyroid.cpp, FillTpmsD.cpp, FillTpmsFK.cpp and MarchingSquares.hpp.
+namespace orca.infill
+
+pub const GYROID_CORRECTION_ANGLE: f64 = -45.0
+pub const GYROID_DENSITY_ADJUST: f64 = 2.44
+pub const GYROID_PATTERN_TOLERANCE: f64 = 0.2
+pub const TPMSD_DENSITY_ADJUST: f64 = 2.1
+pub const TPMSD_PATTERN_TOLERANCE: f64 = 0.1
+
+/// Gyroid wave function f(x, z_sin, z_cos, vertical, flip).
+pub fn gyroid_wave_f(x: f64, z_sin: f64, z_cos: f64, vertical: bool, flip: bool) -> f64 {
+    if vertical {
+        let phase_offset = if z_cos < 0.0 { PI } else { 0.0 } + PI
+        let a = std.f64.sin(x + phase_offset)
+        let b = -z_cos
+        let res = z_sin * std.f64.cos(x + phase_offset + if flip { PI } else { 0.0 })
+        let r = std.f64.sqrt(a * a + b * b)
+        std.f64.asin(a / r) + std.f64.asin(res / r) + PI
+    } else {
+        let phase_offset = if z_sin < 0.0 { PI } else { 0.0 }
+        let a = std.f64.cos(x + phase_offset)
+        let b = -z_sin
+        let res = z_cos * std.f64.sin(x + phase_offset + if flip { 0.0 } else { PI })
+        let r = std.f64.sqrt(a * a + b * b)
+        std.f64.asin(a / r) + std.f64.asin(res / r) + 0.5 * PI
+    }
+}
+
+/// One period of the gyroid wave, refined to tolerance.
+pub fn gyroid_one_period(z_cos: f64, z_sin: f64, vertical: bool, flip: bool, tolerance: f64) -> Vec<(f64, f64)> {
+    let points: Vec<(f64, f64)> = []
+    let dx = PI * 0.5
+    let limit = 2.0 * PI
+    let x = 0.0
+    while x < limit - 1e-12 {
+        points.push((x, gyroid_wave_f(x, z_sin, z_cos, vertical, flip)))
+        x += dx
+    }
+    points.push((limit, gyroid_wave_f(limit, z_sin, z_cos, vertical, flip)))
+    let guard: u64 = 0
+    while guard < 100 {
+        let size = points.len()
+        let added: Vec<(f64, f64)> = []
+        for i in 1..size {
+            let lp = points[i - 1]
+            let rp = points[i]
+            let mx = lp.0 + (rp.0 - lp.0) * 0.5
+            let my = gyroid_wave_f(mx, z_sin, z_cos, vertical, flip)
+            let cross = (mx - lp.0) * (my - rp.1) - (my - lp.1) * (mx - rp.0)
+            if std.f64.abs(cross) > tolerance * tolerance {
+                added.push((mx, my))
+            }
+        }
+        if added.len() == 0 { break }
+        for p in added { points.push(p) }
+        points.sort_by { a, b => a.0.cmp(b.0) }
+    }
+    points
+}
+
+/// Repeat one period of a wave from x_min to x_max.
+pub fn gyroid_make_wave(one_period: Vec<(f64, f64)>, x_min: f64, x_max: f64, offset: f64, scale_factor: f64, vertical: bool) -> Polyline {
+    let pl = Polyline.new()
+    let period = one_period[one_period.len() - 1].0
+    let n = one_period.len() - 1
+    let x0 = std.f64.floor(x_min / period) * period
+    let i: u64 = 0
+    while i + 1 < n && x0 + one_period[i + 1].0 <= x_min {
+        i += 1
+    }
+    let mut_i = i
+    let mut_x0 = x0
+    let guard: u64 = 0
+    while guard < 200000 {
+        guard += 1
+        let px = mut_x0 + one_period[mut_i].0
+        let py = one_period[mut_i].1 + offset
+        let last = px >= x_max
+        if vertical {
+            pl.points.push(pt(py * scale_factor, px * scale_factor))
+        } else {
+            pl.points.push(pt(px * scale_factor, py * scale_factor))
+        }
+        if last { break }
+        mut_i += 1
+        if mut_i == n {
+            mut_i = 0
+            mut_x0 += period
+        }
+    }
+    pl
+}
+
+pub fn make_gyroid_waves(grid_z: f64, density_adjusted: f64, line_spacing: f64, bb: orca.core.BBox, origin: orca.core.Point) -> Vec<Polyline> {
+    let result: Vec<Polyline> = []
+    let scale_factor = line_spacing / density_adjusted
+    let tol_mm = min_f(line_spacing * 0.5, GYROID_PATTERN_TOLERANCE)
+    let tolerance = tol_mm / scale_factor
+    let z = grid_z / scale_factor
+    let z_sin = std.f64.sin(z)
+    let z_cos = std.f64.cos(z)
+    let vertical = std.f64.abs(z_sin) <= std.f64.abs(z_cos)
+    let mut_lo_x = (bb.min.x - origin.x) / scale_factor
+    let mut_lo_y = (bb.min.y - origin.y) / scale_factor
+    let mut_hi_x = (bb.max.x - origin.x) / scale_factor
+    let mut_hi_y = (bb.max.y - origin.y) / scale_factor
+    let mut_lower_bound = 0.0
+    let mut_flip = true
+    if vertical {
+        mut_flip = false
+        mut_lower_bound = -PI
+        let t = mut_lo_x
+        mut_lo_x = mut_lo_y
+        mut_lo_y = t
+        let t2 = mut_hi_x
+        mut_hi_x = mut_hi_y
+        mut_hi_y = t2
+    }
+    let odd = gyroid_one_period(z_cos, z_sin, vertical, mut_flip, tolerance)
+    mut_flip = !mut_flip
+    let even = gyroid_one_period(z_cos, z_sin, vertical, mut_flip, tolerance)
+    let mut_f_min = 1e30
+    let mut_f_max = -1e30
+    for p in odd {
+        if p.1 < mut_f_min { mut_f_min = p.1 }
+        if p.1 > mut_f_max { mut_f_max = p.1 }
+    }
+    for p in even {
+        if p.1 < mut_f_min { mut_f_min = p.1 }
+        if p.1 > mut_f_max { mut_f_max = p.1 }
+    }
+    let mut_i = std.f64.ceil((mut_lo_y - mut_f_max - mut_lower_bound) / PI).to_i64()
+    let guard: u64 = 0
+    while mut_lower_bound + mut_i.to_f64() * PI + mut_f_min <= mut_hi_y && guard < 100000 {
+        guard += 1
+        let period = if (mut_i % 2) == 0 { odd } else { even }
+        let wave = gyroid_make_wave(period, mut_lo_x, mut_hi_x, mut_lower_bound + mut_i.to_f64() * PI, scale_factor, vertical)
+        wave.translate(origin.x, origin.y)
+        result.push(wave)
+        mut_i += 1
+    }
+    result
+}
+
+pub fn fill_gyroid(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let infill_angle = job.angle + GYROID_CORRECTION_ANGLE * 2.0 * PI / 360.0
+    for e in expp {
+        let rot_ex = e.clone()
+        if std.f64.abs(infill_angle) >= 1e-9 { rot_ex.rotate(-infill_angle) }
+        let bb0 = rot_ex.bbox()
+        let density_adjusted = max_f(0.0, job.density * GYROID_DENSITY_ADJUST / job.multiline.to_f64())
+        if density_adjusted <= 0.0 { continue }
+        let distance = job.spacing / density_adjusted
+        let shift = 10.0 * job.spacing
+        let grid = 2.0 * PI * distance
+        let aligned = align_point_to_grid(bb0.min, pt(grid, grid), pt(0.0, 0.0))
+        let origin = pt(aligned.x - shift, aligned.y - shift)
+        let bb = bbox_inflate(bb0, job.spacing * job.multiline.to_f64())
+        let waves = make_gyroid_waves(job.z, density_adjusted, job.spacing, bb, origin)
+        let multi = multiline_fill(waves, job)
+        let clipped = clip_polylines_to_expolygon(multi, rot_ex)
+        let joined = join_close_ends(clipped, 1e-6, true)
+        let minlength = 0.8 * job.spacing
+        let kept: Vec<Polyline> = []
+        for pl in move joined {
+            if pl.length() >= minlength { kept.push(move pl) }
+        }
+        let connected = chain_or_connect_infill(kept, rot_ex, job)
+        for pl in move connected {
+            let mut_pl = move pl
+            if std.f64.abs(infill_angle) >= 1e-9 { mut_pl.rotate(infill_angle) }
+            out.push(move mut_pl)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// TPMS D (Schwarz D)
+// ---------------------------------------------------------------------------
+
+pub fn schwarz_d(x: f64, y: f64, z: f64) -> f64 {
+    std.f64.sin(x) * std.f64.sin(y) * std.f64.sin(z) - std.f64.cos(x) * std.f64.cos(y) * std.f64.cos(z)
+}
+
+pub fn tpmsd_make_waves(grid_z: f64, density_adjusted: f64, line_spacing: f64, width: f64, height: f64) -> Vec<Polyline> {
+    let result: Vec<Polyline> = []
+    let scale_factor = line_spacing / density_adjusted
+    let tol_mm = min_f(line_spacing * 0.5, TPMSD_PATTERN_TOLERANCE)
+    let tolerance = tol_mm / scale_factor
+    let z = grid_z / scale_factor
+    let mut_a = std.f64.sin(z) - std.f64.cos(z)
+    let mut_b = std.f64.sin(z) + std.f64.cos(z)
+    let mut_min_u = -height
+    let mut_max_u = width
+    let mut_min_v = 0.0
+    let mut_max_v = width + height
+    let swap_uv = std.f64.abs(mut_a) > std.f64.abs(mut_b)
+    if swap_uv {
+        let t = mut_a
+        mut_a = mut_b
+        mut_b = t
+        let t2 = mut_min_u
+        mut_min_u = mut_min_v
+        mut_min_v = t2
+        let t3 = mut_max_u
+        mut_max_u = mut_max_v
+        mut_max_v = t3
+    }
+    let ratio = mut_a / mut_b
+    let wave: Vec<(f64, f64)> = []
+    let initial_segments: u64 = 16
+    for c in 0..=initial_segments {
+        let u = mut_min_u + 2.0 * PI * c.to_f64() / initial_segments.to_f64()
+        let cv = ratio * std.f64.cos(u)
+        let vv = if cv > 1.0 { 1.0 } else if cv < -1.0 { -1.0 } else { cv }
+        wave.push((u, std.f64.acos(vv)))
+    }
+    let current: u64 = 0
+    let guard: u64 = 0
+    while current + 1 < wave.len() && guard < 100000 {
+        guard += 1
+        let u1 = wave[current].0
+        let u2 = wave[current + 1].0
+        let middle_u = (u1 + u2) * 0.5
+        let v1 = wave[current].1
+        let v2 = wave[current + 1].1
+        let cv = ratio * std.f64.cos(middle_u)
+        let vv = if cv > 1.0 { 1.0 } else if cv < -1.0 { -1.0 } else { cv }
+        let middle_v = std.f64.acos(vv)
+        if std.f64.abs(middle_v - (v1 + v2) * 0.5) > tolerance {
+            let n = wave.len()
+            wave.push((middle_u, middle_v))
+            let k = n
+            while k > current + 1 {
+                wave[k] = wave[k - 1]
+                k -= 1
+            }
+            wave[current + 1] = (middle_u, middle_v)
+        } else {
+            current += 1
+        }
+    }
+    let c: u64 = 1
+    while c < wave.len() && wave[wave.len() - 1].0 < mut_max_u {
+        let p = wave[c]
+        wave.push((p.0 + 2.0 * PI, p.1))
+        c += 1
+    }
+    let v_shift0 = std.f64.floor(mut_min_v / (2.0 * PI)) * 2.0 * PI
+    let mut_v_shift = v_shift0
+    let gv: u64 = 0
+    while mut_v_shift < mut_max_v + 2.0 * PI && gv < 10000 {
+        gv += 1
+        for fr in 0..2 {
+            let forward_root = fr == 1
+            let pl = Polyline.new()
+            for pair in wave {
+                let u = pair.0
+                let mut_v = if forward_root { pair.1 } else { -pair.1 } + mut_v_shift
+                let x = (u + mut_v) * 0.5
+                let y = (mut_v - u) * 0.5 * (if swap_uv { -1.0 } else { 1.0 })
+                pl.points.push(pt(x * scale_factor, y * scale_factor))
+            }
+            result.push(pl)
+        }
+        mut_v_shift += 2.0 * PI
+    }
+    result
+}
+
+pub fn fill_tpms_d(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let infill_angle = job.angle + GYROID_CORRECTION_ANGLE * 2.0 * PI / 360.0
+    for e in expp {
+        let rot_ex = e.clone()
+        if std.f64.abs(infill_angle) >= 1e-9 { rot_ex.rotate(-infill_angle) }
+        let bb0 = rot_ex.bbox()
+        let density_adjusted = max_f(0.0, job.density * TPMSD_DENSITY_ADJUST / job.multiline.to_f64())
+        if density_adjusted <= 0.0 { continue }
+        let distance = job.spacing / density_adjusted
+        let grid = 2.0 * PI * distance
+        let aligned = align_point_to_grid(bb0.min, pt(grid, grid), pt(0.0, 0.0))
+        let bb = bbox_merge_point(bb0, aligned)
+        let width = std.f64.ceil(bb.width() / distance) + 1.0
+        let height = std.f64.ceil(bb.height() / distance) + 1.0
+        let waves = tpmsd_make_waves(job.z, density_adjusted, job.spacing, width, height)
+        let pattern: Vec<Polyline> = []
+        for pl in move waves {
+            let mut_pl = move pl
+            mut_pl.translate(bb.min.x, bb.min.y)
+            pattern.push(move mut_pl)
+        }
+        let multi = multiline_fill(pattern, job)
+        let clipped = clip_polylines_to_expolygon(multi, rot_ex)
+        let joined = join_close_ends(clipped, 1e-6, true)
+        let minlength = 0.8 * job.spacing
+        let kept: Vec<Polyline> = []
+        for pl in move joined {
+            if pl.length() >= minlength { kept.push(move pl) }
+        }
+        let connected = chain_or_connect_infill(kept, rot_ex, job)
+        for pl in move connected {
+            let mut_pl = move pl
+            if std.f64.abs(infill_angle) >= 1e-9 { mut_pl.rotate(infill_angle) }
+            out.push(move mut_pl)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// TPMS FK (Fischer-Koch) with marching squares
+// ---------------------------------------------------------------------------
+
+pub fn fischer_koch(x: f64, y: f64, z: f64) -> f64 {
+    std.f64.cos(2.0 * x) * std.f64.sin(y) * std.f64.cos(z)
+        + std.f64.cos(2.0 * y) * std.f64.sin(z) * std.f64.cos(x)
+        + std.f64.cos(2.0 * z) * std.f64.sin(x) * std.f64.cos(y)
+}
+
+/// Marching squares on a scalar field sampled on a raster (rsize mm pixels,
+/// gsize raster pixels per cell). Returns rings in field coordinates (mm).
+pub fn marching_squares_rings(bb: orca.core.BBox, z: f64, period: f64, isoval: f64, rsize: f64, gsizef: f64) -> Vec<Polyline> {
+    let rings: Vec<Polyline> = []
+    let freq = 2.0 * PI / period
+    let rows = (bb.height() / rsize).to_i64()
+    let cols = (bb.width() / rsize).to_i64()
+    if rows <= 0 || cols <= 0 { return rings }
+    let gsize = std.f64.round(gsizef / rsize).to_i64()
+    if gsize <= 0 { return rings }
+    let grid_r = 2 + rows / gsize
+    let grid_c = 2 + cols / gsize
+    // Corner value at grid corner (gr, gc).
+    // Build tags and dirs.
+    let n_cells: u64 = (grid_r * grid_c).to_u64()
+    let dirs: Vec<u8> = []
+    for _ in 0..n_cells { dirs.push(0) }
+        // Compute NEXT_CCW table at runtime (const fn not needed).
+    let table: Vec<u8> = []
+    for cbda_i in 0..16 {
+        let cbda: u8 = cbda_i.to_u8()
+        let dcba: u8 = (cbda & 1) | ((cbda >> 1) & 6) | ((cbda << 2) & 8)
+        let adcb: u8 = (dcba >> 1) | ((dcba << 3) & 8)
+        table.push(((~dcba) & adcb) & 15)
+    }
+    // Tag function: grid corner -> bool.
+    // Precompute corner values on the grid (grid_r x grid_c).
+    let vals: Vec<f64> = []
+    for gr in 0..grid_r {
+        for gc in 0..grid_c {
+            let rr = (gr - 1) * gsize
+            let cc = (gc - 1) * gsize
+            if rr >= 0 && rr < rows && cc >= 0 && cc < cols {
+                let x = cc.to_f64() * rsize
+                let y = rr.to_f64() * rsize
+                vals.push(fischer_koch(freq * x, freq * y, freq * z))
+            } else {
+                vals.push(-1e30)
+            }
+        }
+    }
+    for gr in 0..(grid_r - 1) {
+        for gc in 0..(grid_c - 1) {
+            let ia = (gr * grid_c + gc).to_u64()
+            let ib = ((gr + 1) * grid_c + gc).to_u64()
+            let ic = ((gr + 1) * grid_c + gc + 1).to_u64()
+            let id = (gr * grid_c + gc + 1).to_u64()
+            let cbda: u8 = (if vals[ia] > isoval { 1 } else { 0 })
+                | (if vals[id] > isoval { 2 } else { 0 })
+                | (if vals[ib] > isoval { 4 } else { 0 })
+                | (if vals[ic] > isoval { 8 } else { 0 })
+            dirs[(gr * grid_c + gc).to_u64()] = table[cbda.to_u64()]
+        }
+    }
+    // March rings.
+    let start: u64 = 0
+    let guard: u64 = 0
+    while start < n_cells && guard < 100000 {
+        guard += 1
+        // find next cell with dirs != 0
+        let found = false
+        let idx = start
+        while idx < n_cells {
+            if dirs[idx] != 0 {
+                found = true
+                break
+            }
+            idx += 1
+        }
+        if !found { break }
+        let start_idx = idx
+        let ring_pts: Vec<orca.core.Point> = []
+        let cur = start_idx
+        let prev: u8 = 15
+        let g2: u64 = 0
+        while g2 < 100000 {
+            g2 += 1
+            let d_all = dirs[cur]
+            if d_all == 0 { break }
+            let d = next_dir(d_all, prev)
+            if d == 0 { break }
+            dirs[cur] = d_all & (15 ^ d)
+            // Edge point for direction d in cell cur.
+            let gr = (cur / grid_c.to_u64()).to_i64()
+            let gc = (cur % grid_c.to_u64()).to_i64()
+            let p = ms_edge_point(gr, gc, d, gsize, rsize, rows, cols, vals, grid_c, isoval, freq, z, bb)
+            ring_pts.push(p)
+            // Step to neighbor cell.
+            if d == 1 { cur -= 1 }
+            else if d == 2 { cur += grid_c.to_u64() }
+            else if d == 4 { cur += 1 }
+            else if d == 8 { cur -= grid_c.to_u64() }
+            prev = d
+            if cur == start_idx { break }
+        }
+        if ring_pts.len() >= 2 {
+            let pl = Polyline.from_points(ring_pts)
+            pl.points.push(pl.first_point())
+            rings.push(pl)
+        }
+        start = start_idx
+        // If the start cell still has dirs, loop again from it; else advance.
+        if dirs[start_idx] == 0 { start = start_idx + 1 }
+    }
+    rings
+}
+
+pub fn next_dir(d_all: u8, prev: u8) -> u8 {
+    if d_all == 5 {
+        // left | right
+        if prev == 8 { 1 } else { 4 }
+    } else if d_all == 10 {
+        // up | down
+        if prev == 4 { 8 } else { 2 }
+    } else {
+        d_all
+    }
+}
+
+pub fn ms_edge_point(gr: i64, gc: i64, d: u8, gsize: i64, rsize: f64, rows: i64, cols: i64, vals: Vec<f64>, grid_c: i64, isoval: f64, freq: f64, z: f64, bb: orca.core.BBox) -> orca.core.Point {
+    // Cell corners in raster coordinates: a=(gr-1,gc-1), b=(gr,gc-1), c=(gr,gc), d=(gr-1,gc) times gsize.
+    let ar = (gr - 1) * gsize
+    let ac = (gc - 1) * gsize
+    let br = gr * gsize
+    let bc = (gc - 1) * gsize
+    let cr = gr * gsize
+    let cc = gc * gsize
+    let dr = (gr - 1) * gsize
+    let dc = gc * gsize
+    let mut_r0 = 0i64
+    let mut_c0 = 0i64
+    let mut_r1 = 0i64
+    let mut_c1 = 0i64
+    if d == 1 {
+        // left edge a-b
+        mut_r0 = ar; mut_c0 = ac; mut_r1 = br; mut_c1 = bc
+    } else if d == 2 {
+        // down edge b-c
+        mut_r0 = br; mut_c0 = bc; mut_r1 = cr; mut_c1 = cc
+    } else if d == 4 {
+        // right edge c-d
+        mut_r0 = cr; mut_c0 = cc; mut_r1 = dr; mut_c1 = dc
+    } else {
+        // up edge d-a
+        mut_r0 = dr; mut_c0 = dc; mut_r1 = ar; mut_c1 = ac
+    }
+    let clamp_r0 = if mut_r0 < 0 { 0 } else if mut_r0 >= rows { rows - 1 } else { mut_r0 }
+    let clamp_c0 = if mut_c0 < 0 { 0 } else if mut_c0 >= cols { cols - 1 } else { mut_c0 }
+    let clamp_r1 = if mut_r1 < 0 { 0 } else if mut_r1 >= rows { rows - 1 } else { mut_r1 }
+    let clamp_c1 = if mut_c1 < 0 { 0 } else if mut_c1 >= cols { cols - 1 } else { mut_c1 }
+    let v0 = fischer_koch(freq * clamp_c0.to_f64() * rsize, freq * clamp_r0.to_f64() * rsize, freq * z)
+    let v1 = fischer_koch(freq * clamp_c1.to_f64() * rsize, freq * clamp_r1.to_f64() * rsize, freq * z)
+    let denom = v1 - v0
+    let t = if std.f64.abs(denom) < 1e-12 { 0.5 } else { (isoval - v0) / denom }
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let rr = mut_r0.to_f64() + (mut_r1 - mut_r0).to_f64() * tc
+    let cc2 = mut_c0.to_f64() + (mut_c1 - mut_c0).to_f64() * tc
+    pt(bb.min.x + cc2 * rsize, bb.min.y + rr * rsize)
+}
+
+pub fn fill_tpms_fk(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let infill_angle = job.angle + GYROID_CORRECTION_ANGLE * 2.0 * PI / 360.0
+    for e in expp {
+        let rot_ex = e.clone()
+        if std.f64.abs(infill_angle) >= 1e-9 { rot_ex.rotate(-infill_angle) }
+        let bb0 = rot_ex.bbox()
+        let density = min_f(0.9, job.density)
+        if density <= 0.0 { continue }
+        let period = 4.18 * job.spacing * job.multiline.to_f64() / density
+        let bb = bbox_inflate(bb0, (job.multiline.to_f64() + 1.0) * job.spacing)
+        let rings = marching_squares_rings(bb, job.z, period, 0.0, 0.004, 0.40)
+        let simplified: Vec<Polyline> = []
+        for pl in move rings {
+            let mut_pl = move pl
+            mut_pl.simplify(0.05)
+            simplified.push(move mut_pl)
+        }
+        let multi = multiline_fill(simplified, job)
+        let clipped = clip_polylines_to_expolygon(multi, rot_ex)
+        let joined = join_close_ends(clipped, 1e-6, true)
+        let minlength = 0.8 * job.spacing
+        let kept: Vec<Polyline> = []
+        for pl in move joined {
+            if pl.length() >= minlength { kept.push(move pl) }
+        }
+        let connected = chain_or_connect_infill(kept, rot_ex, job)
+        for pl in move connected {
+            let mut_pl = move pl
+            if std.f64.abs(infill_angle) >= 1e-9 { mut_pl.rotate(infill_angle) }
+            out.push(move mut_pl)
+        }
+    }
+    out
+}
+
+test "gyroid fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_GYROID
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_GYROID, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 100.0
+}
+
+test "tpms d fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_TPMS_D
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_TPMS_D, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 100.0
+}
+
+test "tpms d stays inside the surface" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_TPMS_D
+        density: 0.15
+        spacing: 0.45
+        angle: 0.7853981633974483
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_TPMS_D, ex, job)
+    assert lines.len() > 0
+    for l in lines {
+        for p in l.points {
+            assert p.x >= -0.01 && p.x <= 20.01
+            assert p.y >= -0.01 && p.y <= 20.01
+        }
+    }
+}
+
+test "tpms fk fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_TPMS_FK
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_TPMS_FK, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 50.0
+}

@@ -1,0 +1,47 @@
+/// JS <-> wasm bridge seam: ABI version, scratch-buffer protocol, streaming
+/// session state, progress and cancellation. The `orca_session_*` C ABI lives
+/// in the sibling files of this package (`abi.blood`, `raw.blood`,
+/// `events.blood`, `result.blood`, `session.blood`); the probe exports stay for
+/// the Wave 1 spine checks.
+namespace orca.bridge
+
+/// Probe: add two integers across the wasm boundary.
+pub fn probe_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+/// Probe: write a small G-code report into `out` and return the total byte
+/// count required. Copies min(required, out.len()) bytes.
+pub fn probe_report(layers: u32, mut out: [u8]) -> u64 {
+    orca.gcode.probe_gcode(layers, mut out)
+}
+
+/// Probe: deterministic checksum over `iterations` to exercise compute and
+/// scratch reuse without allocating per iteration.
+pub fn probe_checksum(iterations: u32) -> u32 {
+    let acc: u64 = 2166136261
+    for i in 0..iterations.to_u64() {
+        acc = ((acc ^ i) * 16777619) & 0xFFFFFFFF
+    }
+    acc.to_u32()
+}
+
+test "probe add" {
+    assert probe_add(19, 23) == 42
+}
+
+test "probe report fits a 512 byte scratch buffer" {
+    let b = std.bytes.Bytes.zeroed(512)
+    let buf = b.slice_mut(0, 512)
+    let need = probe_report(3, mut buf)
+    assert need > 0 && need < 512
+    let s = b.to_str_range(0, need) ?? ""
+    assert s.contains("layers: 3")
+    assert s.contains("G28")
+}
+
+test "probe checksum is deterministic" {
+    assert probe_checksum(0) == 2166136261
+    assert probe_checksum(10) == probe_checksum(10)
+    assert probe_checksum(10) != probe_checksum(11)
+}

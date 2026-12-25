@@ -1,0 +1,492 @@
+/// Solid infill, narrow-area splitting, vibration filtering and ironing.
+/// Port of Fill.cpp solid/top/bottom/ironing logic and split_solid_surface.
+namespace orca.infill
+
+/// Solid infill: full density with spacing adjusted to fit the width.
+pub fn fill_solid(ex: ExPolygon, job: FillJob, pattern: u32) -> Vec<Polyline> {
+    let mono = pattern == IP_MONOTONIC || pattern == IP_MONOTONIC_LINE
+    let j2 = FillJob {
+        pattern: pattern
+        density: 1.0
+        dont_adjust: false
+        anchor_length: 1000.0
+        anchor_length_max: 1000.0
+        monotonic: mono
+        ..job.clone()
+    }
+    if pattern == IP_RECTILINEAR || pattern == IP_MONOTONIC || pattern == IP_MONOTONIC_LINE || pattern == IP_ALIGNED_RECTILINEAR || pattern == IP_ZIGZAG {
+        let layer_angle = if pattern == IP_ALIGNED_RECTILINEAR { 0.0 } else { default_layer_angle(job.layer_id / job.thickness_layers) }
+        fill_surface_by_lines(ex, j2, 0.0, 0.0, layer_angle, mono)
+    } else if pattern == IP_CONCENTRIC_INTERNAL {
+        fill_surface(pattern, ex, j2)
+    } else {
+        fill_surface_offset(pattern, ex, j2)
+    }
+}
+
+/// Split a solid surface into normal and narrow areas (split_solid_surface,
+/// geometric core variant).
+pub fn split_solid_surface(exs: Vec<ExPolygon>, spacing: f64, overlap: f64) -> (Vec<ExPolygon>, Vec<ExPolygon>) {
+    let normal: Vec<ExPolygon> = []
+    let narrow: Vec<ExPolygon> = []
+    for e in exs {
+        let opened = opening_expolygons([e.clone()], spacing)
+        let inner: Vec<Polygon> = expolygons_to_polygons(opened)
+        if inner.len() == 0 {
+            narrow.push(e.clone())
+            continue
+        }
+        let inner_ex = assemble_expolygons(inner)
+        let n = intersection_expolygons([e.clone()], inner_ex)
+        let nr = diff_expolygons([e.clone()], inner_ex)
+        for p in move n { normal.push(move p) }
+        for p in move nr { narrow.push(move p) }
+    }
+    (normal, narrow)
+}
+
+/// Split a solid surface into normal and narrow areas (Fill.cpp
+/// split_solid_surface). Line-based patterns reconstruct the normal area from
+/// scanlines; other patterns use the geometric core variant.
+pub fn split_solid_surface_job(exs: Vec<ExPolygon>, job: FillJob) -> (Vec<ExPolygon>, Vec<ExPolygon>) {
+    let line_based = job.pattern == IP_RECTILINEAR || job.pattern == IP_MONOTONIC || job.pattern == IP_MONOTONIC_LINE || job.pattern == IP_ALIGNED_RECTILINEAR
+    if !line_based {
+        return split_solid_surface(exs.clone(), job.spacing, job.overlap)
+    }
+    let spacing = job.spacing
+    let mut_base = job.angle + PI * 0.5
+    if job.pattern != IP_ALIGNED_RECTILINEAR {
+        let idx = job.layer_id / job.thickness_layers
+        if (idx & 1u32) == 1u32 { mut_base += PI * 0.5 }
+    }
+    let aligning_angle = -mut_base + PI
+    let half = spacing * 0.5
+    let reconn2 = 2.0 * spacing * 2.0 * spacing
+    let reconstructed: Vec<Polygon> = []
+    for ex in exs {
+        let rot = ex.clone()
+        rot.rotate(aligning_angle)
+        let bb = rot.bbox()
+        let opened = offset_expolygons(offset_expolygons([rot.clone()], -2.0 * spacing), 3.0 * spacing)
+        let inner0 = intersection_expolygons([rot.clone()], opened)
+        let inner_area = offset_expolygons(inner0, -(spacing * 0.5 - job.overlap))
+        let inner_rings: Vec<Polygon> = []
+        let walls: Vec<(orca.core.Point, orca.core.Point)> = []
+        for ie in inner_area {
+            let rings = expolygon_rings(ie)
+            for r in rings {
+                let n = r.points.len()
+                if n < 2u64 { continue }
+                for i in 0..n {
+                    let a = r.points[i]
+                    let b = r.points[(i + 1u64) % n]
+                    walls.push((a, b))
+                }
+                inner_rings.push(r.clone())
+            }
+        }
+        let n_vlines = std.f64.floor((bb.max.x - bb.min.x + spacing - 1e-6) / spacing).to_u64()
+        let y_min = bb.min.y
+        let y_max = bb.max.y
+        let sections: Vec<Vec<(orca.core.Point, orca.core.Point)>> = []
+        for i in 0..n_vlines {
+            let x = bb.min.x + i.to_f64() * spacing
+            let ys: Vec<f64> = []
+            for w in walls {
+                let ax = w.0.x
+                let bx = w.1.x
+                if (ax <= x && bx > x) || (bx <= x && ax > x) {
+                    let t = (x - ax) / (bx - ax)
+                    ys.push(w.0.y + t * (w.1.y - w.0.y))
+                }
+            }
+            ys.sort()
+            let sec: Vec<(orca.core.Point, orca.core.Point)> = []
+            if ys.len() >= 2u64 {
+                for k in 0..(ys.len() - 1u64) {
+                    let ya = ys[k]
+                    let yb = ys[k + 1u64]
+                    let mid = pt(x, (ya + yb) * 0.5)
+                    if point_in_rings_evenodd(mid, inner_rings) {
+                        if std.f64.abs(ya - yb) > spacing {
+                            sec.push((pt(x, ya), pt(x, yb)))
+                        }
+                    }
+                }
+            }
+            sections.push(sec)
+        }
+        let filtered = filter_vibrating_extrusions(sections)
+        let expanded: Vec<Vec<(orca.core.Point, orca.core.Point)>> = []
+        for slice in filtered {
+            let sec: Vec<(orca.core.Point, orca.core.Point)> = []
+            for sg in slice {
+                sec.push((pt(sg.0.x, sg.0.y - half), pt(sg.1.x, sg.1.y + half)))
+            }
+            expanded.push(sec)
+        }
+        let traced: Vec<TracedPoly> = []
+        for slice in expanded {
+            let used: Vec<bool> = []
+            for _ in 0..slice.len() { used.push(false) }
+            for tp in mut traced {
+                if tp.lows.len() == 0u64 { continue }
+                let low_y = tp.lows[tp.lows.len() - 1u64].y
+                let high_y = tp.highs[tp.highs.len() - 1u64].y
+                let mut_cb: u64 = slice.len()
+                for ci in 0..slice.len() {
+                    if slice[ci].1.y > low_y { mut_cb = ci; break }
+                }
+                let mut_ce: u64 = slice.len()
+                for ci in 0..slice.len() {
+                    if slice[ci].0.y > high_y { mut_ce = ci; break }
+                }
+                let added = false
+                let ci = mut_cb
+                while ci < mut_ce && !added {
+                    if !used[ci] {
+                        let seg = slice[ci]
+                        let lb = tp.lows[tp.lows.len() - 1u64]
+                        if dist2(lb, seg.0) < reconn2 {
+                            tp.lows.push(seg.0)
+                        } else {
+                            tp.lows.push(pt(lb.x + half, lb.y))
+                            tp.lows.push(pt(seg.0.x - half, seg.0.y))
+                            tp.lows.push(seg.0)
+                        }
+                        let hb = tp.highs[tp.highs.len() - 1u64]
+                        if dist2(hb, seg.1) < reconn2 {
+                            tp.highs.push(seg.1)
+                        } else {
+                            tp.highs.push(pt(hb.x + half, hb.y))
+                            tp.highs.push(pt(seg.1.x - half, seg.1.y))
+                            tp.highs.push(seg.1)
+                        }
+                        added = true
+                        used[ci] = true
+                    }
+                    ci += 1
+                }
+                if !added {
+                    let lb = tp.lows[tp.lows.len() - 1u64]
+                    let hb = tp.highs[tp.highs.len() - 1u64]
+                    tp.lows.push(pt(lb.x + half, lb.y))
+                    tp.highs.push(pt(hb.x + half, hb.y))
+                    let pts: Vec<orca.core.Point> = []
+                    for q in tp.lows { pts.push(q) }
+                    let hi_rev: Vec<orca.core.Point> = []
+                    for q in tp.highs { hi_rev.push(q) }
+                    hi_rev.reverse()
+                    for q in hi_rev { pts.push(q) }
+                    reconstructed.push(Polygon { points: pts })
+                    tp.lows.clear()
+                    tp.highs.clear()
+                }
+            }
+            let kept: Vec<TracedPoly> = []
+            for tp in traced {
+                if tp.lows.len() > 0u64 { kept.push(tp.clone()) }
+            }
+            traced = kept
+            for si in 0..slice.len() {
+                if used[si] { continue }
+                let seg = slice[si]
+                let tp = TracedPoly {}
+                tp.lows.push(pt(seg.0.x - half, seg.0.y))
+                tp.lows.push(seg.0)
+                tp.highs.push(pt(seg.1.x - half, seg.1.y))
+                tp.highs.push(seg.1)
+                traced.push(tp)
+            }
+        }
+        for tp in traced {
+            if tp.lows.len() == 0u64 { continue }
+            let pts: Vec<orca.core.Point> = []
+            for q in tp.lows { pts.push(q) }
+            let hi_rev: Vec<orca.core.Point> = []
+            for q in tp.highs { hi_rev.push(q) }
+            hi_rev.reverse()
+            for q in hi_rev { pts.push(q) }
+            reconstructed.push(Polygon { points: pts })
+        }
+    }
+    let normal_rot: Vec<Polygon> = []
+    for p in reconstructed {
+        let pts = rotate_points(p.points.clone(), -aligning_angle)
+        normal_rot.push(Polygon { points: pts })
+    }
+    let normal_fill_areas_ex = offset_expolygons(assemble_expolygons(normal_rot), 1e-5)
+    let narrow0 = diff_expolygons(exs.clone(), normal_fill_areas_ex)
+    let normal_final: Vec<ExPolygon> = normal_fill_areas_ex.clone()
+    let merged_pieces: Vec<ExPolygon> = []
+    let narrow_final: Vec<ExPolygon> = []
+    for na in narrow0 {
+        let shrinked = offset_expolygons([na.clone()], -spacing * 0.5)
+        let mut_merged = false
+        if shrinked.len() == 0u64 {
+            let expanded = offset_expolygons([na.clone()], spacing * 0.3)
+            let touch = intersection_expolygons(normal_final, expanded)
+            if touch.len() > 0u64 {
+                normal_final.push(na.clone())
+                merged_pieces.push(na.clone())
+                mut_merged = true
+            }
+        }
+        if !mut_merged { narrow_final.push(na.clone()) }
+    }
+    if narrow_final.len() == 0u64 {
+        return (exs.clone(), [])
+    }
+    let expanded_normal = offset_expolygons(normal_fill_areas_ex, spacing * 0.5)
+    let normal_infill = intersection_expolygons(expanded_normal, exs.clone())
+    if merged_pieces.len() > 0u64 { normal_infill = union_expolygons(normal_infill, merged_pieces) }
+    (normal_infill, narrow_final)
+}
+
+/// State of a line node in the vibration filter (Fill.cpp LineNode::State).
+pub struct VibState {
+    pub min_skips: i64 = 0
+    pub total_short: i64 = 0
+    pub init_touch: bool = false
+    pub initialized: bool = false
+}
+
+/// Traced polygon under reconstruction in split_solid_surface.
+pub struct TracedPoly {
+    pub lows: Vec<orca.core.Point> = []
+    pub highs: Vec<orca.core.Point> = []
+}
+
+fn vib_overlap_y(a: (orca.core.Point, orca.core.Point), b: (orca.core.Point, orca.core.Point)) -> bool {
+    (b.0.y <= a.0.y && a.0.y <= b.1.y) || (b.0.y <= a.1.y && a.1.y <= b.1.y) || (a.0.y <= b.0.y && b.0.y <= a.1.y) || (a.0.y <= b.1.y && b.1.y <= a.1.y)
+}
+
+fn vib_len(l: (orca.core.Point, orca.core.Point)) -> f64 {
+    dist(l.0, l.1)
+}
+
+fn vib_can_remove(si: u64, li: u64, sections: Vec<Vec<(orca.core.Point, orca.core.Point)>>, removed: Vec<Vec<bool>>, states: Vec<Vec<VibState>>, prev_ov: Vec<Vec<Vec<u64>>>, next_ov: Vec<Vec<Vec<u64>>>) -> bool {
+    if vib_len(sections[si][li]) >= 4.0 { return false }
+    let st = states[si][li]
+    if st.total_short > 5 { return true }
+    let mut_touch = false
+    if si > 0u64 {
+        for pi in prev_ov[si][li] {
+            if states[si - 1u64][pi].init_touch { mut_touch = true }
+        }
+    }
+    if mut_touch { return false }
+    if si + 1u64 < sections.len() {
+        for ni in next_ov[si][li] {
+            if !removed[si + 1u64][ni] { return false }
+        }
+    }
+    true
+}
+
+fn vib_touches_long_prev(si: u64, li: u64, sections: Vec<Vec<(orca.core.Point, orca.core.Point)>>, removed: Vec<Vec<bool>>, prev_ov: Vec<Vec<Vec<u64>>>) -> bool {
+    if si == 0u64 { return false }
+    for pi in prev_ov[si][li] {
+        if !removed[si - 1u64][pi] && vib_len(sections[si - 1u64][pi]) >= 4.0 { return true }
+    }
+    false
+}
+
+fn vib_propagate_remove(si: u64, li: u64, sections: Vec<Vec<(orca.core.Point, orca.core.Point)>>, mut removed: Vec<Vec<bool>>, states: Vec<Vec<VibState>>, prev_ov: Vec<Vec<Vec<u64>>>, next_ov: Vec<Vec<Vec<u64>>>) {
+    let queue: Vec<(u64, u64)> = []
+    if si > 0u64 {
+        for pi in prev_ov[si][li] {
+            if !removed[si - 1u64][pi] { queue.push((si - 1u64, pi)) }
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cs = queue[qi].0
+        let cl = queue[qi].1
+        qi += 1
+        if vib_can_remove(cs, cl, sections, removed, states, prev_ov, next_ov) {
+            removed[cs][cl] = true
+            if cs > 0u64 {
+                for pi in prev_ov[cs][cl] {
+                    if !removed[cs - 1u64][pi] { queue.push((cs - 1u64, pi)) }
+                }
+            }
+        }
+    }
+}
+
+/// Filter out short extrusions that could create vibrations (Fill.cpp
+/// filter_vibrating_extrusions).
+pub fn filter_vibrating_extrusions(sections: Vec<Vec<(orca.core.Point, orca.core.Point)>>) -> Vec<Vec<(orca.core.Point, orca.core.Point)>> {
+    let ns = sections.len()
+    let removed: Vec<Vec<bool>> = []
+    let states: Vec<Vec<VibState>> = []
+    for s in sections {
+        let r: Vec<bool> = []
+        let st: Vec<VibState> = []
+        for _ in 0..s.len() {
+            r.push(false)
+            st.push(VibState {})
+        }
+        removed.push(r)
+        states.push(st)
+    }
+    let prev_ov: Vec<Vec<Vec<u64>>> = []
+    let next_ov: Vec<Vec<Vec<u64>>> = []
+    for si in 0..ns {
+        let pv: Vec<Vec<u64>> = []
+        let nv: Vec<Vec<u64>> = []
+        for li in 0..sections[si].len() {
+            let pl: Vec<u64> = []
+            if si > 0u64 {
+                for pi in 0..sections[si - 1u64].len() {
+                    if vib_overlap_y(sections[si][li], sections[si - 1u64][pi]) { pl.push(pi) }
+                }
+            }
+            pv.push(pl)
+            let nl: Vec<u64> = []
+            if si + 1u64 < ns {
+                for ni in 0..sections[si + 1u64].len() {
+                    if vib_overlap_y(sections[si][li], sections[si + 1u64][ni]) { nl.push(ni) }
+                }
+            }
+            nv.push(nl)
+        }
+        prev_ov.push(pv)
+        next_ov.push(nv)
+    }
+    for init_si in 0..ns {
+        for init_li in 0..sections[init_si].len() {
+            if removed[init_si][init_li] || vib_len(sections[init_si][init_li]) >= 4.0 { continue }
+            states[init_si][init_li].min_skips = 0
+            states[init_si][init_li].total_short = 1
+            states[init_si][init_li].init_touch = vib_touches_long_prev(init_si, init_li, sections, removed, prev_ov)
+            states[init_si][init_li].initialized = true
+        }
+        for prop_si in init_si..ns {
+            if prop_si + 1u64 < ns {
+                for ni in 0..sections[prop_si + 1u64].len() {
+                    states[prop_si + 1u64][ni].min_skips = 0
+                    states[prop_si + 1u64][ni].total_short = 0
+                    states[prop_si + 1u64][ni].init_touch = false
+                    states[prop_si + 1u64][ni].initialized = false
+                }
+            }
+            for li in 0..sections[prop_si].len() {
+                if removed[prop_si][li] || !states[prop_si][li].initialized { continue }
+                let pst = states[prop_si][li]
+                for ni in next_ov[prop_si][li] {
+                    if removed[prop_si + 1u64][ni] { continue }
+                    let is_short = vib_len(sections[prop_si + 1u64][ni]) < 4.0
+                    let skip_allowed = pst.min_skips < 2
+                    if !is_short && !skip_allowed { continue }
+                    let n_total = pst.total_short + (if is_short { 1 } else { 0 })
+                    let n_skips = pst.min_skips + (if is_short { 0 } else { 1 })
+                    if states[prop_si + 1u64][ni].initialized {
+                        let cur = states[prop_si + 1u64][ni]
+                        let mx = if cur.min_skips > n_total { cur.min_skips } else { n_total }
+                        let mn = if mx < n_skips { mx } else { n_skips }
+                        states[prop_si + 1u64][ni].min_skips = mn
+                        if cur.init_touch {
+                            states[prop_si + 1u64][ni].init_touch = pst.init_touch
+                        }
+                    } else {
+                        states[prop_si + 1u64][ni].total_short = n_total
+                        states[prop_si + 1u64][ni].min_skips = n_skips
+                        states[prop_si + 1u64][ni].init_touch = pst.init_touch
+                        states[prop_si + 1u64][ni].initialized = true
+                    }
+                }
+                if vib_can_remove(prop_si, li, sections, removed, states, prev_ov, next_ov) {
+                    removed[prop_si][li] = true
+                    vib_propagate_remove(prop_si, li, sections, mut removed, states, prev_ov, next_ov)
+                }
+            }
+        }
+    }
+    let out: Vec<Vec<(orca.core.Point, orca.core.Point)>> = []
+    for si in 0..ns {
+        let sec: Vec<(orca.core.Point, orca.core.Point)> = []
+        for li in 0..sections[si].len() {
+            if !removed[si][li] { sec.push(sections[si][li]) }
+        }
+        out.push(sec)
+    }
+    out
+}
+
+pub fn lines_overlap_y(a: (orca.core.Point, orca.core.Point), b: (orca.core.Point, orca.core.Point)) -> bool {
+    let a0 = if a.0.y < a.1.y { a.0.y } else { a.1.y }
+    let a1 = if a.0.y > a.1.y { a.0.y } else { a.1.y }
+    let b0 = if b.0.y < b.1.y { b.0.y } else { b.1.y }
+    let b1 = if b.0.y > b.1.y { b.0.y } else { b.1.y }
+    b0 <= a1 && a0 <= b1
+}
+
+/// Ironing fill: monotonic rectilinear lines at the ironing spacing and angle.
+pub fn ironing_fill(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let j2 = FillJob {
+        pattern: IP_RECTILINEAR
+        density: 1.0
+        overlap: 0.0
+        dont_adjust: true
+        monotonic: true
+        anchor_length: 1000.0
+        anchor_length_max: 1000.0
+        fixed_angle: true
+        ..job.clone()
+    }
+    fill_surface_by_lines(ex, j2, 0.0, 0.0, 0.0, true)
+}
+
+/// Ironing areas: top surfaces trimmed by the ironing inset (or half nozzle).
+pub fn ironing_areas(top_surfaces: Vec<ExPolygon>, lslices: Vec<ExPolygon>, inset: f64, nozzle_diameter: f64) -> Vec<ExPolygon> {
+    let offset = if inset == 0.0 { 0.5 * nozzle_diameter } else { inset }
+    let shrunk = offset_expolygons(lslices, -offset)
+    intersection_expolygons(top_surfaces, shrunk)
+}
+
+test "solid infill fills a square at full density" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_MONOTONIC
+        density: 1.0
+        spacing: 0.42
+        angle: 0.7853981633974483
+        dont_adjust: false
+        layer_id: 0
+        has_layer_id: true
+        bbox_min_x: 0.0
+        bbox_min_y: 0.0
+        bbox_max_x: 20.0
+        bbox_max_y: 20.0
+        has_bbox: true
+    }
+    let lines = fill_solid(ex, job, IP_MONOTONIC)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 350.0
+}
+
+test "split solid surface separates narrow areas" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let (normal, narrow) = split_solid_surface([ex], 0.45, 0.0)
+    assert normal.len() == 1
+    assert narrow.len() == 0
+}
+
+test "ironing fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        spacing: 0.1
+        angle: 0.7853981633974483
+        layer_id: 0
+        has_layer_id: true
+    }
+    let lines = ironing_fill(ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 1000.0
+}

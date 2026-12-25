@@ -1,0 +1,277 @@
+/// Classic perimeter generator tests: cube20 layer 0/1 golden walls,
+/// cylinder30 layer 2 radii, sphere30 overhang detection, gap fill and thin walls.
+namespace orca.slice
+
+const PERIM_MODEL_DIR: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models"
+
+priv fn psq(x0: f64, y0: f64, x1: f64, y1: f64) -> orca.geom.ExPolygon {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(x0, y0),
+        orca.core.Point.new(x1, y0),
+        orca.core.Point.new(x1, y1),
+        orca.core.Point.new(x0, y1),
+    ]
+    orca.geom.ExPolygon { contour: orca.geom.Polygon { points: pts }, holes: [] }
+}
+
+priv fn cube_cfg(layer_id: u64, first_layer: bool) -> PerimeterConfig {
+    PerimeterConfig {
+        wall_loops: 2u64,
+        layer_height: 0.2,
+        layer_id: layer_id,
+        nozzle_diameter: 0.4,
+        first_layer: first_layer,
+        initial_layer_line_width: 0.46,
+        outer_wall_line_width: 0.42,
+        inner_wall_line_width: 0.45,
+        internal_solid_infill_line_width: 0.42,
+        top_surface_line_width: 0.42,
+        line_width: 0.46,
+        precise_outer_wall: true,
+        wall_sequence_inner_outer: true,
+        detect_overhang_wall: true,
+        detect_thin_wall: true,
+        gap_fill_enabled: true,
+        filter_out_gap_fill: 0.0,
+        infill_wall_overlap_percent: 15.0,
+        top_bottom_infill_wall_overlap_percent: 25.0,
+        wall_direction_ccw: true,
+        resolution: 0.0025,
+        sparse_infill_density: 15.0,
+        raft_layers: 0u64,
+        only_one_wall_top: false,
+        only_one_wall_first_layer: false,
+        spiral_mode: false,
+        alternate_extra_wall: false,
+        overhang_reverse: false,
+        bridge_line_width: 0.4,
+        bridge_flow: 0.95,
+    }
+}
+
+priv fn filament_area() -> f64 {
+    3.141592653589793238 * 0.875 * 0.875
+}
+
+test "classic walls on cube20 layer 0 match golden" {
+    let out = process_classic([psq(20.0, 20.0, 40.0, 40.0)], [], false, [], false, cube_cfg(0u64, true))
+    assert out.loops.entities.len() == 2
+    assert out.gap_fill.entities.len() == 0
+    // Inner wall first (inner/outer sequence), then outer wall.
+    match out.loops.entities[0] {
+        .Loop(l) => {
+            assert l.loop_role is .Internal
+            assert l.inset_idx == 1i64
+            assert l.paths.len() == 1u64
+            let p = l.paths[0].clone()
+            assert p.role is .Perimeter
+            assert (p.width - 0.46).abs() < 1.0e-9
+            assert (p.height - 0.2).abs() < 1.0e-9
+            let bb = ring_bbox(p.points)
+            assert (bb.min.x - 20.69).abs() < 0.005
+            assert (bb.max.x - 39.31).abs() < 0.005
+            assert (bb.min.y - 20.69).abs() < 0.005
+            assert (bb.max.y - 39.31).abs() < 0.005
+            let e_per_mm = p.mm3_per_mm / filament_area() * 0.95
+            assert (e_per_mm - 0.0329463).abs() < 1.0e-5
+            assert (e_per_mm * 18.62 - 0.61346).abs() < 1.0e-3
+        }
+        .Path(_) => { assert false }
+    }
+    match out.loops.entities[1] {
+        .Loop(l) => {
+            assert l.loop_role is .Default
+            assert l.inset_idx == 0i64
+            assert l.paths.len() == 1u64
+            let p = l.paths[0].clone()
+            assert p.role is .ExternalPerimeter
+            assert (p.width - 0.46).abs() < 1.0e-9
+            let bb = ring_bbox(p.points)
+            assert (bb.min.x - 20.23).abs() < 0.005
+            assert (bb.max.x - 39.77).abs() < 0.005
+            assert (bb.min.y - 20.23).abs() < 0.005
+            assert (bb.max.y - 39.77).abs() < 0.005
+            let e_per_mm = p.mm3_per_mm / filament_area() * 0.95
+            assert (e_per_mm * 19.54 - 0.64377).abs() < 1.0e-3
+        }
+        .Path(_) => { assert false }
+    }
+    // Fill boundary: inset by perimeter_spacing/2 minus 25% top/bottom overlap.
+    assert out.fill_surfaces.len() == 1
+    let fbb = expoly_bbox(out.fill_surfaces[0])
+    assert (fbb.min.x - 20.7943).abs() < 0.01
+    assert (fbb.max.x - 39.2057).abs() < 0.01
+    assert out.fill_no_overlap.len() == 1
+}
+
+test "classic walls on cube20 layer 1 match golden" {
+    let out = process_classic([psq(20.0, 20.0, 40.0, 40.0)], [], false, [], false, cube_cfg(1u64, false))
+    assert out.loops.entities.len() == 2
+    match out.loops.entities[0] {
+        .Loop(l) => {
+            assert l.loop_role is .Internal
+            assert l.inset_idx == 1i64
+            let p = l.paths[0].clone()
+            assert p.role is .Perimeter
+            assert (p.width - 0.45).abs() < 1.0e-9
+            let bb = ring_bbox(p.points)
+            assert (bb.min.x - 20.645).abs() < 0.005
+            assert (bb.max.x - 39.355).abs() < 0.005
+            let e_per_mm = p.mm3_per_mm / filament_area() * 0.95
+            assert (e_per_mm - 0.0321563).abs() < 1.0e-5
+            assert (e_per_mm * 18.71 - 0.60165).abs() < 1.0e-3
+        }
+        .Path(_) => { assert false }
+    }
+    match out.loops.entities[1] {
+        .Loop(l) => {
+            assert l.loop_role is .Default
+            assert l.inset_idx == 0i64
+            let p = l.paths[0].clone()
+            assert p.role is .ExternalPerimeter
+            assert (p.width - 0.42).abs() < 1.0e-9
+            let bb = ring_bbox(p.points)
+            assert (bb.min.x - 20.21).abs() < 0.005
+            assert (bb.max.x - 39.79).abs() < 0.005
+            let e_per_mm = p.mm3_per_mm / filament_area() * 0.95
+            assert (e_per_mm - 0.0297866).abs() < 1.0e-5
+            assert (e_per_mm * 19.58 - 0.58322).abs() < 1.0e-3
+        }
+        .Path(_) => { assert false }
+    }
+}
+
+test "classic walls on cylinder30 layer 2 radii and point count" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$PERIM_MODEL_DIR/cylinder30.stl")?)
+        let layers = slice_mesh_ex(mesh, [0.5], 0.049, 0.0, .NonZero, 0.0025)
+        assert layers.len() == 1
+        assert layers[0].len() == 1
+        let out = process_classic(layers[0].clone(), [], false, [], false, cube_cfg(2u64, false))
+        assert out.loops.entities.len() == 2
+        // Inner wall radius 14.355, outer wall radius 14.79 around (35, 35).
+        match out.loops.entities[0] {
+            .Loop(l) => {
+                assert l.paths.len() == 1u64
+                let p = l.paths[0].clone()
+                assert p.role is .Perimeter
+                assert p.points.len() == 65u64
+                let rmin = 1.0e9
+                let rmax = 0.0
+                for i in 0..(p.points.len() - 1u64) {
+                    let dx = p.points[i].x - 35.0
+                    let dy = p.points[i].y - 35.0
+                    let r = (dx * dx + dy * dy).sqrt()
+                    if r < rmin { rmin = r }
+                    if r > rmax { rmax = r }
+                }
+                assert (rmin - 14.355).abs() < 0.01
+                assert (rmax - 14.355).abs() < 0.01
+            }
+            .Path(_) => { assert false }
+        }
+        match out.loops.entities[1] {
+            .Loop(l) => {
+                let p = l.paths[0].clone()
+                assert p.role is .ExternalPerimeter
+                assert p.points.len() == 65u64
+                let rmin = 1.0e9
+                let rmax = 0.0
+                for i in 0..(p.points.len() - 1u64) {
+                    let dx = p.points[i].x - 35.0
+                    let dy = p.points[i].y - 35.0
+                    let r = (dx * dx + dy * dy).sqrt()
+                    if r < rmin { rmin = r }
+                    if r > rmax { rmax = r }
+                }
+                assert (rmin - 14.79).abs() < 0.01
+                assert (rmax - 14.79).abs() < 0.01
+            }
+            .Path(_) => { assert false }
+        }
+    }
+}
+
+test "classic walls on sphere30 layer 1 detect overhang" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$PERIM_MODEL_DIR/sphere30.stl")?)
+        let layers = slice_mesh_ex(mesh, [0.1, 0.3], 0.049, 0.0, .NonZero, 0.0025)
+        assert layers.len() == 2
+        let out = process_classic(layers[1].clone(), layers[0].clone(), true, [], false, cube_cfg(1u64, false))
+        assert out.loops.entities.len() == 2
+        let overhang_paths = 0u64
+        let normal_paths = 0u64
+        for i in 0..out.loops.entities.len() {
+            match out.loops.entities[i] {
+                .Loop(l) => {
+                    for k in 0..l.paths.len() {
+                        let p = l.paths[k].clone()
+                        if p.role is .OverhangPerimeter {
+                            overhang_paths += 1u64
+                            // bridging_flow(frPerimeter, false): Flow(0.4, 0.2) with flow ratio 0.95
+                            assert (p.width - 0.382146).abs() < 1.0e-5
+                            assert (p.height - 0.2).abs() < 1.0e-9
+                        } else {
+                            normal_paths += 1u64
+                            assert p.role is .Perimeter || p.role is .ExternalPerimeter
+                        }
+                    }
+                }
+                .Path(_) => { assert false }
+            }
+        }
+        assert overhang_paths == 2u64
+        assert normal_paths == 0u64
+    }
+}
+
+test "gap fill fills narrow tab on single island" {
+    // 10x10 square with a 1.0mm wide, 3mm long tab: the tab's outer wall is
+    // 0.58mm wide, too narrow for an inner wall, leaving a 0.145mm gap.
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(5.5, 10.0),
+        orca.core.Point.new(5.5, 13.0),
+        orca.core.Point.new(4.5, 13.0),
+        orca.core.Point.new(4.5, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    let island = orca.geom.ExPolygon { contour: orca.geom.Polygon { points: pts }, holes: [] }
+    let out = process_classic([island], [], false, [], false, cube_cfg(1u64, false))
+    assert out.loops.entities.len() == 2
+    assert out.gap_fill.entities.len() >= 1
+    for i in 0..out.gap_fill.entities.len() {
+        match out.gap_fill.entities[i] {
+            .Path(p) => {
+                assert p.role is .GapFill
+                assert p.points.len() >= 2u64
+                assert (p.width - 0.188).abs() < 0.03
+                let bb = ring_bbox(p.points)
+                // centerline runs up the middle of the tab at x = 5.0
+                assert (bb.min.x - 5.0).abs() < 0.02
+                assert (bb.max.x - 5.0).abs() < 0.02
+                assert bb.max.y > 12.0
+            }
+            .Loop(_) => { assert false }
+        }
+    }
+    assert out.fill_surfaces.len() >= 1
+}
+
+test "thin wall detection emits external perimeter for narrow strip" {
+    // 0.3mm wide strip: no room for a full loop, emitted as a thin wall.
+    let out = process_classic([psq(0.0, 0.0, 0.3, 10.0)], [], false, [], false, cube_cfg(1u64, false))
+    assert out.loops.entities.len() == 1
+    match out.loops.entities[0] {
+        .Path(p) => {
+            assert p.role is .ExternalPerimeter
+            assert p.points.len() >= 2u64
+            // width = strip width 0.3 + height*(1 - 0.25*pi)
+            assert (p.width - 0.3429).abs() < 0.01
+        }
+        .Loop(_) => { assert false }
+    }
+}
+

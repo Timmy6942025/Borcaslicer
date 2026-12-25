@@ -1,0 +1,33 @@
+{
+  "out": "/Users/Timothy/Borcasclier/index-mt.html",
+  "bytes": 127504196,
+  "sha256": "b5d21db955a467c7fd9f9d3239dfaf3f113a9809654469acef80504703d3c209",
+  "bloodWasm": {
+    "bytes": 2337253,
+    "sha256": "be416a3971e51e99a6b11660676ebe8c18759307b7626e605931d78432ae7579"
+  },
+  "gui": {
+    "version": "2.6.0-dev-1",
+    "jsRawBytes": 5835181,
+    "wasmRawBytes": 72227929,
+    "dataRawBytes": 212782657,
+    "jsBrBytes": 1026732,
+    "wasmBrBytes": 15234700,
+    "dataBrBytes": 76798289,
+    "jsSha256": "5047dcc571ff31b892e3f4acb1e90adf65ea34e03bc2af9fc58bd9f093a5bb85",
+    "wasmSha256": "2f807873502cacb605b7541a9ca8ba076c989115545305fe564e6800735116fc",
+    "dataSha256": "42d493bfd7b949405249f3005715fe9ff0487f8a8cbc1f4040819841311ad753",
+    "wasmBrSource": "pkg:/Users/Timothy/.capy/work/orcaslicer-gui-nightly/w/pkg/orca/2.6.0-dev-1/orcaslicer.wasm",
+    "dataBrSource": "pkg:/Users/Timothy/.capy/work/orcaslicer-gui-nightly/w/pkg/orca/2.6.0-dev-1/orcaslicer.data",
+    "patches": [
+      "scriptName",
+      "wasmBinary",
+      "getWasmBinary",
+      "noServiceWorker",
+      "webviewMemfs",
+      "webviewLoad",
+      "webviewSetHtml"
+    ],
+    "decoder": "brotli-dec-wasm 2.3.2 (MIT OR Apache-2.0)"
+  }
+}

@@ -1,0 +1,309 @@
+/// Custom G-code per print Z: color changes, pauses, tool changes and custom snippets.
+/// Ported from libslic3r/CustomGCode.hpp/.cpp.
+namespace orca.gcode
+
+@derive(Copy, Eq)
+pub enum CustomGCodeType {
+    ColorChange
+    PausePrint
+    ToolChange
+    Template
+    Custom
+    Unknown
+}
+
+pub fn CustomGCodeType.from_string(s: str) -> CustomGCodeType {
+    if s == "ColorChange" { return .ColorChange }
+    if s == "PausePrint" { return .PausePrint }
+    if s == "ToolChange" { return .ToolChange }
+    if s == "Template" { return .Template }
+    if s == "Custom" { return .Custom }
+    .Unknown
+}
+
+pub fn CustomGCodeType.to_string(t: CustomGCodeType) -> str {
+    match t {
+        .ColorChange => "ColorChange"
+        .PausePrint => "PausePrint"
+        .ToolChange => "ToolChange"
+        .Template => "Template"
+        .Custom => "Custom"
+        .Unknown => "Unknown"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CustomGCodeMode {
+    Undef
+    SingleExtruder
+    MultiAsSingle
+    MultiExtruder
+}
+
+pub fn CustomGCodeMode.from_string(s: str) -> CustomGCodeMode {
+    if s == "SingleExtruder" { return .SingleExtruder }
+    if s == "MultiAsSingle" { return .MultiAsSingle }
+    if s == "MultiExtruder" { return .MultiExtruder }
+    .Undef
+}
+
+pub fn CustomGCodeMode.to_string(m: CustomGCodeMode) -> str {
+    match m {
+        .Undef => "Undef"
+        .SingleExtruder => "SingleExtruder"
+        .MultiAsSingle => "MultiAsSingle"
+        .MultiExtruder => "MultiExtruder"
+    }
+}
+
+pub struct CustomGCodeItem {
+    print_z: f64
+    type: CustomGCodeType = .Unknown
+    extruder: i64 = 0
+    color: str = ""
+    extra: str = ""
+}
+
+pub struct CustomGCodeInfo {
+    mode: CustomGCodeMode = .Undef
+    gcodes: Vec<CustomGCodeItem> = []
+}
+
+/// If the mode is undefined, infer it from the items (CustomGCode.cpp:check_mode_for_custom_gcode_per_print_z).
+pub fn check_mode_for_custom_gcode_per_print_z(mut info: CustomGCodeInfo) {
+    if !(info.mode is .Undef) { return }
+    let is_single_extruder = true
+    let i: u64 = 0
+    while i < info.gcodes.len() {
+        let item = info.gcodes[i]
+        if item.type is .ToolChange {
+            info.mode = .MultiAsSingle
+            return
+        }
+        if item.type is .ColorChange && item.extruder > 1 {
+            is_single_extruder = false
+        }
+        i = i + 1
+    }
+    info.mode = if is_single_extruder { .SingleExtruder } else { .MultiExtruder }
+}
+
+pub struct CustomToolChange {
+    print_z: f64
+    extruder: u32
+}
+
+/// Pairs of <print_z, 1-based extruder ID> sorted by increasing print_z from custom_gcode_per_print_z.
+/// print_z corresponds to the first layer printed with the new extruder.
+pub fn custom_tool_changes(info: CustomGCodeInfo, num_extruders: u64) -> Vec<CustomToolChange> {
+    let out: Vec<CustomToolChange> = []
+    let i: u64 = 0
+    while i < info.gcodes.len() {
+        let item = info.gcodes[i]
+        if item.type is .ToolChange {
+            let ex = if item.extruder < 0 { 0 } else { item.extruder.to_u64() }
+            let ex2 = if ex > num_extruders { 1 } else { ex }
+            out.push(CustomToolChange { print_z: item.print_z, extruder: ex2.to_u32() })
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Minimal JSON reader for the CustomGCode::Info wire shape:
+/// {"mode":"...","gcodes":[{"type":"...","print_z":1.0,"color":"...","extruder":1,"extra":"..."}]}
+priv fn json_string_after(s: str, key: str) -> Option<str> {
+    let pat = "\"${key}\""
+    if !std.text.contains(s, pat) { return .None }
+    let at = std.text.find(s, pat) ?? 0
+    let i = at + pat.len()
+    let n = s.len()
+    while i < n && std.text.byte(s, i) != 58u8 { i = i + 1 }
+    i = i + 1
+    while i < n && (std.text.byte(s, i) == 32u8 || std.text.byte(s, i) == 9u8 || std.text.byte(s, i) == 10u8 || std.text.byte(s, i) == 13u8) { i = i + 1 }
+    if i >= n || std.text.byte(s, i) != 34u8 { return .None }
+    i = i + 1
+    let out = ""
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 92u8 && i + 1 < n {
+            let nb = std.text.byte(s, i + 1)
+            if nb == 110u8 { std.text.push_byte(mut out, 10u8) }
+            else if nb == 116u8 { std.text.push_byte(mut out, 9u8) }
+            else if nb == 114u8 { std.text.push_byte(mut out, 13u8) }
+            else { std.text.push_byte(mut out, nb) }
+            i = i + 2
+            continue
+        }
+        if b == 34u8 { break }
+        std.text.push_byte(mut out, b)
+        i = i + 1
+    }
+    .Some(out)
+}
+
+priv fn json_number_after(s: str, key: str) -> Option<f64> {
+    let pat = "\"${key}\""
+    if !std.text.contains(s, pat) { return .None }
+    let at = std.text.find(s, pat) ?? 0
+    let i = at + pat.len()
+    let n = s.len()
+    while i < n && std.text.byte(s, i) != 58u8 { i = i + 1 }
+    i = i + 1
+    while i < n && (std.text.byte(s, i) == 32u8 || std.text.byte(s, i) == 9u8) { i = i + 1 }
+    let start = i
+    while i < n {
+        let b = std.text.byte(s, i)
+        if (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 101u8 || b == 69u8 || b == 43u8 {
+            i = i + 1
+        } else { break }
+    }
+    if i == start { return .None }
+    let tok = s[start..i].clone()
+    .Some(std.num.parse_f64(tok) ?? 0.0)
+}
+
+pub fn CustomGCodeItem.from_json(j: str) -> CustomGCodeItem {
+    let item = CustomGCodeItem { print_z: 0.0 }
+    if json_string_after(j, "type") is .Some(t) { item.type = CustomGCodeType.from_string(t) }
+    if json_number_after(j, "print_z") is .Some(z) { item.print_z = z }
+    if json_string_after(j, "color") is .Some(c) { item.color = c }
+    if json_number_after(j, "extruder") is .Some(e) { item.extruder = e.to_i64() }
+    if json_string_after(j, "extra") is .Some(x) { item.extra = x }
+    item
+}
+
+pub fn CustomGCodeInfo.from_json(j: str) -> CustomGCodeInfo {
+    let info = CustomGCodeInfo {}
+    if json_string_after(j, "mode") is .Some(m) { info.mode = CustomGCodeMode.from_string(m) }
+    if std.text.contains(j, "\"gcodes\"") {
+        let at = std.text.find(j, "\"gcodes\"") ?? 0
+        let i = at
+        let n = j.len()
+        while i < n && std.text.byte(j, i) != 91u8 { i = i + 1 }
+        i = i + 1
+        while i < n {
+            let b = std.text.byte(j, i)
+            if b == 93u8 { break }
+            if b == 123u8 {
+                let start = i
+                let depth: i64 = 0
+                while i < n {
+                    let c = std.text.byte(j, i)
+                    if c == 123u8 { depth = depth + 1 }
+                    else if c == 125u8 {
+                        depth = depth - 1
+                        if depth == 0 {
+                            i = i + 1
+                            break
+                        }
+                    }
+                    i = i + 1
+                }
+                let obj = j[start..i].clone()
+                info.gcodes.push(CustomGCodeItem.from_json(obj))
+                continue
+            }
+            i = i + 1
+        }
+    }
+    info
+}
+
+/// Strict JSON reader for the runtime-blob wire shape (std.json.Cursor decodes escapes).
+pub fn CustomGCodeInfo.from_json_strict(j: str) -> CustomGCodeInfo {
+    let info = CustomGCodeInfo {}
+    let bytes = std.bytes.of_str(j)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let mv = try { root.opt_str("mode")? } catch { std.json.Bad { .. } => .None }
+    if mv is .Some(m) { info.mode = CustomGCodeMode.from_string(m) }
+    let gv = try { root.get_field("gcodes")? } catch { std.json.Bad { .. } => .None }
+    if gv is .Some(gc) {
+        let k = try { gc.kind()? } catch { std.json.Bad { .. } => .Null }
+        if k is .Array {
+            let cur = gc
+            loop {
+                let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match e {
+                    .None => break,
+                    .Some(el) => {
+                        let item = CustomGCodeItem { print_z: 0.0 }
+                        let tv = try { el.opt_str("type")? } catch { std.json.Bad { .. } => .None }
+                        if tv is .Some(t) { item.type = CustomGCodeType.from_string(t) }
+                        let zv = try { el.opt_f64("print_z")? } catch { std.json.Bad { .. } => .None }
+                        if zv is .Some(z) { item.print_z = z }
+                        let cv = try { el.opt_str("color")? } catch { std.json.Bad { .. } => .None }
+                        if cv is .Some(c) { item.color = c }
+                        let ev = try { el.opt_i64("extruder")? } catch { std.json.Bad { .. } => .None }
+                        if ev is .Some(x) { item.extruder = x }
+                        let xv = try { el.opt_str("extra")? } catch { std.json.Bad { .. } => .None }
+                        if xv is .Some(x) { item.extra = x }
+                        info.gcodes.push(item)
+                    }
+                }
+            }
+        }
+    }
+    info
+}
+
+test "custom gcode strict json decodes escapes" {
+    let j = "{\"mode\":\"SingleExtruder\",\"gcodes\":[{\"type\":\"Custom\",\"print_z\":0.2,\"color\":\"\",\"extruder\":0,\"extra\":\"; start\\nG1 X1 Y2\"}]}"
+    let info = CustomGCodeInfo.from_json_strict(j)
+    assert info.mode is .SingleExtruder
+    assert info.gcodes.len() == 1
+    assert info.gcodes[0].type is .Custom
+    assert info.gcodes[0].print_z == 0.2
+    assert info.gcodes[0].extra == "; start\nG1 X1 Y2"
+}
+
+test "custom gcode type and mode strings" {
+    assert CustomGCodeType.from_string("ColorChange") is .ColorChange
+    assert CustomGCodeType.from_string("PausePrint") is .PausePrint
+    assert CustomGCodeType.from_string("ToolChange") is .ToolChange
+    assert CustomGCodeType.from_string("Template") is .Template
+    assert CustomGCodeType.from_string("Custom") is .Custom
+    assert CustomGCodeType.from_string("bogus") is .Unknown
+    assert CustomGCodeType.to_string(.PausePrint) == "PausePrint"
+    assert CustomGCodeMode.from_string("MultiAsSingle") is .MultiAsSingle
+    assert CustomGCodeMode.to_string(.SingleExtruder) == "SingleExtruder"
+}
+
+test "custom gcode mode inference" {
+    let info = CustomGCodeInfo {}
+    info.gcodes.push(CustomGCodeItem { print_z: 1.0, type: .ColorChange, extruder: 1 })
+    check_mode_for_custom_gcode_per_print_z(mut info)
+    assert info.mode is .SingleExtruder
+
+    let info2 = CustomGCodeInfo {}
+    info2.gcodes.push(CustomGCodeItem { print_z: 1.0, type: .ToolChange, extruder: 2 })
+    check_mode_for_custom_gcode_per_print_z(mut info2)
+    assert info2.mode is .MultiAsSingle
+
+    let info3 = CustomGCodeInfo {}
+    info3.gcodes.push(CustomGCodeItem { print_z: 1.0, type: .ColorChange, extruder: 2 })
+    check_mode_for_custom_gcode_per_print_z(mut info3)
+    assert info3.mode is .MultiExtruder
+}
+
+test "custom tool changes clamp extruder to filament count" {
+    let info = CustomGCodeInfo {}
+    info.gcodes.push(CustomGCodeItem { print_z: 0.4, type: .ToolChange, extruder: 2 })
+    info.gcodes.push(CustomGCodeItem { print_z: 0.2, type: .ToolChange, extruder: 5 })
+    let changes = custom_tool_changes(info, 2)
+    assert changes.len() == 2
+    assert changes[0].extruder == 2
+    assert changes[1].extruder == 1
+}
+
+test "custom gcode info from json" {
+    let j = "{\"mode\":\"SingleExtruder\",\"gcodes\":[{\"type\":\"ColorChange\",\"print_z\":2.4,\"color\":\"#ff0000\",\"extruder\":1,\"extra\":\"\"},{\"type\":\"PausePrint\",\"print_z\":4.8,\"color\":\"\",\"extruder\":1,\"extra\":\"pause here\"}]}"
+    let info = CustomGCodeInfo.from_json(j)
+    assert info.mode is .SingleExtruder
+    assert info.gcodes.len() == 2
+    assert info.gcodes[0].type is .ColorChange
+    assert info.gcodes[0].print_z == 2.4
+    assert info.gcodes[0].color == "#ff0000"
+    assert info.gcodes[1].type is .PausePrint
+    assert info.gcodes[1].extra == "pause here"
+}

@@ -1,0 +1,95 @@
+/// G-code processor bridge: one-shot G-code processing (moves + statistics), reserved tag
+/// scanning and thumbnail list validation for the GUI's GCodeProcessor replacement.
+namespace orca.bridge
+
+fn gcode_opts_f64(opts: [u8], off: u64) -> f64 {
+    if opts.len() < off + 8u64 { return 0.0 }
+    let bits: u64 = opts[off].to_u64() | (opts[off + 1u64].to_u64() << 8) | (opts[off + 2u64].to_u64() << 16) | (opts[off + 3u64].to_u64() << 24) |
+        (opts[off + 4u64].to_u64() << 32) | (opts[off + 5u64].to_u64() << 40) | (opts[off + 6u64].to_u64() << 48) | (opts[off + 7u64].to_u64() << 56)
+    std.f64.from_bits(bits)
+}
+
+fn gcode_opts_u32(opts: [u8], off: u64) -> u32 {
+    if opts.len() < off + 4u64 { return 0u32 }
+    opts[off].to_u32() | (opts[off + 1u64].to_u32() << 8) | (opts[off + 2u64].to_u32() << 16) | (opts[off + 3u64].to_u32() << 24)
+}
+
+pub fn gcode_process(config_json: [u8], gcode: [u8], opts: [u8], mut out: [u8]) -> u32 {
+    let config_str = std.text.from_utf8_slice(config_json) ?? ""
+    let gcode_str = std.text.from_utf8_slice(gcode) ?? ""
+    let x_offset = gcode_opts_f64(opts, 0u64)
+    let y_offset = gcode_opts_f64(opts, 8u64)
+    let flags = gcode_opts_u32(opts, 16u64)
+    let parse_block = (flags & 2u32) != 0
+    let use_hint = (flags & 8u32) != 0
+    let is_bbl_hint = gcode_opts_u32(opts, 20u64) != 0u32
+    let cfg = if parse_block {
+        let json = orca.gcode.proc_config_block_json(gcode_str)
+        if json == "{}" {
+            let c = orca.gcode.proc_default_config_foreign()
+            if use_hint { c.is_bbl = is_bbl_hint }
+            c
+        } else {
+            let c = orca.gcode.proc_config_from_json(json)
+            if std.text.starts_with(c.printer_model, "Bambu Lab") { c.is_bbl = true }
+            else if use_hint && c.printer_model.len() == 0u64 { c.is_bbl = is_bbl_hint }
+            c
+        }
+    } else {
+        let c = orca.gcode.proc_config_from_json(config_str)
+        if (flags & 1u32) != 0 { c.is_bbl = true }
+        c
+    }
+    let p = orca.gcode.Processor.new(cfg, x_offset, y_offset)
+    p.import_only = (flags & 4u32) != 0
+    p.process_gcode(gcode_str)
+    p.finalize()
+    let blob = p.build_result_blob()
+    let n = blob.len()
+    if out.len() < n { return n.to_u32() }
+    let v = blob.view_of()
+    let _ = std.slice.copy_bytes(mut out[0..n], v)
+    n.to_u32()
+}
+
+pub fn gcode_contains_reserved_tags(gcode: [u8], max_count: u32, is_bbl: u32, mut out: [u8]) -> u32 {
+    let gcode_str = std.text.from_utf8_slice(gcode) ?? ""
+    let found = orca.gcode.proc_contains_reserved_tags(gcode_str, max_count.to_u64(), is_bbl != 0u32)
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_u32_le(found.len().to_u32())
+    for t in found {
+        b.push_u32_le(t.len().to_u32())
+        b.push_str(t)
+    }
+    let n = b.len()
+    if out.len() < n { return n.to_u32() }
+    let v = b.view_of()
+    let _ = std.slice.copy_bytes(mut out[0..n], v)
+    n.to_u32()
+}
+
+pub fn gcode_thumbnail_list(s: [u8], def_ext: [u8], mut out: [u8]) -> u32 {
+    let s_str = std.text.from_utf8_slice(s) ?? ""
+    let ext_str = std.text.from_utf8_slice(def_ext) ?? ""
+    let (defs, errors) = orca.gcode.make_and_check_thumbnail_list(s_str, ext_str)
+    let b = std.bytes.Bytes.with_capacity(128)
+    let mut_bits: u32 = 0
+    let bits = mut_bits
+    if errors.invalid_val() { bits = bits | 1u32 }
+    if errors.out_of_range() { bits = bits | 2u32 }
+    if errors.invalid_ext() { bits = bits | 4u32 }
+    b.push_u32_le(bits)
+    b.push_u32_le(defs.len().to_u32())
+    for d in defs {
+        let f = d.format()
+        let fi: u32 = if f is .PNG { 0u32 } else if f is .JPG { 1u32 } else if f is .QOI { 2u32 } else if f is .BTT_TFT { 3u32 } else { 4u32 }
+        b.push_u32_le(fi)
+        b.push_u64_le(d.width().to_bits())
+        b.push_u64_le(d.height().to_bits())
+    }
+    let n = b.len()
+    if out.len() < n { return n.to_u32() }
+    let v = b.view_of()
+    let _ = std.slice.copy_bytes(mut out[0..n], v)
+    n.to_u32()
+}

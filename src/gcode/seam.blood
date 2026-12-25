@@ -1,0 +1,987 @@
+/// Seam placement: candidate scoring, nearest/aligned/rear/random strategies,
+/// inner-perimeter concave snapping, staggering and cross-layer alignment.
+/// Ported from libslic3r/GCode/SeamPlacer.cpp (core scoring and placement).
+namespace orca.gcode
+
+@derive(Copy, Eq)
+pub enum SeamPointType {
+    Blocked
+    Neutral
+    Enforced
+}
+
+pub fn SeamPointType.rank(t: SeamPointType) -> u32 {
+    match t {
+        .Blocked => 0
+        .Neutral => 1
+        .Enforced => 2
+    }
+}
+
+pub const SEAM_ANGLE_IMPORTANCE_ALIGNED: f64 = 0.6
+pub const SEAM_ANGLE_IMPORTANCE_NEAREST: f64 = 1.0
+pub const SEAM_ALIGN_SCORE_TOLERANCE: f64 = 0.3
+pub const SEAM_ALIGN_MINIMUM_STRING_SEAMS: u64 = 6
+pub const SEAM_ALIGN_MM_PER_SEGMENT: f64 = 4.0
+pub const SHARP_ANGLE_SNAPPING_THRESHOLD: f64 = 55.0 * PI / 180.0
+
+pub struct SeamCandidate {
+    x: f64
+    y: f64
+    z: f64
+    local_ccw_angle: f64
+    overhang: f64
+    visibility: f64
+    embedded_distance: f64
+    unsupported_dist: f64
+    type: SeamPointType
+    central_enforcer: bool
+    perimeter_index: u64
+    flow_width: f64
+}
+
+pub struct SeamPerimeter {
+    start_index: u64
+    end_index: u64
+    seam_index: u64
+    finalized: bool
+    final_x: f64
+    final_y: f64
+    final_z: f64
+    flow_width: f64
+    is_hole: bool
+}
+
+pub struct SeamLayer {
+    points: Vec<SeamCandidate>
+    perimeters: Vec<SeamPerimeter>
+}
+
+pub struct SeamResult {
+    seam_index: u64
+    x: f64
+    y: f64
+    z: f64
+    overhang: f64
+}
+
+pub fn gauss(value: f64, mean_x: f64, mean_value: f64, falloff_speed: f64) -> f64 {
+    let shifted = value - mean_x
+    let denominator = falloff_speed * shifted * shifted + 1.0
+    let exponent = 1.0 / denominator
+    mean_value * (std.f64.exp(exponent) - 1.0) / (std.f64.exp(1.0) - 1.0)
+}
+
+/// Corner penalty: concave points get a much smaller penalty than convex ones.
+pub fn compute_angle_penalty(ccw_angle: f64) -> f64 {
+    gauss(ccw_angle, 0.0, 1.0, 3.0) + 1.0 / (2.0 + std.f64.exp(-ccw_angle))
+}
+
+pub struct SeamComparator {
+    setup: SeamPosition
+    angle_importance: f64
+}
+
+pub fn SeamComparator.new(setup: SeamPosition) -> SeamComparator {
+    SeamComparator {
+        setup: setup
+        angle_importance: if setup is .Nearest { SEAM_ANGLE_IMPORTANCE_NEAREST } else { SEAM_ANGLE_IMPORTANCE_ALIGNED }
+    }
+}
+
+pub fn SeamComparator.is_first_better(c: SeamComparator, a: SeamCandidate, b: SeamCandidate, pref_x: f64, pref_y: f64) -> bool {
+    if (c.setup is .Aligned || c.setup is .AlignedBack) && a.central_enforcer != b.central_enforcer {
+        return a.central_enforcer
+    }
+    if a.type != b.type {
+        return a.type.rank() > b.type.rank()
+    }
+    if a.overhang > 0.0 || b.overhang > 0.0 {
+        return a.overhang < b.overhang
+    }
+    if a.embedded_distance < -0.5 && b.embedded_distance > -0.5 {
+        return true
+    }
+    if b.embedded_distance < -0.5 && a.embedded_distance > -0.5 {
+        return false
+    }
+    if c.setup is .Rear && a.y != b.y {
+        return a.y > b.y
+    }
+    let dist_a = 0.0
+    let dist_b = 0.0
+    if c.setup is .Nearest {
+        let da = std.f64.sqrt((a.x - pref_x) * (a.x - pref_x) + (a.y - pref_y) * (a.y - pref_y))
+        let db = std.f64.sqrt((b.x - pref_x) * (b.x - pref_x) + (b.y - pref_y) * (b.y - pref_y))
+        dist_a = 1.0 - gauss(da, 0.0, 1.0, 0.005)
+        dist_b = 1.0 - gauss(db, 0.0, 1.0, 0.005)
+    }
+    let penalty_a = a.overhang + a.visibility + c.angle_importance * compute_angle_penalty(a.local_ccw_angle) + dist_a
+    let penalty_b = b.overhang + b.visibility + c.angle_importance * compute_angle_penalty(b.local_ccw_angle) + dist_b
+    penalty_a < penalty_b
+}
+
+pub fn SeamComparator.is_first_not_much_worse(c: SeamComparator, a: SeamCandidate, b: SeamCandidate) -> bool {
+    if (c.setup is .Aligned || c.setup is .AlignedBack) && a.central_enforcer != b.central_enforcer {
+        return a.central_enforcer
+    }
+    if a.type != b.type {
+        return a.type.rank() > b.type.rank()
+    }
+    if a.type is .Enforced {
+        return true
+    }
+    if (a.overhang > 0.0 || b.overhang > 0.0) && std.f64.abs(a.overhang - b.overhang) > 0.1 * a.flow_width {
+        return a.overhang < b.overhang
+    }
+    if a.embedded_distance < -0.5 && b.embedded_distance > -0.5 {
+        return true
+    }
+    if b.embedded_distance < -0.5 && a.embedded_distance > -0.5 {
+        return false
+    }
+    if c.setup is .Random {
+        return true
+    }
+    if c.setup is .Rear {
+        return a.y + SEAM_ALIGN_SCORE_TOLERANCE * 5.0 > b.y
+    }
+    let penalty_a = a.overhang + a.visibility + c.angle_importance * compute_angle_penalty(a.local_ccw_angle)
+    let penalty_b = b.overhang + b.visibility + c.angle_importance * compute_angle_penalty(b.local_ccw_angle)
+    penalty_a <= penalty_b || penalty_a - penalty_b < SEAM_ALIGN_SCORE_TOLERANCE
+}
+
+pub fn SeamComparator.are_similar(c: SeamComparator, a: SeamCandidate, b: SeamCandidate) -> bool {
+    c.is_first_not_much_worse(a, b) && c.is_first_not_much_worse(b, a)
+}
+
+/// Picks the best candidate in [start_index, end_index) for the comparator.
+pub fn pick_seam_point(points: Vec<SeamCandidate>, start_index: u64, end_index: u64, comparator: SeamComparator, pref_x: f64, pref_y: f64) -> u64 {
+    let seam_index = start_index
+    let index = start_index
+    while index < end_index {
+        if comparator.is_first_better(points[index], points[seam_index], pref_x, pref_y) {
+            seam_index = index
+        }
+        index = index + 1
+    }
+    seam_index
+}
+
+/// Picks a random seam point uniformly among the viable candidates, respecting
+/// enforcers/blockers and overhang avoidance (deterministic hash of the seed point).
+pub fn pick_random_seam_point(points: Vec<SeamCandidate>, start_index: u64, end_index: u64) -> u64 {
+    let comparator = SeamComparator.new(.Random)
+    let viable_example = start_index
+    let seed = points[viable_example]
+    let rand = std.f64.abs(std.f64.sin(seed.x * 12.9898 + seed.y * 78.233 + seed.z * 133.3333) * 43758.5453)
+    rand = rand - std.f64.trunc(rand)
+    let viable_idx: Vec<u64> = []
+    let viable_len: Vec<f64> = []
+    let index = start_index
+    while index < end_index {
+        let next = if index == end_index - 1 { start_index } else { index + 1 }
+        let edge_len = std.f64.sqrt((points[next].x - points[index].x) * (points[next].x - points[index].x) + (points[next].y - points[index].y) * (points[next].y - points[index].y))
+        if comparator.are_similar(points[index], points[viable_example]) {
+            viable_idx.push(index)
+            viable_len.push(edge_len)
+        } else if comparator.is_first_not_much_worse(points[viable_example], points[index]) {
+            // worse, skip
+        } else {
+            viable_example = index
+            viable_idx = []
+            viable_len = []
+            viable_idx.push(index)
+            viable_len.push(edge_len)
+        }
+        index = index + 1
+    }
+    if viable_idx.is_empty() {
+        return start_index
+    }
+    let len_sum = 0.0
+    for l in viable_len {
+        len_sum = len_sum + l
+    }
+    let picked_len = len_sum * rand
+    let point_idx: u64 = 0
+    while point_idx + 1 < viable_idx.len() && picked_len - viable_len[point_idx] > 0.0 {
+        picked_len = picked_len - viable_len[point_idx]
+        point_idx = point_idx + 1
+    }
+    viable_idx[point_idx]
+}
+
+/// Signed angle at each vertex between the incoming and outgoing edges, using arms
+/// at least `min_arm_length` long (calculate_polygon_angles_at_vertices).
+pub fn calculate_polygon_angles_at_vertices(xs: Vec<f64>, ys: Vec<f64>, min_arm_length: f64) -> Vec<f64> {
+    let n = xs.len()
+    let result: Vec<f64> = []
+    let i = 0
+    while i < n {
+        result.push(0.0)
+        i = i + 1
+    }
+    if n <= 1 { return result }
+    let lengths: Vec<f64> = []
+    i = 0
+    while i < n {
+        let j = (i + 1) % n
+        let dx = xs[j] - xs[i]
+        let dy = ys[j] - ys[i]
+        lengths.push(std.f64.sqrt(dx * dx + dy * dy))
+        i = i + 1
+    }
+    let idx_prev: u64 = 0
+    let idx_curr: u64 = 0
+    let idx_next: u64 = 0
+    let distance_to_prev = 0.0
+    let distance_to_next = 0.0
+    while distance_to_prev < min_arm_length {
+        idx_prev = if idx_prev == 0 { n - 1 } else { idx_prev - 1 }
+        distance_to_prev = distance_to_prev + lengths[idx_prev]
+    }
+    let step: u64 = 0
+    while step < n {
+        while distance_to_prev - lengths[idx_prev] > min_arm_length {
+            distance_to_prev = distance_to_prev - lengths[idx_prev]
+            idx_prev = (idx_prev + 1) % n
+        }
+        while distance_to_next < min_arm_length {
+            distance_to_next = distance_to_next + lengths[idx_next]
+            idx_next = (idx_next + 1) % n
+        }
+        let p0x = xs[idx_prev]
+        let p0y = ys[idx_prev]
+        let p1x = xs[idx_curr]
+        let p1y = ys[idx_curr]
+        let p2x = xs[idx_next]
+        let p2y = ys[idx_next]
+        let v1x = p1x - p0x
+        let v1y = p1y - p0y
+        let v2x = p2x - p1x
+        let v2y = p2y - p1y
+        let cross = v1x * v2y - v1y * v2x
+        let dot = v1x * v2x + v1y * v2y
+        result[idx_curr] = std.f64.atan2(cross, dot)
+        let curr_distance = lengths[idx_curr]
+        idx_curr = (idx_curr + 1) % n
+        distance_to_prev = distance_to_prev + curr_distance
+        distance_to_next = distance_to_next - curr_distance
+        step = step + 1
+    }
+    result
+}
+
+/// Closest point on the closed loop [start_index, end_index) to (x, y).
+pub fn closest_point_on_loop(points: Vec<SeamCandidate>, start_index: u64, end_index: u64, x: f64, y: f64) -> (f64, f64) {
+    let count = end_index - start_index
+    if count == 0 { return (x, y) }
+    if count == 1 { return (points[start_index].x, points[start_index].y) }
+    let best_x = points[start_index].x
+    let best_y = points[start_index].y
+    let best_d2 = 1e300
+    let i: u64 = 0
+    while i < count {
+        let a = points[start_index + i]
+        let b = points[start_index + ((i + 1) % count)]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = dx * dx + dy * dy
+        let t = 0.0
+        if l2 > 0.0 {
+            t = ((x - a.x) * dx + (y - a.y) * dy) / l2
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+        }
+        let qx = a.x + t * dx
+        let qy = a.y + t * dy
+        let d2 = (x - qx) * (x - qx) + (y - qy) * (y - qy)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_x = qx
+            best_y = qy
+        }
+        i = i + 1
+    }
+    (best_x, best_y)
+}
+
+pub struct SeamPlacer {
+    setup: SeamPosition
+    layers: Vec<SeamLayer>
+    staggered_inner_seams: bool
+    nozzle_diameter: f64
+}
+
+pub fn SeamPlacer.new(setup: SeamPosition, nozzle_diameter: f64) -> SeamPlacer {
+    SeamPlacer { setup: setup, layers: [], staggered_inner_seams: false, nozzle_diameter: nozzle_diameter }
+}
+
+pub fn SeamPlacer.ensure_layer(mut sp: SeamPlacer, layer_index: u64) {
+    while sp.layers.len() <= layer_index {
+        sp.layers.push(SeamLayer { points: [], perimeters: [] })
+    }
+}
+
+/// Adds a closed perimeter loop as seam candidates and picks its initial seam.
+/// `xs`/`ys` are the loop vertices in print order (already CCW for outer walls).
+pub fn SeamPlacer.add_perimeter(mut sp: SeamPlacer, layer_index: u64, xs: Vec<f64>, ys: Vec<f64>, z: f64, flow_width: f64, is_hole: bool, seam_override_x: f64, seam_override_y: f64, has_override: bool) -> u64 {
+    sp.ensure_layer(layer_index)
+    let n = xs.len()
+    let angles = calculate_polygon_angles_at_vertices(xs, ys, sp.nozzle_diameter)
+    let start = sp.layers[layer_index].points.len()
+    let perimeter_index = sp.layers[layer_index].perimeters.len()
+    let i: u64 = 0
+    while i < n {
+        sp.layers[layer_index].points.push(SeamCandidate {
+            x: xs[i]
+            y: ys[i]
+            z: z
+            local_ccw_angle: angles[i]
+            overhang: 0.0
+            visibility: 0.0
+            embedded_distance: 0.0
+            unsupported_dist: 0.0
+            type: .Neutral
+            central_enforcer: false
+            perimeter_index: perimeter_index
+            flow_width: flow_width
+        })
+        i = i + 1
+    }
+    let end = sp.layers[layer_index].points.len()
+    let comparator = SeamComparator.new(sp.setup)
+    let seam_index = start
+    if has_override && n > 0 {
+        // nearest candidate to the painted/enforced seam point
+        let best_d2 = 1e300
+        let k = start
+        while k < end {
+            let p = sp.layers[layer_index].points[k]
+            let d2 = (p.x - seam_override_x) * (p.x - seam_override_x) + (p.y - seam_override_y) * (p.y - seam_override_y)
+            if d2 < best_d2 {
+                best_d2 = d2
+                seam_index = k
+            }
+            k = k + 1
+        }
+    } else if n > 0 {
+        if sp.setup is .Random {
+            seam_index = pick_random_seam_point(sp.layers[layer_index].points, start, end)
+        } else {
+            seam_index = pick_seam_point(sp.layers[layer_index].points, start, end, comparator, 0.0, 0.0)
+        }
+    }
+    sp.layers[layer_index].perimeters.push(SeamPerimeter {
+        start_index: start
+        end_index: end
+        seam_index: seam_index
+        finalized: false
+        final_x: 0.0
+        final_y: 0.0
+        final_z: z
+        flow_width: flow_width
+        is_hole: is_hole
+    })
+    seam_index
+}
+
+/// Places the seam for one perimeter loop. For inner perimeters the seam snaps into
+/// concave corners and optionally staggers along the loop.
+pub fn SeamPlacer.place_seam(mut sp: SeamPlacer, layer_index: u64, perimeter_index: u64, last_x: f64, last_y: f64, is_inner: bool, staggered: bool) -> SeamResult {
+    let perim = sp.layers[layer_index].perimeters[perimeter_index]
+    let start = perim.start_index
+    let end = perim.end_index
+    let seam_index = perim.seam_index
+    if perim.finalized {
+        return SeamResult { seam_index: seam_index, x: perim.final_x, y: perim.final_y, z: perim.final_z, overhang: 0.0 }
+    }
+    if sp.setup is .Nearest {
+        let comparator = SeamComparator.new(.Nearest)
+        seam_index = pick_seam_point(sp.layers[layer_index].points, start, end, comparator, last_x, last_y)
+    }
+    let candidate = sp.layers[layer_index].points[seam_index]
+    let seam_x = candidate.x
+    let seam_y = candidate.y
+    let overhang = candidate.unsupported_dist
+    if is_inner {
+        let (proj_x, proj_y) = closest_point_on_loop(sp.layers[layer_index].points, start, end, seam_x, seam_y)
+        let depth = std.f64.sqrt((seam_x - proj_x) * (seam_x - proj_x) + (seam_y - proj_y) * (seam_y - proj_y))
+        let beta_angle = std.f64.cos(candidate.local_ccw_angle / 2.0)
+        let count = end - start
+        let prev_idx = if seam_index == start { end - 1 } else { seam_index - 1 }
+        let next_idx = if seam_index == end - 1 { start } else { seam_index + 1 }
+        let prev = sp.layers[layer_index].points[prev_idx]
+        let next = sp.layers[layer_index].points[next_idx]
+        let d2 = (seam_x - candidate.x) * (seam_x - candidate.x) + (seam_y - candidate.y) * (seam_y - candidate.y)
+        if d2 < depth * depth && candidate.local_ccw_angle < -EPSILON && beta_angle > 0.05 {
+            let ax = candidate.x - prev.x
+            let ay = candidate.y - prev.y
+            let al = std.f64.sqrt(ax * ax + ay * ay)
+            if al > 0.0 { ax = ax / al; ay = ay / al }
+            let bx = candidate.x - next.x
+            let by = candidate.y - next.y
+            let bl = std.f64.sqrt(bx * bx + by * by)
+            if bl > 0.0 { bx = bx / bl; by = by / bl }
+            let dir_x = (ax + bx) * 0.5
+            let dir_y = (ay + by) * 0.5
+            depth = 1.4142 * depth / beta_angle
+            let final_x = candidate.x + depth * dir_x
+            let final_y = candidate.y + depth * dir_y
+            let (px, py) = closest_point_on_loop(sp.layers[layer_index].points, start, end, final_x, final_y)
+            seam_x = px
+            seam_y = py
+        } else {
+            depth = depth * beta_angle / 1.4142
+        }
+        if staggered && count > 0 {
+            let d = depth
+            if d < candidate.flow_width { d = candidate.flow_width }
+            // walk along the loop by d
+            let idx = seam_index
+            let remaining = d
+            let guard = 0
+            while remaining > 0.0 && guard < count {
+                let nxt = if idx == end - 1 { start } else { idx + 1 }
+                let a = sp.layers[layer_index].points[idx]
+                let b = sp.layers[layer_index].points[nxt]
+                let seg = std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y))
+                if seg > remaining {
+                    let t = remaining / seg
+                    seam_x = a.x + (b.x - a.x) * t
+                    seam_y = a.y + (b.y - a.y) * t
+                    remaining = 0.0
+                } else {
+                    remaining = remaining - seg
+                    idx = nxt
+                    seam_x = sp.layers[layer_index].points[idx].x
+                    seam_y = sp.layers[layer_index].points[idx].y
+                }
+                guard = guard + 1
+            }
+        }
+    }
+    SeamResult { seam_index: seam_index, x: seam_x, y: seam_y, z: candidate.z, overhang: overhang }
+}
+
+/// Aligns seams across layers: groups seams into vertical strings and snaps each
+/// string to a weighted linear fit in Z. (OrcaSlicer fits a cubic B-spline; this
+/// core uses a linear fit and keeps the same minimum-string and snapping rules.)
+pub fn SeamPlacer.align_seam_points(mut sp: SeamPlacer) {
+    let n_layers = sp.layers.len()
+    if n_layers == 0 { return }
+    // Collect one seam per perimeter per layer.
+    let seam_layer: Vec<u64> = []
+    let seam_perim: Vec<u64> = []
+    let li: u64 = 0
+    while li < n_layers {
+        let pi: u64 = 0
+        while pi < sp.layers[li].perimeters.len() {
+            seam_layer.push(li)
+            seam_perim.push(pi)
+            pi = pi + 1
+        }
+        li = li + 1
+    }
+    let total = seam_layer.len()
+    let used: Vec<bool> = []
+    let i = 0
+    while i < total {
+        used.push(false)
+        i = i + 1
+    }
+    let s: u64 = 0
+    while s < total {
+        if used[s] {
+            s = s + 1
+            continue
+        }
+        // Build a string starting at seam s, walking up and down layers.
+        let string_idx: Vec<u64> = [s]
+        used[s] = true
+        let base_layer = seam_layer[s]
+        let base_perim = seam_perim[s]
+        let base_perim_data = sp.layers[base_layer].perimeters[base_perim]
+        let base_cand = sp.layers[base_layer].points[base_perim_data.seam_index]
+        let cur_x = base_cand.x
+        let cur_y = base_cand.y
+        // upward
+        let l = base_layer + 1
+        while l < n_layers {
+            let best: i64 = -1
+            let best_d2 = 4.0
+            let pi: u64 = 0
+            while pi < sp.layers[l].perimeters.len() {
+                let p = sp.layers[l].perimeters[pi]
+                let c = sp.layers[l].points[p.seam_index]
+                let d2 = (c.x - cur_x) * (c.x - cur_x) + (c.y - cur_y) * (c.y - cur_y)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best = pi.to_i64()
+                }
+                pi = pi + 1
+            }
+            if best < 0 { break }
+            let found: i64 = -1
+            let k: u64 = 0
+            while k < total {
+                if !used[k] && seam_layer[k] == l && seam_perim[k] == best.to_u64() {
+                    found = k.to_i64()
+                    break
+                }
+                k = k + 1
+            }
+            if found < 0 { break }
+            used[found.to_u64()] = true
+            string_idx.push(found.to_u64())
+            let p = sp.layers[l].perimeters[best.to_u64()]
+            let c = sp.layers[l].points[p.seam_index]
+            cur_x = c.x
+            cur_y = c.y
+            l = l + 1
+        }
+        // downward
+        cur_x = base_cand.x
+        cur_y = base_cand.y
+        let ld: i64 = base_layer.to_i64() - 1
+        while ld >= 0 {
+            let l = ld.to_u64()
+            let best: i64 = -1
+            let best_d2 = 4.0
+            let pi: u64 = 0
+            while pi < sp.layers[l].perimeters.len() {
+                let p = sp.layers[l].perimeters[pi]
+                let c = sp.layers[l].points[p.seam_index]
+                let d2 = (c.x - cur_x) * (c.x - cur_x) + (c.y - cur_y) * (c.y - cur_y)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best = pi.to_i64()
+                }
+                pi = pi + 1
+            }
+            if best < 0 { break }
+            let found: i64 = -1
+            let k: u64 = 0
+            while k < total {
+                if !used[k] && seam_layer[k] == l && seam_perim[k] == best.to_u64() {
+                    found = k.to_i64()
+                    break
+                }
+                k = k + 1
+            }
+            if found < 0 { break }
+            used[found.to_u64()] = true
+            string_idx.push(found.to_u64())
+            let p = sp.layers[l].perimeters[best.to_u64()]
+            let c = sp.layers[l].points[p.seam_index]
+            cur_x = c.x
+            cur_y = c.y
+            ld = ld - 1
+        }
+        if string_idx.len() < SEAM_ALIGN_MINIMUM_STRING_SEAMS {
+            s = s + 1
+            continue
+        }
+        // Weighted linear fit x(z), y(z).
+        let sw = 0.0
+        let sz = 0.0
+        let sx = 0.0
+        let sy = 0.0
+        let szz = 0.0
+        let szx = 0.0
+        let szy = 0.0
+        for idx in string_idx {
+            let l = seam_layer[idx]
+            let pi = seam_perim[idx]
+            let p = sp.layers[l].perimeters[pi]
+            let c = sp.layers[l].points[p.seam_index]
+            let w = 1.0 / (0.1 + compute_angle_penalty(c.local_ccw_angle))
+            sw = sw + w
+            sz = sz + w * c.z
+            sx = sx + w * c.x
+            sy = sy + w * c.y
+            szz = szz + w * c.z * c.z
+            szx = szx + w * c.z * c.x
+            szy = szy + w * c.z * c.y
+        }
+        let denom = sw * szz - sz * sz
+        let ax = 0.0
+        let bx = sx / sw
+        let ay = 0.0
+        let by = sy / sw
+        if std.f64.abs(denom) > 1e-9 {
+            ax = (sw * szx - sz * sx) / denom
+            bx = (szz * sx - sz * szx) / denom
+            ay = (sw * szy - sz * sy) / denom
+            by = (szz * sy - sz * szy) / denom
+        }
+        for idx in string_idx {
+            let l = seam_layer[idx]
+            let pi = seam_perim[idx]
+            let p = sp.layers[l].perimeters[pi]
+            let c = sp.layers[l].points[p.seam_index]
+            let fx = ax * c.z + bx
+            let fy = ay * c.z + by
+            let t = std.f64.min(1.0, std.f64.pow(std.f64.abs(c.local_ccw_angle) / SHARP_ANGLE_SNAPPING_THRESHOLD, 3.0))
+            let px = fx
+            let py = fy
+            if t < 1.0 {
+                let (qx, qy) = closest_point_on_loop(sp.layers[l].points, p.start_index, p.end_index, fx, fy)
+                px = t * c.x + (1.0 - t) * qx
+                py = t * c.y + (1.0 - t) * qy
+            }
+            sp.layers[l].perimeters[pi].seam_index = p.seam_index
+            sp.layers[l].perimeters[pi].final_x = px
+            sp.layers[l].perimeters[pi].final_y = py
+            sp.layers[l].perimeters[pi].final_z = c.z
+            sp.layers[l].perimeters[pi].finalized = true
+        }
+        s = s + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Painted seam (SeamPlacer enforcers/blockers from FacetsAnnotation paint)
+// ---------------------------------------------------------------------------
+
+/// Squared distance from point P to triangle ABC (closest point on triangle).
+pub fn point_triangle_dist2(px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let abz = bz - az
+    let acx = cx - ax
+    let acy = cy - ay
+    let acz = cz - az
+    let apx = px - ax
+    let apy = py - ay
+    let apz = pz - az
+    let d1 = abx * apx + aby * apy + abz * apz
+    let d2 = acx * apx + acy * apy + acz * apz
+    let qx = ax
+    let qy = ay
+    let qz = az
+    if d1 <= 0.0 && d2 <= 0.0 {
+        // vertex A region
+    } else {
+        let bpx = px - bx
+        let bpy = py - by
+        let bpz = pz - bz
+        let d3 = abx * bpx + aby * bpy + abz * bpz
+        let d4 = acx * bpx + acy * bpy + acz * bpz
+        if d3 >= 0.0 && d4 <= d3 {
+            qx = bx
+            qy = by
+            qz = bz
+        } else {
+            let vc = d1 * d4 - d3 * d2
+            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                let v = d1 / (d1 - d3)
+                qx = ax + v * abx
+                qy = ay + v * aby
+                qz = az + v * abz
+            } else {
+                let cpx = px - cx
+                let cpy = py - cy
+                let cpz = pz - cz
+                let d5 = abx * cpx + aby * cpy + abz * cpz
+                let d6 = acx * cpx + acy * cpy + acz * cpz
+                if d6 >= 0.0 && d5 <= d6 {
+                    qx = cx
+                    qy = cy
+                    qz = cz
+                } else {
+                    let vb = d5 * d2 - d1 * d6
+                    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                        let w = d2 / (d2 - d6)
+                        qx = ax + w * acx
+                        qy = ay + w * acy
+                        qz = az + w * acz
+                    } else {
+                        let va = d3 * d6 - d5 * d4
+                        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+                            qx = bx + w * (cx - bx)
+                            qy = by + w * (cy - by)
+                            qz = bz + w * (cz - bz)
+                        } else {
+                            let denom = 1.0 / (va + vb + vc)
+                            let v = vb * denom
+                            let w = vc * denom
+                            qx = ax + abx * v + acx * w
+                            qy = ay + aby * v + acy * w
+                            qz = az + abz * v + acz * w
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dx = px - qx
+    let dy = py - qy
+    let dz = pz - qz
+    dx * dx + dy * dy + dz * dz
+}
+
+/// True when any triangle in `tris` (9 f64 coords each) is within `reach` of P.
+fn paint_tri_hit(tris: [f64], px: f64, py: f64, pz: f64, reach: f64, r2: f64) -> bool {
+    let n = tris.len() / 9u64
+    for i in 0..n {
+        let o = i * 9u64
+        let ax = tris[o]
+        let ay = tris[o + 1u64]
+        let az = tris[o + 2u64]
+        let bx = tris[o + 3u64]
+        let by = tris[o + 4u64]
+        let bz = tris[o + 5u64]
+        let cx = tris[o + 6u64]
+        let cy = tris[o + 7u64]
+        let cz = tris[o + 8u64]
+        if px < ax.min(bx).min(cx) - reach || px > ax.max(bx).max(cx) + reach { continue }
+        if py < ay.min(by).min(cy) - reach || py > ay.max(by).max(cy) + reach { continue }
+        if pz < az.min(bz).min(cz) - reach || pz > az.max(bz).max(cz) + reach { continue }
+        if point_triangle_dist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) <= r2 { return true }
+    }
+    false
+}
+
+fn filter_paint_tris(tris: [f64], minx: f64, maxx: f64, miny: f64, maxy: f64, minz: f64, maxz: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = tris.len() / 9u64
+    for i in 0..n {
+        let o = i * 9u64
+        let ax = tris[o]
+        let ay = tris[o + 1u64]
+        let az = tris[o + 2u64]
+        let bx = tris[o + 3u64]
+        let by = tris[o + 4u64]
+        let bz = tris[o + 5u64]
+        let cx = tris[o + 6u64]
+        let cy = tris[o + 7u64]
+        let cz = tris[o + 8u64]
+        if ax.max(bx).max(cx) < minx || ax.min(bx).min(cx) > maxx { continue }
+        if ay.max(by).max(cy) < miny || ay.min(by).min(cy) > maxy { continue }
+        if az.max(bz).max(cz) < minz || az.min(bz).min(cz) > maxz { continue }
+        for k in 0..9u64 { out.push(tris[o + k]) }
+    }
+    out
+}
+
+/// Pick a seam point for a closed loop from painted seam enforcers/blockers.
+/// Samples the loop every 0.2 mm (plus the vertices), classifies each sample
+/// by 3D distance to the painted triangles (within flow_width, like Orca
+/// SeamPlacer::is_enforced/is_blocked; blockers override enforcers), marks the
+/// middle of the longest enforced patch as central_enforcer and picks the seam
+/// with the configured strategy. Returns (x, y, has_override).
+pub fn pick_painted_seam_point(xs: Vec<f64>, ys: Vec<f64>, z: f64, flow_width: f64, setup: SeamPosition, enforcers: [f64], blockers: [f64], nozzle_diameter: f64) -> (f64, f64, bool) {
+    let n = xs.len()
+    if n < 3u64 { return (0.0, 0.0, false) }
+    if enforcers.len() == 0u64 && blockers.len() == 0u64 { return (0.0, 0.0, false) }
+    let reach = if flow_width > 0.0 { flow_width } else { nozzle_diameter }
+    let r2 = reach * reach
+    let minx = xs[0]
+    let maxx = xs[0]
+    let miny = ys[0]
+    let maxy = ys[0]
+    for i in 1..n {
+        if xs[i] < minx { minx = xs[i] }
+        if xs[i] > maxx { maxx = xs[i] }
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    let enf = filter_paint_tris(enforcers, minx - reach, maxx + reach, miny - reach, maxy + reach, z - reach, z + reach)
+    let blk = filter_paint_tris(blockers, minx - reach, maxx + reach, miny - reach, maxy + reach, z - reach, z + reach)
+    if enf.len() == 0u64 && blk.len() == 0u64 { return (0.0, 0.0, false) }
+    let angles = calculate_polygon_angles_at_vertices(xs, ys, nozzle_diameter)
+    let step = 0.2
+    let sx: Vec<f64> = []
+    let sy: Vec<f64> = []
+    let stype: Vec<SeamPointType> = []
+    let sang: Vec<f64> = []
+    let any_paint = false
+    for i in 0..n {
+        let j = (i + 1u64) % n
+        let ax = xs[i]
+        let ay = ys[i]
+        let bx = xs[j]
+        let by = ys[j]
+        let dx = bx - ax
+        let dy = by - ay
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        let count = if len <= 0.0 { 1u64 } else { (len / step).ceil().to_u64() }
+        let cnt = if count < 1u64 { 1u64 } else { count }
+        for k in 0..cnt {
+            let t = k.to_f64() / cnt.to_f64()
+            let px = ax + dx * t
+            let py = ay + dy * t
+            let typ = SeamPointType.Neutral
+            if paint_tri_hit(blk.view_of(), px, py, z, reach, r2) {
+                typ = .Blocked
+            } else if paint_tri_hit(enf.view_of(), px, py, z, reach, r2) {
+                typ = .Enforced
+            }
+            if !(typ is .Neutral) { any_paint = true }
+            sx.push(px)
+            sy.push(py)
+            stype.push(typ)
+            sang.push(if k == 0u64 { angles[i] } else { 0.0 })
+        }
+    }
+    if !any_paint { return (0.0, 0.0, false) }
+    let m = sx.len()
+    let points: Vec<SeamCandidate> = Vec.with_capacity(m)
+    for i in 0..m {
+        points.push(SeamCandidate {
+            x: sx[i]
+            y: sy[i]
+            z: z
+            local_ccw_angle: sang[i]
+            overhang: 0.0
+            visibility: 0.0
+            embedded_distance: 0.0
+            unsupported_dist: 0.0
+            type: stype[i]
+            central_enforcer: false
+            perimeter_index: 0u64
+            flow_width: reach
+        })
+    }
+    let any_enforced = false
+    for i in 0..m {
+        if points[i].type is .Enforced { any_enforced = true }
+    }
+    if any_enforced {
+        // Longest contiguous cyclic run of enforced samples.
+        let best_start: u64 = 0u64
+        let best_len: u64 = 0u64
+        let found_start = false
+        for i in 0..m {
+            let prev = if i == 0u64 { m - 1u64 } else { i - 1u64 }
+            if points[i].type is .Enforced && !(points[prev].type is .Enforced) {
+                let run: u64 = 0u64
+                while run < m && points[(i + run) % m].type is .Enforced { run += 1u64 }
+                if run > best_len {
+                    best_len = run
+                    best_start = i
+                    found_start = true
+                }
+            }
+        }
+        if !found_start {
+            best_start = 0u64
+            best_len = m
+        }
+        let sharp: Vec<u64> = []
+        for j in 0..best_len {
+            let idx = (best_start + j) % m
+            if std.f64.abs(points[idx].local_ccw_angle) > SHARP_ANGLE_SNAPPING_THRESHOLD {
+                sharp.push(idx)
+            }
+        }
+        let central = if sharp.len() > 0u64 { sharp[sharp.len() / 2u64] } else { (best_start + best_len / 2u64) % m }
+        points[central].central_enforcer = true
+    }
+    let picked: u64 = if setup is .Random {
+        pick_random_seam_point(points, 0u64, m)
+    } else {
+        let comparator = SeamComparator.new(setup)
+        pick_seam_point(points, 0u64, m, comparator, 0.0, 0.0)
+    }
+    (points[picked].x, points[picked].y, true)
+}
+
+test "painted seam enforcer moves the seam into the painted patch" {
+    let xs: Vec<f64> = [0.0, 10.0, 10.0, 0.0]
+    let ys: Vec<f64> = [0.0, 0.0, 10.0, 10.0]
+    // Two enforcer triangles covering the x=10 face for y 2..8, z 0..1.
+    let enf: [f64; 18] = [
+        10.0, 2.0, 0.0, 10.0, 8.0, 0.0, 10.0, 8.0, 1.0,
+        10.0, 2.0, 0.0, 10.0, 8.0, 1.0, 10.0, 2.0, 1.0,
+    ]
+    let (x, y, has) = pick_painted_seam_point(xs, ys, 0.5, 0.42, .Aligned, enf, [], 0.4)
+    assert has
+    assert std.f64.abs(x - 10.0) < 1.0e-9
+    assert std.f64.abs(y - 5.0) < 0.3
+    // A blocker on the same face keeps the seam on a neutral corner.
+    let (bx, by, has2) = pick_painted_seam_point(xs, ys, 0.5, 0.42, .Aligned, [], enf, 0.4)
+    assert has2
+    assert std.f64.abs(bx - 10.0) > 1.0
+    // Rear picks the largest y among the enforced samples.
+    let (rx, ry, has3) = pick_painted_seam_point(xs, ys, 0.5, 0.42, .Rear, enf, [], 0.4)
+    assert has3
+    assert std.f64.abs(rx - 10.0) < 1.0e-9
+    assert ry > 7.5
+    // No paint -> no override.
+    let (_, _, has4) = pick_painted_seam_point(xs, ys, 0.5, 0.42, .Aligned, [], [], 0.4)
+    assert !has4
+}
+
+test "angle penalty prefers concave corners" {
+    let concave = compute_angle_penalty(-PI / 2.0)
+    let convex = compute_angle_penalty(PI / 2.0)
+    assert concave < convex
+    assert concave > 0.0
+    assert convex < 1.0
+}
+
+test "aligned picks the lowest-penalty corner" {
+    // square loop CCW: (0,0) (10,0) (10,10) (0,10); all convex, equal penalty -> first wins
+    let sp = SeamPlacer.new(.Aligned, 0.4)
+    let idx = sp.add_perimeter(0, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2, 0.42, false, 0.0, 0.0, false)
+    assert idx == 0
+}
+
+test "nearest picks closest candidate to last position" {
+    let sp = SeamPlacer.new(.Nearest, 0.4)
+    sp.add_perimeter(0, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2, 0.42, false, 0.0, 0.0, false)
+    let r = sp.place_seam(0, 0, 9.5, 9.5, false, false)
+    assert r.x == 10.0
+    assert r.y == 10.0
+}
+
+test "rear picks the largest y" {
+    let sp = SeamPlacer.new(.Rear, 0.4)
+    sp.add_perimeter(0, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2, 0.42, false, 0.0, 0.0, false)
+    let r = sp.place_seam(0, 0, 0.0, 0.0, false, false)
+    assert r.y == 10.0
+}
+
+test "random is deterministic and respects enforcers" {
+    let sp = SeamPlacer.new(.Random, 0.4)
+    let idx1 = sp.add_perimeter(0, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2, 0.42, false, 0.0, 0.0, false)
+    let sp2 = SeamPlacer.new(.Random, 0.4)
+    let idx2 = sp2.add_perimeter(0, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2, 0.42, false, 0.0, 0.0, false)
+    assert idx1 == idx2
+    // enforce point 2 -> random must pick it
+    let sp3 = SeamPlacer.new(.Random, 0.4)
+    sp3.add_perimeter(0, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2, 0.42, false, 0.0, 0.0, false)
+    sp3.layers[0].points[2].type = .Enforced
+    let idx3 = pick_random_seam_point(sp3.layers[0].points, 0, 4)
+    assert idx3 == 2
+}
+
+test "inner perimeter concave seam snaps into corner" {
+    // L-shaped loop with a concave corner at (5,5)
+    let xs: Vec<f64> = [0.0, 10.0, 10.0, 5.0, 5.0, 0.0]
+    let ys: Vec<f64> = [0.0, 0.0, 5.0, 5.0, 10.0, 10.0]
+    let sp = SeamPlacer.new(.Aligned, 0.4)
+    sp.add_perimeter(0, xs, ys, 0.2, 0.45, false, 5.0, 5.0, true)
+    let r = sp.place_seam(0, 0, 0.0, 0.0, true, false)
+    assert std.f64.abs(r.x - 5.0) < 0.01
+    assert std.f64.abs(r.y - 5.0) < 0.01
+}
+
+test "alignment snaps seams across layers" {
+    let sp = SeamPlacer.new(.Aligned, 0.4)
+    let l: u64 = 0
+    while l < 8 {
+        // square whose seam candidate 0 is at (0,0); add a second candidate near (1,0)
+        sp.add_perimeter(l, [0.0, 10.0, 10.0, 0.0], [0.0, 0.0, 10.0, 10.0], 0.2 + 0.2 * l.to_f64(), 0.42, false, 0.0, 0.0, false)
+        l = l + 1
+    }
+    sp.align_seam_points()
+    let p = sp.layers[0].perimeters[0]
+    assert p.finalized
+    assert std.f64.abs(p.final_x) < 0.01
+    assert std.f64.abs(p.final_y) < 0.01
+}

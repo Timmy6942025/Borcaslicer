@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Borcaslicer</title>
+<style>
+{{STYLES}}
+</style>
+</head>
+<body oncontextmenu="event.preventDefault()" style="margin:0;padding:0;width:100%;height:100%;overflow:hidden">
+<div id="main-window"></div>
+<div id="progress-container" class="centered"><div id="progress-text">Loading...</div><div id="progress-bar"><div id="progress-bar-position"></div></div></div>
+<div id="window-container"></div>
+
+<div id="orca-spine" hidden>
+  <div id="status" class="status status--pending" data-state="pending" role="status" aria-live="polite">
+    <span class="dot" aria-hidden="true"></span><span id="status-text">Starting inline worker…</span>
+  </div>
+  <dl class="facts" id="facts">
+    <div><dt>ABI version</dt><dd id="fact-abi">—</dd></div>
+    <div><dt>probe_add(19, 23)</dt><dd id="fact-add">—</dd></div>
+    <div><dt>probe_checksum(10)</dt><dd id="fact-checksum">—</dd></div>
+    <div><dt>Host imports</dt><dd id="fact-imports">—</dd></div>
+    <div><dt>Wasm bytes</dt><dd id="fact-wasm-bytes">—</dd></div>
+    <div><dt>Wasm SHA-256</dt><dd id="fact-sha" class="mono">—</dd></div>
+    <div><dt>Worker instantiate</dt><dd id="fact-instantiate">—</dd></div>
+    <div><dt>Worker roundtrip</dt><dd id="fact-roundtrip">—</dd></div>
+    <div><dt>Linear memory</dt><dd id="fact-memory">—</dd></div>
+    <div class="wide"><dt>Exports</dt><dd id="fact-exports" class="mono">—</dd></div>
+  </dl>
+  <pre id="probe-output" class="probe" aria-live="polite">waiting for worker…</pre>
+  <span id="build-meta" class="mono"></span>
+</div>
+
+<script id="orca-build" type="application/json">{{BUILD_JSON}}</script>
+<script id="orca-wasm" type="application/octet-stream">{{WASM_BASE64}}</script>
+<script id="orca-worker-src" type="text/plain">{{WORKER_JS}}</script>
+<script id="orca-brotli-dec-wasm" type="application/octet-stream">{{BROTLI_DEC_WASM_B64}}</script>
+<script id="orca-brotli-dec-js" type="text/plain">{{BROTLI_DEC_JS}}</script>
+<script id="orca-gui-js-br" type="application/octet-stream">{{GUI_JS_BR_B64}}</script>
+<script id="orca-gui-wasm-br" type="application/octet-stream">{{GUI_WASM_BR_B64}}</script>
+<script id="orca-gui-data-br" type="application/octet-stream">{{GUI_DATA_BR_B64}}</script>
+{{GUI_SPLIT_CHUNKS}}
+<script id="orca-lazy-meta" type="application/json">{{LAZY_META_JSON}}</script>
+{{LAZY_CHUNKS}}
+<script>
+{{LOADER_JS}}
+</script>
+</body>
+</html>

@@ -1,0 +1,638 @@
+/// Skirt, brim and wipe tower geometry basics: port of Print.cpp _make_skirt /
+/// brim_flow / skirt_flow, Brim.cpp make_brim / tryExPolygonOffset and
+/// GCode/WipeTower.cpp plan_tower / box geometry.
+namespace orca.slice
+
+priv const SKIRT_PI: f64 = 3.141592653589793238
+
+@derive(Copy, Eq)
+pub enum SkirtType {
+    Combined
+    PerObject
+}
+
+@derive(Copy, Eq)
+pub enum BrimType {
+    NoBrim
+    OuterOnly
+    InnerOnly
+    OuterAndInner
+    AutoBrim
+    BrimEars
+    Painted
+}
+
+pub struct SkirtBrimConfig {
+    pub skirt_loops: u64
+    pub skirt_distance: f64
+    pub skirt_height: u64
+    pub skirt_type: SkirtType
+    pub skirt_start_angle: f64
+    pub min_skirt_length: f64
+    pub brim_type: BrimType
+    pub brim_width: f64
+    pub brim_object_gap: f64
+    pub brim_flow_ratio: f64
+    pub initial_layer_line_width: f64
+    pub line_width: f64
+    pub nozzle_diameter: f64
+    pub first_layer_height: f64
+    pub layer_height: f64
+    pub resolution: f64
+    pub model_height: f64 = 0.0
+    pub filament_adhesion: f64 = 1.0
+    pub thermal_length: f64 = 200.0
+    pub max_speed: f64 = 0.0
+}
+
+/// Print::skirt_flow / Print::brim_flow: first-layer perimeter flow.
+pub fn skirt_flow(cfg: SkirtBrimConfig) -> Flow {
+    let w = if cfg.initial_layer_line_width > 0.0 { cfg.initial_layer_line_width } else { cfg.line_width }
+    Flow.new(w, cfg.first_layer_height, cfg.nozzle_diameter)
+}
+
+pub fn brim_flow(cfg: SkirtBrimConfig) -> Flow {
+    skirt_flow(cfg)
+}
+
+/// brim_puts_outer_walls_first (PerimeterGenerator.cpp:3335).
+pub fn brim_puts_outer_walls_first(brim_type: BrimType, brim_width: f64) -> bool {
+    brim_width > 0.0 && (brim_type == .OuterOnly || brim_type == .OuterAndInner || brim_type == .BrimEars || brim_type == .Painted)
+}
+
+priv fn hull_cross(o: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+/// Andrew's monotone chain convex hull (CCW, no duplicate closing point).
+pub fn convex_hull(points: Vec<orca.core.Point>) -> Vec<orca.core.Point> {
+    let n = points.len()
+    if n < 3u64 { return points.clone() }
+    let pts = points.clone()
+    pts.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    let lower: Vec<orca.core.Point> = []
+    for i in 0..n {
+        let p = pts[i]
+        while lower.len() >= 2u64 {
+            let a = lower[lower.len() - 2u64]
+            let b = lower[lower.len() - 1u64]
+            if hull_cross(a, b, p) <= 0.0 { lower.pop() ?? a } else { break }
+        }
+        lower.push(p)
+    }
+    let upper: Vec<orca.core.Point> = []
+    let i: i64 = n.to_i64() - 1i64
+    while i >= 0i64 {
+        let p = pts[i.to_u64()]
+        while upper.len() >= 2u64 {
+            let a = upper[upper.len() - 2u64]
+            let b = upper[upper.len() - 1u64]
+            if hull_cross(a, b, p) <= 0.0 { upper.pop() ?? a } else { break }
+        }
+        upper.push(p)
+        i -= 1i64
+    }
+    let hull: Vec<orca.core.Point> = []
+    for k in 0..(lower.len() - 1u64) { hull.push(lower[k]) }
+    for k in 0..(upper.len() - 1u64) { hull.push(upper[k]) }
+    hull
+}
+
+/// Round offset of a convex CCW polygon (Clipper2 jtRound approximation):
+/// each vertex is replaced by an arc of radius delta between the two adjacent
+/// edge normals, sampled with the Clipper arc tolerance formula.
+pub fn offset_round_convex(pts: [orca.core.Point], delta: f64, arc_tolerance: f64) -> Vec<orca.core.Point> {
+    let n = pts.len()
+    let out: Vec<orca.core.Point> = []
+    if n < 3u64 || delta <= 0.0 { return out }
+    let y = if arc_tolerance <= 0.0 { 0.25 } else if arc_tolerance > delta * 0.25 { delta * 0.25 } else { arc_tolerance }
+    let steps = (SKIRT_PI / (1.0 - y / delta).acos()).min(delta * SKIRT_PI)
+    if steps < 1.0 { steps = 1.0 }
+    let step_angle = SKIRT_PI / steps
+    for j in 0..n {
+        let prev = pts[(j + n - 1u64) % n]
+        let cur = pts[j]
+        let next = pts[(j + 1u64) % n]
+        let d1x = cur.x - prev.x
+        let d1y = cur.y - prev.y
+        let l1 = (d1x * d1x + d1y * d1y).sqrt()
+        let d2x = next.x - cur.x
+        let d2y = next.y - cur.y
+        let l2 = (d2x * d2x + d2y * d2y).sqrt()
+        if l1 <= 0.0 || l2 <= 0.0 { continue }
+        // right normals (outward for CCW)
+        let n1x = d1y / l1
+        let n1y = -d1x / l1
+        let n2x = d2y / l2
+        let n2y = -d2x / l2
+        let a1 = n1y.atan2(n1x)
+        let a2 = n2y.atan2(n2x)
+        let sweep = a2 - a1
+        while sweep < 0.0 { sweep += 2.0 * SKIRT_PI }
+        while sweep > 2.0 * SKIRT_PI { sweep -= 2.0 * SKIRT_PI }
+        let nseg = (sweep / step_angle).ceil().to_u64()
+        if nseg <= 1u64 {
+            out.push(orca.core.Point.new(cur.x + n1x * delta, cur.y + n1y * delta))
+        } else {
+            for k in 0..(nseg + 1u64) {
+                let a = a1 + sweep * k.to_f64() / nseg.to_f64()
+                out.push(orca.core.Point.new(cur.x + a.cos() * delta, cur.y + a.sin() * delta))
+            }
+        }
+    }
+    out
+}
+
+/// _make_skirt loop generation for one hull: loops from inside to outside,
+/// starting at skirt_distance - spacing/2 and stepping by spacing.
+pub fn make_skirt_loops(hull: Vec<orca.core.Point>, cfg: SkirtBrimConfig) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    if cfg.skirt_loops == 0u64 || hull.len() < 3u64 { return out }
+    let flow = skirt_flow(cfg)
+    let spacing = flow.spacing
+    let distance = cfg.skirt_distance - spacing * 0.5
+    for _ in 0..cfg.skirt_loops {
+        distance += spacing
+        let raw = offset_round_convex(hull, distance, 0.1)
+        if raw.len() < 3u64 { break }
+        let simp = simplify_ring(raw, 0.05)
+        if simp.len() >= 3u64 { out.push(simp) }
+    }
+    out
+}
+
+/// Skirt is printed on the first skirt_height layers (or all layers for an
+/// infinite draft shield).
+pub fn skirt_on_layer(cfg: SkirtBrimConfig, layer_id: u64, infinite: bool) -> bool {
+    if cfg.skirt_loops == 0u64 && !infinite { return false }
+    if infinite { return true }
+    layer_id < cfg.skirt_height
+}
+
+/// Brim width rounded to an even number of flow lines (Brim.cpp).
+pub fn brim_width_rounded(brim_width: f64, spacing: f64) -> f64 {
+    if spacing <= 0.0 { return 0.0 }
+    ((brim_width / spacing / 2.0).floor()) * spacing * 2.0
+}
+
+@derive(Copy)
+priv struct MomentProps {
+    area: f64
+    cx: f64
+    cy: f64
+    ixx: f64
+    iyy: f64
+}
+
+priv fn poly_moment_props(pts_in: Vec<orca.core.Point>) -> MomentProps {
+    let pts = pts_in.clone()
+    if ring_signed_area(pts) < 0.0 { ring_reverse(mut pts) }
+    let n = pts.len()
+    if n < 3u64 { return MomentProps { area: 0.0, cx: 0.0, cy: 0.0, ixx: 0.0, iyy: 0.0 } }
+    let area = ring_signed_area(pts)
+    let poly = orca.geom.Polygon { points: pts.clone() }
+    let c = poly.centroid()
+    let p1 = pts[n - 1u64]
+    let sx = 0.0
+    let sy = 0.0
+    for i in 0..n {
+        let p2 = pts[i]
+        let a = p1.x * p2.y - p2.x * p1.y
+        sx += (p1.y * p1.y + p1.y * p2.y + p2.y * p2.y) * a / 12.0
+        sy += (p1.x * p1.x + p1.x * p2.x + p2.x * p2.x) * a / 12.0
+        p1 = p2
+    }
+    let ixx = sx - c.y * c.y * area
+    let iyy = sy - c.x * c.x * area
+    MomentProps { area: area, cx: c.x, cy: c.y, ixx: ixx, iyy: iyy }
+}
+
+priv fn expoly_moment_props(e: orca.geom.ExPolygon) -> MomentProps {
+    let cp = poly_moment_props(e.contour.points.clone())
+    let area = cp.area
+    let cx = cp.cx * cp.area
+    let cy = cp.cy * cp.area
+    let sx = cp.ixx + cp.cy * cp.cy * cp.area
+    let sy = cp.iyy + cp.cx * cp.cx * cp.area
+    for h in e.holes {
+        let hp = poly_moment_props(h.points.clone())
+        area -= hp.area
+        cx -= hp.cx * hp.area
+        cy -= hp.cy * hp.area
+        sx -= hp.ixx + hp.cy * hp.cy * hp.area
+        sy -= hp.iyy + hp.cx * hp.cx * hp.area
+    }
+    if area.abs() < 1.0e-30 { return MomentProps { area: 0.0, cx: 0.0, cy: 0.0, ixx: 0.0, iyy: 0.0 } }
+    let ncx = cx / area
+    let ncy = cy / area
+    let ixx = sx - ncy * ncy * area
+    let iyy = sy - ncx * ncx * area
+    MomentProps { area: area, cx: ncx, cy: ncy, ixx: ixx, iyy: iyy }
+}
+
+/// compSecondMoment(ExPolygons): combined second moments about the common centroid.
+priv fn comp_second_moment_expolys(es: Vec<orca.geom.ExPolygon>) -> (bool, f64, f64) {
+    let props: Vec<MomentProps> = []
+    for i in 0..es.len() {
+        let p = expoly_moment_props(es[i].clone())
+        if p.area > 0.0 { props.push(p) }
+    }
+    if props.len() == 0u64 { return (false, -1.0e30, -1.0e30) }
+    let total_area = 0.0
+    let static_x = 0.0
+    let static_y = 0.0
+    for i in 0..props.len() {
+        let p = props[i]
+        total_area += p.area
+        static_x += p.cx * p.area
+        static_y += p.cy * p.area
+    }
+    if total_area <= 0.0 { return (false, -1.0e30, -1.0e30) }
+    let tcx = static_x / total_area
+    let tcy = static_y / total_area
+    let sm_x = 0.0
+    let sm_y = 0.0
+    for i in 0..props.len() {
+        let p = props[i]
+        let dx = p.cx - tcx
+        let dy = p.cy - tcy
+        sm_x += p.ixx + p.area * dy * dy
+        sm_y += p.iyy + p.area * dx * dx
+    }
+    (true, sm_x, sm_y)
+}
+
+/// configBrimWidthByVolumeGroups (Brim.cpp): auto_brim width from object
+/// height, first-layer second moments, footprint bbox, material adhesion and
+/// thermal length, and the max print speed.
+pub fn auto_brim_width(slices: Vec<orca.geom.ExPolygon>, cfg: SkirtBrimConfig) -> f64 {
+    if slices.len() == 0u64 { return 0.0 }
+    let min_x = 0.0
+    let min_y = 0.0
+    let max_x = 0.0
+    let max_y = 0.0
+    let first = true
+    for i in 0..slices.len() {
+        let bb = expoly_bbox(slices[i].clone())
+        if first {
+            min_x = bb.min.x
+            min_y = bb.min.y
+            max_x = bb.max.x
+            max_y = bb.max.y
+            first = false
+        } else {
+            if bb.min.x < min_x { min_x = bb.min.x }
+            if bb.min.y < min_y { min_y = bb.min.y }
+            if bb.max.x > max_x { max_x = bb.max.x }
+            if bb.max.y > max_y { max_y = bb.max.y }
+        }
+    }
+    let bbox_x = max_x - min_x
+    let bbox_y = max_y - min_y
+    let (ok, ixx, iyy) = comp_second_moment_expolys(slices.clone())
+    let ixx_v = ixx
+    let iyy_v = iyy
+    if !ok {
+        ixx_v = -1.0e30
+        iyy_v = -1.0e30
+    }
+    let height = cfg.model_height
+    let hta1 = if ixx_v > 0.0 { height / ixx_v * bbox_y } else { 0.0 }
+    let hta2 = if iyy_v > 0.0 { height / iyy_v * bbox_x } else { 0.0 }
+    let height_to_area = std.f64.max(hta1, hta2) * height / 1920.0
+    let thermal_length = std.f64.sqrt(bbox_x * bbox_x + bbox_y * bbox_y)
+    let thermal_ref = if cfg.thermal_length > 0.0 { cfg.thermal_length } else { 200.0 }
+    let max_speed = if cfg.max_speed > 0.0 { cfg.max_speed } else { 250.0 }
+    let term1 = height_to_area * max_speed
+    let term2 = thermal_length * 8.0 / thermal_ref * std.f64.min(height, 30.0) / 30.0
+    let bw = cfg.filament_adhesion * std.f64.min(std.f64.min(std.f64.max(term1, term2), 18.0), 1.5 * thermal_length)
+    if bw < 5.0 && bw < 1.5 * thermal_length { bw = 0.0 }
+    if bw > 18.0 { bw = 18.0 }
+    bw
+}
+
+priv fn offset_round_poly(polys: Vec<orca.geom.Polygon>, delta: f64) -> Vec<orca.geom.ExPolygon> {
+    orca.geom.offset_ex(polys, delta, .Round, 0.0125 / orca.geom.SCALING_FACTOR)
+}
+
+priv fn offset_round_expolys(es: Vec<orca.geom.ExPolygon>, delta: f64) -> Vec<orca.geom.ExPolygon> {
+    orca.geom.offset_ex_expolygons(es, delta, .Round, 0.0125 / orca.geom.SCALING_FACTOR)
+}
+
+/// outer_inner_brim_area for one object's first-layer slices. Subtracts the
+/// tree-support first-layer footprint (Brim.cpp no_brim_area_support) from the
+/// brim area before brim loops are generated.
+pub fn brim_area_for_slices(slices: Vec<orca.geom.ExPolygon>, cfg: SkirtBrimConfig, support_first_layer: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    if cfg.brim_type == .NoBrim { return out }
+    if cfg.brim_type != .AutoBrim && cfg.brim_width <= 0.0 { return out }
+    let flow = brim_flow(cfg)
+    let spacing = flow.spacing
+    if spacing <= 0.0 { return out }
+    let is_auto = cfg.brim_type == .AutoBrim
+    let base_width = brim_width_rounded(cfg.brim_width, spacing)
+    if is_auto {
+        base_width = brim_width_rounded(auto_brim_width(slices.clone(), cfg), spacing)
+    }
+    if base_width <= 0.0 { return out }
+    let has_outer = cfg.brim_type == .OuterOnly || cfg.brim_type == .OuterAndInner || cfg.brim_type == .AutoBrim || cfg.brim_type == .BrimEars || cfg.brim_type == .Painted
+    let has_inner = cfg.brim_type == .InnerOnly || cfg.brim_type == .OuterAndInner
+    let gap = cfg.brim_object_gap
+    let additional = brim_width_rounded(5.0, spacing)
+    for si in 0..slices.len() {
+        let ex = slices[si].clone()
+        let bw = base_width
+        if is_auto {
+            if base_width < 5.0 && cfg.model_height > 10.0 {
+                let area = expoly_area(ex.clone()).abs()
+                let perim = ring_length(ex.contour.points)
+                if perim > 0.0 && area / perim < 1.1 && base_width < spacing {
+                    bw = base_width + additional
+                }
+            }
+            let bb = expoly_bbox(ex.clone())
+            let max_dim = std.f64.max(bb.max.x - bb.min.x, bb.max.y - bb.min.y)
+            if max_dim < bw { bw = max_dim }
+            bw = brim_width_rounded(bw, spacing)
+            if bw <= 0.0 { continue }
+        }
+        if has_outer {
+            let inner = offset_round_poly([ex.contour.clone()], gap)
+            let outer = offset_round_expolys(inner.clone(), bw)
+            let area = diff_ex(outer, inner)
+            for qi in 0..area.len() { out.push(area[qi].clone()) }
+        }
+        if has_inner && ex.holes.len() > 0u64 {
+            let holes_rev: Vec<orca.geom.ExPolygon> = []
+            for hi in 0..ex.holes.len() {
+                let hp = ex.holes[hi].points.clone()
+                if ring_signed_area(hp) > 0.0 { ring_reverse(mut hp) }
+                holes_rev.push(orca.geom.ExPolygon { contour: orca.geom.Polygon { points: hp }, holes: [] })
+            }
+            let outer = offset_ex(holes_rev.clone(), -gap)
+            let inner = offset_ex(holes_rev.clone(), -base_width - gap)
+            let ring = diff_ex(outer, inner)
+            let clipped = intersection_ex(ring, holes_rev)
+            for qi in 0..clipped.len() { out.push(clipped[qi].clone()) }
+        }
+    }
+    let area = union_ex(out)
+    if support_first_layer.len() == 0u64 { return area }
+    let no_brim: Vec<orca.geom.ExPolygon> = []
+    for si in 0..support_first_layer.len() {
+        let ex = support_first_layer[si].clone()
+        let holes: Vec<orca.geom.ExPolygon> = []
+        for hi in 0..ex.holes.len() {
+            holes.push(orca.geom.ExPolygon { contour: ex.holes[hi].clone(), holes: [] })
+        }
+        if !has_outer {
+            let grown = offset_round_poly([ex.contour.clone()], spacing)
+            let d = diff_ex(grown, holes.clone())
+            for qi in 0..d.len() { no_brim.push(d[qi].clone()) }
+        }
+        if !has_inner && !has_outer {
+            let hoff = offset_round_expolys(holes.clone(), -spacing)
+            for qi in 0..hoff.len() { no_brim.push(hoff[qi].clone()) }
+        }
+        no_brim.push(orca.geom.ExPolygon { contour: ex.contour.clone(), holes: [] })
+    }
+    if no_brim.len() == 0u64 { return area }
+    diff_ex(area, union_ex(no_brim))
+}
+
+/// tryExPolygonOffset: concentric brim loops from the brim area boundary
+/// inward, spaced by the brim flow spacing.
+pub fn brim_loops(brim_area: Vec<orca.geom.ExPolygon>, cfg: SkirtBrimConfig) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    if brim_area.len() == 0u64 { return out }
+    let flow = brim_flow(cfg)
+    let spacing = flow.spacing
+    let res = 0.0125
+    let simp: Vec<orca.geom.ExPolygon> = []
+    for i in 0..brim_area.len() {
+        let s = expoly_simplify(brim_area[i].clone(), res)
+        for k in 0..s.len() { simp.push(s[k].clone()) }
+    }
+    let islands = offset_round_expolys(simp, -0.5 * spacing)
+    let guard = 0u64
+    while islands.len() > 0u64 && guard < 1000u64 {
+        guard += 1u64
+        let simp_islands: Vec<orca.geom.ExPolygon> = []
+        for i in 0..islands.len() {
+            let s = expoly_simplify(islands[i].clone(), res)
+            for k in 0..s.len() { simp_islands.push(s[k].clone()) }
+        }
+        for i in 0..simp_islands.len() {
+            let e = simp_islands[i].clone()
+            out.push(e.contour.points.clone())
+            for hi in 0..e.holes.len() {
+                out.push(e.holes[hi].points.clone())
+            }
+        }
+        let shrunk = offset_round_expolys(simp_islands, -1.3 * spacing)
+        let simp_shrunk: Vec<orca.geom.ExPolygon> = []
+        for i in 0..shrunk.len() {
+            let s = expoly_simplify(shrunk[i].clone(), res)
+            for k in 0..s.len() { simp_shrunk.push(s[k].clone()) }
+        }
+        islands = offset_round_expolys(simp_shrunk, 0.3 * spacing)
+    }
+    out.sort_by { a, b => ring_area(b).cmp(ring_area(a)) }
+    out
+}
+
+pub struct BrimResult {
+    pub area: Vec<orca.geom.ExPolygon>
+    pub loops: Vec<Vec<orca.core.Point>>
+    pub puts_outer_walls_first: bool
+}
+
+pub fn make_brim(slices: Vec<orca.geom.ExPolygon>, cfg: SkirtBrimConfig) -> BrimResult {
+    make_brim_with_support(slices, cfg, [])
+}
+
+pub fn make_brim_with_support(slices: Vec<orca.geom.ExPolygon>, cfg: SkirtBrimConfig, support_first_layer: Vec<orca.geom.ExPolygon>) -> BrimResult {
+    let area = brim_area_for_slices(slices, cfg, support_first_layer)
+    let loops = brim_loops(area.clone(), cfg)
+    BrimResult {
+        area: area,
+        loops: loops,
+        puts_outer_walls_first: brim_puts_outer_walls_first(cfg.brim_type, cfg.brim_width),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wipe tower geometry basics (GCode/WipeTower.cpp)
+// ---------------------------------------------------------------------------
+
+pub struct WipeTowerConfig {
+    pub wipe_tower_x: f64
+    pub wipe_tower_y: f64
+    pub prime_tower_width: f64
+    pub wipe_tower_rotation_angle: f64
+    pub prime_tower_brim_width: f64
+    pub prime_tower_infill_gap_percent: f64
+    pub wipe_tower_rib_width: f64
+    pub wipe_tower_extra_rib_length: f64
+    pub wipe_tower_cone_angle: f64
+    pub prime_tower_flat_ironing: bool
+    pub prime_tower_line_width: f64
+    pub nozzle_diameter: f64
+    pub layer_height: f64
+    pub first_layer_height: f64
+    pub wipe_tower_height: f64
+    pub prime_volume: f64
+    pub wipe_tower_wall_type_rib: bool
+    pub wipe_tower_fillet_wall: bool
+    pub wipe_tower_skip_points: bool
+    pub wipe_tower_bridging: f64
+    pub prime_tower_enable_framework: bool
+    pub wipe_tower_extra_flow: f64
+    pub wipe_tower_max_purge_speed: f64
+}
+
+pub struct WipeTowerLayerPlan {
+    pub z: f64
+    pub height: f64
+    pub depth: f64
+    pub toolchanges_depth: f64
+    pub extra_spacing: f64
+}
+
+pub struct WipeTowerGeometry {
+    pub width: f64
+    pub depth: f64
+    pub perimeter_width: f64
+    pub pos_x: f64
+    pub pos_y: f64
+    pub rotation_deg: f64
+    pub brim_width: f64
+    pub layers: Vec<WipeTowerLayerPlan>
+}
+
+/// WipeTower::perimeter_width: configured prime_tower_line_width or 1.25*nozzle.
+pub fn wipe_tower_perimeter_width(nozzle_diameter: f64, configured_width: f64) -> f64 {
+    if configured_width > 0.0 { configured_width } else { nozzle_diameter * 1.25 }
+}
+
+/// WipeTower::volume_to_length.
+pub fn wipe_tower_volume_to_length(volume: f64, line_width: f64, layer_height: f64) -> f64 {
+    let v = volume / (layer_height * (line_width - layer_height * (1.0 - SKIRT_PI / 4.0)))
+    if v > 0.0 { v } else { 0.0 }
+}
+
+/// WipeTower::length_to_volume.
+pub fn wipe_tower_length_to_volume(length: f64, line_width: f64, layer_height: f64) -> f64 {
+    let v = length * (layer_height * (line_width - layer_height * (1.0 - SKIRT_PI / 4.0)))
+    if v > 0.0 { v } else { 0.0 }
+}
+
+/// WipeTower::get_limit_depth_by_height: piecewise linear through
+/// {5:5, 100:20, 250:40, 350:60}.
+pub fn wipe_tower_limit_depth_by_height(max_height: f64) -> f64 {
+    let hs: Vec<f64> = [5.0, 100.0, 250.0, 350.0]
+    let ds: Vec<f64> = [5.0, 20.0, 40.0, 60.0]
+    if max_height <= hs[0] { return ds[0] }
+    for i in 0..3u64 {
+        if max_height <= hs[i + 1u64] {
+            let t = (max_height - hs[i]) / (hs[i + 1u64] - hs[i])
+            return ds[i] + t * (ds[i + 1u64] - ds[i])
+        }
+    }
+    ds[3]
+}
+
+/// plan_tower: per-layer depths from toolchange purge volumes, extra spacing
+/// to reach the minimum depth for the tower height, and downward propagation.
+pub fn plan_wipe_tower(cfg: WipeTowerConfig, layer_heights: Vec<f64>, purge_volumes: Vec<f64>) -> WipeTowerGeometry {
+    let pw = wipe_tower_perimeter_width(cfg.nozzle_diameter, cfg.prime_tower_line_width)
+    let n = layer_heights.len()
+    let layers: Vec<WipeTowerLayerPlan> = []
+    let z = 0.0
+    for i in 0..n {
+        let h = layer_heights[i]
+        let vol = if i < purge_volumes.len() { purge_volumes[i] } else { 0.0 }
+        let tdepth = if vol > 0.0 { wipe_tower_volume_to_length(vol, pw, h) } else { 0.0 }
+        layers.push(WipeTowerLayerPlan { z: z, height: h, depth: tdepth, toolchanges_depth: tdepth, extra_spacing: 1.0 })
+        z += h
+    }
+    let max_depth = 0.0
+    for i in 0..n {
+        if layers[i].toolchanges_depth > max_depth { max_depth = layers[i].toolchanges_depth }
+    }
+    let min_depth = wipe_tower_limit_depth_by_height(cfg.wipe_tower_height)
+    let extra = if max_depth > 0.0 && max_depth + 1.0e-6 < min_depth { min_depth / max_depth } else { 1.0 }
+    for i in 0..n {
+        layers[i].extra_spacing = extra
+        if i == 0u64 && extra > 1.0 + 1.0e-6 {
+            // First layer: solid fill, round the wipe length up to whole lines.
+            layers[i].extra_spacing = 1.0
+            let x_to_wipe = layers[i].toolchanges_depth
+            let line_len = cfg.prime_tower_width - 2.0 * pw
+            let x_new0 = x_to_wipe * extra
+            let x_new1 = (x_new0 / line_len).floor() * line_len
+            let x_new = if x_new1 > x_to_wipe { x_new1 } else { x_to_wipe }
+            let line_count = ((x_new - 1.0e-6) / line_len).ceil()
+            layers[i].toolchanges_depth = line_count * pw
+        } else {
+            layers[i].toolchanges_depth = layers[i].toolchanges_depth * extra
+        }
+        layers[i].depth = layers[i].toolchanges_depth
+    }
+    // Propagate depths downwards and compute the tower depth.
+    let tower_depth = 0.0
+    let li: i64 = n.to_i64() - 1i64
+    while li >= 0i64 {
+        let idx = li.to_u64()
+        let this_depth = layers[idx].depth
+        if this_depth > tower_depth - pw { tower_depth = this_depth + pw }
+        let j: i64 = li - 1i64
+        while j >= 0i64 {
+            let ju = j.to_u64()
+            if layers[ju].depth - this_depth < 2.0 * pw {
+                layers[ju].depth = this_depth
+            }
+            j -= 1i64
+        }
+        li -= 1i64
+    }
+    WipeTowerGeometry {
+        width: cfg.prime_tower_width,
+        depth: tower_depth,
+        perimeter_width: pw,
+        pos_x: cfg.wipe_tower_x,
+        pos_y: cfg.wipe_tower_y,
+        rotation_deg: cfg.wipe_tower_rotation_angle,
+        brim_width: cfg.prime_tower_brim_width,
+        layers: layers,
+    }
+}
+
+/// Tower footprint corners in bed coordinates: local rectangle
+/// (0,0)-(width, depth) rotated by the tower rotation angle and translated to
+/// (wipe_tower_x, wipe_tower_y).
+pub fn wipe_tower_footprint(geom: WipeTowerGeometry) -> Vec<orca.core.Point> {
+    let a = geom.rotation_deg * SKIRT_PI / 180.0
+    let c = a.cos()
+    let s = a.sin()
+    let local: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(geom.width, 0.0),
+        orca.core.Point.new(geom.width, geom.depth),
+        orca.core.Point.new(0.0, geom.depth),
+    ]
+    let out: Vec<orca.core.Point> = []
+    for i in 0..local.len() {
+        let p = local[i]
+        out.push(orca.core.Point.new(p.x * c - p.y * s + geom.pos_x, p.x * s + p.y * c + geom.pos_y))
+    }
+    out
+}
+
+/// Tower brim: offset the footprint by the brim width (round), returning the
+/// outer brim polygon.
+pub fn wipe_tower_brim(geom: WipeTowerGeometry) -> Vec<orca.core.Point> {
+    if geom.brim_width <= 0.0 { return [] }
+    let fp = wipe_tower_footprint(geom)
+    offset_round_convex(fp, geom.brim_width, 0.1)
+}

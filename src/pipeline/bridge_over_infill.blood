@@ -1,0 +1,779 @@
+/// bridge_over_infill: port of PrintObject::bridge_over_infill
+/// (src/libslic3r/PrintObject.cpp:3258). Converts the first internal solid
+/// layer above sparse infill into internal bridge surfaces, extends the bridge
+/// area to the sparse infill anchors (construct_anchored_polygon) and cuts the
+/// bridge out of the sparse infill below.
+namespace orca.pipeline
+
+const BI_PI: f64 = 3.141592653589793238
+const BI_EPS: f64 = 1.0e-9
+
+pub struct BridgeInfillLayer {
+    pub print_z: f64
+    pub height: f64
+    pub slices: Vec<orca.geom.ExPolygon>
+    pub fill_expolygons: Vec<orca.geom.ExPolygon>
+    pub fill_surfaces: Vec<orca.slice.Surface>
+}
+
+struct BiSeg {
+    a: orca.core.Point
+    b: orca.core.Point
+}
+
+struct BiSection {
+    a: f64
+    b: f64
+}
+
+struct BiTraced {
+    lows: Vec<orca.core.Point>
+    highs: Vec<orca.core.Point>
+    alive: bool
+}
+
+struct BiCandidate {
+    surface_index: u64
+    new_polys: Vec<orca.geom.ExPolygon>
+    bridge_angle: f64
+}
+
+fn bi_rot(p: orca.core.Point, angle: f64) -> orca.core.Point {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    orca.core.Point.new(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+
+fn bi_rot_ring(ring: Vec<orca.core.Point>, angle: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    for i in 0..ring.len() { out.push(bi_rot(ring[i], angle)) }
+    out
+}
+
+fn bi_rot_expoly(e: orca.geom.ExPolygon, angle: f64) -> orca.geom.ExPolygon {
+    let contour = orca.geom.Polygon { points: bi_rot_ring(e.contour.points.clone(), angle) }
+    let holes: Vec<orca.geom.Polygon> = []
+    for hi in 0..e.holes.len() {
+        holes.push(orca.geom.Polygon { points: bi_rot_ring(e.holes[hi].points.clone(), angle) })
+    }
+    orca.geom.ExPolygon { contour: contour, holes: holes }
+}
+
+fn bi_rot_expolys(es: Vec<orca.geom.ExPolygon>, angle: f64) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for i in 0..es.len() { out.push(bi_rot_expoly(es[i].clone(), angle)) }
+    out
+}
+
+fn bi_rot_seg(s: BiSeg, angle: f64) -> BiSeg {
+    BiSeg { a: bi_rot(s.a, angle), b: bi_rot(s.b, angle) }
+}
+
+fn bi_expolys_bbox(es: Vec<orca.geom.ExPolygon>) -> orca.core.BBox {
+    let minx = 1.0e30
+    let miny = 1.0e30
+    let maxx = -1.0e30
+    let maxy = -1.0e30
+    for i in 0..es.len() {
+        let bb = orca.slice.expoly_bbox(es[i].clone())
+        if bb.min.x < minx { minx = bb.min.x }
+        if bb.min.y < miny { miny = bb.min.y }
+        if bb.max.x > maxx { maxx = bb.max.x }
+        if bb.max.y > maxy { maxy = bb.max.y }
+    }
+    orca.core.BBox { min: orca.core.Point.new(minx, miny), max: orca.core.Point.new(maxx, maxy) }
+}
+
+fn bi_point_in_expolys(p: orca.core.Point, es: Vec<orca.geom.ExPolygon>) -> bool {
+    for i in 0..es.len() {
+        if orca.slice.expoly_contains(es[i].clone(), p) { return true }
+    }
+    false
+}
+
+fn bi_ring_crossings_x(ring: Vec<orca.core.Point>, x: f64, mut ys: Vec<f64>) {
+    let n = ring.len()
+    if n < 3u64 { return }
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let crosses = (a.x <= x && b.x > x) || (b.x <= x && a.x > x)
+        if crosses {
+            let t = (x - a.x) / (b.x - a.x)
+            ys.push(a.y + (b.y - a.y) * t)
+        }
+    }
+}
+
+fn bi_expolys_crossings_x(es: Vec<orca.geom.ExPolygon>, x: f64) -> Vec<f64> {
+    let ys: Vec<f64> = []
+    for i in 0..es.len() {
+        let e = es[i].clone()
+        bi_ring_crossings_x(e.contour.points.clone(), x, mut ys)
+        for hi in 0..e.holes.len() {
+            bi_ring_crossings_x(e.holes[hi].points.clone(), x, mut ys)
+        }
+    }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    ys
+}
+
+fn bi_seg_crossing_x(s: BiSeg, x: f64) -> Option<f64> {
+    let lo = s.a.x.min(s.b.x)
+    let hi = s.a.x.max(s.b.x)
+    if x < lo || x > hi { return .None }
+    let dx = s.b.x - s.a.x
+    if dx.abs() < 1.0e-12 { return .None }
+    let t = (x - s.a.x) / dx
+    .Some(s.a.y + (s.b.y - s.a.y) * t)
+}
+
+fn bi_dist_point_seg(p: orca.core.Point, s: BiSeg) -> f64 {
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.0 { ((p.x - s.a.x) * dx + (p.y - s.a.y) * dy) / l2 } else { 0.0 }
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let qx = s.a.x + tc * dx
+    let qy = s.a.y + tc * dy
+    let ex = p.x - qx
+    let ey = p.y - qy
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+fn bi_seg_orientation(s: BiSeg) -> f64 {
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    let a = std.f64.atan2(dy, dx)
+    if a < 0.0 { a += BI_PI }
+    if a > BI_PI { a -= BI_PI }
+    a
+}
+
+fn bi_determine_bridging_angle(area: Vec<orca.geom.ExPolygon>, anchors: Vec<BiSeg>) -> f64 {
+    if anchors.len() == 0u64 { return 0.001 }
+    let dirs: Vec<(f64, i64)> = []
+    for ei in 0..area.len() {
+        let e = area[ei].clone()
+        let rings: Vec<Vec<orca.core.Point>> = []
+        rings.push(e.contour.points.clone())
+        for hi in 0..e.holes.len() { rings.push(e.holes[hi].points.clone()) }
+        for ri in 0..rings.len() {
+            let r = rings[ri]
+            let n = r.len()
+            if n < 2u64 { continue }
+            for k in 0..n {
+                let a = r[k]
+                let b = r[(k + 1u64) % n]
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                let len = std.f64.sqrt(dx * dx + dy * dy)
+                if len < 1.0e-9 { continue }
+                let lines_count = std.f64.ceil(len / 2.0).to_u64()
+                if lines_count == 0u64 { continue }
+                let step = len / lines_count.to_f64()
+                let ux = dx / len
+                let uy = dy / len
+                for i in 0..lines_count {
+                    let d = step * i.to_f64()
+                    let p = orca.core.Point.new(a.x + ux * d, a.y + uy * d)
+                    let best_d = 1.0e30
+                    let best_idx: i64 = -1
+                    for si in 0..anchors.len() {
+                        let dd = bi_dist_point_seg(p, anchors[si])
+                        if dd < best_d {
+                            best_d = dd
+                            best_idx = si.to_i64()
+                        }
+                    }
+                    if best_idx >= 0 {
+                        let ang = bi_seg_orientation(anchors[best_idx.to_u64()]) + BI_PI * 0.5
+                        let found = false
+                        for di in 0..dirs.len() {
+                            if (dirs[di].0 - ang).abs() < 1.0e-9 {
+                                dirs[di].1 = dirs[di].1 + 1i64
+                                found = true
+                                break
+                            }
+                        }
+                        if !found { dirs.push((ang, 1i64)) }
+                    }
+                }
+            }
+        }
+    }
+    if dirs.len() == 0u64 { return 0.001 }
+    dirs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let best_dir = 0.0
+    let best_score: i64 = 0i64
+    for di in 0..dirs.len() {
+        let d = dirs[di].0
+        let ws = d - BI_PI * 0.1
+        let we = d + BI_PI * 0.1
+        let dir_acc = 0.0
+        let score_acc: i64 = 0i64
+        for k in 0..dirs.len() {
+            let a = dirs[k].0
+            if a >= ws && a <= we {
+                dir_acc += a * dirs[k].1.to_f64()
+                score_acc += dirs[k].1
+            }
+        }
+        if ws < 0.5 * BI_PI {
+            let lo = 1.5 * BI_PI - (0.5 * BI_PI - ws)
+            for k in 0..dirs.len() {
+                let a = dirs[k].0
+                if a >= lo {
+                    dir_acc += (a - BI_PI) * dirs[k].1.to_f64()
+                    score_acc += dirs[k].1
+                }
+            }
+        }
+        if ws > 1.5 * BI_PI {
+            let hi = ws - 1.5 * BI_PI
+            for k in 0..dirs.len() {
+                let a = dirs[k].0
+                if a <= hi {
+                    dir_acc += (a + BI_PI) * dirs[k].1.to_f64()
+                    score_acc += dirs[k].1
+                }
+            }
+        }
+        if score_acc > best_score {
+            best_score = score_acc
+            best_dir = dir_acc / score_acc.to_f64()
+        }
+    }
+    if best_dir == 0.0 { return 0.001 }
+    best_dir
+}
+
+fn bi_segments_overlap(alow: f64, ahigh: f64, blow: f64, bhigh: f64) -> bool {
+    (alow >= blow && alow <= bhigh) || (ahigh >= blow && ahigh <= bhigh) || (blow >= alow && blow <= ahigh) || (bhigh >= alow && bhigh <= ahigh)
+}
+
+fn bi_emit_traced(tp: BiTraced, mut out: Vec<Vec<orca.core.Point>>) {
+    let pts: Vec<orca.core.Point> = []
+    for i in 0..tp.lows.len() { pts.push(tp.lows[i].clone()) }
+    let k = tp.highs.len()
+    let i = k
+    while i > 0u64 {
+        pts.push(tp.highs[i - 1u64].clone())
+        i = i - 1u64
+    }
+    if pts.len() >= 3u64 { out.push(pts) }
+}
+
+fn bi_construct_anchored_polygon(area: Vec<orca.geom.ExPolygon>, anchors: Vec<BiSeg>, spacing: f64, width: f64, bridging_angle: f64) -> Vec<orca.geom.ExPolygon> {
+    let aligning_angle = -bridging_angle + BI_PI * 0.5
+    let rot_area = bi_rot_expolys(area.clone(), aligning_angle)
+    let rot_anchors: Vec<BiSeg> = []
+    for i in 0..anchors.len() { rot_anchors.push(bi_rot_seg(anchors[i].clone(), aligning_angle)) }
+    let bb_x = bi_expolys_bbox(rot_area.clone())
+    let bb_y = bi_expolys_bbox(area.clone())
+    let bb_y_min = 1.0e30
+    let bb_y_max = -1.0e30
+    for i in 0..rot_anchors.len() {
+        let s = rot_anchors[i]
+        if s.a.y < bb_y_min { bb_y_min = s.a.y }
+        if s.a.y > bb_y_max { bb_y_max = s.a.y }
+        if s.b.y < bb_y_min { bb_y_min = s.b.y }
+        if s.b.y > bb_y_max { bb_y_max = s.b.y }
+    }
+    if rot_anchors.len() == 0u64 {
+        bb_y_min = bb_x.min.y
+        bb_y_max = bb_x.max.y
+    }
+    let width_x = bb_x.max.x - bb_x.min.x
+    if width_x <= 0.0 { return [] }
+    let n_vlines = std.f64.ceil(width_x / spacing).to_u64()
+    if n_vlines == 0u64 { return [] }
+    let scan_spacing = spacing
+    let y_min = bb_y_min - spacing
+    let y_max = bb_y_max + spacing
+    let sections_by_line: Vec<Vec<BiSection>> = []
+    for i in 0..n_vlines {
+        let x = bb_x.min.x + (i.to_f64() + 0.5) * scan_spacing
+        let ys = bi_expolys_crossings_x(rot_area.clone(), x)
+        let sections: Vec<BiSection> = []
+        if ys.len() >= 2u64 {
+            for k in 0..(ys.len() - 1u64) {
+                let mid = (ys[k] + ys[k + 1u64]) * 0.5
+                let p = orca.core.Point.new(x, mid)
+                if bi_point_in_expolys(p, rot_area.clone()) {
+                    sections.push(BiSection { a: ys[k], b: ys[k + 1u64] })
+                }
+            }
+        }
+        // anchor intersections sorted by y
+        let ays: Vec<(f64, u64)> = []
+        for si in 0..rot_anchors.len() {
+            match bi_seg_crossing_x(rot_anchors[si].clone(), x) {
+                .Some(y) => {
+                    if y >= y_min && y <= y_max { ays.push((y, si)) }
+                }
+                .None => {}
+            }
+        }
+        ays.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        for k in 0..sections.len() {
+            let sec = sections[k]
+            let a = sec.a
+            let b = sec.b
+            // nearest anchor strictly below a
+            let below: i64 = -1
+            for ai in 0..ays.len() {
+                if ays[ai].0 < a { below = ai.to_i64() } else { break }
+            }
+            if below >= 0 {
+                a = ays[below.to_u64()].0 - width
+            }
+            // nearest anchor strictly above b
+            let above: i64 = -1
+            for ai in 0..ays.len() {
+                if ays[ai].0 > b {
+                    above = ai.to_i64()
+                    break
+                }
+            }
+            if above >= 0 {
+                b = ays[above.to_u64()].0 + width
+            }
+            sections[k].a = a
+            sections[k].b = b
+        }
+        // merge overlapping sections
+        if sections.len() >= 2u64 {
+            for k in 0..(sections.len() - 1u64) {
+                if bi_segments_overlap(sections[k].a, sections[k].b, sections[k + 1u64].a, sections[k + 1u64].b) {
+                    let na = sections[k].a.min(sections[k + 1u64].a)
+                    let nb = sections[k].b.max(sections[k + 1u64].b)
+                    sections[k + 1u64].a = na
+                    sections[k + 1u64].b = nb
+                    sections[k].a = sections[k].b
+                }
+            }
+        }
+        // remove empty and sort by a
+        let kept: Vec<BiSection> = []
+        for k in 0..sections.len() {
+            if (sections[k].a - sections[k].b).abs() > 1.0e-9 { kept.push(sections[k].clone()) }
+        }
+        kept.sort_by { a, b => if a.a < b.a { .Less } else if a.a > b.a { .Greater } else { .Equal } }
+        sections_by_line.push(kept)
+    }
+    let traced: Vec<BiTraced> = []
+    let polys: Vec<Vec<orca.core.Point>> = []
+    let half = scan_spacing * 0.5
+    let snap2 = 36.0 * spacing * spacing
+    for li in 0..sections_by_line.len() {
+        let secs = sections_by_line[li].clone()
+        let used: Vec<bool> = []
+        for k in 0..secs.len() { used.push(false) }
+        for ti in 0..traced.len() {
+            if !traced[ti].alive { continue }
+            let low_y = traced[ti].lows[traced[ti].lows.len() - 1u64].y
+            let high_y = traced[ti].highs[traced[ti].highs.len() - 1u64].y
+            let added = false
+            for k in 0..secs.len() {
+                if used[k] { continue }
+                let seg = secs[k]
+                if seg.b <= low_y || seg.a > high_y { continue }
+                let low_pt = traced[ti].lows[traced[ti].lows.len() - 1u64]
+                let high_pt = traced[ti].highs[traced[ti].highs.len() - 1u64]
+                let pa = orca.core.Point.new(bb_x.min.x + (li.to_f64() + 0.5) * scan_spacing, seg.a)
+                let pb = orca.core.Point.new(bb_x.min.x + (li.to_f64() + 0.5) * scan_spacing, seg.b)
+                let dlow = (low_pt.x - pa.x) * (low_pt.x - pa.x) + (low_pt.y - pa.y) * (low_pt.y - pa.y)
+                if dlow < snap2 {
+                    traced[ti].lows.push(pa)
+                } else {
+                    traced[ti].lows.push(orca.core.Point.new(low_pt.x + half, low_pt.y))
+                    traced[ti].lows.push(orca.core.Point.new(pa.x - half, pa.y))
+                    traced[ti].lows.push(pa)
+                }
+                let dhigh = (high_pt.x - pb.x) * (high_pt.x - pb.x) + (high_pt.y - pb.y) * (high_pt.y - pb.y)
+                if dhigh < snap2 {
+                    traced[ti].highs.push(pb)
+                } else {
+                    traced[ti].highs.push(orca.core.Point.new(high_pt.x + half, high_pt.y))
+                    traced[ti].highs.push(orca.core.Point.new(pb.x - half, pb.y))
+                    traced[ti].highs.push(pb)
+                }
+                used[k] = true
+                added = true
+                break
+            }
+            if !added {
+                let low_pt = traced[ti].lows[traced[ti].lows.len() - 1u64]
+                let high_pt = traced[ti].highs[traced[ti].highs.len() - 1u64]
+                traced[ti].lows.push(orca.core.Point.new(low_pt.x + half, low_pt.y))
+                traced[ti].highs.push(orca.core.Point.new(high_pt.x + half, high_pt.y))
+                bi_emit_traced(traced[ti].clone(), mut polys)
+                traced[ti].alive = false
+            }
+        }
+        for k in 0..secs.len() {
+            if used[k] { continue }
+            let seg = secs[k]
+            let x = bb_x.min.x + (li.to_f64() + 0.5) * scan_spacing
+            let pa = orca.core.Point.new(x, seg.a)
+            let pb = orca.core.Point.new(x, seg.b)
+            let lows: Vec<orca.core.Point> = [orca.core.Point.new(x - half, seg.a), pa]
+            let highs: Vec<orca.core.Point> = [orca.core.Point.new(x - half, seg.b), pb]
+            traced.push(BiTraced { lows: lows, highs: highs, alive: true })
+        }
+    }
+    for ti in 0..traced.len() {
+        if !traced[ti].alive { continue }
+        let low_pt = traced[ti].lows[traced[ti].lows.len() - 1u64]
+        let high_pt = traced[ti].highs[traced[ti].highs.len() - 1u64]
+        traced[ti].lows.push(orca.core.Point.new(low_pt.x + half, low_pt.y))
+        traced[ti].highs.push(orca.core.Point.new(high_pt.x + half, high_pt.y))
+        bi_emit_traced(traced[ti].clone(), mut polys)
+    }
+    let ps: Vec<orca.geom.Polygon> = []
+    for i in 0..polys.len() {
+        let ring = bi_rot_ring(polys[i].clone(), -aligning_angle)
+        if ring.len() >= 3u64 {
+            ps.push(orca.geom.Polygon { points: ring })
+        }
+    }
+    orca.slice.union_polygons(ps, .NonZero)
+}
+
+fn bi_polylines_to_segs(pls: [Vec<orca.core.Point>]) -> Vec<BiSeg> {
+    let out: Vec<BiSeg> = []
+    for i in 0..pls.len() {
+        let pl = pls[i]
+        for k in 0..(pl.len() - 1u64) {
+            out.push(BiSeg { a: pl[k], b: pl[k + 1u64] })
+        }
+    }
+    out
+}
+
+fn bi_expolys_to_segs(es: [orca.geom.ExPolygon]) -> Vec<BiSeg> {
+    let out: Vec<BiSeg> = []
+    for i in 0..es.len() {
+        let e = es[i].clone()
+        let rings: Vec<Vec<orca.core.Point>> = []
+        rings.push(e.contour.points.clone())
+        for hi in 0..e.holes.len() { rings.push(e.holes[hi].points.clone()) }
+        for ri in 0..rings.len() {
+            let r = rings[ri]
+            let n = r.len()
+            for k in 0..n {
+                out.push(BiSeg { a: r[k], b: r[(k + 1u64) % n] })
+            }
+        }
+    }
+    out
+}
+
+fn bi_prints_dense(cfg: PipelineConfig, s: orca.slice.Surface, layer_id: u64) -> bool {
+    match s.surface_type {
+        .Internal => cfg.gcode.sparse_infill_density >= 0.9999
+        .Top => true
+        .Bottom => true
+        .BottomBridge => true
+        .InternalSolid => true
+        .InternalBridge => true
+        .SecondInternalBridge => true
+        .InternalAfterExternalBridge => true
+        _ => false
+    }
+}
+
+fn bi_solid_spacing(cfg: PipelineConfig, layer_height: f64, first_layer: bool) -> f64 {
+    let width = if first_layer { cfg.initial_layer_line_width } else { cfg.internal_solid_infill_line_width }
+    orca.infill.flow_spacing(width, layer_height)
+}
+
+fn bi_bridge_flow(cfg: PipelineConfig) -> (f64, f64, f64) {
+    let bridge_width = if cfg.bridge_line_width > 0.0 { cfg.bridge_line_width } else { cfg.nozzle_diameter }
+    let thread = bridge_width * std.f64.sqrt(cfg.bridge_flow)
+    let spacing = thread + 0.05
+    (thread, thread, spacing)
+}
+
+fn bi_clip_polylines(pls: Vec<Vec<orca.core.Point>>, clip: Vec<orca.geom.ExPolygon>) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    for i in 0..pls.len() {
+        let clipped = orca.slice.clip_polyline_pl(pls[i].clone(), clip.clone(), true)
+        for k in 0..clipped.len() { out.push(clipped[k].clone()) }
+    }
+    out
+}
+
+/// Apply bridge_over_infill to all layers (in place on the returned copy).
+pub fn apply_bridge_over_infill(cfg: PipelineConfig, mut layers: Vec<BridgeInfillLayer>, object_bbox: orca.core.BBox) {
+    let n = layers.len()
+    if n < 2u64 { return }
+    let (bw, bh, bspacing) = bi_bridge_flow(cfg)
+    let sparse_density = cfg.gcode.sparse_infill_density
+    // candidates per layer
+    let cands_by_layer: Vec<Vec<BiCandidate>> = []
+    for _ in 0..n { cands_by_layer.push([]) }
+    for lidx in 1..n {
+        let layer = layers[lidx]
+        let lower = layers[lidx - 1u64]
+        let spacing = bi_solid_spacing(cfg, layer.height, lidx == 0u64)
+        // lower layer fill polygons and solids
+        let fill_polys: Vec<orca.geom.ExPolygon> = []
+        for i in 0..lower.fill_expolygons.len() { fill_polys.push(lower.fill_expolygons[i].clone()) }
+        let unsupported_area = orca.slice.closing_ex(orca.slice.union_ex(fill_polys), 1.0e-4, 1.0e-4)
+        let lower_solids: Vec<orca.geom.ExPolygon> = []
+        let dense_below = true
+        for i in 0..lower.fill_surfaces.len() {
+            let s = lower.fill_surfaces[i]
+            if !(s.surface_type is .Internal) || sparse_density >= 0.9999 {
+                lower_solids.push(s.expolygon.clone())
+            }
+            if !bi_prints_dense(cfg, s, lidx - 1u64) { dense_below = false }
+        }
+        let lower_solids_u = orca.slice.union_ex(lower_solids)
+        let lower_solids_shrunk = orca.slice.offset_ex(lower_solids_u, -spacing)
+        unsupported_area = orca.slice.offset_ex(unsupported_area, -3.0 * spacing)
+        let reach = 4.0 * spacing
+        unsupported_area = orca.slice.diff_ex(unsupported_area, orca.slice.offset_ex(lower_solids_shrunk, reach))
+        // gather candidates
+        for si in 0..layer.fill_surfaces.len() {
+            let s = layer.fill_surfaces[si]
+            if !(s.surface_type is .InternalSolid) { continue }
+            let unsupported = orca.slice.intersection_ex([s.expolygon.clone()], unsupported_area.clone())
+            if unsupported.len() == 0u64 { continue }
+            let area_s = orca.slice.expoly_area(s.expolygon.clone())
+            let area_u = 0.0
+            for ui in 0..unsupported.len() { area_u += orca.slice.expoly_area(unsupported[ui].clone()) }
+            let partially_supported = area_u < area_s - 1.0e-9
+            if partially_supported && area_u <= 9.0 * spacing * spacing { continue }
+            let worth = orca.slice.intersection_ex([s.expolygon.clone()], orca.slice.offset_ex(unsupported, 4.0 * spacing))
+            let leftovers = orca.slice.diff_ex([s.expolygon.clone()], orca.slice.offset_ex(worth, spacing))
+            for li in 0..leftovers.len() {
+                let a = orca.slice.expoly_area(leftovers[li].clone())
+                if a < spacing * 12.0 && a > spacing * spacing {
+                    worth.push(leftovers[li].clone())
+                }
+            }
+            worth = orca.slice.intersection_ex(orca.slice.closing_ex(worth, 1.0e-4, 1.0e-4), [s.expolygon.clone()])
+            if worth.len() == 0u64 { continue }
+            cands_by_layer[lidx].push(BiCandidate { surface_index: si, new_polys: worth, bridge_angle: -1.0 })
+        }
+        if cands_by_layer[lidx].len() == 0u64 { continue }
+        // deep infill area
+        let target_flow_height = bh * 0.9
+        let bottom_z = layer.print_z - target_flow_height * 0.9 - 1.0e-9
+        let layers_sparse: Vec<orca.geom.ExPolygon> = []
+        let not_sparse: Vec<orca.geom.ExPolygon> = []
+        let i: i64 = lidx.to_i64() - 1i64
+        while i >= 0 {
+            let li = i.to_u64()
+            if layers[li].print_z < bottom_z && li < lidx - 1u64 { break }
+            for si in 0..layers[li].fill_surfaces.len() {
+                let s = layers[li].fill_surfaces[si]
+                if (s.surface_type is .Internal && sparse_density < 0.9999) || s.surface_type is .InternalVoid {
+                    layers_sparse.push(s.expolygon.clone())
+                } else {
+                    not_sparse.push(s.expolygon.clone())
+                }
+            }
+            i = i - 1i64
+        }
+        let mut_deep = orca.slice.diff_ex(
+            orca.slice.closing_ex(orca.slice.union_ex(layers_sparse), 1.0e-4, 1.0e-4),
+            orca.slice.closing_ex(orca.slice.union_ex(not_sparse), 1.0e-4, 1.0e-4)
+        )
+        // Remove area already filled on lower layers by bridging expansion.
+        let bottom_z_filled = layer.print_z - target_flow_height - 1.0e-9
+        let filled_lower: Vec<orca.geom.ExPolygon> = []
+        let mut_lj: i64 = lidx.to_i64() - 1i64
+        while mut_lj >= 0 {
+            let lli = mut_lj.to_u64()
+            if layers[lli].print_z >= bottom_z_filled {
+                for ci in 0..cands_by_layer[lli].len() {
+                    let c = cands_by_layer[lli][ci]
+                    for pi in 0..c.new_polys.len() { filled_lower.push(c.new_polys[pi].clone()) }
+                }
+                mut_lj = mut_lj - 1i64
+            } else {
+                break
+            }
+        }
+        if filled_lower.len() > 0u64 { mut_deep = orca.slice.diff_ex(mut_deep, filled_lower) }
+        let deep = orca.slice.offset_ex(mut_deep, bspacing * 1.5)
+        let internal_unsupported = orca.slice.offset_ex(deep, -bspacing * 4.5)
+        // current layer expansion / total fill / top areas
+        let expansion_src: Vec<orca.geom.ExPolygon> = []
+        let total_fill_src: Vec<orca.geom.ExPolygon> = []
+        let top_src: Vec<orca.geom.ExPolygon> = []
+        for si in 0..layer.fill_surfaces.len() {
+            let s = layer.fill_surfaces[si]
+            if s.surface_type is .Top { top_src.push(s.expolygon.clone()) }
+            if s.surface_type is .Internal || s.surface_type is .InternalSolid { expansion_src.push(s.expolygon.clone()) }
+        }
+        for i in 0..layer.fill_expolygons.len() { total_fill_src.push(layer.fill_expolygons[i].clone()) }
+        let total_fill_area = orca.slice.closing_ex(orca.slice.union_ex(total_fill_src), 1.0e-4, 1.0e-4)
+        let total_top_area = orca.slice.union_ex(top_src)
+        let expansion_area = orca.slice.intersection_ex(orca.slice.closing_ex(orca.slice.union_ex(expansion_src), 1.0e-4, 1.0e-4), deep)
+        // lower layer sparse infill lines (anchors)
+        let lower_sparse_lines: Vec<Vec<orca.core.Point>> = []
+        for si in 0..lower.fill_surfaces.len() {
+            let s = lower.fill_surfaces[si]
+            if s.surface_type is .Internal && sparse_density < 0.9999 {
+                let ex = to_infill_ex(s.expolygon.clone())
+                let pls = fill_sparse_surface(cfg, lidx - 1u64, lower.height, lower.print_z, ex, object_bbox)
+                for pi in 0..pls.len() {
+                    let pts: Vec<orca.core.Point> = []
+                    for k in 0..pls[pi].points.len() { pts.push(pls[pi].points[k]) }
+                    if pts.len() >= 2u64 { lower_sparse_lines.push(pts) }
+                }
+            }
+        }
+        let shrunk_exp = orca.slice.offset_ex(expansion_area, -bspacing)
+        let anchors_pl = bi_clip_polylines(lower_sparse_lines, shrunk_exp)
+        let anchors_segs = bi_polylines_to_segs(anchors_pl)
+        let expanded_surfaces: Vec<BiCandidate> = []
+        for ci in 0..cands_by_layer[lidx].len() {
+            let cand = cands_by_layer[lidx][ci]
+            let expanded_polys = orca.slice.offset_ex(cand.new_polys, bspacing)
+            let bridge_components = orca.slice.intersection_ex(expanded_polys, deep)
+            // filter components that intersect internal_unsupported
+            let kept_components: Vec<orca.geom.ExPolygon> = []
+            for bi in 0..bridge_components.len() {
+                let comp = bridge_components[bi].clone()
+                let inter = orca.slice.intersection_ex([comp.clone()], internal_unsupported)
+                if inter.len() > 0u64 { kept_components.push(comp) }
+            }
+            bridge_components = kept_components
+            if bridge_components.len() == 0u64 { continue }
+            let area_to_be_bridge = bridge_components
+            let lim_src: Vec<orca.geom.ExPolygon> = []
+            for li in 0..area_to_be_bridge.len() { lim_src.push(area_to_be_bridge[li].clone()) }
+            for li in 0..expansion_area.len() { lim_src.push(expansion_area[li].clone()) }
+            let limiting_area = orca.slice.union_ex(lim_src)
+            let boundary_segs: Vec<BiSeg> = []
+            let boundary_fill = orca.slice.offset_ex(total_fill_area, 1.3 * bspacing)
+            for bi in 0..boundary_fill.len() {
+                let e = boundary_fill[bi]
+                let rings: Vec<Vec<orca.core.Point>> = []
+                rings.push(e.contour.points.clone())
+                for hi in 0..e.holes.len() { rings.push(e.holes[hi].points.clone()) }
+                for ri in 0..rings.len() {
+                    let r = rings[ri]
+                    for k in 0..r.len() { boundary_segs.push(BiSeg { a: r[k], b: r[(k + 1u64) % r.len()] }) }
+                }
+            }
+            let boundary_lim = orca.slice.offset_ex(limiting_area, 0.3 * bspacing)
+            for bi in 0..boundary_lim.len() {
+                let e = boundary_lim[bi]
+                let rings: Vec<Vec<orca.core.Point>> = []
+                rings.push(e.contour.points.clone())
+                for hi in 0..e.holes.len() { rings.push(e.holes[hi].points.clone()) }
+                for ri in 0..rings.len() {
+                    let r = rings[ri]
+                    for k in 0..r.len() { boundary_segs.push(BiSeg { a: r[k], b: r[(k + 1u64) % r.len()] }) }
+                }
+            }
+            let bridging_angle = if anchors_segs.len() > 0u64 { bi_determine_bridging_angle(area_to_be_bridge, anchors_segs) } else { bi_determine_bridging_angle(area_to_be_bridge, boundary_segs) }
+            // boundary lines for construct_anchored_polygon: boundary_plines + anchors
+            let all_anchor_segs: Vec<BiSeg> = []
+            for k in 0..boundary_segs.len() { all_anchor_segs.push(boundary_segs[k].clone()) }
+            for k in 0..anchors_segs.len() { all_anchor_segs.push(anchors_segs[k].clone()) }
+            let bridging_area = bi_construct_anchored_polygon(area_to_be_bridge, all_anchor_segs, bspacing, bw, bridging_angle)
+            // collision with other expanded surfaces
+            let tmp_expanded = orca.slice.offset_ex(bridging_area, 3.0 * bspacing)
+            for ei in 0..expanded_surfaces.len() {
+                let other = expanded_surfaces[ei]
+                let inter = orca.slice.intersection_ex(other.new_polys, tmp_expanded)
+                if inter.len() > 0u64 {
+                    bridging_angle = other.bridge_angle
+                    bridging_area = bi_construct_anchored_polygon(area_to_be_bridge, all_anchor_segs, bspacing, bw, bridging_angle)
+                    break
+                }
+            }
+            bridging_area = orca.slice.opening_ex(bridging_area, bspacing * 0.75)
+            bridging_area = orca.slice.closing_ex(bridging_area, bspacing, bspacing)
+            if bridging_area.len() > 0u64 {
+                bridging_area = orca.slice.intersection_ex(bridging_area, limiting_area)
+                bridging_area = orca.slice.intersection_ex(bridging_area, total_fill_area)
+                bridging_area = orca.slice.diff_ex(bridging_area, total_top_area)
+            }
+            if bridging_area.len() > 0u64 {
+                expansion_area = orca.slice.diff_ex(expansion_area, bridging_area)
+            }
+            expanded_surfaces.push(BiCandidate { surface_index: cand.surface_index, new_polys: bridging_area, bridge_angle: bridging_angle })
+        }
+        cands_by_layer[lidx] = expanded_surfaces
+    }
+    // apply surfaces
+    for lidx in 0..n {
+        let has_here = cands_by_layer[lidx].len() > 0u64
+        let has_next = if lidx + 1u64 < n { cands_by_layer[lidx + 1u64].len() > 0u64 } else { false }
+        if !has_here && !has_next { continue }
+        let layer = layers[lidx]
+        let spacing = bi_solid_spacing(cfg, layer.height, lidx == 0u64)
+        let cut_from_infill: Vec<orca.geom.ExPolygon> = []
+        if has_here {
+            for ci in 0..cands_by_layer[lidx].len() {
+                let c = cands_by_layer[lidx][ci]
+                for pi in 0..c.new_polys.len() { cut_from_infill.push(c.new_polys[pi].clone()) }
+            }
+        }
+        let additional_ensuring_areas: Vec<orca.geom.ExPolygon> = []
+        if has_next {
+            for ci in 0..cands_by_layer[lidx + 1u64].len() {
+                let c = cands_by_layer[lidx + 1u64][ci]
+                let shrunk = orca.slice.offset_ex(c.new_polys, -spacing)
+                let diff = orca.slice.diff_ex(c.new_polys, shrunk)
+                for pi in 0..diff.len() { additional_ensuring_areas.push(diff[pi].clone()) }
+            }
+        }
+        // near perimeters
+        let all_fill: Vec<orca.geom.ExPolygon> = []
+        for si in 0..layer.fill_surfaces.len() { all_fill.push(layer.fill_surfaces[si].expolygon.clone()) }
+        let near_perimeters = orca.slice.diff_ex(
+            orca.slice.union_safety_offset_ex(all_fill),
+            orca.slice.offset_ex(orca.slice.union_safety_offset_ex(all_fill), -spacing)
+        )
+        let additional_ensuring = orca.slice.intersection_ex(additional_ensuring_areas, near_perimeters)
+        let internal_infills: Vec<orca.geom.ExPolygon> = []
+        let internal_solids: Vec<orca.geom.ExPolygon> = []
+        let other_surfaces: Vec<orca.slice.Surface> = []
+        for si in 0..layer.fill_surfaces.len() {
+            let s = layer.fill_surfaces[si]
+            if s.surface_type is .Internal { internal_infills.push(s.expolygon.clone()) }
+            else if s.surface_type is .InternalSolid { internal_solids.push(s.expolygon.clone()) }
+            else { other_surfaces.push(s.clone()) }
+        }
+        let new_internal_infills = orca.slice.diff_ex(
+            orca.slice.diff_ex(internal_infills, cut_from_infill),
+            additional_ensuring
+        )
+        let new_surfaces: Vec<orca.slice.Surface> = []
+        for i in 0..new_internal_infills.len() {
+            new_surfaces.push(orca.slice.Surface.new(.Internal, new_internal_infills[i].clone()))
+        }
+        if has_here {
+            for ci in 0..cands_by_layer[lidx].len() {
+                let c = cands_by_layer[lidx][ci]
+                let u = orca.slice.union_ex(c.new_polys)
+                for pi in 0..u.len() {
+                    let s = orca.slice.Surface.new(.InternalBridge, u[pi].clone())
+                    s.bridge_angle = c.bridge_angle
+                    new_surfaces.push(s)
+                }
+            }
+        }
+        let new_internal_solids = internal_solids
+        for i in 0..additional_ensuring.len() { new_internal_solids.push(additional_ensuring[i].clone()) }
+        new_internal_solids = orca.slice.diff_ex(new_internal_solids, cut_from_infill)
+        new_internal_solids = orca.slice.union_safety_offset_ex(new_internal_solids)
+        for i in 0..new_internal_solids.len() {
+            new_surfaces.push(orca.slice.Surface.new(.InternalSolid, new_internal_solids[i].clone()))
+        }
+        let nf: Vec<orca.slice.Surface> = []
+        for s in move other_surfaces { nf.push(s) }
+        for s in move new_surfaces { nf.push(s) }
+        layers[lidx].fill_surfaces = nf
+    }
+}

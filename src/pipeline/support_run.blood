@@ -1,0 +1,894 @@
+/// Support material toolpaths for the pipeline: orca.support.generate_normal
+/// (overhang detection, projection, interface layers) + rectilinear fill and
+/// sheath per SupportCommon.cpp generate_support_toolpaths.
+namespace orca.pipeline
+
+pub struct SupportGcodeLayer {
+    pub print_z: f64
+    pub height: f64
+    pub paths: Vec<orca.gcode.ExtrusionPath>
+    pub info: SupportLayerInfo
+}
+
+struct SupportWorkLayer {
+    print_z: f64
+    height: f64
+    bottom_z: f64
+    kind: u64
+    polygons: Vec<Vec<orca.core.Point>>
+    interface_polygons: Vec<Vec<orca.core.Point>>
+}
+
+pub struct SupportRunResult {
+    pub layers: Vec<SupportGcodeLayer>
+    pub volume_mm3: f64
+    pub length_mm: f64
+    pub base_length_mm: f64
+    pub interface_length_mm: f64
+    pub first_layer_length_mm: f64
+    pub warnings: Vec<str>
+}
+
+fn support_rings_to_expolys(rings: Vec<Vec<orca.core.Point>>) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    let u = orca.support.union_polys(rings.clone())
+    let norm: Vec<Vec<orca.core.Point>> = []
+    for i in 0..u.len() {
+        let r = u[i].clone()
+        let a = orca.support.ring_area(r.clone())
+        let p = r[0]
+        let depth = 0u64
+        for j in 0..u.len() {
+            if j != i && orca.support.point_in_ring(p, u[j].clone()) {
+                depth += 1u64
+            }
+        }
+        let want_pos = (depth & 1u64) == 0u64
+        if (a > 0.0) == want_pos {
+            norm.push(r)
+        } else {
+            let rev: Vec<orca.core.Point> = []
+            let n = r.len()
+            let k = 0u64
+            while k < n {
+                rev.push(r[n - 1u64 - k].clone())
+                k += 1u64
+            }
+            norm.push(rev)
+        }
+    }
+    let g = support_group_rings(norm)
+    for e in g {
+        let holes: Vec<orca.geom.Polygon> = []
+        for h in e.holes {
+            holes.push(orca.geom.Polygon { points: h.points.clone() })
+        }
+        out.push(orca.geom.ExPolygon { contour: orca.geom.Polygon { points: e.contour.points.clone() }, holes: holes })
+    }
+    out
+}
+
+fn support_to_infill_ex(e: orca.geom.ExPolygon) -> orca.infill.ExPolygon {
+    let contour = orca.infill.Polygon { points: e.contour.points.clone() }
+    let holes: Vec<orca.infill.Polygon> = []
+    for h in e.holes {
+        holes.push(orca.infill.Polygon { points: h.points.clone() })
+    }
+    orca.infill.ExPolygon { contour: contour, holes: holes }
+}
+
+fn support_rot_pt(p: orca.core.Point, angle: f64) -> orca.core.Point {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    orca.core.Point.new(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+
+fn support_ring_param(ring: Vec<orca.core.Point>, p: orca.core.Point) -> (f64, orca.core.Point) {
+    // Returns (arc length parameter of the closest point on the ring, closest point).
+    let n = ring.len()
+    let best_d = 1.0e30
+    let best_s = 0.0
+    let best_q = p
+    let acc = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0 { ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2 } else { 0.0 }
+        let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        let qx = a.x + tc * dx
+        let qy = a.y + tc * dy
+        let d = (p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy)
+        if d < best_d {
+            best_d = d
+            best_s = acc + tc * std.f64.sqrt(l2)
+            best_q = orca.core.Point.new(qx, qy)
+        }
+        acc += std.f64.sqrt(l2)
+    }
+    (best_s, best_q)
+}
+
+fn support_ring_point_at(ring: Vec<orca.core.Point>, s: f64) -> orca.core.Point {
+    let n = ring.len()
+    let acc = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        if acc + d >= s && d > 0.0 {
+            let t = (s - acc) / d
+            return orca.core.Point.new(a.x + dx * t, a.y + dy * t)
+        }
+        acc += d
+    }
+    ring[0]
+}
+
+fn support_ring_arc_legacy(ring: Vec<orca.core.Point>, p_from: orca.core.Point, p_to: orca.core.Point) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    if n < 3u64 { return out }
+    let total = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        total += support_dist(a, b)
+    }
+    let (s0, q0) = support_ring_param(ring.clone(), p_from)
+    let (s1, q1) = support_ring_param(ring.clone(), p_to)
+    let mut_fwd = s1 - s0
+    if mut_fwd < 0.0 { mut_fwd += total }
+    let mut_bwd = total - mut_fwd
+    if mut_fwd <= mut_bwd {
+        out.push(q0)
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = support_dist(a, b)
+            let seg_start = acc
+            let seg_end = acc + d
+            if seg_end > s0 && seg_start < s1 {
+                if seg_end <= s1 {
+                    out.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s1 - seg_start) / d } else { 0.0 }
+                    out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc = seg_end
+        }
+    } else {
+        let tmp: Vec<orca.core.Point> = []
+        tmp.push(q1)
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = support_dist(a, b)
+            let seg_start = acc
+            let seg_end = acc + d
+            if seg_end > s1 && seg_start < s0 {
+                if seg_end <= s0 {
+                    tmp.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s0 - seg_start) / d } else { 0.0 }
+                    tmp.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc = seg_end
+        }
+        let j = tmp.len()
+        while j > 0u64 {
+            out.push(tmp[j - 1u64].clone())
+            j = j - 1u64
+        }
+    }
+    out
+}
+
+fn support_ring_arc_forward(ring: Vec<orca.core.Point>, s_start: f64, s_end: f64, q_start: orca.core.Point) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    out.push(q_start)
+    let wraps = s_end < s_start - 1.0e-12
+    if !wraps {
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = support_dist(a, b)
+            let seg_start = acc
+            let seg_end = acc + d
+            if seg_end > s_start && seg_start < s_end {
+                if seg_end <= s_end {
+                    out.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s_end - seg_start) / d } else { 0.0 }
+                    out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc = seg_end
+        }
+    } else {
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = support_dist(a, b)
+            let seg_end = acc + d
+            if seg_end > s_start {
+                out.push(b.clone())
+            }
+            acc = seg_end
+        }
+        let acc2 = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = support_dist(a, b)
+            let seg_start = acc2
+            let seg_end = acc2 + d
+            if seg_start < s_end {
+                if seg_end <= s_end {
+                    out.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s_end - seg_start) / d } else { 0.0 }
+                    out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc2 = seg_end
+        }
+    }
+    out
+}
+
+/// Shorter arc along a closed ring from p_from to p_to.
+fn support_ring_arc(ring: Vec<orca.core.Point>, p_from: orca.core.Point, p_to: orca.core.Point) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    if n < 3u64 { return out }
+    let total = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        total += support_dist(a, b)
+    }
+    let (s0, q0) = support_ring_param(ring.clone(), p_from)
+    let (s1, q1) = support_ring_param(ring.clone(), p_to)
+    let mut_fwd = s1 - s0
+    if mut_fwd < 0.0 { mut_fwd += total }
+    let mut_bwd = total - mut_fwd
+    if mut_fwd <= mut_bwd {
+        support_ring_arc_forward(ring, s0, s1, q0)
+    } else {
+        let tmp = support_ring_arc_forward(ring, s1, s0, q1)
+        let j = tmp.len()
+        while j > 0u64 {
+            out.push(tmp[j - 1u64].clone())
+            j = j - 1u64
+        }
+        out
+    }
+}
+
+fn support_trim_arc_start(arc: Vec<orca.core.Point>, dist: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = arc.len()
+    if n < 2u64 { return arc.clone() }
+    let rem = dist
+    let i = 0u64
+    while i + 1 < n {
+        let a = arc[i]
+        let b = arc[i + 1u64]
+        let d = support_dist(a, b)
+        if rem <= 0.0 {
+            out.push(a.clone())
+            for j in i + 1u64..n { out.push(arc[j].clone()) }
+            return out
+        }
+        if d > rem {
+            let t = rem / d
+            out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            for j in i + 1u64..n { out.push(arc[j].clone()) }
+            return out
+        }
+        rem -= d
+        i += 1u64
+    }
+    out
+}
+
+fn support_trim_arc_end(arc: Vec<orca.core.Point>, dist: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = arc.len()
+    if n < 2u64 { return arc.clone() }
+    let rem = dist
+    let i = n - 1u64
+    while i > 0u64 {
+        let a = arc[i - 1u64]
+        let b = arc[i]
+        let d = support_dist(a, b)
+        if rem <= 0.0 {
+            for j in 0..i + 1u64 { out.push(arc[j].clone()) }
+            return out
+        }
+        if d > rem {
+            let t = rem / d
+            for j in 0..i { out.push(arc[j].clone()) }
+            out.push(orca.core.Point.new(b.x + (a.x - b.x) * t, b.y + (a.y - b.y) * t))
+            return out
+        }
+        rem -= d
+        i -= 1u64
+    }
+    out
+}
+
+fn support_arc_cost(arc: Vec<orca.core.Point>, p0: orca.core.Point, p1: orca.core.Point) -> f64 {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let l = std.f64.sqrt(dx * dx + dy * dy)
+    if l < 1.0e-12 { return 0.0 }
+    let dmax = 0.0
+    for q in arc {
+        let d = std.f64.abs((q.x - p0.x) * dy - (q.y - p0.y) * dx) / l
+        if d > dmax { dmax = d }
+    }
+    dmax
+}
+
+/// Support fill: rectilinear lines aligned to the object bbox center, clipped to
+/// the inner offset boundary, connected into zigzag polylines per island and
+/// per interval band (FillSupportBase / connect_base_support). Base layers
+/// extend the first/last line ends to offset(-0.05*spacing); interface layers
+/// add boundary arcs along the inner contour for the first and last lines.
+fn support_group_rings(rings: Vec<Vec<orca.core.Point>>) -> Vec<orca.infill.ExPolygon> {
+    let out: Vec<orca.infill.ExPolygon> = []
+    for r in rings.clone() {
+        if r.len() < 3u64 { continue }
+        if orca.support.ring_area(r.clone()) > 0.0 {
+            let holes: Vec<orca.infill.Polygon> = []
+            out.push(orca.infill.ExPolygon { contour: orca.infill.Polygon { points: r.clone() }, holes: holes })
+        }
+    }
+    for r in rings {
+        if r.len() < 3u64 { continue }
+        if orca.support.ring_area(r.clone()) < 0.0 {
+            let p = r[0]
+            for k in 0..out.len() {
+                if orca.support.point_in_ring(p, out[k].contour.points.clone()) {
+                    out[k].holes.push(orca.infill.Polygon { points: r.clone() })
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn support_find_ring(rings: Vec<Vec<orca.core.Point>>, p: orca.core.Point) -> u64 {
+    let best = 0u64
+    let best_d = 1.0e30
+    for i in 0..rings.len() {
+        let (_, q) = support_ring_param(rings[i].clone(), p)
+        let dx = p.x - q.x
+        let dy = p.y - q.y
+        let d = dx * dx + dy * dy
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best
+}
+
+fn support_append_arc(mut pts: Vec<orca.core.Point>, rings: Vec<Vec<orca.core.Point>>, p_from: orca.core.Point, p_to: orca.core.Point, wrap_fix: bool) -> () {
+    if rings.len() == 0u64 { return }
+    let ri = support_find_ring(rings.clone(), p_from)
+    let ri2 = support_find_ring(rings.clone(), p_to)
+    if ri != ri2 { return }
+    let arc = if wrap_fix { support_ring_arc(rings[ri].clone(), p_from, p_to) } else { support_ring_arc_legacy(rings[ri].clone(), p_from, p_to) }
+    for k in 0..arc.len() {
+        let q = arc[k]
+        let n = pts.len()
+        if n > 0u64 {
+            let last = pts[n - 1u64]
+            let dx = q.x - last.x
+            let dy = q.y - last.y
+            if dx * dx + dy * dy < 1.0e-12 { continue }
+        }
+        pts.push(q)
+    }
+}
+
+
+/// Support fill: rectilinear lines aligned to the object bbox center, clipped to
+/// the inner offset boundary, connected into zigzag polylines per island and
+/// per interval band. Consecutive lines are joined along the boundary contour
+/// (shorter arc), matching Fill::connect_base_support. Base layers extend the
+/// first/last line ends to offset(-0.05*spacing).
+fn support_fill_zigzag(exps: Vec<orca.geom.ExPolygon>, filler_spacing: f64, density: f64, angle: f64, object_bbox: orca.core.BBox, print_z: f64, layer_height: f64, resolution: f64, extend_ends: bool, boundary_arches: bool) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    if density <= 0.0 || exps.len() == 0u64 { return out }
+    let mut_angle = angle + PIPE_PI * 0.5
+    let refpt = orca.infill.bbox_center(object_bbox)
+    let ref_r = support_rot_pt(refpt, -mut_angle)
+    let mut_spacing = filler_spacing / density
+    for i in 0..exps.len() {
+        let ex = support_to_infill_ex(exps[i].clone())
+        let rot_ex = ex.clone()
+        rot_ex.rotate(-mut_angle)
+        let rot_rings: Vec<Vec<orca.core.Point>> = []
+        rot_rings.push(rot_ex.contour.points.clone())
+        for h in rot_ex.holes { rot_rings.push(h.points.clone()) }
+        let inner_rings = orca.support.offset_polys(rot_rings.clone(), -0.5 * filler_spacing, .Miter, 3.0)
+        if inner_rings.len() == 0u64 { continue }
+        let mut_ex_area = 0.0
+        let mut_ex_per = 0.0
+        for rr in rot_rings.clone() {
+            mut_ex_area += orca.support.ring_area(rr.clone())
+            mut_ex_per += orca.support.ring_length(rr.clone())
+        }
+        let ex_width = if mut_ex_per > 0.0 { 2.0 * mut_ex_area / mut_ex_per } else { 0.0 }
+        let use_arches = boundary_arches && ex_width >= 0.5
+        let outer_rings = orca.support.offset_polys(rot_rings.clone(), -0.05 * filler_spacing, .Miter, 3.0)
+        let inner_exps = support_group_rings(inner_rings.clone())
+        let outer_exps = support_group_rings(outer_rings.clone())
+        let bbox_src = rot_ex.bbox()
+        let aligned_x = orca.infill.align_to_grid_base(bbox_src.min.x, mut_spacing, ref_r.x)
+        let bx0 = if aligned_x < bbox_src.min.x { aligned_x } else { bbox_src.min.x }
+        let x_min = bbox_src.min.x + filler_spacing + 1.0e-9
+        let x_max = bbox_src.max.x - filler_spacing - 1.0e-9
+        for ei in 0..inner_exps.len() {
+            let inner = inner_exps[ei].clone()
+            let xs: Vec<f64> = []
+            let line_ivs: Vec<Vec<(f64, f64)>> = []
+            let x = bx0
+            let guard = 0u64
+            while x <= bbox_src.max.x + 1.0e-9 && guard < 200000u64 {
+                guard += 1u64
+                if x >= x_min && x <= x_max {
+                    let ivs = orca.infill.vertical_intervals(x, inner.clone())
+                    if ivs.len() > 0u64 {
+                        xs.push(x)
+                        line_ivs.push(ivs)
+                    }
+                }
+                x += mut_spacing
+            }
+            let nl = xs.len()
+            if nl == 0u64 { continue }
+            let mut_max_iv = 0u64
+            for k in 0..nl {
+                if line_ivs[k].len() > mut_max_iv { mut_max_iv = line_ivs[k].len() }
+            }
+            let mut_prev_end = orca.core.Point.new(0.0, 0.0)
+            let mut_has_prev = false
+            for j in 0..mut_max_iv {
+                let seg_x: Vec<f64> = []
+                let seg_y0: Vec<f64> = []
+                let seg_y1: Vec<f64> = []
+                for k in 0..nl {
+                    if line_ivs[k].len() > j {
+                        let iv = line_ivs[k][j]
+                        seg_x.push(xs[k])
+                        seg_y0.push(iv.0)
+                        seg_y1.push(iv.1)
+                    }
+                }
+                let ns = seg_x.len()
+                if ns == 0u64 { continue }
+                let pts: Vec<orca.core.Point> = []
+                let mut_flip = false
+                if use_arches && ns > 0u64 {
+                    let p0 = orca.core.Point.new(seg_x[0], seg_y0[0])
+                    let p1 = orca.core.Point.new(seg_x[0], seg_y1[0])
+                    let r0 = support_find_ring(inner_rings.clone(), p0)
+                    let r1 = support_find_ring(inner_rings.clone(), p1)
+                    if r0 == r1 {
+                        let arc = support_ring_arc(inner_rings[r0].clone(), p0, p1)
+                        if support_arc_cost(arc.clone(), p0, p1) <= 0.65 {
+                            let trimmed = support_trim_arc_start(arc, 0.5 * filler_spacing)
+                            for q in trimmed { pts.push(q) }
+                            mut_flip = true
+                        }
+                    }
+                }
+                if mut_has_prev {
+                    let p_start = if mut_flip { orca.core.Point.new(seg_x[0], seg_y1[0]) } else { orca.core.Point.new(seg_x[0], seg_y0[0]) }
+                    support_append_arc(mut pts, inner_rings.clone(), mut_prev_end, p_start, boundary_arches)
+                }
+                for k in 0..ns {
+                    let xk = seg_x[k]
+                    let ya = seg_y0[k]
+                    let yb = seg_y1[k]
+                    let even = (k & 1u64) == 0u64
+                    let fwd = if mut_flip { !even } else { even }
+                    let p0 = if fwd { orca.core.Point.new(xk, ya) } else { orca.core.Point.new(xk, yb) }
+                    let p1 = if fwd { orca.core.Point.new(xk, yb) } else { orca.core.Point.new(xk, ya) }
+                    if k > 0u64 {
+                        support_append_arc(mut pts, inner_rings.clone(), pts[pts.len() - 1u64], p0, boundary_arches)
+                    }
+                    let n = pts.len()
+                    if n == 0u64 {
+                        pts.push(p0)
+                    } else {
+                        let last = pts[n - 1u64]
+                        let dx = p0.x - last.x
+                        let dy = p0.y - last.y
+                        if dx * dx + dy * dy > 1.0e-12 { pts.push(p0) }
+                    }
+                    pts.push(p1)
+                }
+                if use_arches && ns > 0u64 && pts.len() >= 2u64 {
+                    let last = ns - 1u64
+                    let even = (last & 1u64) == 0u64
+                    let fwd = if mut_flip { !even } else { even }
+                    let p_end = if fwd { orca.core.Point.new(seg_x[last], seg_y1[last]) } else { orca.core.Point.new(seg_x[last], seg_y0[last]) }
+                    let p_other = if fwd { orca.core.Point.new(seg_x[last], seg_y0[last]) } else { orca.core.Point.new(seg_x[last], seg_y1[last]) }
+                    let r0 = support_find_ring(inner_rings.clone(), p_end)
+                    let r1 = support_find_ring(inner_rings.clone(), p_other)
+                    if r0 == r1 {
+                        let arc = support_ring_arc(inner_rings[r0].clone(), p_end, p_other)
+                        if support_arc_cost(arc.clone(), p_end, p_other) <= 0.65 {
+                        let trimmed = support_trim_arc_end(arc, 0.5 * filler_spacing)
+                        for q in trimmed {
+                            let n = pts.len()
+                            if n > 0u64 {
+                                let lp = pts[n - 1u64]
+                                let dx = q.x - lp.x
+                                let dy = q.y - lp.y
+                                if dx * dx + dy * dy < 1.0e-12 { continue }
+                            }
+                            pts.push(q)
+                        }
+                        }
+                    }
+                }
+                // Extend the start/end of the first/last band to offset(-0.05*spacing).
+                if extend_ends && outer_exps.len() > 0u64 && pts.len() >= 2u64 {
+                    let outer = outer_exps[0].clone()
+                    let p_first = pts[0]
+                    let rf = support_find_ring(inner_rings.clone(), p_first)
+                    if orca.support.ring_area(inner_rings[rf].clone()) > 0.0 {
+                        let ivf = orca.infill.vertical_intervals(p_first.x, outer.clone())
+                        for iv in ivf {
+                            if p_first.y >= iv.0 - 1.0e-6 && p_first.y <= iv.1 + 1.0e-6 {
+                                if (p_first.y - seg_y0[0]).abs() <= (p_first.y - seg_y1[0]).abs() {
+                                    pts[0] = orca.core.Point.new(p_first.x, iv.0)
+                                } else {
+                                    pts[0] = orca.core.Point.new(p_first.x, iv.1)
+                                }
+                                break
+                            }
+                        }
+                    }
+                    let p_last = pts[pts.len() - 1u64]
+                    let rl = support_find_ring(inner_rings.clone(), p_last)
+                    if orca.support.ring_area(inner_rings[rl].clone()) > 0.0 {
+                        let last_k = ns - 1u64
+                        let ivl = orca.infill.vertical_intervals(p_last.x, outer.clone())
+                        for iv in ivl {
+                            if p_last.y >= iv.0 - 1.0e-6 && p_last.y <= iv.1 + 1.0e-6 {
+                                if (p_last.y - seg_y0[last_k]).abs() <= (p_last.y - seg_y1[last_k]).abs() {
+                                    pts[pts.len() - 1u64] = orca.core.Point.new(p_last.x, iv.0)
+                                } else {
+                                    pts[pts.len() - 1u64] = orca.core.Point.new(p_last.x, iv.1)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                let world: Vec<orca.core.Point> = []
+                for k in 0..pts.len() { world.push(support_rot_pt(pts[k], mut_angle)) }
+                out.push(world)
+                mut_prev_end = pts[pts.len() - 1u64]
+                mut_has_prev = true
+            }
+        }
+    }
+    out
+}
+
+fn support_dist(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Polyline::clip_end: shorten a closed ring (first point repeated at end) by
+/// `clip` mm from its end.
+fn support_clip_end(pts: Vec<orca.core.Point>, clip: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = pts.len()
+    if n < 2u64 { return out }
+    if clip <= 0.0 {
+        for i in 0..n { out.push(pts[i].clone()) }
+        return out
+    }
+    let total = 0.0
+    for i in 1..n { total += support_dist(pts[i - 1u64], pts[i]) }
+    if clip >= total { return out }
+    let target = total - clip
+    let acc = 0.0
+    out.push(pts[0].clone())
+    for k in 1..n {
+        let a = pts[k - 1u64]
+        let b = pts[k]
+        let d = support_dist(a, b)
+        if acc + d >= target {
+            let t = if d > 0.0 { (target - acc) / d } else { 0.0 }
+            out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            return out
+        }
+        acc += d
+        out.push(b.clone())
+    }
+    out
+}
+
+fn support_sheath_paths(sheath_poly: Vec<orca.geom.ExPolygon>, clip: f64, width: f64, height: f64, speed: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    for ei in 0..sheath_poly.len() {
+        let e = sheath_poly[ei].clone()
+        // Contour: CCW closed ring, clipped at the end.
+        let c = e.contour.points.clone()
+        if c.len() >= 3u64 {
+            let ring: Vec<orca.core.Point> = []
+            for i in 0..c.len() { ring.push(c[i].clone()) }
+            ring.push(c[0].clone())
+            let clipped = support_clip_end(ring, clip)
+            if clipped.len() >= 2u64 {
+                let pts: Vec<orca.gcode.PathPoint> = []
+                for i in 0..clipped.len() { pts.push(orca.gcode.PathPoint { x: clipped[i].x, y: clipped[i].y }) }
+                out.push(orca.gcode.ExtrusionPath { role: .SupportMaterial, points: pts, closed: false, width: width, height: height, speed: speed })
+            }
+        }
+        // Holes: reversed so all contours are CCW, then clipped.
+        for hi in 0..e.holes.len() {
+            let h = e.holes[hi].points.clone()
+            if h.len() >= 3u64 {
+                let ring: Vec<orca.core.Point> = []
+                let k = h.len()
+                let i = k
+                while i > 0u64 {
+                    ring.push(h[i - 1u64].clone())
+                    i = i - 1u64
+                }
+                ring.push(h[k - 1u64].clone())
+                let clipped = support_clip_end(ring, clip)
+                if clipped.len() >= 2u64 {
+                    let pts: Vec<orca.gcode.PathPoint> = []
+                    for i in 0..clipped.len() { pts.push(orca.gcode.PathPoint { x: clipped[i].x, y: clipped[i].y }) }
+                    out.push(orca.gcode.ExtrusionPath { role: .SupportMaterial, points: pts, closed: false, width: width, height: height, speed: speed })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn support_path_length(path: orca.gcode.ExtrusionPath) -> f64 {
+    let n = path.points.len()
+    if n < 2u64 { return 0.0 }
+    let total = 0.0
+    for i in 1..n {
+        let a = path.points[i - 1u64]
+        let b = path.points[i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        total += std.f64.sqrt(dx * dx + dy * dy)
+    }
+    if path.closed {
+        let a = path.points[n - 1u64]
+        let b = path.points[0]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        total += std.f64.sqrt(dx * dx + dy * dy)
+    }
+    total
+}
+
+fn support_path_volume(path: orca.gcode.ExtrusionPath, flow_ratio: f64) -> f64 {
+    let area = path.height * (path.width - path.height * (1.0 - 0.25 * PIPE_PI))
+    support_path_length(path) * area * flow_ratio
+}
+
+fn support_make_paths(polylines: Vec<Vec<orca.core.Point>>, role: orca.gcode.ExtrusionRole, width: f64, height: f64, speed: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    for i in 0..polylines.len() {
+        let pl = polylines[i]
+        if pl.len() < 2u64 { continue }
+        let pts: Vec<orca.gcode.PathPoint> = []
+        for k in 0..pl.len() { pts.push(orca.gcode.PathPoint { x: pl[k].x, y: pl[k].y }) }
+        out.push(orca.gcode.ExtrusionPath { role: role, points: pts, closed: false, width: width, height: height, speed: speed })
+    }
+    out
+}
+
+/// Convert object layer slices (ExPolygons) to the ring list expected by
+/// orca.support.generate_normal.
+fn slices_to_support_layers(slices: Vec<Vec<orca.geom.ExPolygon>>) -> Vec<Vec<Vec<orca.core.Point>>> {
+    let out: Vec<Vec<Vec<orca.core.Point>>> = []
+    for i in 0..slices.len() {
+        let rings: Vec<Vec<orca.core.Point>> = []
+        let layer = slices[i]
+        for ei in 0..layer.len() {
+            let e = layer[ei]
+            if e.contour.points.len() >= 3u64 {
+                rings.push(e.contour.points.clone())
+            }
+            for hi in 0..e.holes.len() {
+                if e.holes[hi].points.len() >= 3u64 {
+                    rings.push(e.holes[hi].points.clone())
+                }
+            }
+        }
+        out.push(rings)
+    }
+    out
+}
+
+/// Generate support layers and toolpaths for the given object layer slices.
+pub fn generate_support(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon>>, object_bbox: orca.core.BBox) -> SupportRunResult {
+    let warnings: Vec<str> = []
+    let layers: Vec<SupportGcodeLayer> = []
+    if !cfg.enable_support {
+        return SupportRunResult { layers: layers, volume_mm3: 0.0, length_mm: 0.0, base_length_mm: 0.0, interface_length_mm: 0.0, first_layer_length_mm: 0.0, warnings: warnings }
+    }
+    let is_tree = std.text.starts_with(cfg.support_type, "tree") || cfg.support_style == "tree" || cfg.support_style == "organic" || cfg.support_style == "default"
+    let p = cfg.support_params
+    let support_layers = slices_to_support_layers(slices)
+    let res = if is_tree { orca.support.generate_tree(support_layers, p) } else { orca.support.generate_normal(support_layers, p) }
+    let first_flow = p.first_layer_flow()
+    let base_flow0 = p.support_flow()
+    let interface_flow0 = p.interface_flow()
+    let support_density = p.support_density()
+    let top_interface_density = p.top_interface_density()
+    let bottom_interface_density = p.bottom_interface_density()
+    let base_angle = p.base_angle()
+    let interface_angle = p.interface_angle()
+    let raft_density = p.raft_first_layer_density
+    let first_speed = cfg.initial_layer_infill_speed
+    let path_volume = 0.0
+    // Merge same-print_z interface layers (top contact + top interface) into one
+    // interface layer when their heights match, matching SupportCommon.cpp
+    // SupportGeneratorLayerExtruded::could_merge / merge (union of polygons).
+    let work: Vec<SupportWorkLayer> = []
+    for i in 0..res.layers.len() {
+        let l = res.layers[i].clone()
+        let is_iface = l.kind != 0u64 && l.kind != 5u64
+        if !is_iface {
+            work.push(SupportWorkLayer { print_z: l.print_z, height: l.height, bottom_z: l.bottom_z, kind: l.kind, polygons: l.polygons.clone(), interface_polygons: l.interface_polygons.clone() })
+            continue
+        }
+        let ip = if l.kind == 1u64 { l.polygons.clone() } else if l.interface_polygons.len() > 0u64 { l.interface_polygons.clone() } else { l.polygons.clone() }
+        let found: i64 = -1
+        for k in 0..work.len() {
+            if work[k].kind != 0u64 && work[k].kind != 5u64 && (work[k].print_z - l.print_z).abs() < 1.0e-6 && (work[k].height - l.height).abs() < 1.0e-6 {
+                found = k.to_i64()
+                break
+            }
+        }
+        if found < 0 {
+            work.push(SupportWorkLayer { print_z: l.print_z, height: l.height, bottom_z: l.bottom_z, kind: l.kind, polygons: l.polygons.clone(), interface_polygons: ip })
+        } else {
+            let k = found.to_u64()
+            let merged: Vec<Vec<orca.core.Point>> = []
+            for r in work[k].interface_polygons.clone() { merged.push(r.clone()) }
+            for r in ip { merged.push(r.clone()) }
+            work[k].interface_polygons = orca.support.union_polys(merged)
+            let merged_p: Vec<Vec<orca.core.Point>> = []
+            for r in work[k].polygons.clone() { merged_p.push(r.clone()) }
+            for r in l.polygons.clone() { merged_p.push(r.clone()) }
+            work[k].polygons = orca.support.union_polys(merged_p)
+            if l.kind == 1u64 { work[k].kind = 1u64 }
+        }
+    }
+    for i in 0..work.len() {
+        let l = work[i].clone()
+        let is_interface = l.kind != 0u64 && l.kind != 5u64
+        let rings = if is_interface { l.interface_polygons.clone() } else { l.polygons.clone() }
+        let exps = support_rings_to_expolys(rings)
+        let paths: Vec<orca.gcode.ExtrusionPath> = []
+        if exps.len() > 0u64 {
+            if is_interface {
+                let flow = interface_flow0.with_height(l.height)
+                let density = if l.kind == 3u64 || l.kind == 4u64 { bottom_interface_density } else { top_interface_density }
+                let pls = support_fill_zigzag(exps, interface_flow0.spacing(), density, interface_angle, object_bbox, l.print_z, l.height, cfg.resolution, false, true)
+                let ps = support_make_paths(pls, .SupportMaterialInterface, flow.width, flow.height, cfg.support_interface_speed)
+                for k in 0..ps.len() { paths.push(ps[k].clone()) }
+            } else {
+                let first = l.bottom_z < 1.0e-9
+                let flow = if first { first_flow.clone() } else { base_flow0.with_height(l.height) }
+                let filler_spacing = if first { first_flow.spacing() } else { base_flow0.spacing() }
+                let density = if l.kind == 5u64 { if first { raft_density } else { 1.0 } } else if first { raft_density } else { support_density }
+                let angle = if first { base_angle + PIPE_PI * 0.5 } else { base_angle }
+                let speed = if first { first_speed } else { cfg.support_speed }
+                let mut_sheath_poly: Vec<orca.geom.ExPolygon> = []
+                let mut_fill_ex: Vec<orca.geom.ExPolygon> = []
+                if l.kind == 5u64 {
+                    let sheath_rings0 = orca.support.offset_polys(rings.clone(), 0.0001, .Miter, 3.0)
+                    let sheath_rings1 = orca.support.offset_polys(sheath_rings0, -(0.0001 + 0.5 * flow.width), .Miter, 3.0)
+                    let sheath_rings: Vec<Vec<orca.core.Point>> = []
+                    for r in sheath_rings1 {
+                        if orca.support.ring_length(r.clone()) <= 100000.0 { sheath_rings.push(r.clone()) }
+                    }
+                    mut_sheath_poly = support_rings_to_expolys(sheath_rings.clone())
+                    let fill_rings0 = orca.support.offset_polys(sheath_rings, -0.4 * flow.spacing(), .Miter, 3.0)
+                    let fill_rings: Vec<Vec<orca.core.Point>> = []
+                    for r in fill_rings0 {
+                        if orca.support.ring_length(r.clone()) <= 100000.0 { fill_rings.push(r.clone()) }
+                    }
+                    mut_fill_ex = support_rings_to_expolys(fill_rings)
+                } else {
+                    mut_sheath_poly = orca.slice.closing_ex(exps.clone(), 0.0001, 0.0001 + 0.5 * flow.width)
+                    mut_fill_ex = orca.slice.offset_ex(mut_sheath_poly.clone(), -0.4 * flow.spacing())
+                    let mut_need_fb = mut_sheath_poly.len() == 0u64 || mut_fill_ex.len() == 0u64
+                    if !mut_need_fb {
+                        let has_hole = false
+                        for r in rings.clone() {
+                            if orca.support.ring_area(r.clone()) < -1.0 { has_hole = true }
+                        }
+                        if has_hole {
+                            let out_holes = 0u64
+                            for e in mut_sheath_poly.clone() { out_holes += e.holes.len() }
+                            if out_holes == 0u64 { mut_need_fb = true }
+                        }
+                    }
+                    if mut_need_fb {
+                        let sheath_rings0 = orca.support.offset_polys(rings.clone(), -0.5 * flow.width, .Miter, 3.0)
+                        let sheath_rings: Vec<Vec<orca.core.Point>> = []
+                        for r in sheath_rings0 {
+                            if orca.support.ring_length(r.clone()) <= 100000.0 { sheath_rings.push(r.clone()) }
+                        }
+                        mut_sheath_poly = support_rings_to_expolys(sheath_rings.clone())
+                        let fill_rings0 = orca.support.offset_polys(sheath_rings, -0.4 * flow.spacing(), .Miter, 3.0)
+                        let fill_rings: Vec<Vec<orca.core.Point>> = []
+                        for r in fill_rings0 {
+                            if orca.support.ring_length(r.clone()) <= 100000.0 { fill_rings.push(r.clone()) }
+                        }
+                        mut_fill_ex = support_rings_to_expolys(fill_rings)
+                    }
+                }
+                let clip = flow.spacing() * 0.15
+                let sheath = support_sheath_paths(mut_sheath_poly.clone(), clip, flow.width, flow.height, speed)
+                let pls = support_fill_zigzag(mut_fill_ex.clone(), filler_spacing, density, angle, object_bbox, l.print_z, l.height, cfg.resolution, true, false)
+                let fill_paths = support_make_paths(pls, .SupportMaterial, flow.width, flow.height, speed)
+                if first {
+                    for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
+                    for k in 0..fill_paths.len() { paths.push(fill_paths[k].clone()) }
+                } else {
+                    for k in 0..fill_paths.len() { paths.push(fill_paths[k].clone()) }
+                    for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
+                }
+            }
+        }
+        for pi in 0..paths.len() { path_volume += support_path_volume(paths[pi].clone(), cfg.filament_flow_ratio) }
+        let info = SupportLayerInfo {
+            print_z: l.print_z
+            height: l.height
+            bottom_z: l.bottom_z
+            kind: l.kind
+            polygons: l.polygons.clone()
+            interface_polygons: l.interface_polygons.clone()
+        }
+        layers.push(SupportGcodeLayer { print_z: l.print_z, height: l.height, paths: paths, info: info })
+    }
+    SupportRunResult {
+        layers: layers
+        volume_mm3: path_volume
+        length_mm: res.length_mm
+        base_length_mm: res.base_length_mm
+        interface_length_mm: res.interface_length_mm
+        first_layer_length_mm: res.first_layer_length_mm
+        warnings: warnings
+    }
+}

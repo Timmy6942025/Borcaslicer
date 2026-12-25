@@ -1,0 +1,729 @@
+/// Extrusion entities, Flow, variable-width gap fill paths and the greedy
+/// chaining from libslic3r (ExtrusionEntity.cpp, Flow.cpp, VariableWidth.cpp,
+/// ShortestPath.cpp).
+namespace orca.slice
+
+priv const FLOW_PI: f64 = 3.141592653589793238
+priv const BRIDGE_EXTRA_SPACING: f64 = 0.05
+
+@derive(Copy, Eq)
+pub enum ExtrusionRole {
+    None
+    Perimeter
+    ExternalPerimeter
+    OverhangPerimeter
+    InternalInfill
+    SolidInfill
+    TopSolidInfill
+    BottomSurface
+    Ironing
+    BridgeInfill
+    InternalBridgeInfill
+    GapFill
+    Skirt
+    Brim
+    SupportMaterial
+    SupportMaterialInterface
+    SupportTransition
+    WipeTower
+    Custom
+    Mixed
+}
+
+pub fn is_perimeter(role: ExtrusionRole) -> bool {
+    role is .Perimeter || role is .ExternalPerimeter || role is .OverhangPerimeter
+}
+
+pub fn is_external_perimeter(role: ExtrusionRole) -> bool {
+    role is .ExternalPerimeter
+}
+
+pub fn is_infill(role: ExtrusionRole) -> bool {
+    role is .BridgeInfill || role is .InternalBridgeInfill || role is .InternalInfill || role is .SolidInfill ||
+        role is .TopSolidInfill || role is .BottomSurface || role is .Ironing
+}
+
+pub fn is_solid_infill(role: ExtrusionRole) -> bool {
+    role is .BridgeInfill || role is .InternalBridgeInfill || role is .SolidInfill || role is .TopSolidInfill ||
+        role is .BottomSurface
+}
+
+pub fn is_bridge(role: ExtrusionRole) -> bool {
+    role is .BridgeInfill || role is .InternalBridgeInfill || role is .OverhangPerimeter
+}
+
+@derive(Copy, Eq)
+pub enum ExtrusionLoopRole {
+    Default
+    Hole
+    Internal
+    Skirt
+}
+
+// ---------------------------------------------------------------------------
+// Flow (Flow.hpp / Flow.cpp)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Flow {
+    pub width: f64
+    pub height: f64
+    pub spacing: f64
+    pub nozzle_diameter: f64
+    pub bridge: bool
+}
+
+pub fn Flow.new(width: f64, height: f64, nozzle_diameter: f64) -> Flow {
+    let spacing = width - height * (1.0 - 0.25 * FLOW_PI)
+    Flow { width: width, height: height, spacing: spacing, nozzle_diameter: nozzle_diameter, bridge: false }
+}
+
+pub fn Flow.bridging_flow(dmr: f64, nozzle_diameter: f64) -> Flow {
+    Flow { width: dmr, height: dmr, spacing: dmr + BRIDGE_EXTRA_SPACING, nozzle_diameter: nozzle_diameter, bridge: true }
+}
+
+pub fn Flow.with_width(f: Flow, width: f64) -> Flow {
+    let spacing = width - f.height * (1.0 - 0.25 * FLOW_PI)
+    Flow { width: width, height: f.height, spacing: spacing, nozzle_diameter: f.nozzle_diameter, bridge: f.bridge }
+}
+
+pub fn Flow.with_height(f: Flow, height: f64) -> Flow {
+    let spacing = f.width - height * (1.0 - 0.25 * FLOW_PI)
+    Flow { width: f.width, height: height, spacing: spacing, nozzle_diameter: f.nozzle_diameter, bridge: f.bridge }
+}
+
+pub fn Flow.mm3_per_mm(f: Flow) -> f64 {
+    if f.bridge {
+        f.width * f.width * 0.25 * FLOW_PI
+    } else {
+        f.height * (f.width - f.height * (1.0 - 0.25 * FLOW_PI))
+    }
+}
+
+/// Flow::with_spacing: adjust width for a new spacing, keeping the cross
+/// section model (rounded rectangle for normal flows, diameter for bridges).
+pub fn Flow.with_spacing(f: Flow, new_spacing: f64) -> Flow {
+    if f.bridge {
+        let gap = f.spacing - f.width
+        let d = new_spacing - gap
+        Flow { width: d, height: d, spacing: new_spacing, nozzle_diameter: f.nozzle_diameter, bridge: true }
+    } else {
+        let w = f.width + new_spacing - f.spacing
+        Flow { width: w, height: f.height, spacing: new_spacing, nozzle_diameter: f.nozzle_diameter, bridge: false }
+    }
+}
+
+/// Flow::with_cross_section: reach the prescribed cross section area while
+/// maintaining the extrusion spacing.
+pub fn Flow.with_cross_section(f: Flow, area_new: f64) -> Flow {
+    let area = f.mm3_per_mm()
+    if area_new > area + 1.0e-9 {
+        let new_full_spacing = area_new / f.height
+        if new_full_spacing > f.spacing {
+            let height = area_new / f.spacing
+            let w = f.spacing + height * (1.0 - 0.25 * FLOW_PI)
+            return Flow.new(w, height, f.nozzle_diameter)
+        }
+        let w = area / f.height + f.height * (1.0 - 0.25 * FLOW_PI)
+        return f.with_width(w)
+    }
+    if area_new < area - 1.0e-9 {
+        let width_new = f.width - (area - area_new) / f.height
+        if width_new > f.height {
+            return f.with_width(width_new)
+        }
+        let dmr = 2.0 * (area_new / FLOW_PI).sqrt()
+        return Flow { width: dmr, height: dmr, spacing: f.spacing, nozzle_diameter: f.nozzle_diameter, bridge: false }
+    }
+    f
+}
+
+pub fn Flow.with_flow_ratio(f: Flow, ratio: f64) -> Flow {
+    f.with_cross_section(f.mm3_per_mm() * ratio)
+}
+
+// ---------------------------------------------------------------------------
+// Extrusion entities
+// ---------------------------------------------------------------------------
+
+pub struct ExtrusionPath {
+    pub role: ExtrusionRole
+    pub points: Vec<orca.core.Point>
+    pub mm3_per_mm: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn ExtrusionPath.new(role: ExtrusionRole) -> ExtrusionPath {
+    ExtrusionPath { role: role, points: [], mm3_per_mm: 0.0, width: 0.0, height: 0.0 }
+}
+
+pub fn ExtrusionPath.first_point(p: ExtrusionPath) -> orca.core.Point {
+    p.points[0]
+}
+
+pub fn ExtrusionPath.last_point(p: ExtrusionPath) -> orca.core.Point {
+    p.points[p.points.len() - 1u64]
+}
+
+pub fn ExtrusionPath.length(p: ExtrusionPath) -> f64 {
+    polyline_length(p.points)
+}
+
+pub fn ExtrusionPath.total_volume(p: ExtrusionPath) -> f64 {
+    p.length() * p.mm3_per_mm
+}
+
+pub fn ExtrusionPath.reverse(mut p: ExtrusionPath) {
+    p.points.reverse()
+}
+
+pub struct ExtrusionLoop {
+    pub paths: Vec<ExtrusionPath>
+    pub loop_role: ExtrusionLoopRole
+    pub inset_idx: i64
+}
+
+pub fn ExtrusionLoop.new(paths: Vec<ExtrusionPath>, role: ExtrusionLoopRole) -> ExtrusionLoop {
+    ExtrusionLoop { paths: paths.clone(), loop_role: role, inset_idx: -1i64 }
+}
+
+pub fn ExtrusionLoop.first_point(l: ExtrusionLoop) -> orca.core.Point {
+    l.paths[0].points[0]
+}
+
+pub fn ExtrusionLoop.last_point(l: ExtrusionLoop) -> orca.core.Point {
+    l.first_point()
+}
+
+pub fn ExtrusionLoop.length(l: ExtrusionLoop) -> f64 {
+    let len = 0.0
+    for i in 0..l.paths.len() {
+        len += l.paths[i].length()
+    }
+    len
+}
+
+pub fn ExtrusionLoop.role(l: ExtrusionLoop) -> ExtrusionRole {
+    if l.paths.len() == 0u64 { return .None }
+    l.paths[0].role
+}
+
+/// Concatenate all path points except each path's last point (ExtrusionLoop::polygon).
+pub fn ExtrusionLoop.polygon(l: ExtrusionLoop) -> Vec<orca.core.Point> {
+    let pts: Vec<orca.core.Point> = []
+    for i in 0..l.paths.len() {
+        let p = l.paths[i]
+        let n = p.points.len()
+        if n == 0u64 { continue }
+        for k in 0..(n - 1u64) {
+            pts.push(p.points[k])
+        }
+    }
+    pts
+}
+
+pub fn ExtrusionLoop.reverse(mut l: ExtrusionLoop) {
+    for i in 0..l.paths.len() {
+        l.paths[i].reverse()
+    }
+    l.paths.reverse()
+}
+
+pub fn ExtrusionLoop.make_counter_clockwise(mut l: ExtrusionLoop) -> bool {
+    let poly = l.polygon()
+    if ring_signed_area(poly) < 0.0 {
+        l.reverse()
+        return true
+    }
+    false
+}
+
+pub fn ExtrusionLoop.make_clockwise(mut l: ExtrusionLoop) -> bool {
+    let poly = l.polygon()
+    if ring_signed_area(poly) > 0.0 {
+        l.reverse()
+        return true
+    }
+    false
+}
+
+pub enum ExtrusionEntity {
+    Path(ExtrusionPath)
+    Loop(ExtrusionLoop)
+}
+
+pub fn ExtrusionEntity.is_loop(e: ExtrusionEntity) -> bool {
+    e is .Loop(_)
+}
+
+pub fn ExtrusionEntity.can_reverse(e: ExtrusionEntity) -> bool {
+    match e {
+        .Path(_) => true
+        .Loop(_) => false
+    }
+}
+
+pub fn ExtrusionEntity.first_point(e: ExtrusionEntity) -> orca.core.Point {
+    match e {
+        .Path(p) => p.first_point()
+        .Loop(l) => l.first_point()
+    }
+}
+
+pub fn ExtrusionEntity.last_point(e: ExtrusionEntity) -> orca.core.Point {
+    match e {
+        .Path(p) => p.last_point()
+        .Loop(l) => l.last_point()
+    }
+}
+
+pub fn ExtrusionEntity.reverse(mut e: ExtrusionEntity) {
+    match e {
+        .Path(p) => {
+            let q = p.clone()
+            q.reverse()
+            e = .Path(q)
+        }
+        .Loop(l) => {
+            let m = l.clone()
+            m.reverse()
+            e = .Loop(m)
+        }
+    }
+}
+
+pub fn ExtrusionEntity.length(e: ExtrusionEntity) -> f64 {
+    match e {
+        .Path(p) => p.length()
+        .Loop(l) => l.length()
+    }
+}
+
+pub fn ExtrusionEntity.role(e: ExtrusionEntity) -> ExtrusionRole {
+    match e {
+        .Path(p) => p.role
+        .Loop(l) => l.role()
+    }
+}
+
+pub struct ExtrusionEntityCollection {
+    pub entities: Vec<ExtrusionEntity>
+}
+
+pub fn ExtrusionEntityCollection.new() -> ExtrusionEntityCollection {
+    ExtrusionEntityCollection { entities: [] }
+}
+
+pub fn ExtrusionEntityCollection.append(mut c: ExtrusionEntityCollection, other: ExtrusionEntityCollection) {
+    for i in 0..other.entities.len() {
+        c.entities.push(other.entities[i].clone())
+    }
+}
+
+pub fn ExtrusionEntityCollection.append_entity(mut c: ExtrusionEntityCollection, e: ExtrusionEntity) {
+    c.entities.push(e.clone())
+}
+
+pub fn ExtrusionEntityCollection.reverse(mut c: ExtrusionEntityCollection) {
+    c.entities.reverse()
+    for i in 0..c.entities.len() {
+        c.entities[i].reverse()
+    }
+}
+
+pub fn ExtrusionEntityCollection.length(c: ExtrusionEntityCollection) -> f64 {
+    let len = 0.0
+    for i in 0..c.entities.len() {
+        len += c.entities[i].length()
+    }
+    len
+}
+
+pub fn ExtrusionEntityCollection.total_volume(c: ExtrusionEntityCollection) -> f64 {
+    let vol = 0.0
+    for i in 0..c.entities.len() {
+        match c.entities[i] {
+            .Path(p) => { vol += p.total_volume() }
+            .Loop(l) => {
+                for k in 0..l.paths.len() {
+                    vol += l.paths[k].total_volume()
+                }
+            }
+        }
+    }
+    vol
+}
+
+/// Polygons covered by the extrusion width (+ scaled_epsilon), like
+/// ExtrusionEntity::polygons_covered_by_width. Open paths are approximated by
+/// a capsule (segment rectangles + vertex discs) unioned together.
+pub fn ExtrusionEntityCollection.polygons_covered_by_width(c: ExtrusionEntityCollection, scaled_epsilon: f64) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for i in 0..c.entities.len() {
+        match c.entities[i] {
+            .Path(p) => {
+                let r = p.width * 0.5 + scaled_epsilon
+                let caps = offset_polyline_ex(p.points, r)
+                for qi in 0..caps.len() { out.push(caps[qi].clone()) }
+            }
+            .Loop(l) => {
+                let poly = l.polygon()
+                if poly.len() >= 3u64 {
+                    let r = l.paths[0].width * 0.5 + scaled_epsilon
+                    let e = orca.geom.ExPolygon { contour: orca.geom.Polygon { points: poly }, holes: [] }
+                    let offs = offset_ex([e], r)
+                    for qi in 0..offs.len() { out.push(offs[qi].clone()) }
+                }
+            }
+        }
+    }
+    union_ex(out)
+}
+
+// ---------------------------------------------------------------------------
+// Chaining (ShortestPath.cpp)
+// ---------------------------------------------------------------------------
+
+/// Shortest chain over every order and allowed reversal (n <= 4), DP over
+/// subsets. Returns (index, reversed) pairs.
+pub fn chain_segments_exact(end_points: Vec<orca.core.Point>, could_reverse: Vec<bool>, start: orca.core.Point, has_start: bool) -> Vec<(u64, bool)> {
+    let n = could_reverse.len()
+    if n == 0u64 { return [] }
+    let num_states = (1u64 << n) * n * 2u64
+    let cost: Vec<f64> = []
+    let from: Vec<i64> = []
+    for _ in 0..num_states {
+        cost.push(1.0e300)
+        from.push(-1i64)
+    }
+    for j in 0..n {
+        let max_o: u64 = if could_reverse[j] { 1u64 } else { 0u64 }
+        for o in 0..(max_o + 1u64) {
+            let s = (((1u64 << j) * n + j) * 2u64) + o
+            let entry = end_points[j * 2u64 + o]
+            cost[s] = if has_start { entry.dist2(start).sqrt() } else { 0.0 }
+        }
+    }
+    let full = (1u64 << n) - 1u64
+    for mask in 1..(full + 1u64) {
+        for s in (mask * n * 2u64)..((mask + 1u64) * n * 2u64) {
+            if cost[s] >= 1.0e300 { continue }
+            let last_j = (s / 2u64) % n
+            let last_o = s & 1u64
+            let exit_pt = end_points[last_j * 2u64 + 1u64 - last_o]
+            for k in 0..n {
+                if ((mask >> k) & 1u64) != 0u64 { continue }
+                let max_o: u64 = if could_reverse[k] { 1u64 } else { 0u64 }
+                for o in 0..(max_o + 1u64) {
+                    let next = (((mask | (1u64 << k)) * n) + k) * 2u64 + o
+                    let entry = end_points[k * 2u64 + o]
+                    let c = cost[s] + entry.dist2(exit_pt).sqrt()
+                    if c < cost[next] {
+                        cost[next] = c
+                        from[next] = s.to_i64()
+                    }
+                }
+            }
+        }
+    }
+    let best = full * n * 2u64
+    for s in best..num_states {
+        if cost[s] < cost[best] { best = s }
+    }
+    let out: Vec<(u64, bool)> = []
+    for _ in 0..n { out.push((0u64, false)) }
+    let s = best
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        out[k] = ((s / 2u64) % n, (s & 1u64) != 0u64)
+        s = from[s].to_u64()
+    }
+    out
+}
+
+/// Naive nearest-next chaining respecting reversal constraints (n > 4).
+pub fn chain_segments_closest_point(end_points: Vec<orca.core.Point>, could_reverse: Vec<bool>, start: orca.core.Point, has_start: bool) -> Vec<(u64, bool)> {
+    let n = could_reverse.len()
+    let out: Vec<(u64, bool)> = []
+    if n == 0u64 { return out }
+    let taken: Vec<bool> = []
+    for _ in 0..n { taken.push(false) }
+    // First end point closest to start (allowed to be a start).
+    let first_idx: u64 = 0u64
+    if has_start {
+        let best_d = 1.0e300
+        for idx in 0..(n * 2u64) {
+            let is_rev = (idx & 1u64) != 0u64
+            if is_rev && !could_reverse[idx / 2u64] { continue }
+            let d = end_points[idx].dist2(start)
+            if d < best_d {
+                best_d = d
+                first_idx = idx
+            }
+        }
+    }
+    out.push((first_idx / 2u64, (first_idx & 1u64) != 0u64))
+    taken[first_idx / 2u64] = true
+    let this_idx = first_idx ^ 1u64
+    while out.len() < n {
+        let at = end_points[this_idx]
+        let next_idx: i64 = -1i64
+        let best_d = 1.0e300
+        for idx in 0..(n * 2u64) {
+            if taken[idx / 2u64] { continue }
+            let is_rev = (idx & 1u64) != 0u64
+            if is_rev && !could_reverse[idx / 2u64] { continue }
+            let d = end_points[idx].dist2(at)
+            if d < best_d {
+                best_d = d
+                next_idx = idx.to_i64()
+            }
+        }
+        if next_idx < 0 { break }
+        let ni = next_idx.to_u64()
+        out.push((ni / 2u64, (ni & 1u64) != 0u64))
+        taken[ni / 2u64] = true
+        this_idx = ni ^ 1u64
+    }
+    out
+}
+
+/// chain_extrusion_entities: order entities starting near `start` (greedy,
+/// exact DP for <= 4 entities). Returns (index, reversed) pairs.
+pub fn chain_extrusion_entities(entities: Vec<ExtrusionEntity>, start: orca.core.Point, has_start: bool) -> Vec<(u64, bool)> {
+    let n = entities.len()
+    if n == 0u64 { return [] }
+    if n == 1u64 {
+        let rev = entities[0].can_reverse() && has_start &&
+            entities[0].last_point().dist2(start) < entities[0].first_point().dist2(start)
+        let one: Vec<(u64, bool)> = []
+        one.push((0u64, rev))
+        return one
+    }
+    let end_points: Vec<orca.core.Point> = []
+    let could_reverse: Vec<bool> = []
+    for i in 0..n {
+        end_points.push(entities[i].first_point())
+        end_points.push(entities[i].last_point())
+        could_reverse.push(entities[i].can_reverse())
+    }
+    let out = if n <= 4u64 {
+        chain_segments_exact(end_points, could_reverse, start, has_start)
+    } else {
+        chain_segments_closest_point(end_points, could_reverse, start, has_start)
+    }
+    // Loops ignore reversals: their start equals their end.
+    let fixed: Vec<(u64, bool)> = []
+    for i in 0..out.len() {
+        let seg = out[i]
+        let rev = if entities[seg.0].is_loop() { false } else { seg.1 }
+        fixed.push((seg.0, rev))
+    }
+    fixed
+}
+
+/// chain_and_reorder_extrusion_paths: reorder paths along the greedy chain.
+pub fn chain_and_reorder_extrusion_paths(paths: Vec<ExtrusionPath>, start: orca.core.Point, has_start: bool) -> Vec<ExtrusionPath> {
+    let n = paths.len()
+    if n == 0u64 { return [] }
+    let end_points: Vec<orca.core.Point> = []
+    let could_reverse: Vec<bool> = []
+    for i in 0..n {
+        end_points.push(paths[i].first_point())
+        end_points.push(paths[i].last_point())
+        could_reverse.push(true)
+    }
+    let chain = if n == 1u64 {
+        let rev = has_start && paths[0].last_point().dist2(start) < paths[0].first_point().dist2(start)
+        let one: Vec<(u64, bool)> = []
+        one.push((0u64, rev))
+        one
+    } else if n <= 4u64 {
+        chain_segments_exact(end_points, could_reverse, start, has_start)
+    } else {
+        chain_segments_closest_point(end_points, could_reverse, start, has_start)
+    }
+    let out: Vec<ExtrusionPath> = []
+    for i in 0..chain.len() {
+        let seg = chain[i]
+        let p = paths[seg.0].clone()
+        if seg.1 { p.reverse() }
+        out.push(p)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Variable width (VariableWidth.cpp)
+// ---------------------------------------------------------------------------
+
+/// set_path_flow: set the flow of a path that fills the given width.
+pub fn set_path_flow(mut path: ExtrusionPath, flow: Flow, width: f64) {
+    if is_bridge(path.role) {
+        path.mm3_per_mm = flow.mm3_per_mm() * width / flow.spacing
+        path.width = flow.width + width - flow.spacing
+        path.height = flow.height
+        return
+    }
+    let new_flow = flow.with_width(width + flow.height * (1.0 - 0.25 * FLOW_PI))
+    path.mm3_per_mm = new_flow.mm3_per_mm()
+    path.width = new_flow.width
+    path.height = new_flow.height
+}
+
+@derive(Copy, Eq)
+priv struct ThickLine {
+    a: orca.core.Point
+    b: orca.core.Point
+    a_width: f64
+    b_width: f64
+}
+
+priv fn thick_line_length(l: ThickLine) -> f64 {
+    l.a.dist2(l.b).sqrt()
+}
+
+/// ThickPolyline::thicklines: width has 2 entries per segment (a_width, b_width).
+priv fn thicklines(tp: ThickPolyline) -> Vec<ThickLine> {
+    let lines: Vec<ThickLine> = []
+    if tp.points.len() >= 2u64 {
+        for i in 0..(tp.points.len() - 1u64) {
+            lines.push(ThickLine {
+                a: tp.points[i],
+                b: tp.points[i + 1u64],
+                a_width: tp.widths[2u64 * i],
+                b_width: tp.widths[2u64 * i + 1u64],
+            })
+        }
+    }
+    lines
+}
+
+/// thick_polyline_to_extrusion_paths_2: split a thick polyline into paths of
+/// near-constant width (tolerance 0.05 mm), subdividing segments whose width
+/// changes faster than the tolerance.
+pub fn thick_polyline_to_extrusion_paths(tp: ThickPolyline, role: ExtrusionRole, flow: Flow, tolerance: f64) -> Vec<ExtrusionPath> {
+    let paths: Vec<ExtrusionPath> = []
+    let lines = thicklines(tp)
+    let start_index: u64 = 0u64
+    let max_width = 0.0
+    let min_width = 0.0
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if i == 0u64 {
+            max_width = line.a_width
+            min_width = line.a_width
+        }
+        let line_len = thick_line_length(line)
+        if line_len < 1.0e-6 {
+            i += 1u64
+            continue
+        }
+        let thickness_delta = (max_width - line.b_width).abs().max((min_width - line.b_width).abs())
+        if thickness_delta > tolerance {
+            if start_index != i {
+                let p = ExtrusionPath.new(role)
+                let length = thick_line_length(lines[start_index])
+                let sum = thick_line_length(lines[start_index]) * 0.5 * (lines[start_index].a_width + lines[start_index].b_width)
+                p.points.push(lines[start_index].a)
+                let idx = start_index + 1u64
+                while idx < i {
+                    length += thick_line_length(lines[idx])
+                    sum += thick_line_length(lines[idx]) * 0.5 * (lines[idx].a_width + lines[idx].b_width)
+                    p.points.push(lines[idx].a)
+                    idx += 1u64
+                }
+                p.points.push(lines[i].a)
+                if length > 1.0e-6 {
+                    set_path_flow(mut p, flow, sum / length)
+                    paths.push(p)
+                }
+            }
+            start_index = i
+            max_width = line.a_width
+            min_width = line.a_width
+            thickness_delta = (line.a_width - line.b_width).abs()
+            if thickness_delta > tolerance {
+                let segments = (thickness_delta / tolerance).ceil().to_u64()
+                let seg_len = line_len / segments.to_f64()
+                let pp: Vec<orca.core.Point> = []
+                let width: Vec<f64> = []
+                pp.push(line.a)
+                width.push(line.a_width)
+                let dx = (line.b.x - line.a.x) / line_len
+                let dy = (line.b.y - line.a.y) / line_len
+                let j = 1u64
+                while j < segments {
+                    let px = (line.a.x + dx * (j.to_f64() * seg_len) + 0.5).floor()
+                    let py = (line.a.y + dy * (j.to_f64() * seg_len) + 0.5).floor()
+                    pp.push(orca.core.Point.new(px, py))
+                    let w = line.a_width + (j.to_f64() * seg_len) * (line.b_width - line.a_width) / line_len
+                    width.push(w)
+                    width.push(w)
+                    j += 1u64
+                }
+                pp.push(line.b)
+                width.push(line.b_width)
+                // replace line i with the subdivided lines
+                let new_lines: Vec<ThickLine> = []
+                for k in 0..i { new_lines.push(lines[k]) }
+                for j2 in 0..segments {
+                    new_lines.push(ThickLine { a: pp[j2], b: pp[j2 + 1u64], a_width: width[2u64 * j2], b_width: width[2u64 * j2 + 1u64] })
+                }
+                for k in (i + 1u64)..lines.len() { new_lines.push(lines[k]) }
+                lines = new_lines
+                // reprocess the first subdivided line at the same index
+                continue
+            }
+        } else {
+            max_width = max_width.max(line.a_width.max(line.b_width))
+            min_width = min_width.min(line.a_width.min(line.b_width))
+        }
+        i += 1u64
+    }
+    let final_size = lines.len()
+    if start_index < final_size {
+        let p = ExtrusionPath.new(role)
+        let length = thick_line_length(lines[start_index])
+        let sum = thick_line_length(lines[start_index]) * lines[start_index].a_width
+        p.points.push(lines[start_index].a)
+        let idx = start_index + 1u64
+        while idx < final_size {
+            length += thick_line_length(lines[idx])
+            sum += thick_line_length(lines[idx]) * lines[idx].a_width
+            p.points.push(lines[idx].a)
+            idx += 1u64
+        }
+        p.points.push(lines[final_size - 1u64].b)
+        if length > 1.0e-6 {
+            set_path_flow(mut p, flow, sum / length)
+            paths.push(p)
+        }
+    }
+    paths
+}
+
+/// variable_width: convert thick polylines (gap fill / thin walls) into
+/// extrusion paths (or a closed loop when the polyline closes on itself).
+pub fn variable_width(polylines: Vec<ThickPolyline>, role: ExtrusionRole, flow: Flow) -> Vec<ExtrusionEntity> {
+    let tolerance = 0.05
+    let out: Vec<ExtrusionEntity> = []
+    for i in 0..polylines.len() {
+        let paths = thick_polyline_to_extrusion_paths(polylines[i], role, flow, tolerance)
+        if paths.len() > 0u64 {
+            let first = paths[0].first_point()
+            let last = paths[paths.len() - 1u64].last_point()
+            if first.x == last.x && first.y == last.y {
+                out.push(.Loop(ExtrusionLoop.new(paths, .Default)))
+            } else {
+                for k in 0..paths.len() {
+                    out.push(.Path(paths[k].clone()))
+                }
+            }
+        }
+    }
+    out
+}

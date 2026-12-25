@@ -1,0 +1,236 @@
+/// WebAssembly ABI surface for Borcaslicer. Built with:
+///   blood build orca_wasm.main --target wasm32-unknown-unknown --emit cdylib -o build/orca.wasm
+/// Every export is prefixed `orca_` and uses only scalar / (ptr, len) arguments
+/// so the JS worker needs zero host imports.
+namespace orca.wasm
+
+@export("orca_abi_version")
+pub fn abi_version() -> u32 {
+    orca.bridge.ABI_VERSION
+}
+
+@export("orca_abi_sizeof")
+pub fn abi_sizeof(kind: u32) -> u32 {
+    orca.bridge.abi_sizeof(kind)
+}
+
+@export("orca_session_create")
+pub fn session_create(config_json: [u8], runtime: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_create(config_json, runtime)
+    }
+}
+
+@export("orca_session_set_runtime")
+pub fn session_set_runtime(sid: i32, runtime: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_set_runtime(sid, runtime)
+    }
+}
+
+@export("orca_session_begin_object")
+pub fn session_begin_object(sid: i32, desc: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_begin_object(sid, desc)
+    }
+}
+
+@export("orca_session_begin_volume")
+pub fn session_begin_volume(sid: i32, desc: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_begin_volume(sid, desc)
+    }
+}
+
+@export("orca_session_volume_vertices")
+pub fn session_volume_vertices(sid: i32, xyz: [f32]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_volume_vertices(sid, xyz)
+    }
+}
+
+@export("orca_session_volume_indices")
+pub fn session_volume_indices(sid: i32, idx: [u32]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_volume_indices(sid, idx)
+    }
+}
+
+@export("orca_session_volume_paint")
+pub fn session_volume_paint(sid: i32, kind: u32, data: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_volume_paint(sid, kind, data)
+    }
+}
+
+@export("orca_session_end_volume")
+pub fn session_end_volume(sid: i32) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_end_volume(sid)
+    }
+}
+
+@export("orca_session_add_instance")
+pub fn session_add_instance(sid: i32, desc: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_add_instance(sid, desc)
+    }
+}
+
+@export("orca_session_end_object")
+pub fn session_end_object(sid: i32) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_end_object(sid)
+    }
+}
+
+@export("orca_session_prepare")
+pub fn session_prepare(sid: i32) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_prepare(sid)
+    }
+}
+
+@export("orca_session_step")
+pub fn session_step(sid: i32, mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_step(sid, mut out)
+    }
+}
+
+@export("orca_session_last_need")
+pub fn session_last_need(sid: i32) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_last_need(sid)
+    }
+}
+
+@export("orca_session_progress")
+pub fn session_progress(sid: i32) -> u64 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_progress(sid)
+    }
+}
+
+@export("orca_session_cancel")
+pub fn session_cancel(sid: i32) {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_cancel(sid)
+    }
+}
+
+@export("orca_session_destroy")
+pub fn session_destroy(sid: i32) {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_destroy(sid)
+    }
+}
+
+@export("orca_session_result")
+pub fn session_result(sid: i32, mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_result(sid, mut out)
+    }
+}
+
+@export("orca_session_export_begin")
+pub fn session_export_begin(sid: i32, opts: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_export_begin(sid, opts)
+    }
+}
+
+@export("orca_session_memory_stats")
+pub fn session_memory_stats(sid: i32, mut out: [u32]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.session_memory_stats(sid, mut out)
+    }
+}
+
+@export("orca_support_preview")
+pub fn support_preview(config_json: [u8], runtime: [u8], object_desc: [u8], verts: [f32], idx: [u32], paint: [u8], mut out: [u8]) -> i32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.support_preview(config_json, runtime, object_desc, verts, idx, paint, mut out)
+    }
+}
+
+@export("orca_support_preview_last_need")
+pub fn support_preview_last_need() -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.support_preview_last_need()
+    }
+}
+
+@export("orca_preset_index_build")
+pub fn preset_index_build(payload: [u8], mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.preset_index_build(payload, mut out)
+    }
+}
+
+@export("orca_calib_call")
+pub fn calib_call(op: u32, payload: [u8], config: [u8], mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.calib_call(op, payload, config, mut out)
+    }
+}
+
+@export("orca_wipe_tower_call")
+pub fn wipe_tower_call(op: u32, payload: [u8], config: [u8], mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.wipe_tower_call(op, payload, config, mut out)
+    }
+}
+
+@export("orca_convex_hull")
+pub fn convex_hull(pts: [f32], mut out: [u8]) -> u32 {
+    orca.bridge.convex_hull_build(pts, mut out)
+}
+
+@export("orca_probe_add")
+pub fn probe_add(a: i32, b: i32) -> i32 {
+    orca.bridge.probe_add(a, b)
+}
+
+@export("orca_probe_report")
+pub fn probe_report(layers: i32, mut out: [u8]) -> i32 {
+    let n = if layers < 0 { 0 } else { layers.to_u32() }
+    orca.bridge.probe_report(n, mut out).to_i32()
+}
+
+@export("orca_probe_checksum")
+pub fn probe_checksum(iterations: i32) -> i32 {
+    let n = if iterations < 0 { 0 } else { iterations.to_u32() }
+    orca.bridge.probe_checksum(n).to_i32()
+}
+
+@export("orca_gcode_process")
+pub fn gcode_process(config_json: [u8], gcode: [u8], opts: [u8], mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.gcode_process(config_json, gcode, opts, mut out)
+    }
+}
+
+@export("orca_gcode_contains_reserved_tags")
+pub fn gcode_contains_reserved_tags(gcode: [u8], max_count: u32, is_bbl: u32, mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.gcode_contains_reserved_tags(gcode, max_count, is_bbl, mut out)
+    }
+}
+
+@export("orca_gcode_thumbnail_list")
+pub fn gcode_thumbnail_list(s: [u8], def_ext: [u8], mut out: [u8]) -> u32 {
+    provide { orca.bridge.Heap, std.Unsafe } {
+        orca.bridge.gcode_thumbnail_list(s, def_ext, mut out)
+    }
+}
+
+pub fn main() {
+}
+
+test "wasm exports delegate to bridge" {
+    assert abi_version() == 1
+    assert abi_sizeof(orca.bridge.STRUCT_RUNTIME) == 80
+    assert probe_add(19, 23) == 42
+    assert probe_checksum(10) == orca.bridge.probe_checksum(10).to_i32()
+}

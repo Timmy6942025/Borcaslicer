@@ -1,0 +1,507 @@
+/// Beading strategies for Arachne (port of libslic3r/Arachne/BeadingStrategy/*).
+/// Coordinates are internal coord_t units: 1 unit = 1 nm (1 mm = 1_000_000 units),
+/// matching OrcaSlicer's SCALING_FACTOR = 1e-6.
+namespace orca.arachne
+
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// The beading for a given horizontal model thickness.
+pub struct Beading {
+    pub total_thickness: i64
+    pub bead_widths: Vec<i64>
+    pub toolpath_locations: Vec<i64>
+    pub left_over: i64
+}
+
+pub fn Beading.empty() -> Beading {
+    Beading { total_thickness: 0, bead_widths: Vec.new(), toolpath_locations: Vec.new(), left_over: 0 }
+}
+
+fn insert_i64(mut v: Vec<i64>, at: u64, x: i64) {
+    v.push(0)
+    let i = v.len() - 1
+    while i > at {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[at] = x
+}
+
+@derive(Copy)
+pub enum StrategyKind {
+    Distributed { one_over_radius_sq: f64 }
+    Redistribute { optimal_width_outer: i64, minimum_variable_line_ratio: f64 }
+    Widening { min_input_width: i64, min_output_width: i64 }
+    OuterWallInset { outer_wall_offset: i64 }
+    Limited { max_bead_count: i64 }
+}
+
+pub struct StrategyNode {
+    kind: StrategyKind
+    optimal_width: i64
+    wall_split_middle_threshold: f64
+    wall_add_middle_threshold: f64
+    default_transition_length: i64
+    transitioning_angle: f64
+    parent: u32
+}
+
+/// Arena holding a strategy chain; `root` is the outermost (Limited) strategy.
+pub struct StrategyArena {
+    nodes: Vec<StrategyNode>
+    root: u32
+}
+
+fn push_node(mut arena: StrategyArena, move node: StrategyNode) -> u32 {
+    let idx = arena.nodes.len().to_u32()
+    arena.nodes.push(node)
+    idx
+}
+
+/// Port of BeadingStrategyFactory::makeStrategy.
+pub fn make_strategy(
+    preferred_bead_width_outer: i64,
+    preferred_bead_width_inner: i64,
+    preferred_transition_length: i64,
+    transitioning_angle: f64,
+    print_thin_walls: bool,
+    min_bead_width: i64,
+    min_feature_size: i64,
+    wall_split_middle_threshold: f64,
+    wall_add_middle_threshold: f64,
+    max_bead_count: i64,
+    outer_wall_offset: i64,
+    inward_distributed_center_wall_count: i64,
+    minimum_variable_line_ratio: f64,
+) -> StrategyArena {
+    let optimal_width = if max_bead_count <= 2 { preferred_bead_width_outer } else { preferred_bead_width_inner }
+    let radius = if inward_distributed_center_wall_count >= 2 {
+        let r = (inward_distributed_center_wall_count - 1).to_f64()
+        1.0 / r / r
+    } else {
+        1.0
+    }
+    let arena = StrategyArena { nodes: Vec.new(), root: NONE }
+    let parent = push_node(mut arena, StrategyNode {
+        kind: .Distributed { one_over_radius_sq: radius }
+        optimal_width: optimal_width
+        wall_split_middle_threshold: wall_split_middle_threshold
+        wall_add_middle_threshold: wall_add_middle_threshold
+        default_transition_length: preferred_transition_length
+        transitioning_angle: transitioning_angle
+        parent: NONE
+    })
+    parent = push_node(mut arena, StrategyNode {
+        kind: .Redistribute { optimal_width_outer: preferred_bead_width_outer, minimum_variable_line_ratio: minimum_variable_line_ratio }
+        optimal_width: optimal_width
+        wall_split_middle_threshold: wall_split_middle_threshold
+        wall_add_middle_threshold: wall_add_middle_threshold
+        default_transition_length: preferred_transition_length
+        transitioning_angle: transitioning_angle
+        parent: parent
+    })
+    if print_thin_walls {
+        parent = push_node(mut arena, StrategyNode {
+            kind: .Widening { min_input_width: min_feature_size, min_output_width: min_bead_width }
+            optimal_width: optimal_width
+            wall_split_middle_threshold: wall_split_middle_threshold
+            wall_add_middle_threshold: wall_add_middle_threshold
+            default_transition_length: preferred_transition_length
+            transitioning_angle: transitioning_angle
+            parent: parent
+        })
+    }
+    if outer_wall_offset != 0 {
+        parent = push_node(mut arena, StrategyNode {
+            kind: .OuterWallInset { outer_wall_offset: outer_wall_offset }
+            optimal_width: optimal_width
+            wall_split_middle_threshold: wall_split_middle_threshold
+            wall_add_middle_threshold: wall_add_middle_threshold
+            default_transition_length: preferred_transition_length
+            transitioning_angle: transitioning_angle
+            parent: parent
+        })
+    }
+    parent = push_node(mut arena, StrategyNode {
+        kind: .Limited { max_bead_count: max_bead_count }
+        optimal_width: optimal_width
+        wall_split_middle_threshold: wall_split_middle_threshold
+        wall_add_middle_threshold: wall_add_middle_threshold
+        default_transition_length: preferred_transition_length
+        transitioning_angle: transitioning_angle
+        parent: parent
+    })
+    arena.root = parent
+    arena
+}
+
+pub fn split_middle_threshold(arena: StrategyArena, idx: u32) -> f64 {
+    arena.nodes[idx].wall_split_middle_threshold
+}
+
+pub fn transitioning_angle(arena: StrategyArena, idx: u32) -> f64 {
+    arena.nodes[idx].transitioning_angle
+}
+
+pub fn optimal_thickness(arena: StrategyArena, idx: u32, bead_count: i64) -> i64 {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Distributed { .. } => node.optimal_width * bead_count,
+        .Redistribute { optimal_width_outer, .. } => {
+            let inner_bead_count = if bead_count - 2 > 0 { bead_count - 2 } else { 0 }
+            let outer_bead_count = bead_count - inner_bead_count
+            optimal_thickness(arena, node.parent, inner_bead_count) + optimal_width_outer * outer_bead_count
+        }
+        .Widening { .. } => optimal_thickness(arena, node.parent, bead_count),
+        .OuterWallInset { .. } => optimal_thickness(arena, node.parent, bead_count),
+        .Limited { max_bead_count } => {
+            if bead_count <= max_bead_count {
+                optimal_thickness(arena, node.parent, bead_count)
+            } else {
+                1_000_000_000
+            }
+        }
+    }
+}
+
+pub fn transition_thickness(arena: StrategyArena, idx: u32, lower_bead_count: i64) -> i64 {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Distributed { .. } => {
+            let lower_ideal_width = optimal_thickness(arena, idx, lower_bead_count)
+            let higher_ideal_width = optimal_thickness(arena, idx, lower_bead_count + 1)
+            let threshold = if lower_bead_count % 2 == 1 { node.wall_split_middle_threshold } else { node.wall_add_middle_threshold }
+            (lower_ideal_width.to_f64() + threshold * (higher_ideal_width - lower_ideal_width).to_f64()).to_i64()
+        }
+        .Redistribute { optimal_width_outer, minimum_variable_line_ratio } => {
+            if lower_bead_count == 0 {
+                (minimum_variable_line_ratio * optimal_width_outer.to_f64()).to_i64()
+            } else if lower_bead_count == 1 {
+                ((1.0 + split_middle_threshold(arena, node.parent)) * optimal_width_outer.to_f64()).to_i64()
+            } else {
+                transition_thickness(arena, node.parent, lower_bead_count - 2) + 2 * optimal_width_outer
+            }
+        }
+        .Widening { min_input_width, .. } => {
+            if lower_bead_count == 0 {
+                min_input_width
+            } else {
+                transition_thickness(arena, node.parent, lower_bead_count)
+            }
+        }
+        .OuterWallInset { .. } => transition_thickness(arena, node.parent, lower_bead_count),
+        .Limited { max_bead_count } => {
+            if lower_bead_count < max_bead_count {
+                transition_thickness(arena, node.parent, lower_bead_count)
+            } else if lower_bead_count == max_bead_count {
+                optimal_thickness(arena, node.parent, lower_bead_count + 1) - 10_000
+            } else {
+                900_000_000
+            }
+        }
+    }
+}
+
+pub fn optimal_bead_count(arena: StrategyArena, idx: u32, thickness: i64) -> i64 {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Distributed { .. } => {
+            let naive_count = thickness / node.optimal_width
+            let remainder = thickness - naive_count * node.optimal_width
+            let threshold = if naive_count % 2 == 1 { node.wall_split_middle_threshold } else { node.wall_add_middle_threshold }
+            let minimum_line_width = (node.optimal_width.to_f64() * threshold).to_i64()
+            if remainder >= minimum_line_width { naive_count + 1 } else { naive_count }
+        }
+        .Redistribute { optimal_width_outer, minimum_variable_line_ratio } => {
+            if thickness.to_f64() < minimum_variable_line_ratio * optimal_width_outer.to_f64() {
+                0
+            } else if thickness <= 2 * optimal_width_outer {
+                if thickness.to_f64() > (1.0 + split_middle_threshold(arena, node.parent)) * optimal_width_outer.to_f64() { 2 } else { 1 }
+            } else {
+                optimal_bead_count(arena, node.parent, thickness - 2 * optimal_width_outer) + 2
+            }
+        }
+        .Widening { min_input_width, .. } => {
+            if thickness < min_input_width { return 0 }
+            let ret = optimal_bead_count(arena, node.parent, thickness)
+            if thickness >= min_input_width && ret < 1 { 1 } else { ret }
+        }
+        .OuterWallInset { .. } => optimal_bead_count(arena, node.parent, thickness),
+        .Limited { max_bead_count } => {
+            let parent_bead_count = optimal_bead_count(arena, node.parent, thickness)
+            if parent_bead_count <= max_bead_count {
+                parent_bead_count
+            } else if parent_bead_count == max_bead_count + 1 {
+                if thickness < optimal_thickness(arena, node.parent, max_bead_count + 1) - 10_000 {
+                    max_bead_count
+                } else {
+                    max_bead_count + 1
+                }
+            } else {
+                max_bead_count + 1
+            }
+        }
+    }
+}
+
+pub fn transitioning_length(arena: StrategyArena, idx: u32, lower_bead_count: i64) -> i64 {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Distributed { .. } => if lower_bead_count == 0 { 10_000 } else { node.default_transition_length },
+        .Limited { .. } => transitioning_length(arena, node.parent, lower_bead_count),
+        .Redistribute { .. } => transitioning_length(arena, node.parent, lower_bead_count),
+        .Widening { .. } => transitioning_length(arena, node.parent, lower_bead_count),
+        .OuterWallInset { .. } => transitioning_length(arena, node.parent, lower_bead_count),
+    }
+}
+
+pub fn transition_anchor_pos(arena: StrategyArena, idx: u32, lower_bead_count: i64) -> f64 {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Distributed { .. } => {
+            let lower_optimum = optimal_thickness(arena, idx, lower_bead_count)
+            let transition_point = transition_thickness(arena, idx, lower_bead_count)
+            let upper_optimum = optimal_thickness(arena, idx, lower_bead_count + 1)
+            1.0 - (transition_point - lower_optimum).to_f64() / (upper_optimum - lower_optimum).to_f64()
+        }
+        .Limited { .. } => transition_anchor_pos(arena, node.parent, lower_bead_count),
+        .Redistribute { .. } => transition_anchor_pos(arena, node.parent, lower_bead_count),
+        .Widening { .. } => transition_anchor_pos(arena, node.parent, lower_bead_count),
+        .OuterWallInset { .. } => transition_anchor_pos(arena, node.parent, lower_bead_count),
+    }
+}
+
+pub fn nonlinear_thicknesses(arena: StrategyArena, idx: u32, lower_bead_count: i64) -> Vec<i64> {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Widening { min_output_width, .. } => {
+            let ret: Vec<i64> = Vec.new()
+            ret.push(min_output_width)
+            let pret = nonlinear_thicknesses(arena, node.parent, lower_bead_count)
+            for x in pret { ret.push(x) }
+            ret
+        }
+        .Limited { .. } => nonlinear_thicknesses(arena, node.parent, lower_bead_count),
+        .Redistribute { .. } => nonlinear_thicknesses(arena, node.parent, lower_bead_count),
+        .OuterWallInset { .. } => nonlinear_thicknesses(arena, node.parent, lower_bead_count),
+        .Distributed { .. } => Vec.new(),
+    }
+}
+
+pub fn compute(arena: StrategyArena, idx: u32, thickness: i64, bead_count: i64) -> Beading {
+    let node = arena.nodes[idx]
+    match node.kind {
+        .Distributed { one_over_radius_sq } => compute_distributed(node, one_over_radius_sq, thickness, bead_count),
+        .Redistribute { optimal_width_outer, minimum_variable_line_ratio } => {
+            let ret = Beading.empty()
+            if bead_count == 0 || thickness.to_f64() < minimum_variable_line_ratio * optimal_width_outer.to_f64() {
+                ret.left_over = thickness
+                ret.total_thickness = thickness
+                return ret
+            }
+            let inner_bead_count = bead_count - 2
+            let inner_thickness = thickness - 2 * optimal_width_outer
+            if inner_bead_count > 0 && inner_thickness > 0 {
+                ret = compute(arena, node.parent, inner_thickness, inner_bead_count)
+                for i in 0..ret.toolpath_locations.len() {
+                    ret.toolpath_locations[i] += optimal_width_outer
+                }
+            }
+            let actual_outer_thickness = if bead_count > 2 {
+                let half = thickness / 2
+                if half < optimal_width_outer { half } else { optimal_width_outer }
+            } else {
+                thickness / bead_count
+            }
+            insert_i64(mut ret.bead_widths, 0, actual_outer_thickness)
+            insert_i64(mut ret.toolpath_locations, 0, actual_outer_thickness / 2)
+            if bead_count > 1 {
+                ret.bead_widths.push(actual_outer_thickness)
+                ret.toolpath_locations.push(thickness - actual_outer_thickness / 2)
+            }
+            ret.total_thickness = thickness
+            let sum = 0
+            for w in ret.bead_widths { sum += w }
+            ret.left_over = thickness - sum
+            ret
+        }
+        .Widening { min_input_width, min_output_width } => {
+            if bead_count <= 1 && thickness < transition_thickness(arena, idx, 1) {
+                let ret = Beading.empty()
+                ret.total_thickness = thickness
+                if thickness >= min_input_width {
+                    ret.bead_widths.push(if thickness > min_output_width { thickness } else { min_output_width })
+                    ret.toolpath_locations.push(thickness / 2)
+                    ret.left_over = 0
+                } else {
+                    ret.left_over = thickness
+                }
+                ret
+            } else {
+                compute(arena, node.parent, thickness, bead_count)
+            }
+        }
+        .OuterWallInset { outer_wall_offset } => {
+            let ret = compute(arena, node.parent, thickness, bead_count)
+            let count: i64 = 0
+            for w in ret.bead_widths {
+                if w > 0 { count += 1 }
+            }
+            if count < 2 { return ret }
+            let moved = ret.toolpath_locations[0] + outer_wall_offset
+            let half = thickness / 2
+            ret.toolpath_locations[0] = if moved < half { moved } else { half }
+            ret
+        }
+        .Limited { max_bead_count } => compute_limited(arena, node, max_bead_count, thickness, bead_count),
+    }
+}
+
+fn compute_distributed(node: StrategyNode, one_over_radius_sq: f64, thickness: i64, bead_count: i64) -> Beading {
+    let ret = Beading.empty()
+    ret.total_thickness = thickness
+    if bead_count > 2 {
+        let n = bead_count.to_u64()
+        let to_be_divided = thickness - bead_count * node.optimal_width
+        let middle = (bead_count - 1).to_f64() / 2.0
+        let weights: Vec<f64> = Vec.new()
+        let total_weight = 0.0
+        for bead_idx in 0..n {
+            let dev = bead_idx.to_f64() - middle
+            let w = 1.0 - one_over_radius_sq * dev * dev
+            let ww = if w > 0.0 { w } else { 0.0 }
+            weights.push(ww)
+            total_weight += ww
+        }
+        let accumulated_width = 0
+        for bead_idx in 0..n {
+            let weight_fraction = weights[bead_idx] / total_weight
+            let splitup_left_over_weight = (to_be_divided.to_f64() * weight_fraction).to_i64()
+            let width = if bead_idx == n - 1 {
+                thickness - accumulated_width
+            } else {
+                node.optimal_width + splitup_left_over_weight
+            }
+            if bead_idx == 0 {
+                ret.toolpath_locations.push(width / 2)
+            } else {
+                let back_loc = ret.toolpath_locations[ret.toolpath_locations.len() - 1]
+                let back_w = ret.bead_widths[ret.bead_widths.len() - 1]
+                ret.toolpath_locations.push(back_loc + (back_w + width) / 2)
+            }
+            ret.bead_widths.push(width)
+            accumulated_width += width
+        }
+        ret.left_over = 0
+    } else if bead_count == 2 {
+        let outer_width = thickness / 2
+        ret.bead_widths.push(outer_width)
+        ret.bead_widths.push(outer_width)
+        ret.toolpath_locations.push(outer_width / 2)
+        ret.toolpath_locations.push(thickness - outer_width / 2)
+        ret.left_over = 0
+    } else if bead_count == 1 {
+        let outer_width = thickness
+        ret.bead_widths.push(outer_width)
+        ret.toolpath_locations.push(outer_width / 2)
+        ret.left_over = 0
+    } else {
+        ret.left_over = thickness
+    }
+    ret
+}
+
+fn compute_limited(arena: StrategyArena, node: StrategyNode, max_bead_count: i64, thickness: i64, bead_count_in: i64) -> Beading {
+    if bead_count_in <= max_bead_count {
+        let ret = compute(arena, node.parent, thickness, bead_count_in)
+        let bead_count = ret.toolpath_locations.len().to_i64()
+        if bead_count % 2 == 0 && bead_count == max_bead_count {
+            let idx = (max_bead_count / 2 - 1).to_u64()
+            let innermost_toolpath_location = ret.toolpath_locations[idx]
+            let innermost_toolpath_width = ret.bead_widths[idx]
+            let at = (max_bead_count / 2).to_u64()
+            insert_i64(mut ret.toolpath_locations, at, innermost_toolpath_location + innermost_toolpath_width / 2)
+            insert_i64(mut ret.bead_widths, at, 0)
+        }
+        return ret
+    }
+    let optimal = optimal_thickness(arena, node.parent, max_bead_count)
+    let ret = compute(arena, node.parent, optimal, max_bead_count)
+    let bead_count = ret.toolpath_locations.len().to_i64()
+    ret.left_over += thickness - ret.total_thickness
+    ret.total_thickness = thickness
+    if bead_count % 2 == 1 {
+        let mid = (bead_count / 2).to_u64()
+        ret.toolpath_locations[mid] = thickness / 2
+        ret.bead_widths[mid] = thickness - optimal
+    }
+    let half_count = ((bead_count + 1) / 2).to_u64()
+    for bead_idx in 0..half_count {
+        let opp = (bead_count - 1 - bead_idx.to_i64()).to_u64()
+        ret.toolpath_locations[opp] = thickness - ret.toolpath_locations[bead_idx]
+    }
+    let idx = (max_bead_count / 2 - 1).to_u64()
+    let innermost_toolpath_location = ret.toolpath_locations[idx]
+    let innermost_toolpath_width = ret.bead_widths[idx]
+    let at = (max_bead_count / 2).to_u64()
+    insert_i64(mut ret.toolpath_locations, at, innermost_toolpath_location + innermost_toolpath_width / 2)
+    insert_i64(mut ret.bead_widths, at, 0)
+    let opposite_bead = (bead_count - (max_bead_count / 2 - 1)).to_u64()
+    let loc2 = ret.toolpath_locations[opposite_bead]
+    let width2 = ret.bead_widths[opposite_bead]
+    insert_i64(mut ret.toolpath_locations, opposite_bead, loc2 - width2 / 2)
+    insert_i64(mut ret.bead_widths, opposite_bead, 0)
+    ret
+}
+
+test "distributed beading splits thickness evenly for two beads" {
+    let arena = make_strategy(420_000, 450_000, 400_000, 0.7853981633974483, false, 0, 0, 0.5, 0.5, 4, 0, 1, 0.5)
+    let b = compute(arena, arena.root, 840_000, 2)
+    assert b.total_thickness == 840_000
+    assert b.bead_widths.len() == 2
+    assert b.bead_widths[0] == 420_000 && b.bead_widths[1] == 420_000
+    assert b.toolpath_locations[0] == 210_000
+    assert b.toolpath_locations[1] == 630_000
+    assert b.left_over == 0
+}
+
+test "redistribute keeps outer wall width and fills inner walls" {
+    let arena = make_strategy(420_000, 450_000, 400_000, 0.7853981633974483, false, 0, 0, 0.5, 0.5, 4, 0, 1, 0.5)
+    let b = compute(arena, arena.root, 1_740_000, 4)
+    assert b.bead_widths.len() == 5
+    assert b.bead_widths[0] == 420_000 && b.bead_widths[4] == 420_000
+    assert b.bead_widths[1] == 450_000 && b.bead_widths[3] == 450_000
+    assert b.bead_widths[2] == 0
+    assert b.toolpath_locations[0] == 210_000
+    assert b.toolpath_locations[4] == 1_740_000 - 210_000
+    assert b.left_over == 0
+}
+
+test "optimal bead count transitions at thresholds" {
+    let arena = make_strategy(420_000, 450_000, 400_000, 0.7853981633974483, false, 0, 0, 0.5, 0.5, 4, 0, 1, 0.5)
+    assert optimal_bead_count(arena, arena.root, 200_000) == 0
+    assert optimal_bead_count(arena, arena.root, 220_000) == 1
+    assert optimal_bead_count(arena, arena.root, 840_000) == 2
+    assert optimal_bead_count(arena, arena.root, 1_740_000) == 4
+    assert optimal_bead_count(arena, arena.root, 2_000_000) == 4
+    assert optimal_bead_count(arena, arena.root, 2_500_000) == 5
+}
+
+test "limited strategy adds zero-width marker wall at max bead count" {
+    let arena = make_strategy(420_000, 450_000, 400_000, 0.7853981633974483, false, 0, 0, 0.5, 0.5, 4, 0, 1, 0.5)
+    let b = compute(arena, arena.root, 2_500_000, 5)
+    assert b.bead_widths.len() == 6
+    assert b.bead_widths[2] == 0 && b.bead_widths[3] == 0
+    assert b.total_thickness == 2_500_000
+}
+
+test "widening strategy emits a single bead for thin walls" {
+    let arena = make_strategy(420_000, 450_000, 400_000, 0.7853981633974483, true, 357_000, 100_000, 0.5, 0.5, 4, 0, 1, 0.5)
+    let b = compute(arena, arena.root, 300_000, 1)
+    assert b.bead_widths.len() == 1
+    assert b.bead_widths[0] == 357_000
+    assert b.toolpath_locations[0] == 150_000
+    let b2 = compute(arena, arena.root, 50_000, 1)
+    assert b2.bead_widths.len() == 0
+    assert b2.left_over == 50_000
+}

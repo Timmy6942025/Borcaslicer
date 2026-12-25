@@ -1,0 +1,957 @@
+/// OrcaSlicer preset profiles: raw preset store, inheritance resolution
+/// (inherits + includes + OrcaFilamentLibrary fallback), resolved bundle lookup,
+/// vendor/index metadata and effective config assembly.
+namespace orca.config
+
+@derive(Copy, Eq)
+pub enum PresetType {
+    Machine
+    Process
+    Filament
+}
+
+pub fn PresetType.from_name(s: str) -> Option<PresetType> {
+    if s == "machine" { return .Some(.Machine) }
+    if s == "process" { return .Some(.Process) }
+    if s == "filament" { return .Some(.Filament) }
+    .None
+}
+
+pub fn PresetType.name(t: PresetType) -> str {
+    match t {
+        .Machine => "machine",
+        .Process => "process",
+        .Filament => "filament",
+    }
+}
+
+pub struct Preset {
+    pub name: str
+    pub type_name: str
+    pub vendor: str
+    pub sub_path: str
+    pub template: bool
+    pub instantiation: str
+    pub inherits: Option<str>
+    pub includes: Vec<str>
+    pub setting_id: Option<str>
+    pub from: str
+    pub printer_model: Option<str>
+    pub printer_variant: Option<str>
+    pub default_print_profile: Option<str>
+    pub compatible_printers: Vec<str>
+    pub compatible_prints: Vec<str>
+    pub filament_id: Option<str>
+    pub config: Map<str, RawValue>
+    pub meta: Map<str, RawValue>
+}
+
+pub struct ResolvedPreset {
+    pub name: str
+    pub vendor: str
+    pub template: bool
+    pub chain: Vec<str>
+    pub depth: i64
+    pub includes: Vec<str>
+    pub config: Map<str, RawValue>
+}
+
+pub struct PresetStore {
+    pub typ: PresetType
+    pub presets: Map<str, Preset>
+    pub cache: Map<str, ResolvedPreset>
+    pub stack: Set<str>
+}
+
+pub fn PresetStore.from_json(typ: PresetType, text: str) -> PresetStore fails { ConfigError } {
+    try {
+        let bytes: [u8] = text
+        let c = std.json.Cursor.new(bytes)
+        let presets: Map<str, Preset> = Map.new()
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "presets" {
+                let it = f.value
+                while it.next_field()? is .Some(pf) {
+                    let key = pf.key_str()?
+                    let p = parse_preset(pf.value)?
+                    presets.insert(key, p)
+                }
+            }
+        }
+        PresetStore { typ: typ, presets: presets, cache: Map.new(), stack: Set.new() }
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+/// Load only the presets whose name is in `wanted` (plus their vendor/name keys).
+pub fn PresetStore.from_json_filtered(typ: PresetType, text: str, wanted: Set<str>) -> PresetStore fails { ConfigError } {
+    try {
+        let bytes: [u8] = text
+        let c = std.json.Cursor.new(bytes)
+        let presets: Map<str, Preset> = Map.new()
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "presets" {
+                let it = f.value
+                while it.next_field()? is .Some(pf) {
+                    let key = pf.key_str()?
+                    let p = parse_preset(pf.value)?
+                    if wanted.contains(p.name) || wanted.contains(key) {
+                        presets.insert(key, p)
+                    }
+                }
+            }
+        }
+        PresetStore { typ: typ, presets: presets, cache: Map.new(), stack: Set.new() }
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+/// Parse a flat profile JSON object (key -> string or array of strings).
+pub fn parse_raw_config_json(text: str) -> Map<str, RawValue> fails { ConfigError } {
+    try {
+        let bytes: [u8] = text
+        let c = std.json.Cursor.new(bytes)
+        json_raw_map(c)?
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+pub fn PresetStore.get(s: PresetStore, vendor: str, name: str) -> Option<view Preset> {
+    let key = "$vendor/$name"
+    s.presets.get_view(key)
+}
+
+pub fn PresetStore.len(s: PresetStore) -> u64 {
+    s.presets.len()
+}
+
+/// Resolve one preset: parent chain (same vendor, filaments fall back to
+/// OrcaFilamentLibrary), then each include's diff against schema defaults, then own
+/// config keys (including legacy-renamed keys carried in preset meta).
+pub fn PresetStore.resolve(mut s: PresetStore, schema: Schema, vendor: str, name: str) -> ResolvedPreset fails { ConfigError } {
+    let key = "$vendor/$name"
+    if s.cache.get_view(key) is .Some(r) { return r.to_owned() }
+    if s.stack.contains(key) { fail ConfigError.Cycle(key.clone()) }
+    s.stack.insert(key.clone())
+    let v = vendor.clone()
+    let rec_key = key.clone()
+    if !s.presets.contains(rec_key) && s.typ == .Filament {
+        let alt = "OrcaFilamentLibrary/$name"
+        if s.presets.contains(alt) {
+            v = "OrcaFilamentLibrary"
+            rec_key = alt
+        }
+    }
+    if !s.presets.contains(rec_key) {
+        s.stack.remove(key.clone())
+        fail ConfigError.NotFound(key.clone())
+    }
+    let template: bool = false
+    let parent: Option<str> = .None
+    let includes: Vec<str> = []
+    let own: Map<str, RawValue> = Map.new()
+    if s.presets.get_view(rec_key) is .Some(rec) {
+        template = rec.template
+        parent = rec.inherits.clone()
+        includes = rec.includes.clone()
+        own = rec.config.clone()
+        rec.meta.for_each { mk, mv => {
+            if schema.legacy.key_renames.contains(mk) && !own.contains(mk) {
+                own.insert(mk.clone(), mv.clone())
+            }
+        } }
+    } else {
+        s.stack.remove(key.clone())
+        fail ConfigError.NotFound(key.clone())
+    }
+    let cfg: Map<str, RawValue> = Map.new()
+    let chain: Vec<str> = [name.clone()]
+    let depth: i64 = 0
+    let incs: Vec<str> = []
+    if parent is .Some(pn) {
+        let pr = s.resolve(schema, v.clone(), pn)?
+        cfg = pr.config.clone()
+        chain = [name.clone()]
+        for c in pr.chain { chain.push(c.clone()) }
+        depth = pr.depth + 1
+        for x in pr.includes { incs.push(x.clone()) }
+    }
+    for inc in includes {
+        let ir = s.resolve(schema, v.clone(), inc.clone())?
+        incs.push(inc.clone())
+        ir.config.for_each { k, val => {
+            match schema.options.get_view(k) {
+                .Some(opt) => {
+                    let pv: Option<Value> = try { .Some(parse_value(opt, val.clone())?) } catch { _ => .None }
+                    match pv {
+                        .Some(parsed) => {
+                            if !values_equal(parsed, opt.default.clone()) {
+                                cfg.insert(k.clone(), val.clone())
+                            }
+                        }
+                        .None => { cfg.insert(k.clone(), val.clone()) },
+                    }
+                }
+                .None => { cfg.insert(k.clone(), val.clone()) }
+            }
+        } }
+    }
+    own.for_each { k, val => {
+        match apply_legacy(schema, k.clone(), val.clone()) {
+            .Keep { key: nk, value: nv } => { cfg.insert(nk, nv) },
+            .Drop => {}
+        }
+    } }
+    let res = ResolvedPreset {
+        name: name.clone(),
+        vendor: v.clone(),
+        template: template,
+        chain: chain,
+        depth: depth,
+        includes: incs,
+        config: cfg,
+    }
+    s.cache.insert(key.clone(), res.clone())
+    s.stack.remove(key.clone())
+    res
+}
+
+/// Compact resolved bundle (`resolved/<type>.json`): keeps the file text and the shared
+/// key table, and materializes one preset on lookup (low-memory runtime path).
+pub struct ResolvedBundle {
+    pub typ: PresetType
+    pub keys: Vec<str>
+    pub text: str
+}
+
+pub fn ResolvedBundle.from_json(typ: PresetType, text: str) -> ResolvedBundle fails { ConfigError } {
+    try {
+        let bytes: [u8] = text
+        let c = std.json.Cursor.new(bytes)
+        let keys: Vec<str> = []
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "keys" {
+                let it = f.value
+                while it.next_elem()? is .Some(e) {
+                    keys.push(e.as_str()?)
+                }
+            }
+        }
+        ResolvedBundle { typ: typ, keys: keys, text: text.clone() }
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+pub fn ResolvedBundle.lookup(b: ResolvedBundle, name: str) -> Option<ResolvedPreset> {
+    let bytes: [u8] = b.text
+    let c = std.json.Cursor.new(bytes)
+    let found: Option<ResolvedPreset> = .None
+    let ok = try {
+        let done: bool = false
+        while !done && c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "resolved" {
+                let it = f.value
+                let hit: bool = false
+                while !hit && it.next_field()? is .Some(pf) {
+                    let pk = pf.key_str()?
+                    if pk == name {
+                        found = .Some(parse_resolved_entry(name, pf.value, b.keys)?)
+                        hit = true
+                    }
+                }
+                done = true
+            }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if ok { found } else { .None }
+}
+
+pub fn ResolvedBundle.key_count(b: ResolvedBundle) -> u64 {
+    b.keys.len()
+}
+
+/// Vendor metadata from `vendors.json`: load order (OrcaFilamentLibrary first),
+/// blacklist and per-vendor preset lists.
+pub struct VendorInfo {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str
+    pub counts: Map<str, i64>
+    pub lists: Map<str, Vec<str>>
+}
+
+pub struct VendorIndex {
+    pub load_order: Vec<str>
+    pub blacklist: Map<str, Vec<str>>
+    pub vendors: Vec<VendorInfo>
+}
+
+pub fn VendorIndex.from_json(text: str) -> VendorIndex fails { ConfigError } {
+    try {
+        let bytes: [u8] = text
+        let c = std.json.Cursor.new(bytes)
+        let load_order: Vec<str> = []
+        let blacklist: Map<str, Vec<str>> = Map.new()
+        let vendors: Vec<VendorInfo> = []
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "load_order" {
+                let it = f.value
+                while it.next_elem()? is .Some(e) {
+                    load_order.push(e.as_str()?)
+                }
+            } else if k == "blacklist" {
+                let it = f.value
+                while it.next_field()? is .Some(bf) {
+                    let bk = bf.key_str()?
+                    let xs: Vec<str> = []
+                    let lit = bf.value
+                    while lit.next_elem()? is .Some(e) {
+                        xs.push(e.as_str()?)
+                    }
+                    blacklist.insert(bk, xs)
+                }
+            } else if k == "vendors" {
+                let it = f.value
+                while it.next_elem()? is .Some(e) {
+                    vendors.push(parse_vendor(e)?)
+                }
+            }
+        }
+        VendorIndex { load_order: load_order, blacklist: blacklist, vendors: vendors }
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+pub fn VendorIndex.vendor(idx: VendorIndex, id: str) -> Option<view VendorInfo> {
+    for i in 0..idx.vendors.len() {
+        if idx.vendors[i].id == id { return .Some(idx.vendors[i]) }
+    }
+    .None
+}
+
+pub fn VendorIndex.is_blacklisted(idx: VendorIndex, typ: str, setting_id: str) -> bool {
+    if idx.blacklist.get_view(typ) is .Some(xs) {
+        for i in 0..xs.len() {
+            if xs[i] == setting_id { return true }
+        }
+    }
+    false
+}
+
+/// Profile index from `index.json`: per-type metadata for every preset name.
+pub struct IndexEntry {
+    pub name: str
+    pub vendor: str
+    pub sub_path: str
+    pub template: bool
+    pub inherits: Option<str>
+    pub includes: Vec<str>
+    pub setting_id: Option<str>
+    pub filament_id: Option<str>
+    pub printer_model: Option<str>
+    pub printer_variant: Option<str>
+    pub compatible_printers: Vec<str>
+    pub compatible_prints: Vec<str>
+}
+
+pub struct ProfileIndex {
+    pub types: Map<str, Map<str, IndexEntry>>
+    pub duplicate_count: u64
+}
+
+pub fn ProfileIndex.from_json(text: str) -> ProfileIndex fails { ConfigError } {
+    try {
+        let bytes: [u8] = text
+        let c = std.json.Cursor.new(bytes)
+        let types: Map<str, Map<str, IndexEntry>> = Map.new()
+        let duplicate_count: u64 = 0
+        while c.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if k == "types" {
+                let it = f.value
+                while it.next_field()? is .Some(tf) {
+                    let tname = tf.key_str()?
+                    let entries: Map<str, IndexEntry> = Map.new()
+                    let eit = tf.value
+                    while eit.next_field()? is .Some(ef) {
+                        let ename = ef.key_str()?
+                        entries.insert(ename.clone(), parse_index_entry(ename, ef.value)?)
+                    }
+                    types.insert(tname, entries)
+                }
+            } else if k == "duplicates" {
+                let it = f.value
+                while it.next_field()? is .Some(df) {
+                    let _ = df.key_str()?
+                    let lit = df.value
+                    while lit.next_elem()? is .Some(e) {
+                        let _ = e
+                        duplicate_count = duplicate_count + 1
+                    }
+                }
+            }
+        }
+        ProfileIndex { types: types, duplicate_count: duplicate_count }
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+    }
+}
+
+pub fn ProfileIndex.lookup(idx: ProfileIndex, typ: str, name: str) -> Option<IndexEntry> {
+    if idx.types.get_view(typ) is .Some(m) {
+        if m.get_view(name) is .Some(e) { return .Some(e.to_owned()) }
+    }
+    .None
+}
+
+pub fn ProfileIndex.count(idx: ProfileIndex, typ: str) -> u64 {
+    if idx.types.get_view(typ) is .Some(m) { return m.len() }
+    0
+}
+
+/// Assemble the effective config: schema defaults, machine, process, filament
+/// (in that order), variant expansion, cardinality enforcement, flush table sizing.
+pub fn build_effective_config(schema: Schema, machine: ResolvedPreset, process: ResolvedPreset, filament: ResolvedPreset) -> DynamicConfig {
+    let cfg = DynamicConfig.from_defaults(schema)
+    let _ = cfg.apply_resolved(schema, machine)
+    let _ = cfg.apply_resolved(schema, process)
+    let _ = cfg.apply_resolved(schema, filament)
+    cfg.expand_variants(schema)
+    cfg.enforce_cardinality(schema)
+    cfg.size_flush_volumes_matrix()
+    cfg
+}
+
+/// Apply CLI overrides (raw strings keyed by schema option name) on top of an
+/// effective config, after cardinality and flush sizing.
+pub fn DynamicConfig.apply_overrides(mut c: DynamicConfig, schema: Schema, overrides: Map<str, RawValue>) -> Vec<ApplyOutcome> {
+    c.apply_map(schema, overrides)
+}
+
+/// `different_settings_to_system` column: keys the process config (system preset +
+/// CLI overrides) changes relative to the system process preset, excluding preset
+/// metadata keys, sorted and joined with ';'.
+pub fn process_diff_string(schema: Schema, process: ResolvedPreset, overrides: Map<str, RawValue>) -> str {
+    let base: Map<str, Value> = Map.new()
+    process.config.for_each { k, v => {
+        if schema.options.get_view(k) is .Some(opt) {
+            let pv: Option<Value> = try { .Some(parse_value(opt, v.clone())?) } catch { _ => .None }
+            if pv is .Some(val) { base.insert(k.clone(), val) }
+        }
+    } }
+    let cur: Map<str, Value> = Map.new()
+    base.for_each { k, v => { cur.insert(k.clone(), v.clone()) } }
+    overrides.for_each { k, v => {
+        if schema.options.get_view(k) is .Some(opt) {
+            let pv: Option<Value> = try { .Some(parse_value(opt, v.clone())?) } catch { _ => .None }
+            if pv is .Some(val) { cur.insert(k.clone(), val) }
+        }
+    } }
+    let keys: Vec<str> = []
+    cur.for_each { k, v => {
+        if !is_export_meta_key(k) {
+            if schema.options.get_view(k) is .Some(opt) {
+                match base.get_view(k) {
+                    .Some(bv) => if !values_equal(v.clone(), bv.clone()) { keys.push(k.clone()) },
+                    .None => keys.push(k.clone()),
+                }
+            }
+        }
+    } }
+    keys.sort()
+    let out: str = ""
+    for i in 0..keys.len() {
+        if i > 0 { out.push(";") }
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+/// Project-export bookkeeping (3MF project_settings.config columns the CLI writes).
+pub struct ProjectExportInfo {
+    pub machine_name: str
+    pub process_name: str
+    pub filament_name: str
+    pub filament_id: str
+    pub process_compatible_printers: Vec<str>
+    pub different_process_settings: str
+}
+
+pub fn DynamicConfig.apply_project_export(mut c: DynamicConfig, schema: Schema, info: ProjectExportInfo) {
+    let _ = schema
+    let filaments: u64 = 1
+    if c.values.get_view("filament_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() { filaments = xs.len() }
+    }
+    let filament_variants: u64 = 1
+    if c.values.get_view("filament_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { filament_variants = xs.len() }
+    }
+    let groups: Vec<str> = []
+    for i in 0..(filaments + 2) { groups.push("") }
+    c.set("compatible_machine_expression_group", .Strings(groups.clone()))
+    c.set("inherits_group", .Strings(groups.clone()))
+    let diffs: Vec<str> = []
+    diffs.push(info.different_process_settings.clone())
+    for i in 0..(filaments + 1) { diffs.push("") }
+    c.set("different_settings_to_system", .Strings(diffs))
+    let proc_groups: Vec<str> = [""]
+    c.set("compatible_process_expression_group", .Strings(proc_groups))
+    c.set("filament_ids", .Strings([info.filament_id.clone()]))
+    c.set("filament_settings_id", .Strings([info.filament_name.clone()]))
+    c.set("print_compatible_printers", .Strings(info.process_compatible_printers.clone()))
+    c.set("print_settings_id", .String(info.process_name.clone()))
+    c.set("printer_settings_id", .String(info.machine_name.clone()))
+    let self_idx: Vec<Option<i64>> = []
+    if filaments == 1 {
+        for i in 0..filament_variants { self_idx.push(.Some(1)) }
+    } else {
+        for i in 0..filaments { self_idx.push(.Some(i.to_i64() + 1)) }
+    }
+    c.set("filament_self_index", .Ints(self_idx))
+}
+
+priv fn is_export_meta_key(k: str) -> bool {
+    k == "inherits" || k == "compatible_printers" || k == "compatible_prints" || k == "compatible_printers_condition" || k == "compatible_prints_condition" || k == "print_settings_id" || k == "filament_settings_id" || k == "printer_settings_id"
+}
+
+priv fn json_scalar_str(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => c.as_str()?,
+        .Number => {
+            let raw = c.raw()?
+            std.text.from_utf8_slice(raw) ?? ""
+        }
+        .Bool => if c.as_bool()? { "1" } else { "0" },
+        _ => "",
+    }
+}
+
+priv fn json_raw_value(c: std.json.Cursor) -> RawValue fails { std.json.Bad } {
+    match c.kind()? {
+        .Array => {
+            let out: Vec<str> = []
+            let it = c
+            while it.next_elem()? is .Some(e) {
+                out.push(json_scalar_str(e)?)
+            }
+            .List(out)
+        }
+        _ => .Str(json_scalar_str(c)?),
+    }
+}
+
+priv fn json_raw_map(c: std.json.Cursor) -> Map<str, RawValue> fails { std.json.Bad } {
+    let m: Map<str, RawValue> = Map.new()
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        m.insert(k, json_raw_value(f.value)?)
+    }
+    m
+}
+
+priv fn json_str_list(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match c.kind()? {
+        .Null => return out,
+        .Str => {
+            let s = c.as_str()?
+            if s.len() > 0 { out.push(s) }
+            return out
+        }
+        _ => {}
+    }
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        out.push(json_scalar_str(e)?)
+    }
+    out
+}
+
+priv fn parse_preset(c: std.json.Cursor) -> Preset fails { std.json.Bad } {
+    let name: str = ""
+    let type_name: str = ""
+    let vendor: str = ""
+    let sub_path: str = ""
+    let template: bool = false
+    let instantiation: str = "true"
+    let inherits: Option<str> = .None
+    let includes: Vec<str> = []
+    let setting_id: Option<str> = .None
+    let from: str = ""
+    let printer_model: Option<str> = .None
+    let printer_variant: Option<str> = .None
+    let default_print_profile: Option<str> = .None
+    let compatible_printers: Vec<str> = []
+    let compatible_prints: Vec<str> = []
+    let filament_id: Option<str> = .None
+    let config: Map<str, RawValue> = Map.new()
+    let meta: Map<str, RawValue> = Map.new()
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "name" {
+            name = f.value.as_str()?
+        } else if k == "type" {
+            type_name = f.value.as_str()?
+        } else if k == "vendor" {
+            vendor = f.value.as_str()?
+        } else if k == "sub_path" {
+            sub_path = f.value.as_str()?
+        } else if k == "template" {
+            template = f.value.as_bool()?
+        } else if k == "instantiation" {
+            instantiation = json_scalar_str(f.value)?
+        } else if k == "inherits" {
+            if f.value.kind()? is .Str { inherits = .Some(f.value.as_str()?) }
+        } else if k == "includes" {
+            includes = json_str_list(f.value)?
+        } else if k == "setting_id" {
+            if f.value.kind()? is .Str { setting_id = .Some(f.value.as_str()?) }
+        } else if k == "from" {
+            from = json_scalar_str(f.value)?
+        } else if k == "printer_model" {
+            if f.value.kind()? is .Str { printer_model = .Some(f.value.as_str()?) }
+        } else if k == "printer_variant" {
+            if f.value.kind()? is .Str { printer_variant = .Some(f.value.as_str()?) }
+        } else if k == "default_print_profile" {
+            if f.value.kind()? is .Str { default_print_profile = .Some(f.value.as_str()?) }
+        } else if k == "compatible_printers" {
+            compatible_printers = json_str_list(f.value)?
+        } else if k == "compatible_prints" {
+            compatible_prints = json_str_list(f.value)?
+        } else if k == "filament_id" {
+            if f.value.kind()? is .Str { filament_id = .Some(f.value.as_str()?) }
+        } else if k == "config" {
+            config = json_raw_map(f.value)?
+        } else if k == "meta" {
+            meta = json_raw_map(f.value)?
+        }
+    }
+    Preset {
+        name: name,
+        type_name: type_name,
+        vendor: vendor,
+        sub_path: sub_path,
+        template: template,
+        instantiation: instantiation,
+        inherits: inherits,
+        includes: includes,
+        setting_id: setting_id,
+        from: from,
+        printer_model: printer_model,
+        printer_variant: printer_variant,
+        default_print_profile: default_print_profile,
+        compatible_printers: compatible_printers,
+        compatible_prints: compatible_prints,
+        filament_id: filament_id,
+        config: config,
+        meta: meta,
+    }
+}
+
+priv fn parse_resolved_entry(name: str, c: std.json.Cursor, keys: Vec<str>) -> ResolvedPreset fails { std.json.Bad } {
+    let vendor: str = ""
+    let template: bool = false
+    let chain: Vec<str> = []
+    let depth: i64 = 0
+    let includes: Vec<str> = []
+    let config: Map<str, RawValue> = Map.new()
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "vendor" {
+            vendor = f.value.as_str()?
+        } else if k == "template" {
+            template = f.value.as_bool()?
+        } else if k == "chain" {
+            chain = json_str_list(f.value)?
+        } else if k == "depth" {
+            depth = f.value.as_i64()?
+        } else if k == "includes" {
+            includes = json_str_list(f.value)?
+        } else if k == "config" {
+            let cit = f.value
+            while cit.next_elem()? is .Some(e) {
+                let idx = e.index(0)?.as_i64()?
+                let v = json_raw_value(e.index(1)?)?
+                if idx >= 0 && idx.to_u64() < keys.len() {
+                    config.insert(keys[idx.to_u64()].clone(), v)
+                }
+            }
+        }
+    }
+    ResolvedPreset {
+        name: name.clone(),
+        vendor: vendor,
+        template: template,
+        chain: chain,
+        depth: depth,
+        includes: includes,
+        config: config,
+    }
+}
+
+priv fn parse_vendor(c: std.json.Cursor) -> VendorInfo fails { std.json.Bad } {
+    let id: str = ""
+    let name: str = ""
+    let version: str = ""
+    let description: str = ""
+    let counts: Map<str, i64> = Map.new()
+    let lists: Map<str, Vec<str>> = Map.new()
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "id" {
+            id = json_scalar_str(f.value)?
+        } else if k == "name" {
+            name = json_scalar_str(f.value)?
+        } else if k == "version" {
+            version = json_scalar_str(f.value)?
+        } else if k == "description" {
+            description = json_scalar_str(f.value)?
+        } else if k == "counts" {
+            let cit = f.value
+            while cit.next_field()? is .Some(cf) {
+                let ck = cf.key_str()?
+                counts.insert(ck, cf.value.as_i64()?)
+            }
+        } else if k == "lists" {
+            let lit = f.value
+            while lit.next_field()? is .Some(lf) {
+                let lk = lf.key_str()?
+                let names: Vec<str> = []
+                let eit = lf.value
+                while eit.next_elem()? is .Some(e) {
+                    if e.opt_field("name")? is .Some(nf) {
+                        names.push(json_scalar_str(nf)?)
+                    }
+                }
+                lists.insert(lk, names)
+            }
+        }
+    }
+    VendorInfo { id: id, name: name, version: version, description: description, counts: counts, lists: lists }
+}
+
+priv fn parse_index_entry(name: str, c: std.json.Cursor) -> IndexEntry fails { std.json.Bad } {
+    let vendor: str = ""
+    let sub_path: str = ""
+    let template: bool = false
+    let inherits: Option<str> = .None
+    let includes: Vec<str> = []
+    let setting_id: Option<str> = .None
+    let filament_id: Option<str> = .None
+    let printer_model: Option<str> = .None
+    let printer_variant: Option<str> = .None
+    let compatible_printers: Vec<str> = []
+    let compatible_prints: Vec<str> = []
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "vendor" {
+            vendor = json_scalar_str(f.value)?
+        } else if k == "sub_path" {
+            sub_path = json_scalar_str(f.value)?
+        } else if k == "template" {
+            template = f.value.as_bool()?
+        } else if k == "inherits" {
+            if f.value.kind()? is .Str { inherits = .Some(f.value.as_str()?) }
+        } else if k == "includes" {
+            includes = json_str_list(f.value)?
+        } else if k == "setting_id" {
+            if f.value.kind()? is .Str { setting_id = .Some(f.value.as_str()?) }
+        } else if k == "filament_id" {
+            if f.value.kind()? is .Str { filament_id = .Some(f.value.as_str()?) }
+        } else if k == "printer_model" {
+            if f.value.kind()? is .Str { printer_model = .Some(f.value.as_str()?) }
+        } else if k == "printer_variant" {
+            if f.value.kind()? is .Str { printer_variant = .Some(f.value.as_str()?) }
+        } else if k == "compatible_printers" {
+            compatible_printers = json_str_list(f.value)?
+        } else if k == "compatible_prints" {
+            compatible_prints = json_str_list(f.value)?
+        }
+    }
+    IndexEntry {
+        name: name.clone(),
+        vendor: vendor,
+        sub_path: sub_path,
+        template: template,
+        inherits: inherits,
+        includes: includes,
+        setting_id: setting_id,
+        filament_id: filament_id,
+        printer_model: printer_model,
+        printer_variant: printer_variant,
+        compatible_printers: compatible_printers,
+        compatible_prints: compatible_prints,
+    }
+}
+
+test "preset type names round trip" {
+    assert PresetType.from_name("machine") is .Some(.Machine)
+    assert PresetType.from_name("process") is .Some(.Process)
+    assert PresetType.from_name("filament") is .Some(.Filament)
+    assert PresetType.from_name("other") is .None
+    assert PresetType.name(.Machine) == "machine"
+    assert PresetType.name(.Process) == "process"
+    assert PresetType.name(.Filament) == "filament"
+}
+
+test "resolve golden creality chain from raw presets" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let wanted: Set<str> = Set.new()
+        for n in ["Creality Ender-3 V3 SE 0.4 nozzle", "fdm_creality_common", "fdm_machine_common", "0.20mm Standard @Creality Ender3V3SE 0.4", "fdm_process_creality_common", "fdm_process_common", "CR-PLA @Ender-3 V3 SE-all", "fdm_filament_pla", "fdm_filament_common"] {
+            wanted.insert(n.clone())
+        }
+        let mstore = PresetStore.from_json_filtered(.Machine, std.sys.Fs.read_text("$base/profiles/presets/machine.json")?, wanted)?
+        let pstore = PresetStore.from_json_filtered(.Process, std.sys.Fs.read_text("$base/profiles/presets/process.json")?, wanted)?
+        let fstore = PresetStore.from_json_filtered(.Filament, std.sys.Fs.read_text("$base/profiles/presets/filament.json")?, wanted)?
+        let m = mstore.resolve(schema, "Creality", "Creality Ender-3 V3 SE 0.4 nozzle")?
+        assert m.depth == 2
+        assert m.chain.len() == 3
+        assert m.chain[0] == "Creality Ender-3 V3 SE 0.4 nozzle"
+        assert m.chain[1] == "fdm_creality_common"
+        assert m.chain[2] == "fdm_machine_common"
+        assert m.vendor == "Creality"
+        assert !m.template
+        let p = pstore.resolve(schema, "Creality", "0.20mm Standard @Creality Ender3V3SE 0.4")?
+        assert p.depth == 2
+        assert p.chain.len() == 3
+        assert p.chain[2] == "fdm_process_common"
+        let f = fstore.resolve(schema, "Creality", "CR-PLA @Ender-3 V3 SE-all")?
+        assert f.depth == 2
+        assert f.chain.len() == 3
+        assert f.chain[1] == "fdm_filament_pla"
+        assert f.chain[2] == "fdm_filament_common"
+        // own keys stay in the resolved config, including the inherits link
+        assert m.config.get_view("inherits") is .Some(v) && v == .Str("fdm_creality_common")
+        assert m.config.get_view("printer_model") is .Some(v) && v == .Str("Creality Ender-3 V3 SE")
+        assert p.config.get_view("layer_height") is .Some(v) && v == .Str("0.2")
+        assert f.config.get_view("filament_type") is .Some(v) && v == .List(["PLA"])
+    }
+}
+
+test "resolve bbl chain with includes and filament library fallback" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let wanted: Set<str> = Set.new()
+        for n in ["Bambu Lab X1 Carbon 0.4 nozzle", "fdm_bbl_3dp_001_common", "fdm_machine_common", "Bambu Lab X1 Carbon 0.4 nozzle template machine_start_gcode", "Bambu Lab X1 Carbon 0.4 nozzle template machine_end_gcode", "Bambu Lab X1 Carbon 0.4 nozzle template time_lapse_gcode", "Bambu Lab X1 Carbon 0.4 nozzle template change_filament_gcode", "Bambu Lab X1 Carbon 0.4 nozzle template layer_change_gcode", "0.20mm Standard @BBL X1C", "fdm_process_single_0.20", "fdm_process_single_common", "fdm_process_common", "Bambu PLA Basic @BBL X1C", "Bambu PLA Basic @base", "fdm_filament_pla", "fdm_filament_common", "fdm_filament_template_direct_dual"] {
+            wanted.insert(n.clone())
+        }
+        let mstore = PresetStore.from_json_filtered(.Machine, std.sys.Fs.read_text("$base/profiles/presets/machine.json")?, wanted)?
+        let pstore = PresetStore.from_json_filtered(.Process, std.sys.Fs.read_text("$base/profiles/presets/process.json")?, wanted)?
+        let fstore = PresetStore.from_json_filtered(.Filament, std.sys.Fs.read_text("$base/profiles/presets/filament.json")?, wanted)?
+        let m = mstore.resolve(schema, "BBL", "Bambu Lab X1 Carbon 0.4 nozzle")?
+        assert m.depth == 2
+        assert m.includes.len() == 5
+        assert m.chain[1] == "fdm_bbl_3dp_001_common"
+        let p = pstore.resolve(schema, "BBL", "0.20mm Standard @BBL X1C")?
+        assert p.depth == 3
+        assert p.chain.len() == 4
+        assert p.chain[1] == "fdm_process_single_0.20"
+        assert p.chain[2] == "fdm_process_single_common"
+        assert p.chain[3] == "fdm_process_common"
+        let f = fstore.resolve(schema, "BBL", "Bambu PLA Basic @BBL X1C")?
+        assert f.depth == 3
+        assert f.chain.len() == 4
+        assert f.includes.len() == 1
+        assert f.includes[0] == "fdm_filament_template_direct_dual"
+        // legacy keys carried in preset meta are folded into the resolved config
+        assert m.config.get_view("extruder_clearance_radius") is .Some(v) && v == .Str("68")
+        assert m.config.get_view("machine_tool_change_time") is .Some(v) && v == .Str("0")
+        assert p.config.get_view("sparse_infill_filament_id") is .Some(v) && v == .Str("0")
+        assert p.config.get_view("outer_wall_filament_id") is .Some(v) && v == .Str("0")
+        assert p.config.get_view("internal_solid_filament_id") is .Some(v) && v == .Str("0")
+        assert f.config.get_view("chamber_temperature") is .Some(v) && v == .List(["0"])
+        // missing preset reports NotFound
+        let missing_ok = try {
+            let _ = fstore.resolve(schema, "BBL", "does not exist")?
+            false
+        } catch {
+            ConfigError.NotFound(_) => true,
+            _ => false,
+        }
+        assert missing_ok
+    }
+}
+
+test "filament parent falls back to OrcaFilamentLibrary" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let wanted: Set<str> = Set.new()
+        for n in ["Generic PLA @Chuanying", "fdm_filament_pla", "fdm_filament_common"] {
+            wanted.insert(n.clone())
+        }
+        let fstore = PresetStore.from_json_filtered(.Filament, std.sys.Fs.read_text("$base/profiles/presets/filament.json")?, wanted)?
+        let r = fstore.resolve(schema, "Chuanying", "Generic PLA @Chuanying")?
+        assert r.vendor == "Chuanying"
+        assert r.depth == 2
+        assert r.chain.len() == 3
+        assert r.chain[1] == "fdm_filament_pla"
+        assert r.chain[2] == "fdm_filament_common"
+        let pla = fstore.resolve(schema, "Chuanying", "fdm_filament_pla")?
+        assert pla.vendor == "OrcaFilamentLibrary"
+        assert pla.depth == 1
+    }
+}
+
+test "resolved bundle lookup matches raw resolution" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let bundle = ResolvedBundle.from_json(.Process, std.sys.Fs.read_text("$base/profiles/resolved/process.json")?)?
+        assert bundle.key_count() == 341
+        let r = bundle.lookup("0.20mm Standard @BBL X1C")
+        assert r is .Some(rp) && rp.depth == 3 && rp.vendor == "BBL"
+        let rp = r ?? ResolvedPreset { name: "", vendor: "", template: false, chain: [], depth: 0, includes: [], config: Map.new() }
+        assert rp.chain.len() == 4
+        assert rp.config.get_view("layer_height") is .Some(v) && v == .Str("0.2")
+        let none = bundle.lookup("no such preset")
+        assert none is .None
+        let _ = schema
+    }
+}
+
+test "vendor index and profile index load" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let vidx = VendorIndex.from_json(std.sys.Fs.read_text("$base/profiles/vendors.json")?)?
+        assert vidx.load_order.len() == 73
+        assert vidx.load_order[0] == "OrcaFilamentLibrary"
+        assert vidx.vendors.len() == 73
+        assert vidx.is_blacklisted("filament", "GFSA03")
+        assert vidx.is_blacklisted("process", "GP008")
+        assert !vidx.is_blacklisted("filament", "GFG99")
+        let bbl = vidx.vendor("BBL")
+        assert bbl is .Some(v) && v.name == "Bambulab"
+        let idx = ProfileIndex.from_json(std.sys.Fs.read_text("$base/profiles/index.json")?)?
+        assert idx.count("machine") == 1442
+        assert idx.count("process") == 3830
+        assert idx.count("filament") == 9206
+        let e = idx.lookup("filament", "CR-PLA @Ender-3 V3 SE-all")
+        assert e is .Some(en) && en.vendor == "Creality" && en.filament_id is .Some("OFp4ETDP")
+        let pe = idx.lookup("process", "0.20mm Standard @BBL X1C")
+        assert pe is .Some(en) && en.compatible_printers.len() == 4
+    }
+}

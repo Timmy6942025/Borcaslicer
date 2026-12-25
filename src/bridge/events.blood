@@ -1,0 +1,110 @@
+/// TLV event stream encoding for `orca_session_step`.
+namespace orca.bridge
+
+pub fn push_event_header(mut b: std.bytes.Bytes, typ: u16, flags: u16) -> u64 {
+    let at = b.len()
+    b.push_u16_le(typ)
+    b.push_u16_le(flags)
+    b.push_u32_le(0)
+    at
+}
+
+pub fn finish_event(mut b: std.bytes.Bytes, at: u64) {
+    let payload_len = (b.len() - at - 8).to_u32()
+    b.put_u32_le(at + 4, payload_len)
+}
+
+pub fn push_status_event(mut b: std.bytes.Bytes, percent: u16, flags: u16, warning_step: u32, message_type: u32, warning_level: u32, object_index: u32, text: str) {
+    let at = push_event_header(mut b, EVT_STATUS, 0)
+    b.push_u16_le(percent)
+    b.push_u16_le(flags)
+    b.push_u32_le(warning_step)
+    b.push_u32_le(message_type)
+    b.push_u32_le(warning_level)
+    b.push_u32_le(object_index)
+    b.push_u32_le(text.len().to_u32())
+    b.push_str(text)
+    finish_event(mut b, at)
+}
+
+pub fn push_step_event(mut b: std.bytes.Bytes, step_kind: u8, state: u8, step_id: u32, object_index: u32) {
+    let at = push_event_header(mut b, EVT_STEP, 0)
+    b.push_byte(step_kind)
+    b.push_byte(state)
+    b.push_u16_le(0)
+    b.push_u32_le(step_id)
+    b.push_u32_le(object_index)
+    finish_event(mut b, at)
+}
+
+pub fn push_warning_event(mut b: std.bytes.Bytes, level: u16, message_type: u16, warning_step: u32, object_index: u32, text: str) {
+    let at = push_event_header(mut b, EVT_WARNING, 0)
+    b.push_u16_le(level)
+    b.push_u16_le(message_type)
+    b.push_u32_le(warning_step)
+    b.push_u32_le(object_index)
+    b.push_u32_le(text.len().to_u32())
+    b.push_u32_le(0)
+    b.push_str(text)
+    finish_event(mut b, at)
+}
+
+pub fn push_gcode_chunk(mut b: std.bytes.Bytes, offset: u64, chunk: [u8]) {
+    let at = push_event_header(mut b, EVT_GCODE_CHUNK, 0)
+    b.push_u64_le(offset)
+    b.push_u32_le(chunk.len().to_u32())
+    b.push_u32_le(0)
+    b.push_bytes(chunk)
+    finish_event(mut b, at)
+}
+
+pub fn push_error_event(mut b: std.bytes.Bytes, code: i32, msg: str) {
+    let at = push_event_header(mut b, EVT_ERROR, 0)
+    b.push_u32_le(code.to_u32())
+    b.push_u32_le(msg.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_str(msg)
+    finish_event(mut b, at)
+}
+
+pub fn push_preview_stats_event(mut b: std.bytes.Bytes, data: [u8]) {
+    let at = push_event_header(mut b, EVT_PREVIEW_STATS, 0)
+    b.push_bytes(data)
+    finish_event(mut b, at)
+}
+
+pub fn push_preview_moves_event(mut b: std.bytes.Bytes, count: u32, data: [u8]) {
+    let at = push_event_header(mut b, EVT_PREVIEW_MOVES, 0)
+    b.push_u32_le(count)
+    b.push_u32_le(0)
+    b.push_bytes(data)
+    finish_event(mut b, at)
+}
+
+pub fn push_done_event(mut b: std.bytes.Bytes) {
+    let at = push_event_header(mut b, EVT_DONE, 0)
+    finish_event(mut b, at)
+}
+
+test "status event header and payload round-trip" {
+    let ev = std.bytes.Bytes.with_capacity(64)
+    push_status_event(mut ev, 42, 0, 0xFFFFFFFF, 0, 0, 0, "hi")
+    let d = ev.view_of()
+    assert d.len() == 8 + 24 + 2
+    assert read_u16_slice(d, 0) == EVT_STATUS.to_u32()
+    assert read_u32_slice(d, 4) == 26
+    assert read_u16_slice(d, 8) == 42
+    assert read_u32_slice(d, 8 + 20) == 2
+    assert d[32] == 'h'
+    assert d[33] == 'i'
+}
+
+test "done event is an empty record" {
+    let ev = std.bytes.Bytes.with_capacity(16)
+    push_done_event(mut ev)
+    let d = ev.view_of()
+    assert d.len() == 8
+    assert read_u16_slice(d, 0) == EVT_DONE.to_u32()
+    assert read_u32_slice(d, 4) == 0
+}

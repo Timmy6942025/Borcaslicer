@@ -1,0 +1,865 @@
+/// Tool ordering: orders extruders per layer to minimize tool switches, plans wipe tower
+/// partitions and assigns custom G-code events to layers.
+/// Ported from libslic3r/GCode/ToolOrdering.hpp/.cpp (core single-nozzle path).
+namespace orca.gcode
+
+fn fabs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+pub struct LayerDescriptor {
+    print_z: f64
+    height: f64 = 0.2
+    has_object: bool = true
+    has_support: bool = false
+    /// 0-based extruders used on this layer.
+    extruders: Vec<u32> = []
+}
+
+pub struct ToolOrderingConfig {
+    enable_prime_tower: bool = false
+    timelapse_type: u32 = 0
+    wrapping_detection_layers: u32 = 0
+    enable_wrapping_detection: bool = false
+    toolchange_ordering_cyclic: bool = false
+    wipe_tower_filament: u32 = 0
+    filament_soluble: Vec<bool> = []
+    first_layer_print_sequence: Vec<u32> = []
+    object_bottom_z: f64 = 0.0
+    max_layer_height: f64 = 0.2
+    num_extruders: u64 = 1
+    custom_gcodes: CustomGCodeInfo = CustomGCodeInfo {}
+    first_extruder: i64 = -1
+    prime_multi_material: bool = false
+    flush_volumes_matrix: Vec<f64> = []
+    filament_density: Vec<f64> = []
+    single_extruder_multi_material: bool = false
+}
+
+pub struct LayerTools {
+    print_z: f64
+    has_object: bool = false
+    has_support: bool = false
+    /// Zero-based extruder IDs, ordered to minimize tool switches.
+    extruders: Vec<u32> = []
+    extruder_override: u32 = 0
+    has_skirt: bool = false
+    has_wipe_tower: bool = false
+    wipe_tower_partitions: u64 = 0
+    wipe_tower_layer_height: f64 = 0.0
+    wipe_tower_print_z: f64 = 0.0
+    wipe_tower_layer_ends: bool = true
+    custom_gcode: Option<CustomGCodeItem> = .None
+}
+
+/// Returns true in case extruder a comes before b (b does not have to be present).
+pub fn LayerTools.is_extruder_order(lt: LayerTools, a: u32, b: u32) -> bool {
+    if a == b { return false }
+    let i: u64 = 0
+    while i < lt.extruders.len() {
+        let e = lt.extruders[i]
+        if e == a { return true }
+        if e == b { return false }
+        i = i + 1
+    }
+    false
+}
+
+pub fn LayerTools.has_extruder(lt: LayerTools, extruder: u32) -> bool {
+    let i: u64 = 0
+    while i < lt.extruders.len() {
+        if lt.extruders[i] == extruder { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn LayerTools.joins_wipe_tower_layer_below(lt: LayerTools) -> bool {
+    lt.has_wipe_tower && lt.wipe_tower_print_z != lt.print_z
+}
+
+pub struct FilamentChangeStats {
+    filament_flush_weight: i64 = 0
+    flush_filament_change_count: i64 = 0
+    filament_change_count: i64 = 0
+}
+
+pub struct ToolOrdering {
+    layers: Vec<LayerTools>
+    stats: FilamentChangeStats = FilamentChangeStats {}
+    first_printing_extruder: i64 = -1
+    last_printing_extruder: i64 = -1
+    all_printing_extruders: Vec<u32> = []
+    last_layer_per_extruder: Vec<f64> = []
+}
+
+fn sort_dedup_u32(v: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < v.len() {
+        out.push(v[i])
+        i = i + 1
+    }
+    // insertion sort
+    let k: u64 = 1
+    while k < out.len() {
+        let x = out[k]
+        let j: i64 = k.to_i64() - 1
+        while j >= 0 && out[j.to_u64()] > x {
+            out[j.to_u64() + 1] = out[j.to_u64()]
+            j = j - 1
+        }
+        out[(j + 1).to_u64()] = x
+        k = k + 1
+    }
+    let dedup: Vec<u32> = []
+    let m: u64 = 0
+    while m < out.len() {
+        if m == 0 || out[m] != out[m - 1] { dedup.push(out[m]) }
+        m = m + 1
+    }
+    dedup
+}
+
+fn rotate_to_front(v: Vec<u32>, idx: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = idx
+    while i < v.len() {
+        out.push(v[i])
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < idx {
+        out.push(v[j])
+        j = j + 1
+    }
+    out
+}
+
+fn apply_first_layer_order(seq: Vec<u32>, tools: Vec<u32>) -> Vec<u32> {
+    if seq.len() < tools.len() || seq.len() == 0 { return tools.clone() }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < tools.len() {
+        out.push(tools[i])
+        i = i + 1
+    }
+    // stable insertion sort by position in seq (unknown tools keep relative order at the end)
+    let k: u64 = 1
+    while k < out.len() {
+        let x = out[k]
+        let xpos: i64 = 1000000
+        let p: u64 = 0
+        while p < seq.len() {
+            if seq[p] == x { xpos = p.to_i64(); break }
+            p = p + 1
+        }
+        let j: i64 = k.to_i64() - 1
+        while j >= 0 {
+            let y = out[j.to_u64()]
+            let ypos: i64 = 1000000
+            let q: u64 = 0
+            while q < seq.len() {
+                if seq[q] == y { ypos = q.to_i64(); break }
+                q = q + 1
+            }
+            if ypos > xpos {
+                out[j.to_u64() + 1] = y
+                j = j - 1
+            } else { break }
+        }
+        out[(j + 1).to_u64()] = x
+        k = k + 1
+    }
+    out
+}
+
+fn handle_dontcare_extruder(mut layers: Vec<LayerTools>, cfg: ToolOrderingConfig) -> Vec<LayerTools> {
+    if layers.len() == 0 { return layers.clone() }
+    let last_extruder_id: i64 = 0
+    if cfg.first_extruder < 0 {
+        // Initialize with the first non-zero extruder id used for the print.
+        let found = false
+        let i: u64 = 0
+        while i < layers.len() && !found {
+            let lt = layers[i]
+            let k: u64 = 0
+            while k < lt.extruders.len() {
+                if lt.extruders[k] > 0 {
+                    last_extruder_id = lt.extruders[k].to_i64()
+                    found = true
+                    break
+                }
+                k = k + 1
+            }
+            i = i + 1
+        }
+        if !found { return layers.clone() }
+    } else {
+        last_extruder_id = cfg.first_extruder + 1
+    }
+    let li: u64 = 0
+    while li < layers.len() {
+        if layers[li].extruders.len() == 0 {
+            li = li + 1
+            continue
+        }
+        if layers[li].extruders.len() == 1 && layers[li].extruders[0] == 0 {
+            layers[li].extruders[0] = last_extruder_id.to_u32()
+        } else {
+            if layers[li].extruders[0] == 0 {
+                let rest: Vec<u32> = []
+                let k: u64 = 1
+                while k < layers[li].extruders.len() {
+                    rest.push(layers[li].extruders[k])
+                    k = k + 1
+                }
+                layers[li].extruders = rest
+            }
+            if !cfg.toolchange_ordering_cyclic {
+                let k: u64 = 1
+                while k < layers[li].extruders.len() {
+                    if layers[li].extruders[k].to_i64() == last_extruder_id {
+                        layers[li].extruders = rotate_to_front(layers[li].extruders.clone(), k)
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            if li == 0 {
+                if cfg.enable_prime_tower {
+                    let k: u64 = 0
+                    while k < layers[li].extruders.len() {
+                        let e = layers[li].extruders[k]
+                        if e > 0 && e.to_u64() - 1 < cfg.filament_soluble.len() && cfg.filament_soluble[e.to_u64() - 1] {
+                            let tmp = layers[li].extruders[0]
+                            layers[li].extruders[0] = e
+                            layers[li].extruders[k] = tmp
+                            break
+                        }
+                        k = k + 1
+                    }
+                }
+                layers[li].extruders = apply_first_layer_order(cfg.first_layer_print_sequence.clone(), layers[li].extruders.clone())
+            }
+        }
+        if layers[li].extruders.len() > 0 {
+            last_extruder_id = layers[li].extruders[layers[li].extruders.len() - 1].to_i64()
+        }
+        li = li + 1
+    }
+    // Reindex to zero-based.
+    let i: u64 = 0
+    while i < layers.len() {
+        let k: u64 = 0
+        while k < layers[i].extruders.len() {
+            if layers[i].extruders[k] > 0 {
+                layers[i].extruders[k] = layers[i].extruders[k] - 1
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    layers.clone()
+}
+
+fn fill_wipe_tower_partitions(mut layers: Vec<LayerTools>, cfg: ToolOrderingConfig) -> Vec<LayerTools> {
+    if layers.len() == 0 { return layers.clone() }
+    // Count the minimum number of tool changes per layer.
+    let last_extruder: i64 = -1
+    let i: u64 = 0
+    while i < layers.len() {
+        layers[i].wipe_tower_partitions = layers[i].extruders.len()
+        if layers[i].extruders.len() > 0 {
+            if last_extruder < 0 || last_extruder == layers[i].extruders[0].to_i64() {
+                if layers[i].wipe_tower_partitions > 0 {
+                    layers[i].wipe_tower_partitions = layers[i].wipe_tower_partitions - 1
+                }
+            }
+            last_extruder = layers[i].extruders[layers[i].extruders.len() - 1].to_i64()
+        }
+        i = i + 1
+    }
+    // Propagate down.
+    let j: i64 = layers.len().to_i64() - 2
+    while j >= 0 {
+        let ju = j.to_u64()
+        if layers[ju + 1].wipe_tower_partitions > layers[ju].wipe_tower_partitions {
+            layers[ju].wipe_tower_partitions = layers[ju + 1].wipe_tower_partitions
+        }
+        j = j - 1
+    }
+    // Wrapping detection layers.
+    let w: u64 = 0
+    while w < cfg.wrapping_detection_layers.to_u64() && w < layers.len() {
+        layers[w].has_wipe_tower = cfg.enable_wrapping_detection
+        w = w + 1
+    }
+    let smooth_timelapse = cfg.timelapse_type == 1
+    i = 0
+    while i < layers.len() {
+        let lt = layers[i]
+        let wt = lt.has_wipe_tower
+        if (lt.has_object || lt.has_support) && (smooth_timelapse || lt.wipe_tower_partitions > 0) {
+            wt = true
+        }
+        if lt.print_z < cfg.object_bottom_z + EPSILON {
+            wt = true
+        }
+        layers[i].has_wipe_tower = wt
+        i = i + 1
+    }
+    // Raft gap: insert one additional wipe tower layer between the last raft layer and the first object layer.
+    let k: u64 = 0
+    while k + 1 < layers.len() {
+        let lt = layers[k]
+        let lt_next = layers[k + 1]
+        if lt.print_z < cfg.object_bottom_z + EPSILON && lt_next.print_z >= cfg.object_bottom_z + EPSILON {
+            let jj = k + 1
+            while jj < layers.len() && !layers[jj].has_wipe_tower { jj = jj + 1 }
+            if jj < layers.len() {
+                let lt_object = layers[jj]
+                let gap = lt_object.print_z - lt.print_z
+                if gap > cfg.max_layer_height + EPSILON {
+                    let z_new = 0.5 * (lt.print_z + lt_object.print_z)
+                    let pos = k + 1
+                    while pos < layers.len() && layers[pos].print_z < z_new - EPSILON { pos = pos + 1 }
+                    if pos < layers.len() && fabs(layers[pos].print_z - z_new) < EPSILON {
+                        layers[pos].has_wipe_tower = true
+                    } else if pos < layers.len() {
+                        let extra = LayerTools { print_z: z_new }
+                        extra.has_wipe_tower = true
+                        if layers[pos].extruders.len() > 0 {
+                            extra.extruders.push(layers[pos].extruders[0])
+                        }
+                        extra.wipe_tower_partitions = layers[pos].wipe_tower_partitions
+                        try { let _ = layers.insert(pos, extra)? } catch { std.NotFound { .. } => (), }
+                    }
+                }
+            }
+            break
+        }
+        k = k + 1
+    }
+    // Ensure wipe tower vertical continuity: mark sandwiched layers and split oversized gaps.
+    let first_wt: i64 = -1
+    let last_wt: i64 = -1
+    i = 0
+    while i < layers.len() {
+        if layers[i].has_wipe_tower {
+            if first_wt < 0 { first_wt = i.to_i64() }
+            last_wt = i.to_i64()
+        }
+        i = i + 1
+    }
+    if first_wt >= 0 {
+        let idx = first_wt.to_u64() + 1
+        while idx < last_wt.to_u64() {
+            layers[idx].has_wipe_tower = true
+            if layers[idx].extruders.len() == 0 {
+                let seed: i64 = -1
+                let jj: i64 = idx.to_i64() - 1
+                while jj >= 0 {
+                    if layers[jj.to_u64()].extruders.len() > 0 {
+                        seed = layers[jj.to_u64()].extruders[layers[jj.to_u64()].extruders.len() - 1].to_i64()
+                        break
+                    }
+                    jj = jj - 1
+                }
+                if seed < 0 {
+                    let jj2 = idx + 1
+                    while jj2 < layers.len() {
+                        if layers[jj2].extruders.len() > 0 {
+                            seed = layers[jj2].extruders[0].to_i64()
+                            break
+                        }
+                        jj2 = jj2 + 1
+                    }
+                }
+                if seed >= 0 { layers[idx].extruders.push(seed.to_u32()) }
+            }
+            idx = idx + 1
+        }
+        let pos: u64 = 0
+        while pos + 1 < layers.len() {
+            if !layers[pos].has_wipe_tower || !layers[pos + 1].has_wipe_tower {
+                pos = pos + 1
+                continue
+            }
+            let gap = layers[pos + 1].print_z - layers[pos].print_z
+            if gap <= cfg.max_layer_height + EPSILON {
+                pos = pos + 1
+                continue
+            }
+            let lt_new = LayerTools { print_z: 0.5 * (layers[pos].print_z + layers[pos + 1].print_z) }
+            lt_new.has_wipe_tower = true
+            if layers[pos + 1].extruders.len() > 0 {
+                lt_new.extruders.push(layers[pos + 1].extruders[0])
+            } else if layers[pos].extruders.len() > 0 {
+                lt_new.extruders.push(layers[pos].extruders[layers[pos].extruders.len() - 1])
+            }
+            lt_new.wipe_tower_partitions = layers[pos + 1].wipe_tower_partitions
+            try { let _ = layers.insert(pos + 1, lt_new)? } catch { std.NotFound { .. } => (), }
+        }
+    }
+    // Empty layers with a tool change or multiple extruders must be wipe tower layers.
+    i = 0
+    while i + 1 < layers.len() {
+        if layers[i].extruders.len() == 0 || layers[i + 1].extruders.len() == 0 { break }
+        let next = layers[i + 1]
+        if !next.has_wipe_tower && (next.extruders[0] != layers[i].extruders[layers[i].extruders.len() - 1] || next.extruders.len() > 1) {
+            layers[i + 1].has_wipe_tower = true
+        }
+        i = i + 1
+    }
+    // Calculate wipe_tower_layer_height / print_z values.
+    let min_tower_layer_height = 0.001
+    let wipe_tower_print_z_last = 0.0
+    let tower_layer_end: i64 = -1
+    let tower_layer_changes = false
+    let current_extruder: i64 = -1
+    i = 0
+    while i < layers.len() {
+        layers[i].wipe_tower_layer_ends = true
+        let changes = layers[i].extruders.len() > 0 && (current_extruder < 0 || layers[i].extruders.len() > 1 || layers[i].extruders[0].to_i64() != current_extruder)
+        if layers[i].extruders.len() > 0 {
+            current_extruder = layers[i].extruders[layers[i].extruders.len() - 1].to_i64()
+        }
+        if !layers[i].has_wipe_tower {
+            i = i + 1
+            continue
+        }
+        if tower_layer_end >= 0 && layers[i].extruders.len() > 0 && layers[i].print_z - wipe_tower_print_z_last + EPSILON < min_tower_layer_height {
+            let end_idx = tower_layer_end.to_u64()
+            layers[i].wipe_tower_print_z = layers[end_idx].wipe_tower_print_z
+            layers[i].wipe_tower_layer_height = layers[end_idx].wipe_tower_layer_height
+            if changes || !tower_layer_changes {
+                layers[end_idx].wipe_tower_layer_ends = false
+                tower_layer_end = i.to_i64()
+            } else {
+                layers[i].wipe_tower_layer_ends = false
+            }
+            tower_layer_changes = tower_layer_changes || changes
+        } else {
+            layers[i].wipe_tower_print_z = layers[i].print_z
+            layers[i].wipe_tower_layer_height = layers[i].print_z - wipe_tower_print_z_last
+            wipe_tower_print_z_last = layers[i].print_z
+            tower_layer_end = i.to_i64()
+            tower_layer_changes = changes
+        }
+        i = i + 1
+    }
+    layers.clone()
+}
+
+fn insert_wipe_tower_extruder(mut layers: Vec<LayerTools>, cfg: ToolOrderingConfig) -> Vec<LayerTools> {
+    if !cfg.enable_prime_tower || cfg.wipe_tower_filament == 0 { return layers.clone() }
+    let wipe_extruder = cfg.wipe_tower_filament - 1
+    let i: u64 = 0
+    while i < layers.len() {
+        if layers[i].wipe_tower_partitions > 0 {
+            let found = false
+            let k: u64 = 0
+            while k < layers[i].extruders.len() {
+                if layers[i].extruders[k] == wipe_extruder { found = true; break }
+                k = k + 1
+            }
+            if !found { layers[i].extruders.push(wipe_extruder) }
+        }
+        i = i + 1
+    }
+    layers.clone()
+}
+
+fn assign_custom_gcodes(mut layers: Vec<LayerTools>, cfg: ToolOrderingConfig) -> Vec<LayerTools> {
+    let info = cfg.custom_gcodes
+    if info.gcodes.len() == 0 || layers.len() == 0 { return layers.clone() }
+    let num_filaments = cfg.num_extruders
+    let mode = if num_filaments == 1 { CustomGCodeMode.SingleExtruder } else if cfg.single_extruder_multi_material { CustomGCodeMode.MultiAsSingle } else { CustomGCodeMode.MultiExtruder }
+    let model_mode = info.mode
+    let extruder_printing_above: Vec<bool> = []
+    let k: u64 = 0
+    while k < num_filaments { extruder_printing_above.push(false); k = k + 1 }
+    let ignore_tool_and_color_changes = (mode is .MultiExtruder) != (model_mode is .MultiExtruder)
+    let tool_changes_as_color_changes = (mode is .SingleExtruder) && (model_mode is .MultiAsSingle)
+    let it: i64 = info.gcodes.len().to_i64() - 1
+    let print_z_above = -1.0e30
+    let li: i64 = layers.len().to_i64() - 1
+    while li >= 0 {
+        let lu = li.to_u64()
+        let e: u64 = 0
+        while e < layers[lu].extruders.len() {
+            let ex = layers[lu].extruders[e].to_u64()
+            if ex < extruder_printing_above.len() { extruder_printing_above[ex] = true }
+            e = e + 1
+        }
+        while it >= 0 {
+            let item = info.gcodes[it.to_u64()]
+            let skip_above = print_z_above > layers[lu].print_z && item.print_z > 0.5 * (layers[lu].print_z + print_z_above)
+            if skip_above || item.type is .ToolChange {
+                it = it - 1
+            } else { break }
+        }
+        print_z_above = layers[lu].print_z
+        if it < 0 { break }
+        let custom_gcode = info.gcodes[it.to_u64()]
+        let print_z_below = 0.0
+        if lu > 0 { print_z_below = layers[lu - 1].print_z }
+        if custom_gcode.print_z > 0.5 * (print_z_below + layers[lu].print_z) {
+            let color_change = custom_gcode.type is .ColorChange
+            let tool_change = custom_gcode.type is .ToolChange
+            let pause_or_custom_gcode = !color_change && !tool_change
+            let apply_color_change = false
+            if !ignore_tool_and_color_changes {
+                if color_change {
+                    if mode is .SingleExtruder {
+                        apply_color_change = true
+                    } else if custom_gcode.extruder > 0 && custom_gcode.extruder.to_u64() <= num_filaments {
+                        let idx = (custom_gcode.extruder - 1).to_u64()
+                        if idx < extruder_printing_above.len() && extruder_printing_above[idx] {
+                            apply_color_change = true
+                        }
+                    }
+                } else if tool_change && tool_changes_as_color_changes {
+                    apply_color_change = true
+                }
+            }
+            if pause_or_custom_gcode || apply_color_change {
+                layers[lu].custom_gcode = .Some(custom_gcode.clone())
+            }
+            it = it - 1
+        }
+        li = li - 1
+    }
+    layers.clone()
+}
+
+fn collect_extruder_statistics(mut to: ToolOrdering, cfg: ToolOrderingConfig) -> ToolOrdering {
+    to.first_printing_extruder = -1
+    let i: u64 = 0
+    while i < to.layers.len() {
+        if to.layers[i].extruders.len() > 0 {
+            to.first_printing_extruder = to.layers[i].extruders[0].to_i64()
+            break
+        }
+        i = i + 1
+    }
+    to.last_printing_extruder = -1
+    let j: i64 = to.layers.len().to_i64() - 1
+    while j >= 0 {
+        let lt = to.layers[j.to_u64()]
+        if lt.extruders.len() > 0 {
+            to.last_printing_extruder = lt.extruders[lt.extruders.len() - 1].to_i64()
+            break
+        }
+        j = j - 1
+    }
+    let all: Vec<u32> = []
+    i = 0
+    while i < to.layers.len() {
+        let k: u64 = 0
+        while k < to.layers[i].extruders.len() {
+            all.push(to.layers[i].extruders[k])
+            k = k + 1
+        }
+        i = i + 1
+    }
+    to.all_printing_extruders = sort_dedup_u32(all)
+    let last_z: Vec<f64> = []
+    let z: u64 = 0
+    while z < cfg.num_extruders { last_z.push(0.0); z = z + 1 }
+    i = 0
+    while i < to.layers.len() {
+        let k: u64 = 0
+        while k < to.layers[i].extruders.len() {
+            let e = to.layers[i].extruders[k].to_u64()
+            if e < last_z.len() { last_z[e] = to.layers[i].print_z }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    to.last_layer_per_extruder = last_z
+    if cfg.prime_multi_material && to.all_printing_extruders.len() > 0 {
+        let first = to.first_printing_extruder.to_u32()
+        let reordered: Vec<u32> = []
+        let k: u64 = 0
+        while k < to.all_printing_extruders.len() {
+            if to.all_printing_extruders[k] != first { reordered.push(to.all_printing_extruders[k]) }
+            k = k + 1
+        }
+        reordered.push(first)
+        to.all_printing_extruders = reordered
+        to.first_printing_extruder = to.all_printing_extruders[0].to_i64()
+    }
+    to.clone()
+}
+
+fn compute_filament_change_stats(layers: Vec<LayerTools>, cfg: ToolOrderingConfig) -> FilamentChangeStats {
+    let stats = FilamentChangeStats {}
+    let n = cfg.num_extruders
+    let flush_volume_per_filament: Vec<i64> = []
+    let k: u64 = 0
+    while k < n { flush_volume_per_filament.push(0); k = k + 1 }
+    let old_filament: i64 = -1
+    let i: u64 = 0
+    while i < layers.len() {
+        let lt = layers[i]
+        let e: u64 = 0
+        while e < lt.extruders.len() {
+            let f = lt.extruders[e].to_u64()
+            let filament_change = old_filament >= 0 && old_filament != f.to_i64()
+            if filament_change {
+                stats.filament_change_count = stats.filament_change_count + 1
+                stats.flush_filament_change_count = stats.flush_filament_change_count + 1
+                if old_filament >= 0 && cfg.flush_volumes_matrix.len() >= n * n {
+                    let oldf = old_filament.to_u64()
+                    if oldf < n && f < n {
+                        let vol = cfg.flush_volumes_matrix[oldf * n + f].to_i64()
+                        if f < flush_volume_per_filament.len() {
+                            flush_volume_per_filament[f] = flush_volume_per_filament[f] + vol
+                        }
+                    }
+                }
+            }
+            old_filament = f.to_i64()
+            e = e + 1
+        }
+        i = i + 1
+    }
+    let weight = 0.0
+    let f: u64 = 0
+    while f < flush_volume_per_filament.len() {
+        let density = if f < cfg.filament_density.len() { cfg.filament_density[f] } else { 1.25 }
+        weight = weight + density * 0.001 * flush_volume_per_filament[f].to_f64()
+        f = f + 1
+    }
+    stats.filament_flush_weight = weight.to_i64()
+    stats
+}
+
+/// Build the per-layer tool ordering from layer descriptors.
+pub fn ToolOrdering.build(descriptors: Vec<LayerDescriptor>, cfg: ToolOrderingConfig) -> ToolOrdering {
+    // initialize_layers: unique sorted print_z values.
+    let zs: Vec<f64> = []
+    let i: u64 = 0
+    while i < descriptors.len() {
+        let z = descriptors[i].print_z
+        let found = false
+        let k: u64 = 0
+        while k < zs.len() {
+            if fabs(zs[k] - z) < EPSILON { found = true; break }
+            k = k + 1
+        }
+        if !found { zs.push(z) }
+        i = i + 1
+    }
+    // insertion sort zs
+    let a: u64 = 1
+    while a < zs.len() {
+        let x = zs[a]
+        let b: i64 = a.to_i64() - 1
+        while b >= 0 && zs[b.to_u64()] > x {
+            zs[b.to_u64() + 1] = zs[b.to_u64()]
+            b = b - 1
+        }
+        zs[b.to_u64() + 1] = x
+        a = a + 1
+    }
+    let layers: Vec<LayerTools> = []
+    i = 0
+    while i < zs.len() {
+        layers.push(LayerTools { print_z: zs[i] })
+        i = i + 1
+    }
+    // Per-layer extruder switches from custom tool changes (MultiAsSingle).
+    let switches: Vec<CustomToolChange> = []
+    if cfg.num_extruders > 1 && cfg.custom_gcodes.mode is .MultiAsSingle {
+        switches = custom_tool_changes(cfg.custom_gcodes.clone(), cfg.num_extruders)
+    }
+    // Collect extruders per layer (1-based internally).
+    i = 0
+    while i < descriptors.len() {
+        let d = descriptors[i]
+        let li: u64 = 0
+        while li < layers.len() {
+            if fabs(layers[li].print_z - d.print_z) < EPSILON { break }
+            li = li + 1
+        }
+        if li >= layers.len() { i = i + 1; continue }
+        if d.has_object { layers[li].has_object = true }
+        if d.has_support { layers[li].has_support = true }
+        let override: u32 = 0
+        let s: u64 = 0
+        while s < switches.len() {
+            if switches[s].print_z < layers[li].print_z + EPSILON {
+                override = switches[s].extruder
+            }
+            s = s + 1
+        }
+        if override > 0 {
+            layers[li].extruder_override = override
+            layers[li].extruders.push(override)
+        } else {
+            let k: u64 = 0
+            while k < d.extruders.len() {
+                layers[li].extruders.push(d.extruders[k] + 1)
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    // Sort and dedup; empty object layers get the "dontcare" extruder 0.
+    i = 0
+    while i < layers.len() {
+        layers[i].extruders = sort_dedup_u32(layers[i].extruders.clone())
+        if layers[i].extruders.len() == 0 && layers[i].has_object {
+            layers[i].extruders.push(0)
+        }
+        i = i + 1
+    }
+    layers = handle_dontcare_extruder(mut layers, cfg.clone())
+    layers = fill_wipe_tower_partitions(mut layers, cfg.clone())
+    layers = insert_wipe_tower_extruder(mut layers, cfg.clone())
+    layers = assign_custom_gcodes(mut layers, cfg.clone())
+    let stats = compute_filament_change_stats(layers.clone(), cfg.clone())
+    let to = ToolOrdering { layers: layers, stats: stats }
+    to = collect_extruder_statistics(mut to, cfg)
+    to
+}
+
+pub fn ToolOrdering.tools_for_layer(to: ToolOrdering, print_z: f64) -> Option<LayerTools> {
+    if to.layers.len() == 0 { return .None }
+    let best: i64 = -1
+    let best_dist = 1.0e30
+    let i: u64 = 0
+    while i < to.layers.len() {
+        let d = fabs(to.layers[i].print_z - print_z)
+        if d < best_dist {
+            best_dist = d
+            best = i.to_i64()
+        }
+        i = i + 1
+    }
+    if best < 0 { return .None }
+    .Some(to.layers[best.to_u64()].clone())
+}
+
+pub fn ToolOrdering.tool_change_count(to: ToolOrdering) -> u64 {
+    let count: u64 = 0
+    let last: i64 = -1
+    let i: u64 = 0
+    while i < to.layers.len() {
+        let lt = to.layers[i]
+        let k: u64 = 0
+        while k < lt.extruders.len() {
+            let e = lt.extruders[k].to_i64()
+            if last >= 0 && e != last { count = count + 1 }
+            last = e
+            k = k + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+pub fn ToolOrdering.wipe_tower_layers(to: ToolOrdering) -> Vec<LayerTools> {
+    let out: Vec<LayerTools> = []
+    let i: u64 = 0
+    while i < to.layers.len() {
+        if to.layers[i].has_wipe_tower { out.push(to.layers[i].clone()) }
+        i = i + 1
+    }
+    out
+}
+
+test "single extruder ordering keeps one tool per layer" {
+    let descs: Vec<LayerDescriptor> = [
+        LayerDescriptor { print_z: 0.2, height: 0.2, extruders: [0u32] }
+        LayerDescriptor { print_z: 0.4, height: 0.2, extruders: [0u32] }
+    ]
+    let cfg = ToolOrderingConfig { num_extruders: 1 }
+    let to = ToolOrdering.build(descs, cfg)
+    assert to.layers.len() == 2
+    assert to.layers[0].extruders.len() == 1
+    assert to.layers[0].extruders[0] == 0
+    assert to.layers[1].extruders[0] == 0
+    assert to.first_printing_extruder == 0
+    assert to.last_printing_extruder == 0
+    assert to.tool_change_count() == 0
+    assert to.stats.filament_change_count == 0
+}
+
+test "multi extruder ordering starts next layer with last extruder" {
+    let descs: Vec<LayerDescriptor> = [
+        LayerDescriptor { print_z: 0.2, extruders: [0u32, 1u32] }
+        LayerDescriptor { print_z: 0.4, extruders: [0u32, 1u32] }
+    ]
+    let cfg = ToolOrderingConfig { num_extruders: 2 }
+    let to = ToolOrdering.build(descs, cfg)
+    // Layer 0: [0, 1]; layer 1 rotates to start with last extruder 1 -> [1, 0].
+    assert to.layers[0].extruders.len() == 2
+    assert to.layers[0].extruders[0] == 0
+    assert to.layers[0].extruders[1] == 1
+    assert to.layers[1].extruders[0] == 1
+    assert to.layers[1].extruders[1] == 0
+    assert to.tool_change_count() == 2
+    assert to.stats.filament_change_count == 2
+}
+
+test "dontcare extruder inherits last used extruder" {
+    let descs: Vec<LayerDescriptor> = [
+        LayerDescriptor { print_z: 0.2, extruders: [1u32] }
+        LayerDescriptor { print_z: 0.4, extruders: [] }
+        LayerDescriptor { print_z: 0.6, extruders: [0u32] }
+    ]
+    let cfg = ToolOrderingConfig { num_extruders: 2 }
+    let to = ToolOrdering.build(descs, cfg)
+    assert to.layers[0].extruders[0] == 1
+    assert to.layers[1].extruders[0] == 1
+    assert to.layers[2].extruders[0] == 0
+}
+
+test "wipe tower partitions count tool changes and propagate down" {
+    let descs: Vec<LayerDescriptor> = [
+        LayerDescriptor { print_z: 0.2, extruders: [0u32] }
+        LayerDescriptor { print_z: 0.4, extruders: [0u32, 1u32] }
+        LayerDescriptor { print_z: 0.6, extruders: [0u32] }
+    ]
+    let cfg = ToolOrderingConfig { num_extruders: 2, enable_prime_tower: true }
+    let to = ToolOrdering.build(descs, cfg)
+    // Layer 0: 1 extruder, first layer -> 0 partitions. Layer 1: 2 extruders, starts with 0 == last -> 1 partition.
+    // Layer 2: 1 extruder, starts with 0 == last -> 0 partitions. Propagated down: layer 0 gets 1.
+    assert to.layers[0].wipe_tower_partitions == 1
+    assert to.layers[1].wipe_tower_partitions == 1
+    assert to.layers[2].wipe_tower_partitions == 1
+    assert to.layers[0].has_wipe_tower
+    assert to.layers[1].has_wipe_tower
+    assert to.layers[2].has_wipe_tower
+    assert to.wipe_tower_layers().len() == 3
+}
+
+test "custom gcode assigned to nearest layer" {
+    let info = CustomGCodeInfo { mode: .SingleExtruder }
+    info.gcodes.push(CustomGCodeItem { print_z: 0.4, type: .PausePrint, extruder: 1, extra: "pause" })
+    let descs: Vec<LayerDescriptor> = [
+        LayerDescriptor { print_z: 0.2, extruders: [0u32] }
+        LayerDescriptor { print_z: 0.4, extruders: [0u32] }
+        LayerDescriptor { print_z: 0.6, extruders: [0u32] }
+    ]
+    let cfg = ToolOrderingConfig { num_extruders: 1, custom_gcodes: info }
+    let to = ToolOrdering.build(descs, cfg)
+    assert to.layers[0].custom_gcode is .None
+    assert to.layers[1].custom_gcode is .Some(_)
+    assert to.layers[2].custom_gcode is .None
+}
+
+test "first layer print sequence reorders tools" {
+    let descs: Vec<LayerDescriptor> = [
+        LayerDescriptor { print_z: 0.2, extruders: [0u32, 1u32] }
+    ]
+    let seq: Vec<u32> = [2u32, 1u32]
+    let cfg = ToolOrderingConfig { num_extruders: 2, first_layer_print_sequence: seq }
+    let to = ToolOrdering.build(descs, cfg)
+    assert to.layers[0].extruders[0] == 1
+    assert to.layers[0].extruders[1] == 0
+}

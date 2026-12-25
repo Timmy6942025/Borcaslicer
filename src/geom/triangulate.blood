@@ -1,0 +1,809 @@
+/// 2D polygon triangulation.
+///
+/// OrcaSlicer uses CGAL's constrained Delaunay triangulation; this module
+/// provides an earcut-style ear-clipping triangulator with hole bridging that
+/// matches the public Triangulation API (triangle vertex indices into the
+/// concatenated contour + hole point list).
+namespace orca.geom
+
+@derive(Copy, Eq)
+pub struct Tri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+pub fn Tri.new(a: u32, b: u32, c: u32) -> Tri {
+    Tri { a: a, b: b, c: c }
+}
+
+// ---------------------------------------------------------------------------
+// Internal linked-list triangulator.
+// ---------------------------------------------------------------------------
+
+priv struct Triangulator {
+    px: Vec<f64>
+    py: Vec<f64>
+    orig: Vec<u32>
+    next: Vec<u32>
+    prev: Vec<u32>
+    active: Vec<bool>
+    tris: Vec<Tri>
+}
+
+priv fn tri_new_node(mut t: Triangulator, x: f64, y: f64, orig: u32) -> u32 {
+    let id = t.px.len().to_u32()
+    t.px.push(x)
+    t.py.push(y)
+    t.orig.push(orig)
+    t.next.push(id)
+    t.prev.push(id)
+    t.active.push(true)
+    id
+}
+
+priv fn tri_orient(t: Triangulator, a: u32, b: u32, c: u32) -> f64 {
+    (t.px[b] - t.px[a]) * (t.py[c] - t.py[a]) - (t.py[b] - t.py[a]) * (t.px[c] - t.px[a])
+}
+
+priv fn tri_same(t: Triangulator, a: u32, b: u32) -> bool {
+    t.px[a] == t.px[b] && t.py[a] == t.py[b]
+}
+
+priv fn tri_remove_node(mut t: Triangulator, p: u32) {
+    let pp = t.prev[p]
+    let pn = t.next[p]
+    t.next[pp] = pn
+    t.prev[pn] = pp
+    t.active[p] = false
+}
+
+priv fn tri_ring_area(t: Triangulator, start: u32) -> f64 {
+    let a = 0.0
+    let p = start
+    let first = true
+    let prev = start
+    while first || p != start {
+        first = false
+        if p != start {
+            a += t.px[prev] * t.py[p] - t.px[p] * t.py[prev]
+        }
+        prev = p
+        p = t.next[p]
+    }
+    a += t.px[prev] * t.py[start] - t.px[start] * t.py[prev]
+    a * 0.5
+}
+
+/// Add a ring of points to the triangulator; returns the first node index.
+/// `want_ccw` forces the ring orientation.
+priv fn tri_add_ring(mut t: Triangulator, pts: Vec<orca.core.Point>, base_orig: u32, want_ccw: bool) -> u32 {
+    let n = pts.len()
+    if n == 0 {
+        return 0
+    }
+    let area = 0.0
+    let j = n - 1
+    for i in 0..n {
+        area += pts[j].x * pts[i].y - pts[i].x * pts[j].y
+        j = i
+    }
+    let ccw = area > 0.0
+    let start = tri_new_node(mut t, pts[0].x, pts[0].y, base_orig)
+    let last = start
+    if ccw == want_ccw {
+        for i in 1..n {
+            let id = tri_new_node(mut t, pts[i].x, pts[i].y, base_orig + i.to_u32())
+            t.next[last] = id
+            t.prev[id] = last
+            last = id
+        }
+    } else {
+        for i in 1..n {
+            let k = n - i
+            let id = tri_new_node(mut t, pts[k].x, pts[k].y, base_orig + k.to_u32())
+            t.next[last] = id
+            t.prev[id] = last
+            last = id
+        }
+    }
+    t.next[last] = start
+    t.prev[start] = last
+    start
+}
+
+/// Remove duplicate and collinear nodes from the ring, earcut filterPoints.
+priv fn tri_filter_points(mut t: Triangulator, start: u32, end_in: u32) -> u32 {
+    let end = end_in
+    let p = start
+    let again = true
+    while again || p != end {
+        again = false
+        let pp = t.prev[p]
+        let pn = t.next[p]
+        if tri_same(t, p, pn) || tri_orient(t, pp, p, pn) == 0.0 {
+            tri_remove_node(mut t, p)
+            p = pp
+            end = pp
+            if p == t.next[p] {
+                break
+            }
+            again = true
+        } else {
+            p = pn
+        }
+    }
+    end
+}
+
+priv fn tri_point_in_triangle(t: Triangulator, a: u32, b: u32, c: u32, p: u32) -> bool {
+    let o1 = tri_orient(t, a, b, p)
+    let o2 = tri_orient(t, b, c, p)
+    let o3 = tri_orient(t, c, a, p)
+    o1 >= 0.0 && o2 >= 0.0 && o3 >= 0.0
+}
+
+priv fn tri_is_ear(t: Triangulator, ear: u32) -> bool {
+    let a = t.prev[ear]
+    let b = ear
+    let c = t.next[ear]
+    if tri_orient(t, a, b, c) <= 0.0 {
+        return false
+    }
+    let p = t.next[c]
+    while p != a {
+        if !tri_same(t, p, a) && !tri_same(t, p, b) && !tri_same(t, p, c) {
+            if tri_point_in_triangle(t, a, b, c, p) {
+                return false
+            }
+        }
+        p = t.next[p]
+    }
+    true
+}
+
+priv fn tri_ear_clip(mut t: Triangulator, start: u32) {
+    let ear = start
+    let stop = ear
+    let pass: u64 = 0
+    while t.next[ear] != t.prev[ear] {
+        let prev = t.prev[ear]
+        let next = t.next[ear]
+        if tri_is_ear(t, ear) {
+            t.tris.push(Tri { a: t.orig[prev], b: t.orig[ear], c: t.orig[next] })
+            tri_remove_node(mut t, ear)
+            ear = t.next[next]
+            stop = ear
+            continue
+        }
+        ear = next
+        if ear == stop {
+            if pass == 0 {
+                let f = tri_filter_points(mut t, ear, ear)
+                ear = f
+                stop = f
+                pass = 1
+                if t.next[ear] == t.prev[ear] {
+                    break
+                }
+            } else {
+                // Fallback: clip the most convex vertex even if a blocker was
+                // reported (handles degenerate or nearly collinear input).
+                let best = ear
+                let best_o = 0.0
+                let p = ear
+                let first = true
+                while first || p != ear {
+                    first = false
+                    let o = tri_orient(t, t.prev[p], p, t.next[p])
+                    if o > best_o {
+                        best_o = o
+                        best = p
+                    }
+                    p = t.next[p]
+                }
+                if best_o <= 0.0 {
+                    break
+                }
+                let bp = t.prev[best]
+                let bn = t.next[best]
+                t.tris.push(Tri { a: t.orig[bp], b: t.orig[best], c: t.orig[bn] })
+                tri_remove_node(mut t, best)
+                ear = t.next[bn]
+                stop = ear
+                pass = 0
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hole bridging.
+// ---------------------------------------------------------------------------
+
+priv fn tri_point_in_poly_f64(p: orca.core.Point, poly: Vec<orca.core.Point>) -> bool {
+    let n = poly.len()
+    if n < 3 {
+        return false
+    }
+    let wn: i32 = 0
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if a.y <= p.y {
+            if b.y > p.y {
+                let o = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+                if o > 0.0 {
+                    wn += 1
+                }
+            }
+        } else if b.y <= p.y {
+            let o = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+            if o < 0.0 {
+                wn -= 1
+            }
+        }
+    }
+    wn != 0
+}
+
+priv fn tri_seg_intersects(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point, d: orca.core.Point) -> bool {
+    let o1 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    let o2 = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+    let o3 = (d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x)
+    let o4 = (d.x - c.x) * (b.y - c.y) - (d.y - c.y) * (b.x - c.x)
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return true
+    }
+    if o1 == 0.0 && tri_on_seg(a, b, c) {
+        return true
+    }
+    if o2 == 0.0 && tri_on_seg(a, b, d) {
+        return true
+    }
+    if o3 == 0.0 && tri_on_seg(c, d, a) {
+        return true
+    }
+    if o4 == 0.0 && tri_on_seg(c, d, b) {
+        return true
+    }
+    false
+}
+
+priv fn tri_on_seg(a: orca.core.Point, b: orca.core.Point, p: orca.core.Point) -> bool {
+    p.x >= std.f64.min(a.x, b.x) && p.x <= std.f64.max(a.x, b.x) && p.y >= std.f64.min(a.y, b.y) && p.y <= std.f64.max(a.y, b.y)
+}
+
+priv fn tri_visible(h: orca.core.Point, o: orca.core.Point, outer: Vec<orca.core.Point>, holes: Vec<Vec<orca.core.Point>>) -> bool {
+    let mid = orca.core.Point.new((h.x + o.x) * 0.5, (h.y + o.y) * 0.5)
+    if !tri_point_in_poly_f64(mid, outer) {
+        return false
+    }
+    for hole in holes {
+        if tri_point_in_poly_f64(mid, hole) {
+            return false
+        }
+    }
+    let n = outer.len()
+    for i in 0..n {
+        let a = outer[i]
+        let b = outer[(i + 1) % n]
+        if a == o || b == o {
+            continue
+        }
+        if tri_seg_intersects(h, o, a, b) {
+            return false
+        }
+    }
+    for hole in holes {
+        let m = hole.len()
+        for i in 0..m {
+            let a = hole[i]
+            let b = hole[(i + 1) % m]
+            if a == h || b == h {
+                continue
+            }
+            if tri_seg_intersects(h, o, a, b) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Find the outer-ring node to bridge a hole to, using the hole's leftmost
+/// vertex and the closest visible outer vertex.
+priv fn tri_find_bridge(t: Triangulator, hole_start: u32, outer_start: u32, outer: Vec<orca.core.Point>, holes: Vec<Vec<orca.core.Point>>) -> u32 {
+    let hnode = hole_start
+    let hx = t.px[hnode]
+    let hy = t.py[hnode]
+    let p = t.next[hnode]
+    while p != hole_start {
+        if t.px[p] < hx {
+            hx = t.px[p]
+            hy = t.py[p]
+            hnode = p
+        }
+        p = t.next[p]
+    }
+    let h = orca.core.Point.new(hx, hy)
+    let best: u32 = outer_start
+    let best_d = 0.0
+    let found = false
+    let onode = outer_start
+    let first = true
+    while first || onode != outer_start {
+        first = false
+        let o = orca.core.Point.new(t.px[onode], t.py[onode])
+        if o != h {
+            if tri_visible(h, o, outer, holes) {
+                let dx = o.x - h.x
+                let dy = o.y - h.y
+                let d = dx * dx + dy * dy
+                if !found || d < best_d {
+                    found = true
+                    best_d = d
+                    best = onode
+                }
+            }
+        }
+        onode = t.next[onode]
+    }
+    best
+}
+
+priv fn tri_split_polygon(mut t: Triangulator, a: u32, b: u32) -> u32 {
+    let a2 = tri_new_node(mut t, t.px[a], t.py[a], t.orig[a])
+    let b2 = tri_new_node(mut t, t.px[b], t.py[b], t.orig[b])
+    let an = t.next[a]
+    let bp = t.prev[b]
+    t.next[a] = b
+    t.prev[b] = a
+    t.next[a2] = an
+    t.prev[an] = a2
+    t.next[b2] = a2
+    t.prev[a2] = b2
+    t.next[bp] = b2
+    t.prev[b2] = bp
+    b2
+}
+
+// ---------------------------------------------------------------------------
+// Core triangulation entry points.
+// ---------------------------------------------------------------------------
+
+priv fn tri_points_of(points: Vec<orca.core.Point>) -> Triangulator {
+    Triangulator {
+        px: Vec.new<f64>(),
+        py: Vec.new<f64>(),
+        orig: Vec.new<u32>(),
+        next: Vec.new<u32>(),
+        prev: Vec.new<u32>(),
+        active: Vec.new<bool>(),
+        tris: Vec.new<Tri>(),
+    }
+}
+
+/// Triangulate one outer ring plus holes. `points` holds the outer ring first,
+/// followed by each hole in order; triangle indices refer to `points`.
+priv fn triangulate_rings(points: Vec<orca.core.Point>, outer_len: u64, hole_lens: Vec<u64>) -> Vec<Tri> {
+    let t = tri_points_of(points)
+    if outer_len < 3 {
+        return Vec.new<Tri>()
+    }
+    let outer_pts = Vec.with_capacity<orca.core.Point>(outer_len)
+    for i in 0..outer_len {
+        outer_pts.push(points[i])
+    }
+    let outer_start = tri_add_ring(mut t, outer_pts.clone(), 0, true)
+    let outer_filtered = tri_filter_points(mut t, outer_start, outer_start)
+    let outer_node = outer_filtered
+    let base: u32 = outer_len.to_u32()
+    let hole_pts_list = Vec.new<Vec<orca.core.Point>>()
+    for hl in hole_lens {
+        let hp = Vec.with_capacity<orca.core.Point>(hl)
+        for i in 0..hl {
+            hp.push(points[base.to_u64() + i])
+        }
+        hole_pts_list.push(hp.clone())
+        if hl >= 3 {
+            let hole_start = tri_add_ring(mut t, hp, base, false)
+            let hole_filtered = tri_filter_points(mut t, hole_start, hole_start)
+            let bridge = tri_find_bridge(t, hole_filtered, outer_node, outer_pts.clone(), hole_pts_list.clone())
+            let b2 = tri_split_polygon(mut t, bridge, hole_filtered)
+            let _ = tri_filter_points(mut t, b2, b2)
+            outer_node = tri_filter_points(mut t, bridge, bridge)
+        }
+        base += hl.to_u32()
+    }
+    tri_ear_clip(mut t, outer_node)
+    t.tris
+}
+
+pub fn triangulate_polygon(polygon: Polygon) -> Vec<Tri> {
+    let pts = polygon.points.clone()
+    triangulate_rings(pts, polygon.points.len(), Vec.new<u64>())
+}
+
+pub fn triangulate_polygons(polygons: Vec<Polygon>) -> Vec<Tri> {
+    let all = Vec.new<orca.core.Point>()
+    let tris = Vec.new<Tri>()
+    for p in polygons {
+        let base = all.len().to_u32()
+        for pt in p.points {
+            all.push(pt)
+        }
+        let local = triangulate_rings(p.points.clone(), p.points.len(), Vec.new<u64>())
+        for tr in local {
+            tris.push(Tri { a: tr.a + base, b: tr.b + base, c: tr.c + base })
+        }
+    }
+    tris
+}
+
+pub fn triangulate_expolygon(expolygon: ExPolygon) -> Vec<Tri> {
+    let pts = Vec.new<orca.core.Point>()
+    for pt in expolygon.contour.points {
+        pts.push(pt)
+    }
+    let hole_lens = Vec.new<u64>()
+    for h in expolygon.holes {
+        hole_lens.push(h.points.len())
+        for pt in h.points {
+            pts.push(pt)
+        }
+    }
+    triangulate_rings(pts, expolygon.contour.points.len(), hole_lens)
+}
+
+pub fn triangulate_expolygons(expolygons: Vec<ExPolygon>) -> Vec<Tri> {
+    let all = Vec.new<orca.core.Point>()
+    let tris = Vec.new<Tri>()
+    for e in expolygons {
+        let base = all.len().to_u32()
+        let pts = Vec.new<orca.core.Point>()
+        for pt in e.contour.points {
+            pts.push(pt)
+            all.push(pt)
+        }
+        let hole_lens = Vec.new<u64>()
+        for h in e.holes {
+            hole_lens.push(h.points.len())
+            for pt in h.points {
+                pts.push(pt)
+                all.push(pt)
+            }
+        }
+        let local = triangulate_rings(pts, e.contour.points.len(), hole_lens)
+        for tr in local {
+            tris.push(Tri { a: tr.a + base, b: tr.b + base, c: tr.c + base })
+        }
+    }
+    tris
+}
+
+/// Fan triangulation for convex polygons (Polygon::triangulate_convex).
+pub fn Polygon.triangulate_convex(p: Polygon) -> Vec<Polygon> {
+    let out = Vec.new<Polygon>()
+    let n = p.points.len()
+    if n < 3 {
+        return out
+    }
+    let p0 = p.points[0]
+    for i in 2..n {
+        let tri = Polygon.new([p0, p.points[i - 1], p.points[i]])
+        if tri.area() > 0.0 {
+            out.push(tri)
+        }
+    }
+    out
+}
+
+pub fn triangulate_convex(polygon: Polygon) -> Vec<Polygon> {
+    polygon.triangulate_convex()
+}
+
+// ---------------------------------------------------------------------------
+// Scaled (integer) wrappers.
+// ---------------------------------------------------------------------------
+
+priv fn ipoints_to_points(pts: Vec<IPoint>) -> Vec<orca.core.Point> {
+    let out = Vec.with_capacity<orca.core.Point>(pts.len())
+    for p in pts {
+        out.push(orca.core.Point.new(p.x.to_f64(), p.y.to_f64()))
+    }
+    out
+}
+
+pub fn triangulate_polygon_scaled(polygon: IPolygon) -> Vec<Tri> {
+    let pts = ipoints_to_points(polygon.points)
+    triangulate_rings(pts, polygon.points.len(), Vec.new<u64>())
+}
+
+pub fn triangulate_polygons_scaled(polygons: Vec<IPolygon>) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let base: u32 = 0
+    for p in polygons {
+        let local = triangulate_polygon_scaled(p)
+        for tr in local {
+            tris.push(Tri { a: tr.a + base, b: tr.b + base, c: tr.c + base })
+        }
+        base += p.points.len().to_u32()
+    }
+    tris
+}
+
+pub fn triangulate_expolygon_scaled(expolygon: IExPolygon) -> Vec<Tri> {
+    let pts = Vec.new<orca.core.Point>()
+    for pt in expolygon.contour.points {
+        pts.push(orca.core.Point.new(pt.x.to_f64(), pt.y.to_f64()))
+    }
+    let hole_lens = Vec.new<u64>()
+    for h in expolygon.holes {
+        hole_lens.push(h.points.len())
+        for pt in h.points {
+            pts.push(orca.core.Point.new(pt.x.to_f64(), pt.y.to_f64()))
+        }
+    }
+    triangulate_rings(pts, expolygon.contour.points.len(), hole_lens)
+}
+
+pub fn triangulate_expolygons_scaled(expolygons: Vec<IExPolygon>) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let base: u32 = 0
+    for e in expolygons {
+        let local = triangulate_expolygon_scaled(e)
+        for tr in local {
+            tris.push(Tri { a: tr.a + base, b: tr.b + base, c: tr.c + base })
+        }
+        base += count_points_expolygon(e).to_u32()
+    }
+    tris
+}
+
+priv fn count_points_expolygon(e: IExPolygon) -> u64 {
+    let n = e.contour.points.len()
+    for h in e.holes {
+        n += h.points.len()
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+priv fn tri_area(points: Vec<orca.core.Point>, tr: Tri) -> f64 {
+    let a = points[tr.a.to_u64()]
+    let b = points[tr.b.to_u64()]
+    let c = points[tr.c.to_u64()]
+    0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))
+}
+
+priv fn tri_total_area(points: Vec<orca.core.Point>, tris: Vec<Tri>) -> f64 {
+    let total = 0.0
+    for tr in tris {
+        total += tri_area(points, tr)
+    }
+    total
+}
+
+test "triangulate square" {
+    let sq = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let tris = triangulate_polygon(sq.clone())
+    assert tris.len() == 2
+    let total = tri_total_area(sq.points, tris)
+    assert (total - 100.0).abs() < 1.0e-9
+}
+
+test "triangulate clockwise square" {
+    let sq = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(0.0, 10.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(10.0, 0.0),
+    ])
+    let tris = triangulate_polygon(sq.clone())
+    assert tris.len() == 2
+    let total = tri_total_area(sq.points, tris)
+    assert (total - 100.0).abs() < 1.0e-9
+}
+
+test "triangulate concave L shape" {
+    let l = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 3.0),
+        orca.core.Point.new(3.0, 3.0),
+        orca.core.Point.new(3.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let tris = triangulate_polygon(l.clone())
+    assert tris.len() == 4
+    let total = tri_total_area(l.points, tris)
+    assert (total - 51.0).abs() < 1.0e-9
+}
+
+test "triangulate polygon with hole" {
+    let outer = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(20.0, 0.0),
+        orca.core.Point.new(20.0, 20.0),
+        orca.core.Point.new(0.0, 20.0),
+    ])
+    let hole = Polygon.new([
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(5.0, 15.0),
+        orca.core.Point.new(15.0, 15.0),
+        orca.core.Point.new(15.0, 5.0),
+    ])
+    let ex = ExPolygon.new(outer, [hole])
+    let tris = triangulate_expolygon(ex.clone())
+    assert tris.len() == 8
+    let pts = to_points_expolygons([ex])
+    let total = tri_total_area(pts, tris)
+    assert (total - 300.0).abs() < 1.0e-9
+}
+
+test "triangulate expolygon with two holes" {
+    let outer = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(30.0, 0.0),
+        orca.core.Point.new(30.0, 20.0),
+        orca.core.Point.new(0.0, 20.0),
+    ])
+    let h1 = Polygon.new([
+        orca.core.Point.new(3.0, 3.0),
+        orca.core.Point.new(3.0, 8.0),
+        orca.core.Point.new(8.0, 8.0),
+        orca.core.Point.new(8.0, 3.0),
+    ])
+    let h2 = Polygon.new([
+        orca.core.Point.new(15.0, 10.0),
+        orca.core.Point.new(15.0, 17.0),
+        orca.core.Point.new(25.0, 17.0),
+        orca.core.Point.new(25.0, 10.0),
+    ])
+    let ex = ExPolygon.new(outer, [h1, h2])
+    let tris = triangulate_expolygon(ex.clone())
+    let pts = to_points_expolygons([ex])
+    let total = tri_total_area(pts, tris)
+    assert (total - (600.0 - 25.0 - 70.0)).abs() < 1.0e-9
+}
+
+test "triangulate convex fan" {
+    let sq = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let tris = sq.triangulate_convex()
+    assert tris.len() == 2
+    assert (polygons_area(tris) - 100.0).abs() < 1.0e-9
+}
+
+test "triangulate scaled expolygon" {
+    let outer = IPolygon.new([
+        IPoint.new(0, 0),
+        IPoint.new(20_000_000, 0),
+        IPoint.new(20_000_000, 20_000_000),
+        IPoint.new(0, 20_000_000),
+    ])
+    let hole = IPolygon.new([
+        IPoint.new(5_000_000, 5_000_000),
+        IPoint.new(5_000_000, 15_000_000),
+        IPoint.new(15_000_000, 15_000_000),
+        IPoint.new(15_000_000, 5_000_000),
+    ])
+    let ex = IExPolygon.new(outer, [hole])
+    let tris = triangulate_expolygon_scaled(ex)
+    assert tris.len() == 8
+    let pts = Vec.new<orca.core.Point>()
+    for p in ex.contour.points {
+        pts.push(orca.core.Point.new(p.x.to_f64(), p.y.to_f64()))
+    }
+    for h in ex.holes {
+        for p in h.points {
+            pts.push(orca.core.Point.new(p.x.to_f64(), p.y.to_f64()))
+        }
+    }
+    let total = tri_total_area(pts, tris)
+    assert (total - 300_000_000_000_000.0).abs() < 1.0
+}
+
+test "triangulate multiple polygons" {
+    let a = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let b = Polygon.new([
+        orca.core.Point.new(20.0, 0.0),
+        orca.core.Point.new(30.0, 0.0),
+        orca.core.Point.new(30.0, 10.0),
+        orca.core.Point.new(20.0, 10.0),
+    ])
+    let tris = triangulate_polygons([a.clone(), b.clone()])
+    assert tris.len() == 4
+    let pts = Vec.new<orca.core.Point>()
+    for p in a.points { pts.push(p) }
+    for p in b.points { pts.push(p) }
+    let total = tri_total_area(pts, tris)
+    assert (total - 200.0).abs() < 1.0e-9
+}
+
+test "triangulate star polygon" {
+    let star = Polygon.new([
+        orca.core.Point.new(0.0, 10.0),
+        orca.core.Point.new(-2.351141, 3.236068),
+        orca.core.Point.new(-9.510565, 3.09017),
+        orca.core.Point.new(-3.804226, -1.236068),
+        orca.core.Point.new(-5.877853, -8.09017),
+        orca.core.Point.new(0.0, -4.0),
+        orca.core.Point.new(5.877853, -8.09017),
+        orca.core.Point.new(3.804226, -1.236068),
+        orca.core.Point.new(9.510565, 3.09017),
+        orca.core.Point.new(2.351141, 3.236068),
+    ])
+    let tris = triangulate_polygon(star.clone())
+    assert tris.len() == 8
+    let total = tri_total_area(star.points, tris)
+    assert (total - star.area()).abs() < 1.0e-6
+    for tr in tris {
+        assert tri_area(star.points, tr) > 0.0
+    }
+}
+
+test "triangulate U shape with hole" {
+    let u = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(7.0, 10.0),
+        orca.core.Point.new(7.0, 3.0),
+        orca.core.Point.new(3.0, 3.0),
+        orca.core.Point.new(3.0, 7.0),
+        orca.core.Point.new(0.0, 7.0),
+    ])
+    let hole = Polygon.new([
+        orca.core.Point.new(1.0, 1.0),
+        orca.core.Point.new(1.0, 2.0),
+        orca.core.Point.new(2.0, 2.0),
+        orca.core.Point.new(2.0, 1.0),
+    ])
+    let ex = ExPolygon.new(u, [hole])
+    let tris = triangulate_expolygon(ex.clone())
+    let pts = to_points_expolygons([ex])
+    let total = tri_total_area(pts, tris)
+    assert (total - 62.0).abs() < 1.0e-6
+    for tr in tris {
+        assert tri_area(pts, tr) > 0.0
+    }
+}
+
+test "triangulate expolygon with hole near edge" {
+    let outer = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let hole = Polygon.new([
+        orca.core.Point.new(0.5, 0.5),
+        orca.core.Point.new(0.5, 9.5),
+        orca.core.Point.new(9.5, 9.5),
+        orca.core.Point.new(9.5, 0.5),
+    ])
+    let ex = ExPolygon.new(outer, [hole])
+    let tris = triangulate_expolygon(ex.clone())
+    let pts = to_points_expolygons([ex])
+    let total = tri_total_area(pts, tris)
+    assert (total - 19.0).abs() < 1.0e-6
+}

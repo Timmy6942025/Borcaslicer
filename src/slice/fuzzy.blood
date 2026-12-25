@@ -1,0 +1,309 @@
+/// Fuzzy skin (OrcaSlicer Feature/FuzzySkin/FuzzySkin.cpp): deterministic
+/// per-outline SplitMix64 noise displacing wall points sideways.
+namespace orca.slice
+
+pub struct FuzzySkinConfig {
+    pub skin_type: str = "disabled_fuzzy"
+    pub thickness: f64 = 0.2
+    pub point_distance: f64 = 0.3
+    pub first_layer: bool = false
+    pub mode: str = "displacement"
+    pub noise_type: str = "classic"
+    pub noise_scale: f64 = 1.0
+    pub noise_octaves: u64 = 4u64
+    pub noise_persistence: f64 = 0.5
+    pub ripples_per_layer: f64 = 15.0
+    pub ripple_offset: f64 = 50.0
+    pub layers_between_ripple_offset: u64 = 1u64
+    pub layer_id: i64 = 0i64
+}
+
+/// SplitMix64 seeded from the outline (slice_z bits, first point, point count).
+pub struct OutlineRandom {
+    state: u64
+}
+
+pub fn OutlineRandom.new(slice_z: f64, first_x: i64, first_y: i64, count: u64) -> OutlineRandom {
+    let r = OutlineRandom { state: 0u64 }
+    let parts: [u64; 4] = [slice_z.to_bits(), first_x.to_u64(), first_y.to_u64(), count]
+    for part in parts {
+        r.state = r.state ^ part
+        r.state = r.next_bits()
+    }
+    r
+}
+
+fn OutlineRandom.next_bits(mut r: OutlineRandom) -> u64 {
+    r.state = r.state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let z0 = r.state
+    let z1 = (z0 ^ (z0 >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+/// A value in [0, 1).
+pub fn OutlineRandom.next(mut r: OutlineRandom) -> f64 {
+    (r.next_bits() >> 11u64).to_f64() * 1.1102230246251565e-16
+}
+
+/// should_fuzzify: which loops get fuzzy skin for a skin type.
+pub fn should_fuzzify(cfg: FuzzySkinConfig, layer_id: i64, loop_idx: u64, is_contour: bool) -> bool {
+    let t = cfg.skin_type
+    if t == "none" || t == "disabled_fuzzy" { return false }
+    if !cfg.first_layer && layer_id <= 0i64 { return false }
+    let fuzzify_contours = (loop_idx == 0u64 && t != "hole") || t == "allwalls"
+    let fuzzify_holes = (t == "hole" || t == "all" || t == "allwalls") && (loop_idx == 0u64 || t == "allwalls")
+    if is_contour { fuzzify_contours } else { fuzzify_holes }
+}
+
+fn ripple_phase_shift_rad(cfg: FuzzySkinConfig) -> f64 {
+    if cfg.ripple_offset == 0.0 || cfg.layers_between_ripple_offset == 0u64 { return 0.0 }
+    let effective_layer = if cfg.layer_id > 0i64 { cfg.layer_id } else { 0i64 }
+    let period = if cfg.layers_between_ripple_offset > 0u64 { cfg.layers_between_ripple_offset } else { 1u64 }
+    let period_index = effective_layer.to_u64() / period
+    let raw_shift = period_index.to_f64() * (cfg.ripple_offset / 100.0) * (2.0 * 3.141592653589793238)
+    raw_shift % (2.0 * 3.141592653589793238)
+}
+
+fn ripple_anchor_arc_mm(poly: Vec<orca.core.Point>) -> f64 {
+    let np = poly.len()
+    let anchor_x: f64 = 1.0e300
+    let anchor_y: f64 = 1.0e300
+    let found_crossing = false
+    for i in 0..np {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % np]
+        if (a.y <= 0.0 && b.y >= 0.0) || (a.y >= 0.0 && b.y <= 0.0) {
+            let t = if (b.y - a.y).abs() < 1.0e-9 { 0.0 } else { a.y / (a.y - b.y) }
+            let tc = std.f64.max(0.0, std.f64.min(1.0, t))
+            let x_cross = a.x + tc * (b.x - a.x)
+            if !found_crossing || x_cross < anchor_x {
+                anchor_x = x_cross
+                anchor_y = 0.0
+                found_crossing = true
+            }
+        }
+    }
+    if !found_crossing {
+        let best_abs_y: f64 = 1.0e300
+        for p in poly {
+            let ay = p.y.abs()
+            if ay < best_abs_y {
+                best_abs_y = ay
+                anchor_x = p.x
+                anchor_y = p.y
+            }
+        }
+    }
+    let anchor_arc_mm: f64 = 0.0
+    let best_dist_sq: f64 = 1.0e300
+    let accum_mm: f64 = 0.0
+    for i in 0..np {
+        let pa = poly[i]
+        let pb = poly[(i + 1u64) % np]
+        let sx = pb.x - pa.x
+        let sy = pb.y - pa.y
+        let seg_len = std.f64.sqrt(sx * sx + sy * sy)
+        if seg_len > 1.0e-9 {
+            let t = std.f64.max(0.0, std.f64.min(1.0, ((anchor_x - pa.x) * sx + (anchor_y - pa.y) * sy) / (seg_len * seg_len)))
+            let qx = pa.x + sx * t - anchor_x
+            let qy = pa.y + sy * t - anchor_y
+            let dist_sq = qx * qx + qy * qy
+            if dist_sq < best_dist_sq {
+                best_dist_sq = dist_sq
+                anchor_arc_mm = accum_mm + t * seg_len
+            }
+        }
+        accum_mm = accum_mm + seg_len
+    }
+    anchor_arc_mm
+}
+
+fn fuzzy_polyline_ripple(poly: Vec<orca.core.Point>, cfg: FuzzySkinConfig) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let amplitude = cfg.thickness
+    let n_ripples = cfg.ripples_per_layer
+    let fill_step_mm = cfg.point_distance
+    if n_ripples <= 0.0 || fill_step_mm < 1.0e-6 { return poly.clone() }
+    let np = poly.len()
+    let perimeter_mm = 0.0
+    for i in 0..np {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % np]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        perimeter_mm = perimeter_mm + std.f64.sqrt(dx * dx + dy * dy)
+    }
+    if perimeter_mm < 1.0e-6 { return poly.clone() }
+    let anchor_arc_mm = ripple_anchor_arc_mm(poly.clone())
+    let phase_shift_rad = ripple_phase_shift_rad(cfg)
+    let phase_at_anchor = 3.141592653589793238 * 2.0 + phase_shift_rad
+    let accum_mm = 0.0
+    for i in 0..np {
+        let p0 = poly[i]
+        let p1 = poly[(i + 1u64) % np]
+        let sx = p1.x - p0.x
+        let sy = p1.y - p0.y
+        let seg_len = std.f64.sqrt(sx * sx + sy * sy)
+        if seg_len < 1.0e-9 { continue }
+        let seg_unit_x = sx / seg_len
+        let seg_unit_y = sy / seg_len
+        let seg_perp_x = -seg_unit_y
+        let seg_perp_y = seg_unit_x
+        let seg_end_mm = accum_mm + seg_len
+        let first_s = std.f64.ceil(accum_mm / fill_step_mm) * fill_step_mm
+        let s = first_s
+        while s < seg_end_mm {
+            let t = (s - accum_mm) / seg_len
+            let phase = n_ripples * (2.0 * 3.141592653589793238) * (s - anchor_arc_mm) / perimeter_mm + phase_at_anchor
+            let disp = std.f64.sin(phase) * amplitude
+            out.push(orca.core.Point.new(p0.x + sx * t + seg_perp_x * disp, p0.y + sy * t + seg_perp_y * disp))
+            s = s + fill_step_mm
+        }
+        accum_mm = seg_end_mm
+    }
+    while out.len() < 3u64 {
+        out.push(poly[poly.len() - 2u64])
+    }
+    if out.len() >= 3u64 { return out }
+    poly.clone()
+}
+
+/// fuzzy_polyline: displace a closed (or open) outline with the configured noise.
+/// Points are processed on OrcaSlicer's 1e-6 mm scaled grid so the truncation
+/// matches the C++ coord_t casts.
+pub fn fuzzy_polyline(poly: Vec<orca.core.Point>, closed: bool, slice_z: f64, cfg: FuzzySkinConfig) -> Vec<orca.core.Point> {
+    if poly.len() == 0u64 { return poly.clone() }
+    if cfg.noise_type == "ripple" {
+        if poly.len() < 3u64 { return poly.clone() }
+        return fuzzy_polyline_ripple(poly, cfg)
+    }
+    if poly.len() < 2u64 { return poly.clone() }
+    let pts: Vec<orca.geom.IPoint> = []
+    for p in poly {
+        pts.push(orca.geom.IPoint { x: orca.geom.scale_coord(p.x), y: orca.geom.scale_coord(p.y) })
+    }
+    let random = OutlineRandom.new(slice_z, pts[0].x, pts[0].y, pts.len())
+    let pd_scaled = cfg.point_distance * 1000000.0
+    let min_dist = pd_scaled * 0.75
+    let range = pd_scaled * 0.5
+    let thickness_scaled = cfg.thickness * 1000000.0
+    let dist_left_over = random.next() * (min_dist * 0.5)
+    let out: Vec<orca.geom.IPoint> = []
+    let p0 = if closed { pts[pts.len() - 1u64] } else { pts[0] }
+    let start_idx = if closed { 0u64 } else { 1u64 }
+    for i in start_idx..pts.len() {
+        let p1 = pts[i]
+        let dx = (p1.x - p0.x).to_f64()
+        let dy = (p1.y - p0.y).to_f64()
+        let size = std.f64.sqrt(dx * dx + dy * dy)
+        let p0pa_dist = dist_left_over
+        while p0pa_dist < size {
+            let t = p0pa_dist / size
+            let pa_x = p0.x + (dx * t).to_i64()
+            let pa_y = p0.y + (dy * t).to_i64()
+            let noise = random.next() * 2.0 - 1.0
+            let r = noise * thickness_scaled
+            let nx = -dy / size
+            let ny = dx / size
+            let disp_x = (nx * r).to_i64()
+            let disp_y = (ny * r).to_i64()
+            out.push(orca.geom.IPoint { x: pa_x + disp_x, y: pa_y + disp_y })
+            p0pa_dist = p0pa_dist + min_dist + random.next() * range
+        }
+        dist_left_over = p0pa_dist - size
+        p0 = p1
+    }
+    while out.len() < 3u64 {
+        let point_idx = pts.len() - 2u64
+        out.push(pts[point_idx])
+        if point_idx == 0u64 { break }
+    }
+    if out.len() >= 3u64 {
+        let res: Vec<orca.core.Point> = []
+        for p in out {
+            res.push(orca.core.Point.new(orca.geom.unscale_coord(p.x), orca.geom.unscale_coord(p.y)))
+        }
+        return res
+    }
+    poly.clone()
+}
+
+/// fuzzy_extrusion_line for thin walls (ThickPolyline: points + widths in mm).
+pub fn fuzzy_thick_polyline(tp: ThickPolyline, slice_z: f64, layer_height: f64, cfg: FuzzySkinConfig, closed: bool) -> ThickPolyline {
+    let n = tp.points.len()
+    if n < 2u64 { return tp.clone() }
+    let first = tp.points[0]
+    let random = OutlineRandom.new(slice_z, orca.geom.scale_coord(first.x), orca.geom.scale_coord(first.y), n)
+    let pd_scaled = cfg.point_distance * 1000000.0
+    let min_dist = pd_scaled * 0.75
+    let range = pd_scaled * 0.5
+    let thickness_scaled = cfg.thickness * 1000000.0
+    let min_ext_scaled = layer_height * (1.0 - 0.25 * 3.141592653589793238) * 1.05 * 1000000.0
+    let dist_left_over = random.next() * (min_dist * 0.5)
+    let out_pts: Vec<orca.core.Point> = []
+    let out_w: Vec<f64> = []
+    let p0 = first
+    for i in 0..n {
+        let p1 = tp.points[i]
+        let w1 = if i < tp.widths.len() { tp.widths[i] } else { 0.0 }
+        if closed && p0.x == p1.x && p0.y == p1.y {
+            out_pts.push(p1)
+            out_w.push(w1)
+            continue
+        }
+        let p0x = orca.geom.scale_coord(p0.x)
+        let p0y = orca.geom.scale_coord(p0.y)
+        let p1x = orca.geom.scale_coord(p1.x)
+        let p1y = orca.geom.scale_coord(p1.y)
+        let dx = (p1x - p0x).to_f64()
+        let dy = (p1y - p0y).to_f64()
+        let size = std.f64.sqrt(dx * dx + dy * dy)
+        let p0pa_dist = dist_left_over
+        while p0pa_dist < size {
+            let t = p0pa_dist / size
+            let pa_x = p0x + (dx * t).to_i64()
+            let pa_y = p0y + (dy * t).to_i64()
+            let noise = random.next() * 2.0 - 1.0
+            let r = noise * thickness_scaled
+            let nx = -dy / size
+            let ny = dx / size
+            let w_scaled = orca.geom.scale_coord(w1)
+            if cfg.mode == "extrusion" {
+                let rad = std.f64.max(w_scaled.to_f64() + r + min_ext_scaled, min_ext_scaled)
+                out_pts.push(orca.core.Point.new(orca.geom.unscale_coord(pa_x), orca.geom.unscale_coord(pa_y)))
+                out_w.push(orca.geom.unscale_coord(rad.to_i64()))
+            } else if cfg.mode == "combined" {
+                let rad = std.f64.max(w_scaled.to_f64() + r + min_ext_scaled, min_ext_scaled)
+                let disp = (rad - w_scaled.to_f64()) * 0.5
+                let disp_x = (nx * disp).to_i64()
+                let disp_y = (ny * disp).to_i64()
+                out_pts.push(orca.core.Point.new(orca.geom.unscale_coord(pa_x + disp_x), orca.geom.unscale_coord(pa_y + disp_y)))
+                out_w.push(orca.geom.unscale_coord(rad.to_i64()))
+            } else {
+                let disp_x = (nx * r).to_i64()
+                let disp_y = (ny * r).to_i64()
+                out_pts.push(orca.core.Point.new(orca.geom.unscale_coord(pa_x + disp_x), orca.geom.unscale_coord(pa_y + disp_y)))
+                out_w.push(w1)
+            }
+            p0pa_dist = p0pa_dist + min_dist + random.next() * range
+        }
+        dist_left_over = p0pa_dist - size
+        p0 = p1
+    }
+    while out_pts.len() < 3u64 {
+        let point_idx = n - 2u64
+        out_pts.push(tp.points[point_idx])
+        out_w.push(if point_idx < tp.widths.len() { tp.widths[point_idx] } else { 0.0 })
+        if point_idx == 0u64 { break }
+    }
+    if tp.points[n - 1u64].x == tp.points[0].x && tp.points[n - 1u64].y == tp.points[0].y && out_pts.len() > 0u64 {
+        let last = out_pts.len() - 1u64
+        out_pts[0] = out_pts[last]
+        out_w[0] = out_w[last]
+    }
+    if out_pts.len() >= 3u64 {
+        return ThickPolyline { points: out_pts, widths: out_w }
+    }
+    tp.clone()
+}

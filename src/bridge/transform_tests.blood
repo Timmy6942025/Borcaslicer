@@ -1,0 +1,293 @@
+/// Unit tests for instance/volume transform application in the combined mesh.
+namespace orca.bridge
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+fn mat4_translate(tx: f64, ty: f64, tz: f64) -> [f64; 16] {
+    [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, ty, 0.0, 0.0, 1.0, tz, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn mat4_scale(sx: f64, sy: f64, sz: f64) -> [f64; 16] {
+    [sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, sz, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn mat4_rot_z_90() -> [f64; 16] {
+    [0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn cube_verts() -> [f32; 24] {
+    [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0]
+}
+
+fn cube_indices() -> [u32; 36] {
+    [0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+}
+
+fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() { dst.push(src[i]) }
+}
+
+fn volume_desc_bytes(m: [f64; 16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32_le(mut out, 168u32)
+    let raw = std.bytes.Bytes.zeroed(168)
+    let d = raw.slice_mut(0, 168)
+    d[0] = 168u8
+    for k in 0..16u64 {
+        let bits = m[k].to_bits()
+        for j in 0..8u64 {
+            d[32u64 + k * 8u64 + j] = ((bits >> (j * 8u64)) & 0xFF).to_u8()
+        }
+    }
+    for i in 0..168u64 { out.push(d[i]) }
+    out
+}
+
+fn instance_desc_bytes(m: [f64; 16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32_le(mut out, 160u32)
+    let raw = std.bytes.Bytes.zeroed(160)
+    let d = raw.slice_mut(0, 160)
+    d[0] = 160u8
+    for k in 0..16u64 {
+        let bits = m[k].to_bits()
+        for j in 0..8u64 {
+            d[24u64 + k * 8u64 + j] = ((bits >> (j * 8u64)) & 0xFF).to_u8()
+        }
+    }
+    for i in 0..160u64 { out.push(d[i]) }
+    out
+}
+
+fn bounds(verts: [f32]) -> (f64, f64, f64, f64, f64, f64) {
+    let minx: f64 = 1.0e30
+    let maxx: f64 = -1.0e30
+    let miny: f64 = 1.0e30
+    let maxy: f64 = -1.0e30
+    let minz: f64 = 1.0e30
+    let maxz: f64 = -1.0e30
+    let n = verts.len() / 3u64
+    for i in 0..n {
+        let x = verts[i * 3u64].to_f64()
+        let y = verts[i * 3u64 + 1u64].to_f64()
+        let z = verts[i * 3u64 + 2u64].to_f64()
+        if x < minx { minx = x }
+        if x > maxx { maxx = x }
+        if y < miny { miny = y }
+        if y > maxy { maxy = y }
+        if z < minz { minz = z }
+        if z > maxz { maxz = z }
+    }
+    (minx, maxx, miny, maxy, minz, maxz)
+}
+
+test "read_f64_slice reads little-endian doubles" {
+    let d: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x40]
+    assert read_f64_slice(d, 0) == 10.0
+}
+
+test "mat4 helpers: identity, multiply order, determinant" {
+    let id = mat4_identity()
+    assert mat4_is_identity(id)
+    assert mat4_det3(id) == 1.0
+    let t = mat4_translate(30.0, 30.0, 10.0)
+    assert !mat4_is_identity(t)
+    assert mat4_det3(t) == 1.0
+    let m = mat4_mul(t, id)
+    assert m[3] == 30.0 && m[7] == 30.0 && m[11] == 10.0
+    let m2 = mat4_mul(id, t)
+    assert m2[3] == 30.0 && m2[7] == 30.0 && m2[11] == 10.0
+    let s = mat4_scale(2.0, 2.0, 2.0)
+    let ts = mat4_mul(s, mat4_translate(1.0, 0.0, 0.0))
+    assert ts[3] == 2.0
+    assert mat4_det3(mat4_scale(-1.0, 1.0, 1.0)) < 0.0
+    assert mat4_det3(mat4_rot_z_90()) == 1.0
+}
+
+test "identity transforms are a bit-exact no-op" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let vols = volume_desc_bytes(mat4_identity())
+    let insts = instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 24u64
+    assert mesh.indices.len() == 36u64
+    for i in 0..24u64 { assert mesh.verts[i].to_bits() == verts[i].to_bits() }
+    for i in 0..36u64 { assert mesh.indices[i] == idx[i] }
+}
+
+test "volume transform translates, scales and rotates" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let insts = instance_desc_bytes(mat4_identity())
+
+    let vols_t = volume_desc_bytes(mat4_translate(5.0, 0.0, 0.0))
+    let mesh_t = build_combined_mesh(verts, idx, vols_t.view_of(), insts.view_of(), ranges, meta)
+    let (minx, maxx, miny, maxy, minz, maxz) = bounds(mesh_t.verts.view_of())
+    assert near(minx, 5.0) && near(maxx, 15.0)
+    assert near(miny, 0.0) && near(maxy, 10.0)
+    assert near(minz, 0.0) && near(maxz, 10.0)
+
+    let vols_s = volume_desc_bytes(mat4_scale(2.0, 2.0, 2.0))
+    let mesh_s = build_combined_mesh(verts, idx, vols_s.view_of(), insts.view_of(), ranges, meta)
+    let (sminx, smaxx, sminy, smaxy, sminz, smaxz) = bounds(mesh_s.verts.view_of())
+    assert near(sminx, 0.0) && near(smaxx, 20.0)
+    assert near(sminy, 0.0) && near(smaxy, 20.0)
+    assert near(sminz, 0.0) && near(smaxz, 20.0)
+
+    let vols_r = volume_desc_bytes(mat4_rot_z_90())
+    let mesh_r = build_combined_mesh(verts, idx, vols_r.view_of(), insts.view_of(), ranges, meta)
+    let (rminx, rmaxx, rminy, rmaxy, rminz, rmaxz) = bounds(mesh_r.verts.view_of())
+    assert near(rminx, -10.0) && near(rmaxx, 0.0)
+    assert near(rminy, 0.0) && near(rmaxy, 10.0)
+    assert near(rminz, 0.0) && near(rmaxz, 10.0)
+}
+
+test "two instances at different transforms produce two copies" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let vols = volume_desc_bytes(mat4_identity())
+    let insts: Vec<u8> = []
+    let i0 = instance_desc_bytes(mat4_translate(0.0, 0.0, 0.0))
+    let i1 = instance_desc_bytes(mat4_translate(30.0, 0.0, 0.0))
+    append_bytes(mut insts, i0.view_of())
+    append_bytes(mut insts, i1.view_of())
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 2]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 48u64
+    assert mesh.indices.len() == 72u64
+    let (minx, maxx, miny, maxy, minz, maxz) = bounds(mesh.verts.view_of())
+    assert near(minx, 0.0) && near(maxx, 40.0)
+    assert near(miny, 0.0) && near(maxy, 10.0)
+    assert near(minz, 0.0) && near(maxz, 10.0)
+    assert mesh.indices[36u64] == idx[0] + 8u32
+    assert mesh.indices[37u64] == idx[1] + 8u32
+    assert mesh.indices[38u64] == idx[2] + 8u32
+}
+
+test "instance transform multiplies volume transform (inst * vol)" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let vols = volume_desc_bytes(mat4_translate(1.0, 0.0, 0.0))
+    let insts = instance_desc_bytes(mat4_scale(2.0, 2.0, 2.0))
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    let (minx, maxx, miny, maxy, minz, maxz) = bounds(mesh.verts.view_of())
+    assert near(minx, 2.0) && near(maxx, 22.0)
+    assert near(miny, 0.0) && near(maxy, 20.0)
+    assert near(minz, 0.0) && near(maxz, 20.0)
+}
+
+test "mirror transform flips triangle winding" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+
+    let vols = volume_desc_bytes(mat4_scale(-1.0, 1.0, 1.0))
+    let insts = instance_desc_bytes(mat4_identity())
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.indices[0] == idx[0]
+    assert mesh.indices[1] == idx[2]
+    assert mesh.indices[2] == idx[1]
+    let (minx, maxx, _, _, _, _) = bounds(mesh.verts.view_of())
+    assert near(minx, -10.0) && near(maxx, 0.0)
+
+    let vols_id = volume_desc_bytes(mat4_identity())
+    let insts_m = instance_desc_bytes(mat4_scale(-1.0, 1.0, 1.0))
+    let mesh2 = build_combined_mesh(verts, idx, vols_id.view_of(), insts_m.view_of(), ranges, meta)
+    assert mesh2.indices[0] == idx[0]
+    assert mesh2.indices[1] == idx[2]
+    assert mesh2.indices[2] == idx[1]
+}
+
+test "multiple volumes offset indices and objects use their own instances" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let vols: Vec<u8> = []
+    let v0 = volume_desc_bytes(mat4_identity())
+    let v1 = volume_desc_bytes(mat4_translate(20.0, 0.0, 0.0))
+    append_bytes(mut vols, v0.view_of())
+    append_bytes(mut vols, v1.view_of())
+    let insts = instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 8] = [0, 8, 0, 12, 0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 2, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 48u64
+    assert mesh.indices.len() == 72u64
+    let (minx, maxx, miny, maxy, minz, maxz) = bounds(mesh.verts.view_of())
+    assert near(minx, 0.0) && near(maxx, 30.0)
+    assert near(miny, 0.0) && near(maxy, 10.0)
+    assert near(minz, 0.0) && near(maxz, 10.0)
+    assert mesh.indices[36u64] == idx[0] + 8u32
+
+    let insts2: Vec<u8> = []
+    let a0 = instance_desc_bytes(mat4_translate(0.0, 0.0, 0.0))
+    let a1 = instance_desc_bytes(mat4_translate(30.0, 0.0, 0.0))
+    let b0 = instance_desc_bytes(mat4_translate(0.0, 30.0, 0.0))
+    append_bytes(mut insts2, a0.view_of())
+    append_bytes(mut insts2, a1.view_of())
+    append_bytes(mut insts2, b0.view_of())
+    let ranges2: [u32; 8] = [0, 8, 0, 12, 0, 8, 0, 12]
+    let meta2: [u32; 8] = [0, 1, 0, 2, 1, 1, 2, 1]
+    let mesh2 = build_combined_mesh(verts, idx, vols.view_of(), insts2.view_of(), ranges2, meta2)
+    assert mesh2.verts.len() == 72u64
+    assert mesh2.indices.len() == 108u64
+    let (x0, x1, y0, y1, z0, z1) = bounds(mesh2.verts.view_of())
+    assert near(x0, 0.0) && near(x1, 40.0)
+    assert near(y0, 0.0) && near(y1, 40.0)
+    assert near(z0, 0.0) && near(z1, 10.0)
+}
+
+test "cube20 mesh -10..10 with transform 30,30,10 lands at 20..40,20..40,0..20" {
+    let verts: [f32; 24] = [-10.0, -10.0, -10.0, -10.0, 10.0, -10.0, 10.0, 10.0, -10.0, 10.0, -10.0, -10.0, -10.0, -10.0, 10.0, 10.0, -10.0, 10.0, 10.0, 10.0, 10.0, -10.0, 10.0, 10.0]
+    let idx = cube_indices()
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let vols = volume_desc_bytes(mat4_identity())
+    let insts = instance_desc_bytes(mat4_translate(30.0, 30.0, 10.0))
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    let (minx, maxx, miny, maxy, minz, maxz) = bounds(mesh.verts.view_of())
+    assert near(minx, 20.0) && near(maxx, 40.0)
+    assert near(miny, 20.0) && near(maxy, 40.0)
+    assert near(minz, 0.0) && near(maxz, 20.0)
+
+    let vols_t = volume_desc_bytes(mat4_translate(30.0, 30.0, 10.0))
+    let insts_id = instance_desc_bytes(mat4_identity())
+    let mesh2 = build_combined_mesh(verts, idx, vols_t.view_of(), insts_id.view_of(), ranges, meta)
+    let (x0, x1, y0, y1, z0, z1) = bounds(mesh2.verts.view_of())
+    assert near(x0, 20.0) && near(x1, 40.0)
+    assert near(y0, 20.0) && near(y1, 40.0)
+    assert near(z0, 0.0) && near(z1, 20.0)
+}
+
+test "zero instances fall back to one identity copy" {
+    let verts = cube_verts()
+    let idx = cube_indices()
+    let vols = volume_desc_bytes(mat4_translate(30.0, 30.0, 10.0))
+    let insts: Vec<u8> = []
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 0]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 24u64
+    assert mesh.indices.len() == 36u64
+    let (minx, maxx, miny, maxy, minz, maxz) = bounds(mesh.verts.view_of())
+    assert near(minx, 30.0) && near(maxx, 40.0)
+    assert near(miny, 30.0) && near(maxy, 40.0)
+    assert near(minz, 10.0) && near(maxz, 20.0)
+}

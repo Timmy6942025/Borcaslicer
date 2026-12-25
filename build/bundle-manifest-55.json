@@ -1,0 +1,41 @@
+{
+  "out": "/Users/Timothy/Borcasclier/index-55.html",
+  "mode": "st",
+  "bytes": 108142267,
+  "sha256": "de7ef373d80bea140d36d1248f833ef6c6785882d4ee649f16ec5b48d894fb6d",
+  "bloodWasm": {
+    "bytes": 2575073,
+    "sha256": "59135ce0151aeb4aed3c57f9f1bc9a9e6b3a9b1c7974403970f4a42f2c953056"
+  },
+  "gui": {
+    "version": "2.6.0-dev-1-st",
+    "mode": "st",
+    "guiDir": "/Users/Timothy/.capy/work/orcaslicer-gui-nightly/w/bgui-55",
+    "jsRawBytes": 6126362,
+    "wasmRawBytes": 69102809,
+    "dataRawBytes": 156639141,
+    "dataTotalRawBytes": 156639141,
+    "jsBrBytes": 1083101,
+    "wasmBrBytes": 15585162,
+    "dataBrBytes": 61625484,
+    "dataTotalBrBytes": 61625484,
+    "jsSha256": "bb740529c897ce3fc54e244dc1cb13e4dcf9545bfc5b02ba2f085aba35053a94",
+    "wasmSha256": "69fa29a0bfd808b5b3b483c0183e7f2fae139f36dfa77c125d73e58ef5d9607f",
+    "dataSha256": "25b8f67c2d066875c6c054962142caaa18c60418637142bbcf62998b05d786e6",
+    "wasmBrSource": "zlib-q11",
+    "dataBrSource": "cache:/Users/Timothy/Borcasclier/build/brotli-cache/25b8f67c2d066875c6c054962142caaa18c60418637142bbcf62998b05d786e6.br",
+    "patches": [
+      "scriptName",
+      "wasmBinary",
+      "getWasmBinary",
+      "noServiceWorker",
+      "wxwvResolveFileOrigin",
+      "webviewMemfs",
+      "webviewLoad",
+      "webviewSetHtml",
+      "freeWasmBinary",
+      "freeWasmBinaryInstantiateWasm"
+    ],
+    "decoder": "brotli-dec-wasm 2.3.2 (MIT OR Apache-2.0)"
+  }
+}

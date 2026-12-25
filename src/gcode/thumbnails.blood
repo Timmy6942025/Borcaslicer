@@ -1,0 +1,780 @@
+/// G-code thumbnails: parsing the thumbnail list, image compression (PNG stored-deflate, QOI,
+/// BTT_TFT, ColPic) and exporting base64 thumbnail blocks.
+/// Ported from libslic3r/GCode/Thumbnails.hpp/.cpp.
+namespace orca.gcode
+
+@derive(Copy, Eq)
+pub enum ThumbnailFormat {
+    PNG
+    JPG
+    QOI
+    BTT_TFT
+    ColPic
+}
+
+fn ascii_upper(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 97u8 && b <= 122u8 {
+            std.text.push_byte(mut out, b - 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn ThumbnailFormat.from_string(s: str) -> Option<ThumbnailFormat> {
+    let u = ascii_upper(s)
+    if u == "PNG" { return .Some(.PNG) }
+    if u == "JPG" { return .Some(.JPG) }
+    if u == "QOI" { return .Some(.QOI) }
+    if u == "BTT_TFT" { return .Some(.BTT_TFT) }
+    if u == "COLPIC" { return .Some(.ColPic) }
+    .None
+}
+
+pub fn ThumbnailFormat.to_string(f: ThumbnailFormat) -> str {
+    match f {
+        .PNG => "PNG"
+        .JPG => "JPG"
+        .QOI => "QOI"
+        .BTT_TFT => "BTT_TFT"
+        .ColPic => "ColPic"
+    }
+}
+
+pub struct ThumbnailData {
+    width: u32
+    height: u32
+    /// RGBA pixels, row-major, top row first.
+    pixels: std.bytes.Bytes
+}
+
+pub struct ThumbnailDef {
+    format: ThumbnailFormat
+    width: f64
+    height: f64
+}
+
+pub struct ThumbnailErrors {
+    invalid_val: bool = false
+    out_of_range: bool = false
+    invalid_ext: bool = false
+}
+
+pub fn ThumbnailDef.format(d: ThumbnailDef) -> ThumbnailFormat { d.format }
+pub fn ThumbnailDef.width(d: ThumbnailDef) -> f64 { d.width }
+pub fn ThumbnailDef.height(d: ThumbnailDef) -> f64 { d.height }
+pub fn ThumbnailErrors.invalid_val(e: ThumbnailErrors) -> bool { e.invalid_val }
+pub fn ThumbnailErrors.out_of_range(e: ThumbnailErrors) -> bool { e.out_of_range }
+pub fn ThumbnailErrors.invalid_ext(e: ThumbnailErrors) -> bool { e.invalid_ext }
+
+pub fn ThumbnailErrors.any(e: ThumbnailErrors) -> bool {
+    e.invalid_val || e.out_of_range || e.invalid_ext
+}
+
+pub fn ThumbnailErrors.error_string(e: ThumbnailErrors) -> str {
+    let s = ""
+    if e.invalid_val {
+        std.text.push(mut s, "\n - Invalid input format. Expected vector of dimensions in the following format: \"XxY/EXT, XxY/EXT, ...\"")
+    }
+    if e.out_of_range {
+        std.text.push(mut s, "\n - Input value is out of range")
+    }
+    if e.invalid_ext {
+        std.text.push(mut s, "\n - Some extension in the input is invalid")
+    }
+    s
+}
+
+/// Parse "XxY/EXT, XxY/EXT, ..." (Thumbnails.cpp:make_and_check_thumbnail_list).
+pub fn make_and_check_thumbnail_list(thumbnails_string: str, def_ext: str) -> (Vec<ThumbnailDef>, ThumbnailErrors) {
+    let list: Vec<ThumbnailDef> = []
+    let errors = ThumbnailErrors {}
+    if thumbnails_string.len() == 0 { return (list, errors) }
+    let parts = std.text.split(thumbnails_string, ",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let point_str = parts[i]
+        let ok = false
+        let w = 0.0
+        let h = 0.0
+        let ext = def_ext.clone()
+        if std.text.contains(point_str, "x") {
+            let xpos = std.text.find(point_str, "x") ?? 0
+            let wstr = std.text.trim(point_str[0..xpos].clone())
+            let rest = point_str[xpos + 1..point_str.len()].clone()
+            if wstr.len() > 0 {
+                let hstr = std.text.trim(rest.clone())
+                let extstr = ""
+                if std.text.contains(rest, "/") {
+                    let slash = std.text.find(rest, "/") ?? 0
+                    hstr = std.text.trim(rest[0..slash].clone())
+                    let erest = rest[slash + 1..rest.len()].clone()
+                    if std.text.contains(erest, "/") {
+                        let slash2 = std.text.find(erest, "/") ?? 0
+                        extstr = std.text.trim(erest[0..slash2].clone())
+                    } else {
+                        extstr = std.text.trim(erest)
+                    }
+                }
+                if hstr.len() > 0 {
+                    w = std.num.parse_f64(wstr) ?? 0.0
+                    h = std.num.parse_f64(hstr) ?? 0.0
+                    if w > 0.0 && w < 1000.0 && h > 0.0 && h < 1000.0 {
+                        if extstr.len() > 0 { ext = extstr }
+                        if ext.len() == 0 { ext = "PNG" }
+                        let fmt = ThumbnailFormat.from_string(ext)
+                        if fmt is .Some(f) {
+                            list.push(ThumbnailDef { format: f, width: w, height: h })
+                        } else {
+                            errors.invalid_ext = true
+                            list.push(ThumbnailDef { format: .PNG, width: w, height: h })
+                        }
+                        ok = true
+                    } else {
+                        errors.out_of_range = true
+                        ok = true
+                    }
+                }
+            }
+        }
+        if !ok { errors.invalid_val = true }
+        i = i + 1
+    }
+    (list, errors)
+}
+
+pub fn get_hex(input: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    if input == 0 {
+        return "0"
+    }
+    let v = input
+    let buf: Vec<u8> = []
+    while v > 0 {
+        buf.push((v % 16).to_u8())
+        v = v / 16
+    }
+    let i: i64 = buf.len().to_i64() - 1
+    while i >= 0 {
+        let d = buf[i.to_u64()]
+        std.text.push_byte(mut out, std.text.byte(digits, d.to_u64()))
+        i = i - 1
+    }
+    out
+}
+
+pub fn rjust(input: str, width: u32, fill_char: u8) -> str {
+    let out = ""
+    let n = input.len()
+    if n < width.to_u64() {
+        let pad = width.to_u64() - n
+        let i: u64 = 0
+        while i < pad {
+            std.text.push_byte(mut out, fill_char)
+            i = i + 1
+        }
+    }
+    std.text.push(mut out, input)
+    out
+}
+
+pub struct CompressedImage {
+    data: std.bytes.Bytes
+    tag: str
+}
+
+fn crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0
+    while i < bytes.len() {
+        crc = crc ^ bytes[i].to_u32()
+        let k: u32 = 0
+        while k < 8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_str(kind)
+    out.push_bytes(data)
+    let crc = crc32(std.bytes.Bytes.view_range(out, start, out.len()))
+    out.push_u32_be(crc)
+}
+
+/// Minimal PNG encoder using zlib stored (uncompressed) deflate blocks. Valid PNG, larger files.
+fn compress_thumbnail_png(data: ThumbnailData) -> CompressedImage {
+    let w = data.width.to_u64()
+    let h = data.height.to_u64()
+    let px = std.bytes.Bytes.view_of(data.pixels)
+    let row_bytes = w * 4
+    let raw_len = (row_bytes + 1) * h
+    let raw = std.bytes.Bytes.with_capacity(raw_len)
+    let y: u64 = 0
+    while y < h {
+        raw.push_byte(0u8)
+        raw.push_bytes(px[y * row_bytes..(y + 1) * row_bytes])
+        y = y + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(raw_len + 128)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(data.width)
+    ihdr.push_u32_be(data.height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    png_chunk(mut out, "IHDR", std.bytes.Bytes.view_of(ihdr))
+    let raw_view = std.bytes.Bytes.view_of(raw)
+    let z = std.compress.deflate.deflate_zlib(raw_view)
+    png_chunk(mut out, "IDAT", z)
+    png_chunk(mut out, "IEND", [])
+    CompressedImage { data: out, tag: "thumbnail" }
+}
+
+/// QOI encoder (qoi.h algorithm), pixels flipped vertically as in compress_thumbnail_qoi.
+fn compress_thumbnail_qoi(data: ThumbnailData) -> CompressedImage {
+    let w = data.width.to_u64()
+    let h = data.height.to_u64()
+    let px = std.bytes.Bytes.view_of(data.pixels)
+    let row_bytes = w * 4
+    let out = std.bytes.Bytes.with_capacity(w * h * 5 + 64)
+    out.push_str("qoif")
+    out.push_u32_be(data.width)
+    out.push_u32_be(data.height)
+    out.push_byte(4u8)
+    out.push_byte(0u8)
+    let index_r: Vec<u8> = []
+    let index_g: Vec<u8> = []
+    let index_b: Vec<u8> = []
+    let index_a: Vec<u8> = []
+    let k: u64 = 0
+    while k < 64 {
+        index_r.push(0u8)
+        index_g.push(0u8)
+        index_b.push(0u8)
+        index_a.push(0u8)
+        k = k + 1
+    }
+    let prev_r: u8 = 0u8
+    let prev_g: u8 = 0u8
+    let prev_b: u8 = 0u8
+    let prev_a: u8 = 255u8
+    let run: u32 = 0
+    let total = w * h
+    let i: u64 = 0
+    while i < total {
+        let y = h - 1 - (i / w)
+        let x = i % w
+        let p = y * row_bytes + x * 4
+        let r = px[p]
+        let g = px[p + 1]
+        let b = px[p + 2]
+        let a = px[p + 3]
+        if r == prev_r && g == prev_g && b == prev_b && a == prev_a {
+            run = run + 1
+            if run == 62 || i + 1 == total {
+                out.push_byte((0xC0u32 + run - 1).to_u8())
+                run = 0
+            }
+        } else {
+            if run > 0 {
+                out.push_byte((0xC0u32 + run - 1).to_u8())
+                run = 0
+            }
+            let hash = ((r.to_u32() * 3 + g.to_u32() * 5 + b.to_u32() * 7 + a.to_u32() * 11) % 64).to_u64()
+            if index_r[hash] == r && index_g[hash] == g && index_b[hash] == b && index_a[hash] == a {
+                out.push_byte(hash.to_u8())
+            } else {
+                index_r[hash] = r
+                index_g[hash] = g
+                index_b[hash] = b
+                index_a[hash] = a
+                if a == prev_a {
+                    let dr = r.to_i64() - prev_r.to_i64()
+                    let dg = g.to_i64() - prev_g.to_i64()
+                    let db = b.to_i64() - prev_b.to_i64()
+                    if dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1 {
+                        out.push_byte((0x40u32 + ((dr + 2).to_u32() << 4) + ((dg + 2).to_u32() << 2) + (db + 2).to_u32()).to_u8())
+                    } else {
+                        let dr_dg = dr - dg
+                        let db_dg = db - dg
+                        if dg >= -32 && dg <= 31 && dr_dg >= -8 && dr_dg <= 7 && db_dg >= -8 && db_dg <= 7 {
+                            out.push_byte((0x80u32 + (dg + 32).to_u32()).to_u8())
+                            out.push_byte((((dr_dg + 8).to_u32() << 4) + (db_dg + 8).to_u32()).to_u8())
+                        } else {
+                            out.push_byte(0xFEu8)
+                            out.push_byte(r)
+                            out.push_byte(g)
+                            out.push_byte(b)
+                        }
+                    }
+                } else {
+                    out.push_byte(0xFFu8)
+                    out.push_byte(r)
+                    out.push_byte(g)
+                    out.push_byte(b)
+                    out.push_byte(a)
+                }
+            }
+        }
+        prev_r = r
+        prev_g = g
+        prev_b = b
+        prev_a = a
+        i = i + 1
+    }
+    out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    CompressedImage { data: out, tag: "thumbnail_QOI" }
+}
+
+/// BTT TFT hex-row encoder (compress_thumbnail_btt_tft).
+fn compress_thumbnail_btt_tft(data: ThumbnailData) -> CompressedImage {
+    let w = data.width.to_u64()
+    let h = data.height.to_u64()
+    let px = std.bytes.Bytes.view_of(data.pixels)
+    let row_bytes = w * 4
+    let out = std.bytes.Bytes.with_capacity(h * (w * 4 + 4))
+    let y: u64 = 0
+    while y < h {
+        let sy = h - 1 - y
+        let line = ";"
+        let x: u64 = 0
+        while x < w {
+            let p = sy * row_bytes + x * 4
+            let r = px[p].to_u32()
+            let g = px[p + 1].to_u32()
+            let b = px[p + 2].to_u32()
+            let a = px[p + 3].to_u32()
+            let rv = (a * r) / 255
+            let gv = (a * g) / 255
+            let bv = (a * b) / 255
+            let color = ((rv >> 3) << 11) | ((gv >> 2) << 5) | (bv >> 3)
+            let hex = rjust(get_hex(color), 4, 48u8)
+            if hex == "0020" || hex == "0841" || hex == "0861" {
+                hex = "0000"
+            }
+            std.text.push(mut line, hex)
+            x = x + 1
+        }
+        out.push_str(line)
+        out.push_str("\r\n")
+        y = y + 1
+    }
+    CompressedImage { data: out, tag: "thumbnail_BIQU" }
+}
+
+struct ColPicHead {
+    colo16: u16
+    a0: u8
+    a1: u8
+    a2: u8
+    qty: u32
+}
+
+fn colpic_adlist0(val: u16, mut list: Vec<ColPicHead>, maxqty: u64) -> Vec<ColPicHead> {
+    let qty = list.len()
+    if qty >= maxqty { return list.clone() }
+    let i: u64 = 0
+    while i < qty {
+        if list[i].colo16 == val {
+            list[i].qty = list[i].qty + 1
+            return list.clone()
+        }
+        i = i + 1
+    }
+    let a0 = (val >> 11).to_u8()
+    let a1 = ((val.to_u32() << 5) >> 10).to_u8()
+    let a2 = ((val.to_u32() << 11) >> 11).to_u8()
+    list.push(ColPicHead { colo16: val, a0: a0, a1: a1, a2: a2, qty: 1 })
+    list.clone()
+}
+
+fn colpic_byte8bit_encode(colors: Vec<u16>, list: Vec<ColPicHead>, dotsqty: u64, max_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dots_left = dotsqty
+    let src: u64 = 0
+    let lastid: u8 = 0
+    while dots_left > 0 {
+        let dots: u64 = 1
+        let i: u64 = 0
+        while i < dots_left - 1 {
+            if colors[src + i] != colors[src + i + 1] { break }
+            dots = dots + 1
+            if dots == 255 { break }
+            i = i + 1
+        }
+        let temp: u64 = 0
+        let j: u64 = 0
+        while j < list.len() {
+            if list[j].colo16 == colors[src] {
+                temp = j
+                break
+            }
+            j = j + 1
+        }
+        let tid = (temp % 32).to_u8()
+        let sid = (temp / 32).to_u8()
+        if lastid != sid {
+            if out.len() >= max_bytes { return out }
+            out.push((7u32 * 32 + sid.to_u32()).to_u8())
+            lastid = sid
+        }
+        if dots <= 6 {
+            if out.len() >= max_bytes { return out }
+            out.push((dots.to_u32() * 32 + tid.to_u32()).to_u8())
+        } else {
+            if out.len() >= max_bytes { return out }
+            out.push(tid)
+            if out.len() >= max_bytes { return out }
+            out.push(dots.to_u8())
+        }
+        src = src + dots
+        dots_left = dots_left - dots
+    }
+    out
+}
+
+fn colpic_encode(mut colors: Vec<u16>, picw: u32, pich: u32, colorsmax: u64) -> std.bytes.Bytes {
+    let dotsqty = picw.to_u64() * pich.to_u64()
+    let list: Vec<ColPicHead> = []
+    let i: u64 = 0
+    while i < dotsqty {
+        list = colpic_adlist0(colors[i], mut list, 1024)
+        i = i + 1
+    }
+    // insertion sort by qty descending (stable, as in ColPicEncode)
+    let index: u64 = 1
+    while index < list.len() {
+        let l0 = list[index].clone()
+        let k: u64 = 0
+        while k < index {
+            if l0.qty >= list[k].qty {
+                let m: i64 = index.to_i64() - 1
+                while m >= k.to_i64() {
+                    list[m.to_u64() + 1] = list[m.to_u64()].clone()
+                    m = m - 1
+                }
+                list[k] = l0.clone()
+                break
+            }
+            k = k + 1
+        }
+        index = index + 1
+    }
+    let listqty = list.len()
+    while listqty > colorsmax {
+        let l0 = list[listqty - 1].clone()
+        let minval: i64 = 255
+        let fid: i64 = -1
+        let k: u64 = 0
+        while k < colorsmax {
+            let cha0 = list[k].a0.to_i64() - l0.a0.to_i64()
+            if cha0 < 0 { cha0 = 0 - cha0 }
+            let cha1 = list[k].a1.to_i64() - l0.a1.to_i64()
+            if cha1 < 0 { cha1 = 0 - cha1 }
+            let cha2 = list[k].a2.to_i64() - l0.a2.to_i64()
+            if cha2 < 0 { cha2 = 0 - cha2 }
+            let chall = cha0 + cha1 + cha2
+            if chall < minval {
+                minval = chall
+                fid = k.to_i64()
+            }
+            k = k + 1
+        }
+        if fid >= 0 {
+            let repl = list[fid.to_u64()].colo16
+            let m: u64 = 0
+            while m < dotsqty {
+                if colors[m] == l0.colo16 { colors[m] = repl }
+                m = m + 1
+            }
+        }
+        listqty = listqty - 1
+    }
+    let out = std.bytes.Bytes.with_capacity(32 + listqty * 2 + dotsqty * 2)
+    out.push_byte(3u8)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(picw)
+    out.push_u32_le(pich)
+    out.push_u32_le(0x05DDC33Cu32)
+    out.push_u32_le((listqty * 2).to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    let k: u64 = 0
+    while k < listqty {
+        out.push_u16_le(list[k].colo16)
+        k = k + 1
+    }
+    let encoded = colpic_byte8bit_encode(colors, list, dotsqty, dotsqty * 10)
+    out.push_bytes(encoded)
+    // patch ColorDataSize at offset 22 (after encodever,res0,oncelistqty,PicW,PicH,mark,ListDataSize)
+    out.set(22, (encoded.len() & 0xFFu64).to_u8())
+    out.set(23, ((encoded.len() >> 8) & 0xFFu64).to_u8())
+    out.set(24, ((encoded.len() >> 16) & 0xFFu64).to_u8())
+    out.set(25, ((encoded.len() >> 24) & 0xFFu64).to_u8())
+    out
+}
+
+fn colpic_encode_str(mut colors: Vec<u16>, picw: u32, pich: u32, colorsmax: u64) -> str {
+    let raw = colpic_encode(mut colors, picw, pich, colorsmax)
+    let rv = std.bytes.Bytes.view_of(raw)
+    let qty = rv.len()
+    let padded: Vec<u8> = []
+    let i: u64 = 0
+    while i < qty {
+        padded.push(rv[i])
+        i = i + 1
+    }
+    while qty % 3 != 0 {
+        padded.push(0u8)
+        qty = qty + 1
+    }
+    let out = ""
+    let h: u64 = 0
+    while h < qty {
+        let b0 = padded[h]
+        let b1 = padded[h + 1]
+        let b2 = padded[h + 2]
+        let t0 = (b0 >> 2).to_u32()
+        let t1 = (((b0 & 3u8).to_u32()) << 4) + (b1 >> 4).to_u32()
+        let t2 = (((b1 & 15u8).to_u32()) << 2) + (b2 >> 6).to_u32()
+        let t3 = (b2 & 63u8).to_u32()
+        let vals: Vec<u32> = [t0, t1, t2, t3]
+        let k: u64 = 0
+        while k < 4 {
+            let c = vals[k] + 48
+            if c == 92 { c = 126 }
+            std.text.push_byte(mut out, c.to_u8())
+            k = k + 1
+        }
+        h = h + 3
+    }
+    out
+}
+
+/// ColPic encoder (compress_thumbnail_colpic): caps to 512 maintaining aspect, flips rows/cols
+/// into RGB565, then runs the ColPic run-length encoder.
+fn compress_thumbnail_colpic(data: ThumbnailData) -> CompressedImage {
+    let width = data.width.to_u64()
+    let height = data.height.to_u64()
+    if width > 512 || height > 512 {
+        let aspect = width.to_f64() / height.to_f64()
+        if aspect > 1.0 {
+            width = 512
+            height = (512.0 / aspect).to_u64()
+        } else {
+            height = 512
+            width = (512.0 * aspect).to_u64()
+        }
+    }
+    let px = std.bytes.Bytes.view_of(data.pixels)
+    let row_bytes = width * 4
+    let colors: Vec<u16> = []
+    let total = width * height
+    let k: u64 = 0
+    while k < total { colors.push(0u16); k = k + 1 }
+    let time: i64 = total.to_i64() - 1
+    let row: u64 = 0
+    while row < height {
+        let rr = row * width
+        let col: u64 = 0
+        while col < width {
+            let pix_idx = 4 * (rr + width - col - 1)
+            let r = (px[pix_idx].to_u32() >> 3)
+            let g = (px[pix_idx + 1].to_u32() >> 2)
+            let b = (px[pix_idx + 2].to_u32() >> 3)
+            let a = px[pix_idx + 3]
+            if a == 0u8 {
+                r = 46u32 >> 3
+                g = 51u32 >> 2
+                b = 72u32 >> 3
+            }
+            let rgb = ((r << 11) | (g << 5) | b).to_u16()
+            if time >= 0 {
+                colors[time.to_u64()] = rgb
+                time = time - 1
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    let s = colpic_encode_str(mut colors, width.to_u32(), height.to_u32(), 1024)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    CompressedImage { data: out, tag: "thumbnail_QIDI" }
+}
+
+pub fn compress_thumbnail(data: ThumbnailData, format: ThumbnailFormat) -> CompressedImage {
+    match format {
+        .PNG => compress_thumbnail_png(data)
+        .QOI => compress_thumbnail_qoi(data)
+        .BTT_TFT => compress_thumbnail_btt_tft(data)
+        .ColPic => compress_thumbnail_colpic(data)
+        .JPG => CompressedImage { data: std.bytes.Bytes.new(), tag: "thumbnail_JPG" }
+    }
+}
+
+/// Export thumbnails to G-code text (Thumbnails.hpp:export_thumbnails_to_file).
+/// `images` holds one compressed image per (definition, generated image) pair in order.
+pub fn export_thumbnails_to_gcode(defs: Vec<ThumbnailDef>, images: Vec<CompressedImage>, widths: Vec<u32>, heights: Vec<u32>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let first_colpic = true
+    while i < defs.len() {
+        let def = defs[i]
+        let img = images[i]
+        let w = widths[i]
+        let h = heights[i]
+        if img.data.len() > 0 {
+            if def.format is .BTT_TFT {
+                std.text.push(mut out, ";")
+                std.text.push(mut out, rjust(get_hex(w), 4, 48u8))
+                std.text.push(mut out, rjust(get_hex(h), 4, 48u8))
+                std.text.push(mut out, "\r\n")
+                std.text.push(mut out, std.bytes.Bytes.into_str_lossy(img.data.clone()))
+                if i + 1 == defs.len() {
+                    std.text.push(mut out, "; bigtree thumbnail end\r\n\r\n")
+                }
+            } else if def.format is .ColPic {
+                let payload = std.bytes.Bytes.into_str_lossy(img.data.clone())
+                if first_colpic {
+                    std.text.push(mut out, "\n\n;gimage:${payload}\n\n")
+                } else {
+                    std.text.push(mut out, "\n\n;simage:${payload}\n\n")
+                }
+                first_colpic = false
+            } else {
+                let encoded = std.enc.base64_str(std.bytes.Bytes.view_of(img.data), std.enc.Base64.Standard)
+                std.text.push(mut out, "; THUMBNAIL_BLOCK_START\n")
+                std.text.push(mut out, "\n;\n; ${img.tag} begin ${w}x${h} ${encoded.len()}\n")
+                let pos: u64 = 0
+                while encoded.len() - pos > 78 {
+                    std.text.push(mut out, "; ${encoded[pos..pos + 78]}\n")
+                    pos = pos + 78
+                }
+                if pos < encoded.len() {
+                    std.text.push(mut out, "; ${encoded[pos..encoded.len()]}\n")
+                }
+                std.text.push(mut out, "; ${img.tag} end\n")
+                std.text.push(mut out, "; THUMBNAIL_BLOCK_END\n\n")
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+test "thumbnail list parsing" {
+    let (list, errs) = make_and_check_thumbnail_list("32x32/PNG, 100x50/QOI", "PNG")
+    assert !errs.any()
+    assert list.len() == 2
+    assert list[0].format is .PNG
+    assert list[0].width == 32.0
+    assert list[1].format is .QOI
+    assert list[1].height == 50.0
+
+    let (l2, e2) = make_and_check_thumbnail_list("32x32", "PNG")
+    assert l2.len() == 1
+    assert l2[0].format is .PNG
+    assert !e2.any()
+
+    let (l3, e3) = make_and_check_thumbnail_list("2000x10/PNG", "PNG")
+    assert l3.len() == 0
+    assert e3.out_of_range
+
+    let (l4, e4) = make_and_check_thumbnail_list("16x16/BMP", "PNG")
+    assert l4.len() == 1
+    assert l4[0].format is .PNG
+    assert e4.invalid_ext
+}
+
+test "thumbnail hex and rjust" {
+    assert get_hex(0u32) == "0"
+    assert get_hex(255u32) == "ff"
+    assert get_hex(0x1234u32) == "1234"
+    assert rjust("ff", 4, 48u8) == "00ff"
+    assert rjust("12345", 4, 48u8) == "12345"
+}
+
+test "png thumbnail is a valid stored-deflate png" {
+    let px = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 4 {
+        px.push_bytes([255u8, 0u8, 0u8, 255u8])
+        i = i + 1
+    }
+    let data = ThumbnailData { width: 2, height: 2, pixels: px }
+    let img = compress_thumbnail(data, .PNG)
+    assert img.tag == "thumbnail"
+    let v = std.bytes.Bytes.view_of(img.data)
+    assert v.len() > 40
+    assert v[0] == 137u8 && v[1] == 80u8 && v[2] == 78u8 && v[3] == 71u8
+    // IHDR width/height big-endian at offset 16 and 20
+    assert v[16] == 0u8 && v[19] == 2u8
+    assert v[20] == 0u8 && v[23] == 2u8
+}
+
+test "qoi thumbnail header and end marker" {
+    let px = std.bytes.Bytes.new()
+    px.push_bytes([10u8, 20u8, 30u8, 255u8])
+    px.push_bytes([10u8, 20u8, 30u8, 255u8])
+    px.push_bytes([10u8, 20u8, 30u8, 255u8])
+    px.push_bytes([10u8, 20u8, 30u8, 255u8])
+    let data = ThumbnailData { width: 2, height: 2, pixels: px }
+    let img = compress_thumbnail(data, .QOI)
+    assert img.tag == "thumbnail_QOI"
+    let v = std.bytes.Bytes.view_of(img.data)
+    assert v.len() == 14 + 4 + 1 + 8
+    assert v[0] == 113u8 && v[1] == 111u8 && v[2] == 105u8 && v[3] == 102u8
+    // first pixel RGB (10,20,30) then run of 3
+    assert v[14] == 0xFEu8
+    assert v[15] == 10u8 && v[16] == 20u8 && v[17] == 30u8
+    assert v[18] == 0xC2u8
+    assert v[v.len() - 1] == 1u8
+}
+
+test "btt tft thumbnail rows" {
+    let px = std.bytes.Bytes.new()
+    px.push_bytes([255u8, 0u8, 0u8, 255u8])
+    px.push_bytes([0u8, 0u8, 0u8, 255u8])
+    let data = ThumbnailData { width: 2, height: 1, pixels: px }
+    let img = compress_thumbnail(data, .BTT_TFT)
+    let s = std.bytes.Bytes.into_str_lossy(img.data)
+    // red 565 = 0xf800, black = 0000
+    assert s == ";f8000000\r\n"
+}
+
+test "thumbnail export block format" {
+    let px = std.bytes.Bytes.new()
+    px.push_bytes([1u8, 2u8, 3u8, 255u8])
+    let data = ThumbnailData { width: 1, height: 1, pixels: px }
+    let img = compress_thumbnail(data, .PNG)
+    let defs: Vec<ThumbnailDef> = [ThumbnailDef { format: .PNG, width: 1.0, height: 1.0 }]
+    let imgs: Vec<CompressedImage> = [img]
+    let ws: Vec<u32> = [1u32]
+    let hs: Vec<u32> = [1u32]
+    let g = export_thumbnails_to_gcode(defs, imgs, ws, hs)
+    assert std.text.starts_with(g, "; THUMBNAIL_BLOCK_START\n\n;\n; thumbnail begin 1x1 ")
+    assert std.text.contains(g, "; thumbnail end\n; THUMBNAIL_BLOCK_END\n\n")
+}

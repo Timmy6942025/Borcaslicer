@@ -1,0 +1,147 @@
+/// BORC-58 ironing + fuzzy skin golden runs (12 oracle configs). Separate from
+/// the 46-run parity sweep: run with `blood test src/borc58`.
+namespace orca.borc58
+
+const B58_DEFAULT_MODELS: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models/"
+const B58_DEFAULT_OUT: str = "/Users/Timothy/.capy/work/borc58/out/"
+const B58_DEFAULT_ROOT: str = "/Users/Timothy/Borcasclier"
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn ensure_slash(dir: str) -> str {
+    if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+fn run_one(name: str, model: str, cfg_name: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out_dir = ensure_slash(env_or("PARITY_OUT", B58_DEFAULT_OUT))
+    std.sys.Fs.make_dir_all(out_dir)?
+    let models_dir = ensure_slash(env_or("PARITY_MODELS", B58_DEFAULT_MODELS))
+    let default_configs = "${ensure_slash(env_or("BORCA_ROOT", B58_DEFAULT_ROOT))}parity/configs/"
+    let configs_dir = ensure_slash(env_or("PARITY_CONFIGS", default_configs))
+    let model_bytes = std.sys.Fs.read("${models_dir}${model}")?
+    let cfg_bytes = std.sys.Fs.read("${configs_dir}${cfg_name}")?
+    let t0 = std.perf.now_ns()
+    let mesh = orca.slice.load_stl_bytes(model_bytes)
+    let cfg = orca.pipeline.parse_config(cfg_bytes)
+    let res = orca.pipeline.run_pipeline_cfg(cfg, mesh, "model.stl")
+    let t1 = std.perf.now_ns()
+    let ms = (t1 - t0).to_f64() / 1000000.0
+    std.sys.write_text("${out_dir}${name}.gcode", res.gcode)?
+    let mut_s = "name\t${name}\n".clone()
+    mut_s.push("result\t${name}\t${res.total_e}\t${res.filament_volume_mm3}\t${res.filament_length_mm}\t${res.time_estimate_s}\t${res.support_volume_mm3}\t${res.layer_count}\t${res.gcode_layer_count}\t${res.support_layer_count}\t${res.warnings.len()}\t${ms}\n")
+    mut_s.push("total_e\t${res.total_e}\n")
+    mut_s.push("filament_volume_mm3\t${res.filament_volume_mm3}\n")
+    mut_s.push("filament_length_mm\t${res.filament_length_mm}\n")
+    mut_s.push("time_estimate_s\t${res.time_estimate_s}\n")
+    mut_s.push("support_volume_mm3\t${res.support_volume_mm3}\n")
+    mut_s.push("layer_count\t${res.layer_count}\n")
+    mut_s.push("gcode_layer_count\t${res.gcode_layer_count}\n")
+    mut_s.push("support_layer_count\t${res.support_layer_count}\n")
+    mut_s.push("warnings\t${res.warnings.len()}\n")
+    mut_s.push("ms\t${ms}\n")
+    mut_s.push("extrude_moves\t${res.extrude_moves}\n")
+    mut_s.push("travel_moves\t${res.travel_moves}\n")
+    mut_s.push("retract_e\t${res.retract_e}\n")
+    mut_s.push("arc_moves\t${res.stats.arc_moves}\n")
+    mut_s.push("stats_layer_count\t${res.stats.layer_count}\n")
+    mut_s.push("gcode_bytes\t${res.gcode.len()}\n")
+    for i in 0..res.warnings.len() {
+        let w = res.warnings[i].clone()
+        mut_s.push("warning\t${w}\n")
+    }
+    for i in 0..res.feature_e.len() {
+        let fe = res.feature_e[i].clone()
+        mut_s.push("fe\t${fe.0}\t${fe.1}\n")
+    }
+    for i in 0..res.feature_sections.len() {
+        let fs = res.feature_sections[i].clone()
+        mut_s.push("fs\t${fs.0}\t${fs.1}\n")
+    }
+    std.sys.write_text("${out_dir}${name}.txt", mut_s)?
+}
+
+test "borc58 cube20__ironing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__ironing", "cube20.stl", "cube20__ironing.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__fuzzy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__fuzzy", "cube20.stl", "cube20__fuzzy.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__ironing_fuzzy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__ironing_fuzzy", "cube20.stl", "cube20__ironing_fuzzy.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__bbl_ironing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__bbl_ironing", "cube20.stl", "cube20__bbl_ironing.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__bbl_fuzzy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__bbl_fuzzy", "cube20.stl", "cube20__bbl_fuzzy.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__arachne_fuzzy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__arachne_fuzzy", "cube20.stl", "cube20__arachne_fuzzy.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__ironing_concentric" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__ironing_concentric", "cube20.stl", "cube20__ironing_concentric.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__fuzzy_all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__fuzzy_all", "cube20.stl", "cube20__fuzzy_all.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__fuzzy_allwalls" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__fuzzy_allwalls", "cube20.stl", "cube20__fuzzy_allwalls.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__ironing_topmost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__ironing_topmost", "cube20.stl", "cube20__ironing_topmost.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__ironing_solid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__ironing_solid", "cube20.stl", "cube20__ironing_solid.json")?
+        ()
+    }
+}
+
+test "borc58 cube20__fuzzy_first_layer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_one("cube20__fuzzy_first_layer", "cube20.stl", "cube20__fuzzy_first_layer.json")?
+        ()
+    }
+}

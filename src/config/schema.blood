@@ -1,0 +1,516 @@
+/// OrcaSlicer PrintConfigDef schema: option definitions, enums, scopes, cardinality, legacy rules.
+namespace orca.config
+
+@derive(Copy, Eq)
+pub enum Tech {
+    Any
+    Fff
+    Sla
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Simple
+    Advanced
+    Expert
+    Develop
+}
+
+@derive(Copy, Eq)
+pub enum VariantClass {
+    None
+    PerProcessVariant
+    PerFilamentVariant
+    PerExtruderVariant
+    PerExtruderVariantDual
+}
+
+@derive(Copy, Eq)
+pub enum Cardinality {
+    Scalar
+    PerExtruder
+    PerFilament
+    PerExtruderVariant
+    PerExtruderVariantDual
+    PerFilamentVariant
+    PerProcessVariant
+    Custom
+}
+
+pub fn VariantClass.from_name(name: str) -> VariantClass {
+    if name == "PerProcessVariant" { return .PerProcessVariant }
+    if name == "PerFilamentVariant" { return .PerFilamentVariant }
+    if name == "PerExtruderVariant" { return .PerExtruderVariant }
+    if name == "PerExtruderVariantDual" { return .PerExtruderVariantDual }
+    VariantClass.None
+}
+
+pub fn Cardinality.from_name(name: str) -> Cardinality {
+    if name == "PerExtruder" { return .PerExtruder }
+    if name == "PerFilament" { return .PerFilament }
+    if name == "PerExtruderVariant" { return .PerExtruderVariant }
+    if name == "PerExtruderVariantDual" { return .PerExtruderVariantDual }
+    if name == "PerFilamentVariant" { return .PerFilamentVariant }
+    if name == "PerProcessVariant" { return .PerProcessVariant }
+    if name == "Custom" { return .Custom }
+    .Scalar
+}
+
+pub fn Tech.from_name(name: str) -> Tech {
+    if name == "FFF" { return .Fff }
+    if name == "SLA" { return .Sla }
+    .Any
+}
+
+pub fn Mode.from_name(name: str) -> Mode {
+    if name == "advanced" { return .Advanced }
+    if name == "expert" { return .Expert }
+    if name == "develop" { return .Develop }
+    .Simple
+}
+
+pub struct OptionDef {
+    pub key: str
+    pub type: OptionType
+    pub nullable: bool
+    pub tech: Tech
+    pub scope: Vec<str>
+    pub variant_class: VariantClass
+    pub cardinality: Cardinality
+    pub default: Value
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub mode: Mode
+    pub label: str
+    pub full_label: str
+    pub tooltip: str
+    pub category: str
+    pub sidetext: str
+    pub enum_name: Option<str>
+    pub enum_values: Vec<str>
+    pub enum_labels: Vec<str>
+    pub ratio_over: Option<str>
+    pub multiline: bool
+    pub full_width: bool
+    pub is_code: bool
+    pub readonly: bool
+    pub height: Option<i64>
+    pub width: Option<i64>
+    pub max_literal: Option<f64>
+    pub aliases: Vec<str>
+    pub gui_type: Option<str>
+    pub generated_from: Option<str>
+}
+
+pub struct Enumerator {
+    pub name: str
+    pub value: i64
+    pub serialized: Option<str>
+}
+
+pub struct EnumDef {
+    pub name: str
+    pub scoped: bool
+    pub values: Vec<str>
+    pub value_map: Map<str, str>
+    pub enumerators: Vec<Enumerator>
+}
+
+pub struct KeyRename {
+    pub new: Option<str>
+    pub dropped: bool
+}
+
+pub struct ValueMigration {
+    pub keys: Vec<str>
+    pub when_value: str
+    pub new_value: str
+}
+
+pub struct Legacy {
+    pub key_renames: Map<str, KeyRename>
+    pub ignored_keys: Set<str>
+    pub value_migrations: Vec<ValueMigration>
+    pub dropped_percent_keys: Set<str>
+}
+
+pub struct Schema {
+    pub options: Map<str, OptionDef>
+    pub enums: Map<str, EnumDef>
+    pub legacy: Legacy
+    pub scopes: Map<str, Vec<str>>
+    pub cardinality_map: Map<str, Cardinality>
+    pub per_rack_slot_keys: Vec<str>
+    pub material_types: Vec<str>
+    pub filament_override_keys: Vec<str>
+}
+
+pub fn Schema.from_json(text: str) -> Schema fails { ConfigError } {
+    try {
+        schema_from_json_inner(text)?
+    } catch {
+        std.json.Bad { .. } => fail ConfigError.BadJson,
+        e => fail e,
+    }
+}
+
+pub fn Schema.option(s: Schema, key: str) -> Option<view OptionDef> {
+    s.options.get_view(key)
+}
+
+pub fn Schema.has_option(s: Schema, key: str) -> bool {
+    s.options.contains(key)
+}
+
+pub fn Schema.default_value(s: Schema, key: str) -> Option<Value> {
+    match s.options.get_view(key) {
+        .Some(opt) => .Some(opt.default.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Schema.enum_accepts(s: Schema, opt: OptionDef, value: str) -> bool {
+    let _ = s
+    for v in opt.enum_values {
+        if v == value { return true }
+    }
+    false
+}
+
+priv fn schema_from_json_inner(text: str) -> Schema fails { std.json.Bad, ConfigError } {
+    let bytes: [u8] = text
+    let c = std.json.Cursor.new(bytes)
+    let options: Map<str, OptionDef> = Map.with_capacity(1024)
+    let enums: Map<str, EnumDef> = Map.with_capacity(96)
+    let scopes: Map<str, Vec<str>> = Map.new()
+    let cardinality_map: Map<str, Cardinality> = Map.with_capacity(384)
+    let per_rack_slot_keys: Vec<str> = []
+    let material_types: Vec<str> = []
+    let filament_override_keys: Vec<str> = []
+    let legacy = Legacy {
+        key_renames: Map.new(),
+        ignored_keys: Set.new(),
+        value_migrations: [],
+        dropped_percent_keys: Set.new(),
+    }
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "options" {
+            let oit = f.value
+            while oit.next_field()? is .Some(of) {
+                let okey = of.key_str()?
+                let def = parse_option_def(okey, of.value)?
+                options.insert(okey, def)
+            }
+        } else if k == "enums" {
+            let eit = f.value
+            while eit.next_field()? is .Some(ef) {
+                let ename = ef.key_str()?
+                let edef = parse_enum_def(ename, ef.value)?
+                enums.insert(ename, edef)
+            }
+        } else if k == "scopes" {
+            let sit = f.value
+            while sit.next_field()? is .Some(sf) {
+                let sname = sf.key_str()?
+                let list = json_str_vec(sf.value)?
+                if sname == "filament_extruder_override_keys" {
+                    for x in list { filament_override_keys.push(x.clone()) }
+                }
+                scopes.insert(sname, list)
+            }
+        } else if k == "cardinality" {
+            let cit = f.value
+            while cit.next_field()? is .Some(cf) {
+                let ck = cf.key_str()?
+                if ck == "map" {
+                    let mit = cf.value
+                    while mit.next_field()? is .Some(mf) {
+                        let mk = mf.key_str()?
+                        let mv = mf.value.as_str()?
+                        cardinality_map.insert(mk, Cardinality.from_name(mv))
+                    }
+                } else if ck == "per_rack_slot_keys" {
+                    let xs = json_str_vec(cf.value)?
+                    for x in move xs { per_rack_slot_keys.push(x) }
+                }
+            }
+        } else if k == "legacy" {
+            legacy = parse_legacy(f.value)?
+        } else if k == "material_types" {
+            let xs = json_str_vec(f.value)?
+            for x in move xs { material_types.push(x) }
+        }
+    }
+    Schema {
+        options: options,
+        enums: enums,
+        legacy: legacy,
+        scopes: scopes,
+        cardinality_map: cardinality_map,
+        per_rack_slot_keys: per_rack_slot_keys,
+        material_types: material_types,
+        filament_override_keys: filament_override_keys,
+    }
+}
+
+priv fn parse_legacy(c: std.json.Cursor) -> Legacy fails { std.json.Bad } {
+    let key_renames: Map<str, KeyRename> = Map.new()
+    let ignored_keys: Set<str> = Set.new()
+    let value_migrations: Vec<ValueMigration> = []
+    let dropped_percent_keys: Set<str> = Set.new()
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "key_renames" {
+            let rit = f.value
+            while rit.next_field()? is .Some(rf) {
+                let old = rf.key_str()?
+                let new_key = rf.value.opt_str("new")?
+                let dropped = rf.value.bool_or("dropped", false)?
+                key_renames.insert(old, KeyRename { new: new_key, dropped: dropped })
+            }
+        } else if k == "ignored_keys" {
+            let xs = json_str_vec(f.value)?
+            for x in move xs { ignored_keys.insert(x) }
+        } else if k == "dropped_percent_keys" {
+            let xs = json_str_vec(f.value)?
+            for x in move xs { dropped_percent_keys.insert(x) }
+        } else if k == "value_migrations" {
+            let mit = f.value
+            while mit.next_elem()? is .Some(me) {
+                let keys = json_str_vec(me.field("keys")?)?
+                let when_value = me.field("when_value")?.as_str()?
+                let new_value = me.field("new_value")?.as_str()?
+                value_migrations.push(ValueMigration { keys: keys, when_value: when_value, new_value: new_value })
+            }
+        }
+    }
+    Legacy {
+        key_renames: key_renames,
+        ignored_keys: ignored_keys,
+        value_migrations: value_migrations,
+        dropped_percent_keys: dropped_percent_keys,
+    }
+}
+
+priv fn parse_enum_def(name: str, c: std.json.Cursor) -> EnumDef fails { std.json.Bad } {
+    let scoped = c.bool_or("scoped", false)?
+    let values = json_str_vec(c.field("values")?)?
+    let value_map: Map<str, str> = Map.new()
+    if c.opt_field("value_map")? is .Some(vm) {
+        let it = vm
+        while it.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            let v = f.value.as_str()?
+            value_map.insert(k, v)
+        }
+    }
+    let enumerators: Vec<Enumerator> = []
+    if c.opt_field("enumerators")? is .Some(eit) {
+        let it = eit
+        while it.next_elem()? is .Some(e) {
+            let ename = e.field("name")?.as_str()?
+            let eval = e.field("value")?.as_i64()?
+            let ser = e.opt_str("serialized")?
+            enumerators.push(Enumerator { name: ename, value: eval, serialized: ser })
+        }
+    }
+    EnumDef { name: name.clone(), scoped: scoped, values: values, value_map: value_map, enumerators: enumerators }
+}
+
+priv fn parse_option_def(key: str, c: std.json.Cursor) -> OptionDef fails { std.json.Bad, ConfigError } {
+    let tname = c.field("type")?.as_str()?
+    let otype = match OptionType.from_name(tname) {
+        .Some(v) => v,
+        .None => fail ConfigError.BadValue { key: key.clone(), detail: "unknown option type" },
+    }
+    let nullable = c.bool_or("nullable", false)?
+    let tech = Tech.from_name(c.str_or("printer_technology", "any")?)
+    let scope = if c.opt_field("scope")? is .Some(sc) { json_str_vec(sc)? } else { [] }
+    let variant_class = match c.opt_str("variant_class")? {
+        .Some(v) => VariantClass.from_name(v),
+        .None => VariantClass.None,
+    }
+    let cardinality = Cardinality.from_name(c.str_or("cardinality", "Scalar")?)
+    let default = parse_default_value(key, otype, nullable, c.field("default")?)?
+    let min = c.opt_f64("min")?
+    let max = c.opt_f64("max")?
+    let mode = Mode.from_name(c.str_or("mode", "simple")?)
+    let label = c.str_or("label", "")?
+    let full_label = c.str_or("full_label", "")?
+    let tooltip = c.str_or("tooltip", "")?
+    let category = c.str_or("category", "")?
+    let sidetext = c.str_or("sidetext", "")?
+    let enum_name = c.opt_str("enum")?
+    let enum_values = if c.opt_field("enum_values")? is .Some(ev) { json_str_vec(ev)? } else { [] }
+    let enum_labels = if c.opt_field("enum_labels")? is .Some(el) { json_str_vec(el)? } else { [] }
+    let ratio_over = c.opt_str("ratio_over")?
+    let multiline = c.bool_or("multiline", false)?
+    let full_width = c.bool_or("full_width", false)?
+    let is_code = c.bool_or("is_code", false)?
+    let readonly = c.bool_or("readonly", false)?
+    let height = c.opt_i64("height")?
+    let width = c.opt_i64("width")?
+    let max_literal = c.opt_f64("max_literal")?
+    let aliases = if c.opt_field("aliases")? is .Some(al) { json_str_vec(al)? } else { [] }
+    let gui_type = c.opt_str("gui_type")?
+    let generated_from = c.opt_str("generated_from")?
+    OptionDef {
+        key: key.clone(),
+        type: otype,
+        nullable: nullable,
+        tech: tech,
+        scope: scope,
+        variant_class: variant_class,
+        cardinality: cardinality,
+        default: default,
+        min: min,
+        max: max,
+        mode: mode,
+        label: label,
+        full_label: full_label,
+        tooltip: tooltip,
+        category: category,
+        sidetext: sidetext,
+        enum_name: enum_name,
+        enum_values: enum_values,
+        enum_labels: enum_labels,
+        ratio_over: ratio_over,
+        multiline: multiline,
+        full_width: full_width,
+        is_code: is_code,
+        readonly: readonly,
+        height: height,
+        width: width,
+        max_literal: max_literal,
+        aliases: aliases,
+        gui_type: gui_type,
+        generated_from: generated_from,
+    }
+}
+
+priv fn parse_default_value(key: str, t: OptionType, nullable: bool, c: std.json.Cursor) -> Value fails { std.json.Bad, ConfigError } {
+    match t {
+        .Bool => .Bool(c.as_bool()?),
+        .Int => .Int(c.as_i64()?),
+        .Float => .Float(c.as_f64()?),
+        .Percent => .Percent(c.as_f64()?),
+        .String => .String(c.as_str()?),
+        .Enum => .Enum(c.as_str()?),
+        .FloatOrPercent => {
+            let v = c.field("value")?.as_f64()?
+            let p = c.bool_or("percent", false)?
+            .FloatOrPercent(FloatOrPercent { value: v, percent: p })
+        }
+        .Point => {
+            let x = c.index(0)?.as_f64()?
+            let y = c.index(1)?.as_f64()?
+            .Point(orca.core.Point.new(x, y))
+        }
+        .Point3 => {
+            let x = c.index(0)?.as_f64()?
+            let y = c.index(1)?.as_f64()?
+            let z = c.index(2)?.as_f64()?
+            .Point3(Point3 { x: x, y: y, z: z })
+        }
+        .Floats => .Floats(json_opt_f64_vec(c)?),
+        .Percents => .Percents(json_opt_f64_vec(c)?),
+        .Ints => .Ints(json_opt_i64_vec(c)?),
+        .Bools => .Bools(json_opt_bool_vec(c)?),
+        .Strings => .Strings(json_str_vec(c)?),
+        .Enums => .Enums(json_opt_str_vec(c)?),
+        .PointsGroups => .PointsGroups(json_str_vec(c)?),
+        .IntsGroups => .IntsGroups(json_str_vec(c)?),
+        .FloatsOrPercents => {
+            let out: Vec<Option<FloatOrPercent>> = []
+            let it = c
+            while it.next_elem()? is .Some(e) {
+                if e.kind()? is .Null {
+                    out.push(.None)
+                } else {
+                    let v = e.field("value")?.as_f64()?
+                    let p = e.bool_or("percent", false)?
+                    out.push(.Some(FloatOrPercent { value: v, percent: p }))
+                }
+            }
+            .FloatOrPercents(out)
+        }
+        .Points => {
+            let out: Vec<orca.core.Point> = []
+            let it = c
+            while it.next_elem()? is .Some(e) {
+                let x = e.index(0)?.as_f64()?
+                let y = e.index(1)?.as_f64()?
+                out.push(orca.core.Point.new(x, y))
+            }
+            .Points(out)
+        }
+    }
+}
+
+priv fn json_any_str(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => c.as_str()?,
+        .Number => {
+            let raw = c.raw()?
+            std.text.from_utf8_slice(raw) ?? ""
+        }
+        .Bool => if c.as_bool()? { "1" } else { "0" },
+        _ => "",
+    }
+}
+
+priv fn json_str_vec(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        out.push(json_any_str(e)?)
+    }
+    out
+}
+
+priv fn json_opt_str_vec(c: std.json.Cursor) -> Vec<Option<str>> fails { std.json.Bad } {
+    let out: Vec<Option<str>> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? is .Null { out.push(.None) } else { out.push(.Some(e.as_str()?)) }
+    }
+    out
+}
+
+priv fn json_opt_f64_vec(c: std.json.Cursor) -> Vec<Option<f64>> fails { std.json.Bad } {
+    let out: Vec<Option<f64>> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? is .Null { out.push(.None) } else { out.push(.Some(e.as_f64()?)) }
+    }
+    out
+}
+
+priv fn json_opt_i64_vec(c: std.json.Cursor) -> Vec<Option<i64>> fails { std.json.Bad } {
+    let out: Vec<Option<i64>> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        match e.kind()? {
+            .Null => out.push(.None),
+            .Number => out.push(.Some(e.as_i64()?)),
+            .Str => {
+                let s = e.as_str()?
+                out.push(.Some(parse_i64_token(s) ?? 0))
+            }
+            _ => out.push(.Some(0)),
+        }
+    }
+    out
+}
+
+priv fn json_opt_bool_vec(c: std.json.Cursor) -> Vec<Option<bool>> fails { std.json.Bad } {
+    let out: Vec<Option<bool>> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? is .Null { out.push(.None) } else { out.push(.Some(e.as_bool()?)) }
+    }
+    out
+}

@@ -1,0 +1,1649 @@
+/// Calibration model generation, ported from libslic3r/calib.cpp/.hpp and the
+/// calibration branches of GCode.cpp: pressure-advance line and pattern
+/// (digits, boxes, numbering), the calibration dialog rules, and the per-layer
+/// calibration G-code overrides (temp / flow / retraction / cornering / input
+/// shaping / VFA).
+namespace orca.gcode
+
+pub const CALIB_NONE: u32 = 0
+pub const CALIB_PA_LINE: u32 = 1
+pub const CALIB_PA_PATTERN: u32 = 2
+pub const CALIB_PA_TOWER: u32 = 3
+pub const CALIB_AUTO_PA_LINE: u32 = 4
+pub const CALIB_FLOW_RATE: u32 = 5
+pub const CALIB_TEMP_TOWER: u32 = 6
+pub const CALIB_VOL_SPEED_TOWER: u32 = 7
+pub const CALIB_VFA_TOWER: u32 = 8
+pub const CALIB_RETRACTION_TOWER: u32 = 9
+pub const CALIB_INPUT_SHAPING_FREQ: u32 = 10
+pub const CALIB_INPUT_SHAPING_DAMP: u32 = 11
+pub const CALIB_CORNERING: u32 = 12
+
+pub const CALIB_TEMP_MIN: f64 = 155.0
+pub const CALIB_TEMP_MAX: f64 = 500.0
+pub const CALIB_TEMP_BLOCK: f64 = 5.0
+pub const VFA_LAYERS_PER_BLOCK: i64 = 25
+pub const VFA_BASE_BLOCK_HEIGHT: f64 = 5.0
+pub const VFA_BASE_NOZZLE_DIAMETER: f64 = 0.4
+
+pub const CALIB_ERR_NONE: i64 = 0
+pub const CALIB_ERR_RANGE: i64 = 1
+pub const CALIB_ERR_DAMPING: i64 = 2
+pub const CALIB_ERR_ACCEL_BELOW_SPEED: i64 = 3
+pub const CALIB_ERR_BELT_METHOD: i64 = 4
+
+pub const VFA_FIT_FITS: i64 = 0
+pub const VFA_FIT_REDUCED_LAYER_HEIGHT: i64 = 1
+pub const VFA_FIT_LOWERED_END: i64 = 2
+pub const VFA_FIT_CLAMPED: i64 = 3
+
+pub struct CalibParams {
+    pub mode: u32 = 0
+    pub filament_id: i64 = 0
+    pub extruder_id: i64 = 0
+    pub start: f64 = 0.0
+    pub end: f64 = 1.0
+    pub step: f64 = 0.1
+    pub print_numbers: bool = false
+    pub freq_start_x: f64 = 0.0
+    pub freq_end_x: f64 = 1.0
+    pub freq_start_y: f64 = 0.0
+    pub freq_end_y: f64 = 1.0
+    pub test_model: i64 = 0
+    pub shaper_type: str = ""
+    pub accelerations: Vec<f64> = []
+    pub speeds: Vec<f64> = []
+    pub vfa_layer_height: f64 = 0.0
+    pub nozzle_based_resize: bool = true
+}
+
+fn jf(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn ji(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn jb(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn js(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn jf_vec(c: std.json.Cursor, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let v = try { c.get_field(key)? } catch { std.json.Bad { .. } => return out }
+    let .Some(field) = v else { return out }
+    let k = try { field.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) { return out }
+    let cur = field
+    loop {
+        let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match e {
+            .None => break,
+            .Some(el) => {
+                let x = try { el.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+pub fn CalibParams.from_json(j: str) -> CalibParams {
+    let p = CalibParams {}
+    let bytes = std.bytes.of_str(j)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if ji(c, "mode") is .Some(v) { p.mode = if v < 0 { 0u32 } else { v.to_u32() } }
+    if ji(c, "filament_id") is .Some(v) { p.filament_id = v }
+    if ji(c, "extruder_id") is .Some(v) { p.extruder_id = v }
+    if jf(c, "start") is .Some(v) { p.start = v }
+    if jf(c, "end") is .Some(v) { p.end = v }
+    if jf(c, "step") is .Some(v) { p.step = v }
+    if jb(c, "print_numbers") is .Some(v) { p.print_numbers = v }
+    if jf(c, "freqStartX") is .Some(v) { p.freq_start_x = v }
+    if jf(c, "freqEndX") is .Some(v) { p.freq_end_x = v }
+    if jf(c, "freqStartY") is .Some(v) { p.freq_start_y = v }
+    if jf(c, "freqEndY") is .Some(v) { p.freq_end_y = v }
+    if ji(c, "test_model") is .Some(v) { p.test_model = v }
+    if js(c, "shaper_type") is .Some(v) { p.shaper_type = v }
+    p.accelerations = jf_vec(c, "accelerations")
+    p.speeds = jf_vec(c, "speeds")
+    if jf(c, "vfa_layer_height") is .Some(v) { p.vfa_layer_height = v }
+    if jb(c, "nozzle_based_resize") is .Some(v) { p.nozzle_based_resize = v }
+    p
+}
+
+pub fn CalibParams.to_json(p: CalibParams) -> str {
+    let s = "{\"mode\":"
+    std.text.push_u64(mut s, p.mode.to_u64())
+    std.text.push(mut s, ",\"filament_id\":")
+    std.text.push_i64(mut s, p.filament_id)
+    std.text.push(mut s, ",\"extruder_id\":")
+    std.text.push_i64(mut s, p.extruder_id)
+    std.text.push(mut s, ",\"start\":")
+    std.text.push_f64_shortest(mut s, p.start)
+    std.text.push(mut s, ",\"end\":")
+    std.text.push_f64_shortest(mut s, p.end)
+    std.text.push(mut s, ",\"step\":")
+    std.text.push_f64_shortest(mut s, p.step)
+    std.text.push(mut s, ",\"print_numbers\":")
+    std.text.push(mut s, if p.print_numbers { "true" } else { "false" })
+    std.text.push(mut s, ",\"freqStartX\":")
+    std.text.push_f64_shortest(mut s, p.freq_start_x)
+    std.text.push(mut s, ",\"freqEndX\":")
+    std.text.push_f64_shortest(mut s, p.freq_end_x)
+    std.text.push(mut s, ",\"freqStartY\":")
+    std.text.push_f64_shortest(mut s, p.freq_start_y)
+    std.text.push(mut s, ",\"freqEndY\":")
+    std.text.push_f64_shortest(mut s, p.freq_end_y)
+    std.text.push(mut s, ",\"test_model\":")
+    std.text.push_i64(mut s, p.test_model)
+    std.text.push(mut s, ",\"shaper_type\":\"")
+    std.text.push(mut s, p.shaper_type)
+    std.text.push(mut s, "\",\"accelerations\":[")
+    let i: u64 = 0
+    while i < p.accelerations.len() {
+        if i > 0 { std.text.push(mut s, ",") }
+        std.text.push_f64_shortest(mut s, p.accelerations[i])
+        i = i + 1
+    }
+    std.text.push(mut s, "],\"speeds\":[")
+    i = 0
+    while i < p.speeds.len() {
+        if i > 0 { std.text.push(mut s, ",") }
+        std.text.push_f64_shortest(mut s, p.speeds[i])
+        i = i + 1
+    }
+    std.text.push(mut s, "],\"vfa_layer_height\":")
+    std.text.push_f64_shortest(mut s, p.vfa_layer_height)
+    std.text.push(mut s, ",\"nozzle_based_resize\":")
+    std.text.push(mut s, if p.nozzle_based_resize { "true" } else { "false" })
+    std.text.push(mut s, "}")
+    s
+}
+
+// ---- config JSON helpers (Orca flattened preset JSON) ------------------------------------------
+
+fn cfg_abs_at(c: std.json.Cursor, key: str, idx: u64, base: f64) -> f64 {
+    let xs = orca.pipeline.cfg_str_vec(c, key) ?? []
+    if xs.len() == 0 { return 0.0 }
+    let i = if idx < xs.len() { idx } else { xs.len() - 1 }
+    let t = xs[i].trim()
+    if t.len() == 0 || t == "nil" { return 0.0 }
+    if std.text.ends_with(t, "%") {
+        let body = t[0..(t.len() - 1u64)]
+        let v = try { std.num.parse_f64(body)? } catch { std.Malformed { .. } => return 0.0 }
+        return v * 0.01 * base
+    }
+    try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+fn cfg_abs(c: std.json.Cursor, key: str, base: f64) -> f64 {
+    cfg_abs_at(c, key, 0u64, base)
+}
+
+fn cfg_f64_at(c: std.json.Cursor, key: str, idx: u64, fallback: f64) -> f64 {
+    let xs = orca.pipeline.cfg_f64_vec(c, key) ?? []
+    if xs.len() == 0 { return fallback }
+    let i = if idx < xs.len() { idx } else { xs.len() - 1 }
+    xs[i]
+}
+
+fn cfg_str_at(c: std.json.Cursor, key: str, idx: u64, fallback: str) -> str {
+    let xs = orca.pipeline.cfg_str_vec(c, key) ?? []
+    if xs.len() == 0 { return fallback.clone() }
+    let i = if idx < xs.len() { idx } else { xs.len() - 1 }
+    xs[i].clone()
+}
+
+fn cfg_i64_at(c: std.json.Cursor, key: str, idx: u64, fallback: i64) -> i64 {
+    let xs = orca.pipeline.cfg_f64_vec(c, key) ?? []
+    if xs.len() == 0 { return fallback }
+    let i = if idx < xs.len() { idx } else { xs.len() - 1 }
+    xs[i].to_i64()
+}
+
+fn cfg_flavor(c: std.json.Cursor) -> str {
+    orca.pipeline.cfg_str(c, "gcode_flavor") ?? ""
+}
+
+// ---- dialog rules (calib.cpp free functions) ---------------------------------------------------
+
+pub fn has_junction_deviation(printer: std.json.Cursor) -> bool {
+    if cfg_flavor(printer) != "marlin2" { return false }
+    let jd = orca.pipeline.cfg_f64_vec(printer, "machine_max_junction_deviation") ?? []
+    jd.len() > 0 && jd[0] > 0.0
+}
+
+pub fn calib_default_params(mode: u32, printer: std.json.Cursor, bowden: bool) -> CalibParams {
+    let p = CalibParams {}
+    p.mode = mode
+    if mode == CALIB_TEMP_TOWER {
+        p.start = 230.0
+        p.end = 190.0
+    } else if mode == CALIB_VOL_SPEED_TOWER {
+        p.start = 5.0
+        p.end = 20.0
+        p.step = 0.5
+    } else if mode == CALIB_PA_TOWER || mode == CALIB_PA_LINE || mode == CALIB_PA_PATTERN {
+        let pattern = mode == CALIB_PA_PATTERN
+        p.start = 0.0
+        p.end = if bowden { 1.0 } else if pattern { 0.08 } else { 0.1 }
+        p.step = if pattern { if bowden { 0.05 } else { 0.005 } } else { if bowden { 0.02 } else { 0.002 } }
+        p.print_numbers = mode != CALIB_PA_TOWER
+    } else if mode == CALIB_RETRACTION_TOWER {
+        p.start = 0.0
+        p.end = 2.0
+        p.step = 0.1
+    } else if mode == CALIB_VFA_TOWER {
+        p.start = 40.0
+        p.end = 200.0
+        p.step = 10.0
+    } else if mode == CALIB_INPUT_SHAPING_FREQ {
+        p.freq_start_x = 15.0
+        p.freq_start_y = 15.0
+        p.freq_end_x = 110.0
+        p.freq_end_y = 110.0
+        p.start = 0.15
+    } else if mode == CALIB_INPUT_SHAPING_DAMP {
+        p.freq_start_x = 30.0
+        p.freq_start_y = 30.0
+        p.start = 0.0
+        p.end = 0.4
+    } else if mode == CALIB_CORNERING {
+        if has_junction_deviation(printer) {
+            p.start = 0.0
+            p.end = 0.25
+        } else {
+            p.start = 1.0
+            p.end = 15.0
+        }
+    }
+    p
+}
+
+pub fn cornering_end_limits(printer: std.json.Cursor) -> (f64, f64) {
+    if has_junction_deviation(printer) { (0.3, 0.25) } else { (100.0, 20.0) }
+}
+
+pub fn clamp_calib_temp(temperature: f64) -> f64 {
+    std.f64.clamp(temperature, CALIB_TEMP_MIN, CALIB_TEMP_MAX)
+}
+
+pub fn round_calib_temp(temperature: f64) -> f64 {
+    std.f64.floor(temperature / CALIB_TEMP_BLOCK) * CALIB_TEMP_BLOCK
+}
+
+pub fn check_calib_params(p: CalibParams, printer: std.json.Cursor) -> i64 {
+    let rrf = cfg_flavor(printer) == "reprapfirmware"
+    if p.mode == CALIB_TEMP_TOWER {
+        if p.start > CALIB_TEMP_MAX || p.end < CALIB_TEMP_MIN || p.end > p.start - CALIB_TEMP_BLOCK { return CALIB_ERR_RANGE }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_VOL_SPEED_TOWER {
+        if p.start <= 0.0 || p.step <= 0.0 || p.end < p.start + p.step { return CALIB_ERR_RANGE }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_PA_TOWER || p.mode == CALIB_PA_LINE || p.mode == CALIB_PA_PATTERN {
+        if p.start < 0.0 || p.step < 10.0 * EPSILON || p.end < p.start + p.step { return CALIB_ERR_RANGE }
+        let belt = orca.pipeline.cfg_bool(printer, "belt_printer") ?? false
+        if belt && p.mode != CALIB_PA_TOWER { return CALIB_ERR_BELT_METHOD }
+        if p.accelerations.len() > 0 && p.speeds.len() > 0 {
+            let min_a = p.accelerations[0]
+            for a in p.accelerations { if a < min_a { min_a = a } }
+            let max_s = p.speeds[0]
+            for s in p.speeds { if s > max_s { max_s = s } }
+            if min_a <= max_s { return CALIB_ERR_ACCEL_BELOW_SPEED }
+        }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_RETRACTION_TOWER {
+        if p.start < 0.0 || p.step <= 0.0 || p.end < p.start + p.step { return CALIB_ERR_RANGE }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_VFA_TOWER {
+        if p.start <= 10.0 || p.step <= 0.0 || p.end < p.start + p.step { return CALIB_ERR_RANGE }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_INPUT_SHAPING_FREQ {
+        if p.freq_start_x < 0.0 || p.freq_end_x > 500.0 || p.freq_start_x >= p.freq_end_x ||
+           (!rrf && (p.freq_start_y < 0.0 || p.freq_end_y > 500.0 || p.freq_start_y >= p.freq_end_y)) {
+            return CALIB_ERR_RANGE
+        }
+        if p.start < 0.0 || p.start >= 1.0 { return CALIB_ERR_DAMPING }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_INPUT_SHAPING_DAMP {
+        if p.freq_start_x < 0.0 || p.freq_start_x > 500.0 || (!rrf && (p.freq_start_y < 0.0 || p.freq_start_y > 500.0)) {
+            return CALIB_ERR_RANGE
+        }
+        if p.start < 0.0 || p.end > 1.0 || p.start >= p.end { return CALIB_ERR_DAMPING }
+        return CALIB_ERR_NONE
+    }
+    if p.mode == CALIB_CORNERING {
+        let (lim, _) = cornering_end_limits(printer)
+        if p.start < 0.0 || p.end > lim || p.start >= p.end { return CALIB_ERR_RANGE }
+        return CALIB_ERR_NONE
+    }
+    CALIB_ERR_NONE
+}
+
+pub fn belt_temp_tower_asset(p: CalibParams) -> str {
+    let t_start = std.f64.round(p.start).to_i64()
+    let t_end = std.f64.round(p.end).to_i64()
+    let s = "belt_temp_tower_"
+    std.text.push_i64(mut s, t_start)
+    std.text.push(mut s, "_")
+    std.text.push_i64(mut s, t_end)
+    std.text.push(mut s, ".stl")
+    s
+}
+
+/// presets JSON: [{"layer_height":0.2,"compatible":true,"is_default":false}, ...]
+pub fn vfa_candidate_layer_heights(presets_json: str, printer: std.json.Cursor, extruder_id: i64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let ex = if extruder_id < 0 { 0u64 } else { extruder_id.to_u64() }
+    let machine_min_lh = cfg_f64_at(printer, "min_layer_height", ex, 0.0)
+    let machine_max_lh = cfg_f64_at(printer, "max_layer_height", ex, 0.0)
+    let bytes = std.bytes.of_str(presets_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let k = try { root.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) { return out }
+    let cur = root
+    loop {
+        let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match e {
+            .None => break,
+            .Some(el) => {
+                let compat = jb(el, "compatible") ?? true
+                let is_default = jb(el, "is_default") ?? false
+                if !compat || is_default { continue }
+                let lh = jf(el, "layer_height") ?? 0.0
+                if lh <= 0.0 { continue }
+                if (machine_min_lh > 0.0 && lh < machine_min_lh - 1.0e-6) || (machine_max_lh > 0.0 && lh > machine_max_lh + 1.0e-6) { continue }
+                out.push(lh)
+            }
+        }
+    }
+    out.sort()
+    let uniq: Vec<f64> = []
+    for x in out {
+        if uniq.len() == 0 || std.f64.abs(x - uniq[uniq.len() - 1]) >= 1.0e-6 { uniq.push(x) }
+    }
+    uniq
+}
+
+pub struct VfaSpeedFit {
+    pub kind: i64 = VFA_FIT_FITS
+    pub max_vol_speed: f64 = 0.0
+    pub default_lh: f64 = 0.0
+    pub speed_limit: f64 = 0.0
+    pub layer_height: f64 = 0.0
+    pub end: f64 = 0.0
+}
+
+fn flow_mm3_per_mm(width: f64, height: f64, nozzle: f64) -> f64 {
+    let h = height
+    let w = width
+    if w < h { let t = w; w = h; h = t }
+    if w <= 0.0 || h <= 0.0 { return 0.0 }
+    let res = h * (w - h * (1.0 - PI / 4.0))
+    if res < 0.0 { 0.0 } else { res }
+}
+
+pub fn fit_vfa_speed(p: CalibParams, printer: std.json.Cursor, print: std.json.Cursor, filament: std.json.Cursor, auto_adjust: bool, candidates: Vec<f64>) -> VfaSpeedFit {
+    let extruder_id = if p.extruder_id < 0 { 0u64 } else { p.extruder_id.to_u64() }
+    let nozzle_diameter = cfg_f64_at(printer, "nozzle_diameter", extruder_id, VFA_BASE_NOZZLE_DIAMETER)
+    let preset_lh0 = orca.pipeline.cfg_f64(print, "layer_height") ?? 0.0
+    let preset_lh = if preset_lh0 > 0.0 { preset_lh0 } else { nozzle_diameter / 2.0 }
+    let mut_lw = cfg_abs(print, "outer_wall_line_width", nozzle_diameter)
+    if mut_lw <= 0.0 { mut_lw = cfg_abs(print, "line_width", nozzle_diameter) }
+    if mut_lw <= 0.0 { mut_lw = nozzle_diameter }
+    let line_width = mut_lw
+    let fit = VfaSpeedFit {}
+    fit.max_vol_speed = cfg_f64_at(filament, "filament_max_volumetric_speed", extruder_id, 0.0)
+    fit.default_lh = if p.nozzle_based_resize { nozzle_diameter / 2.0 } else { preset_lh }
+    if fit.max_vol_speed <= 0.0 || nozzle_diameter <= 0.0 { return fit }
+    let mm3 = flow_mm3_per_mm(line_width, fit.default_lh, nozzle_diameter)
+    fit.speed_limit = if mm3 > 0.0 { fit.max_vol_speed / mm3 } else { 1.0e9 }
+    if p.end <= fit.speed_limit { return fit }
+    fit.kind = VFA_FIT_CLAMPED
+    if !auto_adjust || !p.nozzle_based_resize || candidates.len() == 0 { return fit }
+    let i = candidates.len()
+    while i > 0 {
+        i = i - 1
+        let lh = candidates[i]
+        if lh <= fit.default_lh + 1.0e-6 {
+            let m = flow_mm3_per_mm(line_width, lh, nozzle_diameter)
+            let lim = if m > 0.0 { fit.max_vol_speed / m } else { 1.0e9 }
+            if lim >= p.end {
+                fit.kind = VFA_FIT_REDUCED_LAYER_HEIGHT
+                fit.layer_height = lh
+                return fit
+            }
+        }
+    }
+    fit.kind = VFA_FIT_LOWERED_END
+    fit.layer_height = candidates[0]
+    let m = flow_mm3_per_mm(line_width, fit.layer_height, nozzle_diameter)
+    let lim = if m > 0.0 { fit.max_vol_speed / m } else { 1.0e9 }
+    fit.end = std.f64.floor(lim / p.step) * p.step
+    if fit.end < p.start + p.step { fit.end = p.start + p.step }
+    fit
+}
+
+pub fn fit_vfa_speed_to_json(f: VfaSpeedFit) -> str {
+    let s = "{\"kind\":"
+    std.text.push_i64(mut s, f.kind)
+    std.text.push(mut s, ",\"max_vol_speed\":")
+    std.text.push_f64_shortest(mut s, f.max_vol_speed)
+    std.text.push(mut s, ",\"default_lh\":")
+    std.text.push_f64_shortest(mut s, f.default_lh)
+    std.text.push(mut s, ",\"speed_limit\":")
+    std.text.push_f64_shortest(mut s, f.speed_limit)
+    std.text.push(mut s, ",\"layer_height\":")
+    std.text.push_f64_shortest(mut s, f.layer_height)
+    std.text.push(mut s, ",\"end\":")
+    std.text.push_f64_shortest(mut s, f.end)
+    std.text.push(mut s, "}")
+    s
+}
+
+/// CalibPressureAdvance::find_optimal_PA_speed (calib.cpp:225).
+pub fn find_optimal_pa_speed(config: std.json.Cursor, line_width_in: f64, layer_height: f64, extruder_id: i64, filament_idx: i64) -> f64 {
+    let general_suggested_min_speed = 100.0
+    let ex = if extruder_id < 0 { 0u64 } else { extruder_id.to_u64() }
+    let fi = if filament_idx < 0 { 0u64 } else { filament_idx.to_u64() }
+    let filament_max_volumetric_speed = cfg_f64_at(config, "filament_max_volumetric_speed", fi, 0.0)
+    let nozzle_diameter = cfg_f64_at(config, "nozzle_diameter", ex, 0.4)
+    let mut_lw = line_width_in
+    if mut_lw <= 0.0 { mut_lw = nozzle_diameter * 1.125 }
+    let line_width = mut_lw
+    let mm3 = flow_mm3_per_mm(line_width, layer_height, nozzle_diameter)
+    let outer_wall_speed = cfg_f64_at(config, "outer_wall_speed", ex, 0.0)
+    let pa_speed = std.f64.min(std.f64.max(general_suggested_min_speed, outer_wall_speed), if mm3 > 0.0 { filament_max_volumetric_speed / mm3 } else { 1.0e9 })
+    std.f64.floor(pa_speed)
+}
+
+// ---- CalibPressureAdvance drawing primitives ---------------------------------------------------
+
+pub struct CalibDraw {
+    pub last_x: f64 = 0.0
+    pub last_y: f64 = 0.0
+    pub filament_idx: u64 = 0
+    pub extruder_idx: u64 = 0
+    pub number_len: u64 = 5
+    pub bottom_to_top: bool = false
+}
+
+pub fn CalibDraw.e_per_mm(d: CalibDraw, cfg: std.json.Cursor, line_width: f64, layer_height: f64) -> f64 {
+    let nozzle = cfg_f64_at(cfg, "nozzle_diameter", d.extruder_idx, 0.4)
+    let filament_diameter = cfg_f64_at(cfg, "filament_diameter", d.filament_idx, 1.75)
+    let flow_ratio = cfg_f64_at(cfg, "filament_flow_ratio", d.filament_idx, 1.0)
+    let mm3 = flow_mm3_per_mm(line_width, layer_height, nozzle)
+    let filament_area = PI * (filament_diameter / 2.0) * (filament_diameter / 2.0)
+    if filament_area <= 0.0 { return 0.0 }
+    mm3 * flow_ratio / filament_area
+}
+
+/// C++ defaultfloat with setprecision(precision) (trailing zeros stripped).
+pub fn convert_number_to_string(num: f64, precision: u64) -> str {
+    let s = ""
+    let sig = if precision == 0 { 6u64 } else if num >= 1000.0 { precision } else { precision - 1u64 }
+    if sig == 0 {
+        std.text.push_f64_shortest(mut s, num)
+        return s
+    }
+    if num == 0.0 {
+        return "0"
+    }
+    let a = std.f64.abs(num)
+    let e = std.f64.floor(std.f64.log10(a)).to_i64()
+    let mut_dec: i64 = sig.to_i64() - 1 - e
+    if mut_dec < 0 { mut_dec = 0 }
+    if mut_dec > 18 { mut_dec = 18 }
+    std.text.push_f64(mut s, num, mut_dec.to_u8())
+    if std.text.contains(s, ".") {
+        let mut_end = s.len()
+        while mut_end > 0 && std.text.byte(s, mut_end - 1u64) == 48u8 { mut_end = mut_end - 1u64 }
+        if mut_end > 0 && std.text.byte(s, mut_end - 1u64) == 46u8 { mut_end = mut_end - 1u64 }
+        if mut_end < s.len() { return s[0..mut_end].clone() }
+    }
+    s
+}
+
+fn calib_move_to(mut d: CalibDraw, mut w: GCodeWriter, pt_x: f64, pt_y: f64, comment: str, z: f64, layer_height: f64) -> str {
+    let g = ""
+    std.text.push(mut g, w.retract(false, 0.0))
+    if z > EPSILON && layer_height >= 0.0 {
+        std.text.push(mut g, w.travel_to_z(z, "Z-hop", false))
+        std.text.push(mut g, w.travel_to_xy(pt_x, pt_y, comment))
+        std.text.push(mut g, w.travel_to_z(layer_height, "undo Z-hop", false))
+    } else {
+        std.text.push(mut g, w.travel_to_xy(pt_x, pt_y, comment))
+    }
+    std.text.push(mut g, w.unretract(0.0))
+    d.last_x = pt_x
+    d.last_y = pt_y
+    g
+}
+
+fn calib_draw_line(mut d: CalibDraw, cfg: std.json.Cursor, mut w: GCodeWriter, to_x: f64, to_y: f64, line_width: f64, layer_height: f64, speed: f64, comment: str, e_per_mm_in: f64) -> str {
+    let e_per_mm = e_per_mm_in
+    if e_per_mm <= 0.0 { e_per_mm = d.e_per_mm(cfg, line_width, layer_height) }
+    let length = std.f64.hypot(to_x - d.last_x, to_y - d.last_y)
+    let d_e = e_per_mm * length
+    let g = ""
+    std.text.push(mut g, w.set_speed(speed, "", ""))
+    std.text.push(mut g, w.extrude_to_xy(to_x, to_y, d_e, comment, false))
+    d.last_x = to_x
+    d.last_y = to_y
+    g
+}
+
+fn calib_draw_digit(mut d: CalibDraw, cfg: std.json.Cursor, mut w: GCodeWriter, startx: f64, starty: f64, c: u8, line_width: f64, e_per_mm: f64) -> str {
+    let len = 2.0
+    let gap = line_width / 2.0
+    let d_e = e_per_mm * len
+    let two_de = d_e * 2.0
+    let p0x: f64 = 0.0
+    let p0y: f64 = 0.0
+    let p0_5x: f64 = 0.0
+    let p0_5y: f64 = 0.0
+    let p1x: f64 = 0.0
+    let p1y: f64 = 0.0
+    let p2x: f64 = 0.0
+    let p2y: f64 = 0.0
+    let p3x: f64 = 0.0
+    let p3y: f64 = 0.0
+    let p4x: f64 = 0.0
+    let p4y: f64 = 0.0
+    let p4_5x: f64 = 0.0
+    let p4_5y: f64 = 0.0
+    let p5x: f64 = 0.0
+    let p5y: f64 = 0.0
+    let gap_p0x: f64 = 0.0
+    let gap_p0y: f64 = 0.0
+    let gap_p2x: f64 = 0.0
+    let gap_p2y: f64 = 0.0
+    let dotx: f64 = 0.0
+    let doty: f64 = 0.0
+    if d.bottom_to_top {
+        p0x = startx; p0y = starty
+        p0_5x = startx; p0_5y = starty + len / 2.0
+        p1x = startx; p1y = starty + len
+        p2x = startx + len; p2y = starty + len
+        p3x = startx + len; p3y = starty
+        p4x = startx + len * 2.0; p4y = starty
+        p4_5x = startx + len * 2.0; p4_5y = starty + len / 2.0
+        p5x = startx + len * 2.0; p5y = starty + len
+        gap_p0x = p0x + gap; gap_p0y = p0y
+        gap_p2x = p2x; gap_p2y = p2y + gap
+        dotx = -len / 2.0; doty = 0.0
+    } else {
+        p0x = startx; p0y = starty
+        p0_5x = startx + len / 2.0; p0_5y = starty
+        p1x = startx + len; p1y = starty
+        p2x = startx + len; p2y = starty - len
+        p3x = startx; p3y = starty - len
+        p4x = startx; p4y = starty - len * 2.0
+        p4_5x = startx + len / 2.0; p4_5y = starty - len * 2.0
+        p5x = startx + len; p5y = starty - len * 2.0
+        gap_p0x = p0x; gap_p0y = p0y - gap
+        gap_p2x = p2x - gap; gap_p2y = p2y
+        dotx = 0.0; doty = len / 2.0
+    }
+    let g = ""
+    if c == 48u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p0x, p0y, "Glyph: 0", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p1x, p1y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, two_de, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p4x, p4y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(gap_p0x, gap_p0y, two_de, "", false))
+    } else if c == 49u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p0_5x, p0_5y, "Glyph: 1", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p4_5x, p4_5y, two_de, "", false))
+    } else if c == 50u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p0x, p0y, "Glyph: 2", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p1x, p1y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p2x, p2y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p4x, p4y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, d_e, "", false))
+    } else if c == 51u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p0x, p0y, "Glyph: 3", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p1x, p1y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, two_de, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p4x, p4y, d_e, "", false))
+        std.text.push(mut g, calib_move_to(mut d, mut w, gap_p2x, gap_p2y, "", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+    } else if c == 52u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p0x, p0y, "Glyph: 4", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p2x, p2y, d_e, "", false))
+        std.text.push(mut g, calib_move_to(mut d, mut w, p1x, p1y, "", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, two_de, "", false))
+    } else if c == 53u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p1x, p1y, "Glyph: 5", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p0x, p0y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p2x, p2y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p4x, p4y, d_e, "", false))
+    } else if c == 54u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p1x, p1y, "Glyph: 6", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p0x, p0y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p4x, p4y, two_de, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p2x, p2y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+    } else if c == 55u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p0x, p0y, "Glyph: 7", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p1x, p1y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, two_de, "", false))
+    } else if c == 56u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p2x, p2y, "Glyph: 8", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p4x, p4y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p5x, p5y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p1x, p1y, two_de, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p0x, p0y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+    } else if c == 57u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p5x, p5y, "Glyph: 9", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p1x, p1y, two_de, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p0x, p0y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p3x, p3y, d_e, "", false))
+        std.text.push(mut g, w.extrude_to_xy(p2x, p2y, d_e, "", false))
+    } else if c == 46u8 {
+        std.text.push(mut g, calib_move_to(mut d, mut w, p4_5x, p4_5y, "Glyph: .", 0.0, -1.0))
+        std.text.push(mut g, w.extrude_to_xy(p4_5x + dotx, p4_5y + doty, d_e, "", false))
+    }
+    g
+}
+
+fn calib_draw_number(mut d: CalibDraw, cfg: std.json.Cursor, mut w: GCodeWriter, startx: f64, starty: f64, value: f64, line_width: f64, e_per_mm: f64, speed: f64) -> str {
+    let s_number = convert_number_to_string(value, d.number_len)
+    let g = ""
+    std.text.push(mut g, w.set_speed(speed, "", ""))
+    let spacing = 2.0 + 1.0
+    let i: u64 = 0
+    while i < s_number.len() {
+        if i >= d.number_len { break }
+        let ch = std.text.byte(s_number, i)
+        if d.bottom_to_top {
+            std.text.push(mut g, calib_draw_digit(mut d, cfg, mut w, startx, starty + i.to_f64() * spacing, ch, line_width, e_per_mm))
+        } else {
+            std.text.push(mut g, calib_draw_digit(mut d, cfg, mut w, startx + i.to_f64() * spacing, starty, ch, line_width, e_per_mm))
+        }
+        i = i + 1
+    }
+    g
+}
+
+fn calib_draw_box(mut d: CalibDraw, cfg: std.json.Cursor, mut w: GCodeWriter, min_x: f64, min_y: f64, size_x: f64, size_y: f64, num_perimeters_in: i64, height: f64, line_width: f64, speed: f64, is_filled: bool, e_per_mm_in: f64) -> str {
+    let g = ""
+    let mut_x = min_x
+    let mut_y = min_y
+    let max_x = min_x + size_x
+    let max_y = min_y + size_y
+    let spacing = line_width - height * (1.0 - PI / 4.0)
+    let sin45 = std.f64.sin(PI / 4.0)
+    let max_p1 = std.f64.floor(size_x * sin45) / (spacing / sin45)
+    let max_p2 = std.f64.floor(size_y * sin45) / (spacing / sin45)
+    let max_perimeters = std.f64.min(max_p1, max_p2).to_i64()
+    let mut_np = num_perimeters_in
+    if mut_np > max_perimeters { mut_np = max_perimeters }
+    std.text.push(mut g, calib_move_to(mut d, mut w, min_x, min_y, "Move to box start", 0.0, -1.0))
+    let i: i64 = 0
+    while i < mut_np {
+        if i != 0 {
+            mut_x = mut_x + spacing
+            mut_y = mut_y + spacing
+            std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Step inwards to print next perimeter", 0.0, -1.0))
+        }
+        let span_x = size_x - i.to_f64() * spacing * 2.0
+        let span_y = size_y - i.to_f64() * spacing * 2.0
+        mut_y = mut_y + span_y
+        std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Draw perimeter (up)", e_per_mm_in))
+        mut_x = mut_x + span_x
+        std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Draw perimeter (right)", e_per_mm_in))
+        mut_y = mut_y - span_y
+        std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Draw perimeter (down)", e_per_mm_in))
+        mut_x = mut_x - span_x
+        std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Draw perimeter (left)", e_per_mm_in))
+        i = i + 1
+    }
+    if !is_filled { return g }
+    let spacing_45 = spacing / sin45
+    let bound_modifier = (spacing * (mut_np - 1).to_f64()) + (line_width * (1.0 - 1.0 / 3.0))
+    let x_min_bound = min_x + bound_modifier
+    let x_max_bound = max_x - bound_modifier
+    let y_min_bound = min_y + bound_modifier
+    let y_max_bound = max_y - bound_modifier
+    let x_count = std.f64.floor((x_max_bound - x_min_bound) / spacing_45).to_i64()
+    let y_count = std.f64.floor((y_max_bound - y_min_bound) / spacing_45).to_i64()
+    let mut_xr = (x_max_bound - x_min_bound) - std.f64.floor((x_max_bound - x_min_bound) / spacing_45) * spacing_45
+    let mut_yr = (y_max_bound - y_min_bound) - std.f64.floor((y_max_bound - y_min_bound) / spacing_45) * spacing_45
+    mut_x = x_min_bound
+    mut_y = y_min_bound
+    std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Move to fill start", 0.0, -1.0))
+    let total = x_count + y_count + (if mut_xr + mut_yr >= spacing_45 { 1 } else { 0 })
+    let min_c = if x_count < y_count { x_count } else { y_count }
+    let max_c = if x_count > y_count { x_count } else { y_count }
+    let fi: i64 = 0
+    while fi < total {
+        if fi < min_c {
+            if fi % 2 == 0 {
+                mut_x = mut_x + spacing_45
+                mut_y = y_min_bound
+                std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step right", 0.0, -1.0))
+                mut_y = mut_y + (mut_x - x_min_bound)
+                mut_x = x_min_bound
+                std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print up/left", e_per_mm_in))
+            } else {
+                mut_y = mut_y + spacing_45
+                mut_x = x_min_bound
+                std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step up", 0.0, -1.0))
+                mut_x = mut_x + (mut_y - y_min_bound)
+                mut_y = y_min_bound
+                std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print down/right", e_per_mm_in))
+            }
+        } else if fi < max_c {
+            if x_count > y_count {
+                if fi % 2 == 0 {
+                    mut_x = mut_x + spacing_45
+                    mut_y = y_min_bound
+                    std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step right", 0.0, -1.0))
+                    mut_x = mut_x - (y_max_bound - y_min_bound)
+                    mut_y = y_max_bound
+                    std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print up/left", e_per_mm_in))
+                } else {
+                    if fi == y_count {
+                        mut_x = mut_x + spacing_45 - mut_yr
+                        mut_yr = 0.0
+                    } else {
+                        mut_x = mut_x + spacing_45
+                    }
+                    mut_y = y_max_bound
+                    std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step right", 0.0, -1.0))
+                    mut_x = mut_x + (y_max_bound - y_min_bound)
+                    mut_y = y_min_bound
+                    std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print down/right", e_per_mm_in))
+                }
+            } else {
+                if fi % 2 == 0 {
+                    mut_x = x_max_bound
+                    if fi == x_count {
+                        mut_y = mut_y + spacing_45 - mut_xr
+                        mut_xr = 0.0
+                    } else {
+                        mut_y = mut_y + spacing_45
+                    }
+                    std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step up", 0.0, -1.0))
+                    mut_x = x_min_bound
+                    mut_y = mut_y + (x_max_bound - x_min_bound)
+                    std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print up/left", e_per_mm_in))
+                } else {
+                    mut_x = x_min_bound
+                    mut_y = mut_y + spacing_45
+                    std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step up", 0.0, -1.0))
+                    mut_x = x_max_bound
+                    mut_y = mut_y - (x_max_bound - x_min_bound)
+                    std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print down/right", e_per_mm_in))
+                }
+            }
+        } else {
+            if fi % 2 == 0 {
+                mut_x = x_max_bound
+                if fi == x_count {
+                    mut_y = mut_y + spacing_45 - mut_xr
+                } else {
+                    mut_y = mut_y + spacing_45
+                }
+                std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step up", 0.0, -1.0))
+                mut_x = mut_x - (y_max_bound - mut_y)
+                mut_y = y_max_bound
+                std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print up/left", e_per_mm_in))
+            } else {
+                if fi == y_count {
+                    mut_x = mut_x + spacing_45 - mut_yr
+                } else {
+                    mut_x = mut_x + spacing_45
+                }
+                mut_y = y_max_bound
+                std.text.push(mut g, calib_move_to(mut d, mut w, mut_x, mut_y, "Fill: Step right", 0.0, -1.0))
+                mut_y = mut_y - (x_max_bound - mut_x)
+                mut_x = x_max_bound
+                std.text.push(mut g, calib_draw_line(mut d, cfg, mut w, mut_x, mut_y, line_width, height, speed, "Fill: Print down/right", e_per_mm_in))
+            }
+        }
+        fi = fi + 1
+    }
+    g
+}
+
+// ---- CalibPressureAdvanceLine ------------------------------------------------------------------
+
+pub struct PaLine {
+    pub nozzle_diameter: f64 = 0.4
+    pub line_width: f64 = 0.6
+    pub height_layer: f64 = 0.2
+    pub thin_line_width: f64 = 0.4
+    pub number_line_width: f64 = 0.4
+    pub slow_speed: f64 = 20.0
+    pub fast_speed: f64 = 100.0
+    pub draw_numbers: bool = true
+    pub draw: CalibDraw = CalibDraw {}
+}
+
+pub fn PaLine.new(cfg: std.json.Cursor, extruder_id: u64) -> PaLine {
+    let l = PaLine {}
+    let nozzle = cfg_f64_at(cfg, "nozzle_diameter", extruder_id, 0.4)
+    l.nozzle_diameter = nozzle
+    l.line_width = if nozzle < 0.51 { nozzle * 1.5 } else { nozzle * 1.05 }
+    l.height_layer = orca.pipeline.cfg_f64(cfg, "initial_layer_print_height") ?? 0.2
+    l.number_line_width = nozzle
+    l.thin_line_width = nozzle
+    l.draw.extruder_idx = extruder_id
+    l.draw.filament_idx = extruder_id
+    l
+}
+
+fn bed_extents(cfg: std.json.Cursor) -> (f64, f64, f64, f64) {
+    let pts = orca.pipeline.cfg_f64_vec(cfg, "printable_area") ?? []
+    if pts.len() < 2 { return (0.0, 0.0, 220.0, 220.0) }
+    let min_x = pts[0]
+    let min_y = pts[1]
+    let max_x = pts[0]
+    let max_y = pts[1]
+    let i: u64 = 0
+    while i + 1 < pts.len() {
+        if pts[i] < min_x { min_x = pts[i] }
+        if pts[i] > max_x { max_x = pts[i] }
+        if pts[i + 1] < min_y { min_y = pts[i + 1] }
+        if pts[i + 1] > max_y { max_y = pts[i + 1] }
+        i = i + 2
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+fn pa_line_is_delta(cfg: std.json.Cursor) -> bool {
+    let pts = orca.pipeline.cfg_f64_vec(cfg, "printable_area") ?? []
+    pts.len() > 8
+}
+
+pub fn pa_line_print_extents(cfg: std.json.Cursor) -> (f64, f64, f64, f64) {
+    let (min_x, min_y, max_x, max_y) = bed_extents(cfg)
+    let mut_min_x = min_x
+    let mut_max_x = max_x
+    if pa_line_is_delta(cfg) {
+        let cx = (min_x + max_x) / 2.0
+        let cy = (min_y + max_y) / 2.0
+        let hw = (max_x - min_x) / 2.0 / 1.41421
+        let hh = (max_y - min_y) / 2.0 / 1.41421
+        mut_min_x = cx - hw
+        mut_max_x = cx + hw
+    }
+    let bed_width = mut_max_x - mut_min_x
+    let line_long = 40.0 + std.f64.min(bed_width - 120.0, 0.0)
+    let total_line_len = 20.0 * 2.0 + line_long
+    let start_x = mut_min_x + (bed_width - 2.0 * 20.0 - line_long - 20.0) / 2.0
+    let box_width = 24.0
+    (start_x, min_y, start_x + total_line_len + 0.6 + box_width, max_y)
+}
+
+fn pa_line_reserved_height(is_bbl: bool) -> str {
+    if is_bbl { " LAYER_HEIGHT: " } else { "HEIGHT:" }
+}
+
+fn pa_line_reserved_role(is_bbl: bool) -> str {
+    if is_bbl { " FEATURE: " } else { "TYPE:" }
+}
+
+fn pa_line_reserved_layer_change(is_bbl: bool) -> str {
+    if is_bbl { " CHANGE_LAYER" } else { "LAYER_CHANGE" }
+}
+
+fn pa_line_print_pa_lines(mut l: PaLine, cfg: std.json.Cursor, mut w: GCodeWriter, start_x: f64, start_y: f64, start_pa: f64, step_pa: f64, num: i64) -> str {
+    let z_offset = orca.pipeline.cfg_f64(cfg, "z_offset") ?? 0.0
+    let print_flow_ratio = orca.pipeline.cfg_f64(cfg, "print_flow_ratio") ?? 1.0
+    let nozzle = l.nozzle_diameter
+    let filament_diameter = cfg_f64_at(cfg, "filament_diameter", l.draw.filament_idx, 1.75)
+    let flow_ratio = cfg_f64_at(cfg, "filament_flow_ratio", l.draw.filament_idx, 1.0)
+    let filament_area = PI * (filament_diameter / 2.0) * (filament_diameter / 2.0)
+    let line_e_per_mm = flow_mm3_per_mm(l.line_width, l.height_layer, nozzle) * flow_ratio / filament_area * print_flow_ratio
+    let thin_e_per_mm = flow_mm3_per_mm(l.thin_line_width, l.height_layer, nozzle) * flow_ratio / filament_area * print_flow_ratio
+    let number_e_per_mm = flow_mm3_per_mm(l.number_line_width, l.height_layer, nozzle) * flow_ratio / filament_area * print_flow_ratio
+    let fast = l.fast_speed * 60.0
+    let slow = l.slow_speed * 60.0
+    let is_bbl = w.is_bbl_printers
+    let g = ""
+    std.text.push(mut g, w.travel_to_z(l.height_layer + z_offset, "", false))
+    std.text.push(mut g, ";")
+    std.text.push(mut g, pa_line_reserved_height(is_bbl))
+    std.text.push(mut g, format_g(l.height_layer + z_offset))
+    std.text.push(mut g, "\n")
+    let y_pos = start_y
+    std.text.push(mut g, ";")
+    std.text.push(mut g, pa_line_reserved_role(is_bbl))
+    std.text.push(mut g, "Custom\n")
+    std.text.push(mut g, w.set_pressure_advance(0.0, -1))
+    let prime_x = start_x
+    std.text.push(mut g, calib_move_to(mut l.draw, mut w, prime_x, y_pos + num.to_f64() * 3.5, "", 0.0, -1.0))
+    std.text.push(mut g, w.set_speed(slow, "", ""))
+    std.text.push(mut g, w.extrude_to_xy(prime_x, y_pos, line_e_per_mm * 3.5 * num.to_f64() * 1.2, "", false))
+    let i: i64 = 0
+    while i < num {
+        std.text.push(mut g, w.set_pressure_advance(start_pa + i.to_f64() * step_pa, -1))
+        std.text.push(mut g, calib_move_to(mut l.draw, mut w, start_x, y_pos + i.to_f64() * 3.5, "", 0.0, -1.0))
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_role(is_bbl))
+        std.text.push(mut g, "Custom\n")
+        std.text.push(mut g, w.set_speed(slow, "", ""))
+        std.text.push(mut g, w.extrude_to_xy(start_x + 20.0, y_pos + i.to_f64() * 3.5, line_e_per_mm * 20.0, "", false))
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_role(is_bbl))
+        std.text.push(mut g, "Outer wall\n")
+        std.text.push(mut g, w.set_speed(fast, "", ""))
+        std.text.push(mut g, w.extrude_to_xy(start_x + 20.0 + 40.0, y_pos + i.to_f64() * 3.5, line_e_per_mm * 40.0, "", false))
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_role(is_bbl))
+        std.text.push(mut g, "Custom\n")
+        std.text.push(mut g, w.set_speed(slow, "", ""))
+        std.text.push(mut g, w.extrude_to_xy(start_x + 20.0 + 40.0 + 20.0, y_pos + i.to_f64() * 3.5, line_e_per_mm * 20.0, "", false))
+        if i == 0 {
+            std.text.push(mut g, w.set_pressure_advance(0.0, -1))
+            std.text.push(mut g, w.extrude_to_xy(start_x + 20.0 + 40.0 + 20.0, y_pos + num.to_f64() * 3.5, line_e_per_mm * 3.5 * num.to_f64() * 1.2, "", false))
+        }
+        i = i + 1
+    }
+    std.text.push(mut g, w.set_pressure_advance(0.0, -1))
+    if l.draw_numbers {
+        let box_start_x = start_x + 20.0 + 40.0 + 20.0 + l.line_width
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_role(is_bbl))
+        std.text.push(mut g, "Bottom surface\n")
+        std.text.push(mut g, calib_draw_box(mut l.draw, cfg, mut w, box_start_x, start_y - 3.5, 3.0 * 8.0, (num + 1).to_f64() * 3.5, 2, l.height_layer, l.line_width, fast, true, line_e_per_mm))
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_layer_change(is_bbl))
+        std.text.push(mut g, "\n")
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_height(is_bbl))
+        std.text.push(mut g, format_g(l.height_layer * 2.0 + z_offset))
+        std.text.push(mut g, "\n")
+        std.text.push(mut g, ";")
+        std.text.push(mut g, pa_line_reserved_role(is_bbl))
+        std.text.push(mut g, "Top surface\n")
+        std.text.push(mut g, w.travel_to_z(l.height_layer * 2.0 + z_offset, "", false))
+        let j: i64 = 0
+        while j < num {
+            std.text.push(mut g, calib_draw_number(mut l.draw, cfg, mut w, box_start_x + 3.0 + l.line_width, y_pos + j.to_f64() * 3.5 + 3.5 / 2.0, start_pa + j.to_f64() * step_pa, l.number_line_width, number_e_per_mm, 3600.0))
+            j = j + 2
+        }
+    }
+    g
+}
+
+pub fn pa_line_generate_test(mut l: PaLine, cfg: std.json.Cursor, mut w: GCodeWriter, start_pa: f64, step_pa: f64, count_in: i64) -> str {
+    let (min_x, min_y, max_x, max_y) = bed_extents(cfg)
+    let mut_min_x = min_x
+    let mut_min_y = min_y
+    let mut_max_x = max_x
+    let mut_max_y = max_y
+    if pa_line_is_delta(cfg) {
+        let cx = (min_x + max_x) / 2.0
+        let cy = (min_y + max_y) / 2.0
+        let hw = (max_x - min_x) / 2.0 / 1.41421
+        let hh = (max_y - min_y) / 2.0 / 1.41421
+        mut_min_x = cx - hw
+        mut_max_x = cx + hw
+        mut_min_y = cy - hh
+        mut_max_y = cy + hh
+    }
+    let w_bed = mut_max_x - mut_min_x
+    let h_bed = mut_max_y - mut_min_y
+    let mut_count = count_in
+    let max_count = ((h_bed - 10.0) / 3.5).to_i64()
+    if mut_count > max_count { mut_count = max_count }
+    let length_long = 40.0 + std.f64.min(w_bed - 120.0, 0.0)
+    let startx = mut_min_x + (w_bed - 20.0 * 2.0 - length_long - 20.0) / 2.0
+    let starty = mut_min_y + (h_bed - mut_count.to_f64() * 3.5) / 2.0
+    l.draw.last_x = 0.0
+    l.draw.last_y = 0.0
+    pa_line_print_pa_lines(mut l, cfg, mut w, startx, starty, start_pa, step_pa, mut_count)
+}
+
+// ---- CalibPressureAdvancePattern ---------------------------------------------------------------
+
+fn to_radians(deg: f64) -> f64 {
+    deg * PI / 180.0
+}
+
+fn auto_extrusion_width(nozzle: f64) -> f64 {
+    1.125 * nozzle
+}
+
+fn pattern_height_first_layer(cfg: std.json.Cursor) -> f64 {
+    orca.pipeline.cfg_f64(cfg, "initial_layer_print_height") ?? 0.2
+}
+
+fn pattern_height_z_offset(cfg: std.json.Cursor) -> f64 {
+    orca.pipeline.cfg_f64(cfg, "z_offset") ?? 0.0
+}
+
+fn pattern_height_layer(cfg: std.json.Cursor) -> f64 {
+    orca.pipeline.cfg_f64(cfg, "layer_height") ?? 0.2
+}
+
+fn pattern_wall_count(cfg: std.json.Cursor) -> i64 {
+    (orca.pipeline.cfg_u64(cfg, "wall_loops") ?? 2u64).to_i64()
+}
+
+fn pattern_line_width_first_layer(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    let nozzle = cfg_f64_at(cfg, "nozzle_diameter", extruder_idx, 0.4)
+    let width = cfg_abs_at(cfg, "initial_layer_line_width", extruder_idx, nozzle)
+    if width <= 0.0 { return auto_extrusion_width(nozzle) }
+    width
+}
+
+fn pattern_line_width(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    let nozzle = cfg_f64_at(cfg, "nozzle_diameter", extruder_idx, 0.4)
+    let width = cfg_abs_at(cfg, "line_width", extruder_idx, nozzle)
+    if width <= 0.0 { return auto_extrusion_width(nozzle) }
+    width
+}
+
+fn pattern_speed_first_layer(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    cfg_f64_at(cfg, "initial_layer_speed", extruder_idx, 30.0)
+}
+
+fn pattern_speed_perimeter(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    cfg_f64_at(cfg, "outer_wall_speed", extruder_idx, 60.0)
+}
+
+fn pattern_accel_perimeter(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    cfg_f64_at(cfg, "outer_wall_acceleration", extruder_idx, 500.0)
+}
+
+fn pattern_num_patterns(p: CalibParams) -> i64 {
+    if p.step <= 0.0 { return 1 }
+    std.f64.ceil((p.end - p.start) / p.step + 1.0).to_i64()
+}
+
+fn pattern_line_spacing(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    pattern_line_width(cfg, extruder_idx) - pattern_height_layer(cfg) * (1.0 - PI / 4.0)
+}
+
+fn pattern_line_spacing_first_layer(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    pattern_line_width_first_layer(cfg, extruder_idx) - pattern_height_first_layer(cfg) * (1.0 - PI / 4.0)
+}
+
+fn pattern_line_spacing_angle(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    pattern_line_spacing(cfg, extruder_idx) / std.f64.sin(to_radians(90.0) / 2.0)
+}
+
+fn pattern_frame_size_y() -> f64 {
+    std.f64.sin(to_radians(90.0) / 2.0) * 30.0 * 2.0
+}
+
+fn pattern_glyph_length_x(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    pattern_line_width(cfg, extruder_idx) + 2.0 * 2.0
+}
+
+fn pattern_pattern_shift(cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    let wc = pattern_wall_count(cfg)
+    (wc - 1).to_f64() * pattern_line_spacing_first_layer(cfg, extruder_idx) + pattern_line_width_first_layer(cfg, extruder_idx) + 1.0
+}
+
+fn pattern_max_numbering_length(p: CalibParams, cfg: std.json.Cursor, extruder_idx: u64) -> u64 {
+    let most: u64 = 0
+    let num_patterns = pattern_num_patterns(p)
+    let i: i64 = 0
+    while i < num_patterns {
+        let s = convert_number_to_string(p.start + i.to_f64() * p.step, 0)
+        if s.len() > most { most = s.len() }
+        i = i + 2
+    }
+    let s_accel = convert_number_to_string(pattern_accel_perimeter(cfg, extruder_idx), 0)
+    if s_accel.len() > most { most = s_accel.len() }
+    if most > 5 { 5 } else { most }
+}
+
+fn pattern_max_numbering_height(p: CalibParams, cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    let n = pattern_max_numbering_length(p, cfg, extruder_idx)
+    if n == 0 { return 0.0 }
+    n.to_f64() * 2.0 + (n - 1u64).to_f64() * 1.0
+}
+
+fn pattern_object_size_x(p: CalibParams, cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    let np = pattern_num_patterns(p)
+    let wc = pattern_wall_count(cfg)
+    let lsa = pattern_line_spacing_angle(cfg, extruder_idx)
+    let lw = pattern_line_width(cfg, extruder_idx)
+    let lsf = pattern_line_spacing_first_layer(cfg, extruder_idx)
+    np.to_f64() * ((wc - 1).to_f64() * lsa) + (np - 1).to_f64() * (2.0 + lw) + std.f64.cos(to_radians(90.0) / 2.0) * 30.0 + lsf * wc.to_f64()
+}
+
+fn pattern_object_size_y(p: CalibParams, cfg: std.json.Cursor, extruder_idx: u64) -> f64 {
+    2.0 * (std.f64.sin(to_radians(90.0) / 2.0) * 30.0) + pattern_max_numbering_height(p, cfg, extruder_idx) + 1.0 * 2.0 + pattern_line_width_first_layer(cfg, extruder_idx)
+}
+
+fn pattern_glyph_start_x(p: CalibParams, cfg: std.json.Cursor, extruder_idx: u64, starting_x: f64, pattern_i: i64) -> f64 {
+    let wc = pattern_wall_count(cfg)
+    let lsa = pattern_line_spacing_angle(cfg, extruder_idx)
+    let lw = pattern_line_width(cfg, extruder_idx)
+    let mut_x = starting_x + pattern_pattern_shift(cfg, extruder_idx) +
+        pattern_i.to_f64() * (wc - 1).to_f64() * lsa +
+        pattern_i.to_f64() * lw +
+        pattern_i.to_f64() * 2.0
+    mut_x = mut_x + wc.to_f64() * lsa / 2.0
+    mut_x = mut_x - pattern_glyph_length_x(cfg, extruder_idx) / 2.0
+    mut_x
+}
+
+fn pattern_flow_val(p: CalibParams, cfg: std.json.Cursor, extruder_idx: u64, filament_idx: u64) -> f64 {
+    let flow_mult = cfg_f64_at(cfg, "filament_flow_ratio", filament_idx, 1.0)
+    let nozzle = cfg_f64_at(cfg, "nozzle_diameter", extruder_idx, 0.4)
+    let mut_lw = cfg_abs(cfg, "line_width", nozzle)
+    if mut_lw <= 0.0 { mut_lw = auto_extrusion_width(nozzle) }
+    let layer_height = orca.pipeline.cfg_f64(cfg, "layer_height") ?? 0.2
+    let speed = pattern_speed_perimeter(cfg, extruder_idx)
+    let mm3 = flow_mm3_per_mm(mut_lw, layer_height, nozzle)
+    speed * mm3 * flow_mult
+}
+
+pub fn json_escape_into(mut s: str, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 34u8 {
+            std.text.push(mut s, "\\\"")
+        } else if b == 92u8 {
+            std.text.push(mut s, "\\\\")
+        } else if b == 10u8 {
+            std.text.push(mut s, "\\n")
+        } else if b == 13u8 {
+            std.text.push(mut s, "\\r")
+        } else if b == 9u8 {
+            std.text.push(mut s, "\\t")
+        } else if b < 32u8 {
+            std.text.push(mut s, "\\u00")
+            let hex = "0123456789abcdef"
+            std.text.push(mut s, hex[(b >> 4u8).to_u64()..((b >> 4u8).to_u64() + 1u64)])
+            std.text.push(mut s, hex[(b & 15u8).to_u64()..((b & 15u8).to_u64() + 1u64)])
+        } else {
+            std.text.push(mut s, text[i..(i + 1u64)])
+        }
+        i = i + 1
+    }
+}
+
+pub struct PaPatternState {
+    pub params: CalibParams = CalibParams {}
+    pub is_bbl: bool = false
+    pub origin_x: f64 = 0.0
+    pub origin_y: f64 = 0.0
+    pub bbox_min_x: f64 = 0.0
+    pub bbox_min_y: f64 = 0.0
+    pub bbox_max_x: f64 = 0.0
+    pub bbox_max_y: f64 = 0.0
+    pub volume_extruder_id: i64 = 1
+    pub starting_x: f64 = 0.0
+    pub starting_y: f64 = 0.0
+    pub start_fixed: bool = false
+    pub generate: bool = false
+}
+
+fn pa_pattern_refresh_starting_point(st: PaPatternState) -> (f64, f64) {
+    if st.start_fixed { return (st.starting_x, st.starting_y) }
+    let mut_x = st.bbox_min_x
+    let mut_y = st.bbox_max_y
+    mut_x = mut_x - 1.2
+    mut_y = mut_y - (std.f64.sin(to_radians(90.0) / 2.0) * 30.0 + (st.bbox_max_y - st.bbox_min_y) / 2.0)
+    (mut_x, mut_y)
+}
+
+/// Evaluate a CalibPressureAdvancePattern state JSON (see PaPatternState) and return the
+/// geometry query JSON; with "generate": true also returns the CustomGCode::Info items.
+pub fn pa_pattern_eval(state_json: str) -> str {
+    let bytes = std.bytes.of_str(state_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let st = PaPatternState {}
+    let pj = try { root.get_field("params")? } catch { std.json.Bad { .. } => .None }
+    if pj is .Some(pc) {
+        let raw = try { pc.raw()? } catch { std.json.Bad { .. } => [] }
+        let ps = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
+        st.params = CalibParams.from_json(ps)
+    }
+    st.is_bbl = jb(root, "is_bbl") ?? false
+    let origin = jf_vec(root, "origin")
+    if origin.len() >= 2 { st.origin_x = origin[0]; st.origin_y = origin[1] }
+    let bmin = jf_vec(root, "bbox_min")
+    if bmin.len() >= 2 { st.bbox_min_x = bmin[0]; st.bbox_min_y = bmin[1] }
+    let bmax = jf_vec(root, "bbox_max")
+    if bmax.len() >= 2 { st.bbox_max_x = bmax[0]; st.bbox_max_y = bmax[1] }
+    if ji(root, "volume_extruder_id") is .Some(v) { st.volume_extruder_id = v }
+    let sp = jf_vec(root, "starting_point")
+    if sp.len() >= 2 { st.starting_x = sp[0]; st.starting_y = sp[1] }
+    st.start_fixed = jb(root, "start_fixed") ?? false
+    st.generate = jb(root, "generate") ?? false
+    let cfg_cursor = try { root.get_field("config")? } catch { std.json.Bad { .. } => .None }
+    let mut_cfg_bytes: [u8] = []
+    if cfg_cursor is .Some(cc) {
+        mut_cfg_bytes = cursor_raw(cc)
+    }
+    let cfg_bytes = mut_cfg_bytes
+    let cfg = std.json.Cursor.new(cfg_bytes)
+    let p = st.params
+    let extruder_idx = if p.extruder_id < 0 { 0u64 } else { p.extruder_id.to_u64() }
+    let filament_idx = if p.filament_id < 0 { 0u64 } else { p.filament_id.to_u64() }
+    let (sx, sy) = pa_pattern_refresh_starting_point(st)
+    let print_size_x = pattern_object_size_x(p, cfg, extruder_idx) + pattern_pattern_shift(cfg, extruder_idx)
+    let print_size_y = pattern_object_size_y(p, cfg, extruder_idx)
+    let max_layer_z = pattern_height_first_layer(cfg) + (4.0 - 1.0) * pattern_height_layer(cfg)
+    let max_num_h = pattern_max_numbering_height(p, cfg, extruder_idx)
+    let flow_val = pattern_flow_val(p, cfg, extruder_idx, filament_idx)
+    let hpo_x = 0.0 - print_size_x / 2.0 + 5.0 / 2.0 + 1.2
+    let hpo_y = 0.0 - max_num_h / 2.0 - 1.0
+    let hpo_z = max_layer_z / 2.0
+    let out = "{\"starting_point\":["
+    std.text.push_f64_shortest(mut out, sx)
+    std.text.push(mut out, ",")
+    std.text.push_f64_shortest(mut out, sy)
+    std.text.push(mut out, ",0],\"print_size_x\":")
+    std.text.push_f64_shortest(mut out, print_size_x)
+    std.text.push(mut out, ",\"print_size_y\":")
+    std.text.push_f64_shortest(mut out, print_size_y)
+    std.text.push(mut out, ",\"max_layer_z\":")
+    std.text.push_f64_shortest(mut out, max_layer_z)
+    std.text.push(mut out, ",\"flow_val\":")
+    std.text.push_f64_shortest(mut out, flow_val)
+    std.text.push(mut out, ",\"handle_pos_offset\":[")
+    std.text.push_f64_shortest(mut out, hpo_x)
+    std.text.push(mut out, ",")
+    std.text.push_f64_shortest(mut out, hpo_y)
+    std.text.push(mut out, ",")
+    std.text.push_f64_shortest(mut out, hpo_z)
+    std.text.push(mut out, "]")
+    if st.generate {
+        let (mode, gcodes) = pa_pattern_generate(st, cfg, cfg_bytes, sx, sy)
+        std.text.push(mut out, ",\"mode\":\"")
+        std.text.push(mut out, mode)
+        std.text.push(mut out, "\",\"gcodes\":[")
+        let gi: u64 = 0
+        while gi < gcodes.len() {
+            let it = gcodes[gi]
+            if gi > 0 { std.text.push(mut out, ",") }
+            std.text.push(mut out, "{\"type\":\"")
+            std.text.push(mut out, it.type_name)
+            std.text.push(mut out, "\",\"print_z\":")
+            std.text.push_f64_shortest(mut out, it.print_z)
+            std.text.push(mut out, ",\"color\":\"\",\"extruder\":0,\"extra\":\"")
+            json_escape_into(mut out, it.extra)
+            std.text.push(mut out, "\"}")
+            gi = gi + 1
+        }
+        std.text.push(mut out, "]")
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+pub struct PaPatternItem {
+    pub type_name: str = "Custom"
+    pub print_z: f64 = 0.0
+    pub extra: str = ""
+}
+
+fn cursor_raw(c: std.json.Cursor) -> [u8] {
+    try { c.raw()? } catch { std.json.Bad { .. } => [] }
+}
+
+fn pa_pattern_generate(st: PaPatternState, cfg: std.json.Cursor, cfg_bytes: [u8], sx: f64, sy: f64) -> (str, Vec<PaPatternItem>) {
+    let p = st.params
+    let extruder_idx = if p.extruder_id < 0 { 0u64 } else { p.extruder_id.to_u64() }
+    let filament_idx = if p.filament_id < 0 { 0u64 } else { p.filament_id.to_u64() }
+    let items: Vec<PaPatternItem> = []
+    let is_bbl = st.is_bbl
+    let height_first = pattern_height_first_layer(cfg)
+    let height_z = pattern_height_z_offset(cfg)
+    let height_layer = pattern_height_layer(cfg)
+    let lw = pattern_line_width(cfg, extruder_idx)
+    let lw_first = pattern_line_width_first_layer(cfg, extruder_idx)
+    let lsf = pattern_line_spacing_first_layer(cfg, extruder_idx)
+    let lsa = pattern_line_spacing_angle(cfg, extruder_idx)
+    let wc = pattern_wall_count(cfg)
+    let num_patterns = pattern_num_patterns(p)
+    let speed_first = pattern_speed_first_layer(cfg, extruder_idx)
+    let speed_perim = pattern_speed_perimeter(cfg, extruder_idx)
+    let accel = pattern_accel_perimeter(cfg, extruder_idx)
+    let zhop = cfg_f64_at(cfg, "z_hop", extruder_idx, 0.0)
+    let print_size_x = pattern_object_size_x(p, cfg, extruder_idx) + pattern_pattern_shift(cfg, extruder_idx)
+    let frame_y = pattern_frame_size_y()
+    let max_num_h = pattern_max_numbering_height(p, cfg, extruder_idx)
+    let max_layer_z = height_first + (4.0 - 1.0) * height_layer
+    let pattern_shift = pattern_pattern_shift(cfg, extruder_idx)
+    let flow_val = pattern_flow_val(p, cfg, extruder_idx, filament_idx)
+    let draw = CalibDraw {}
+    draw.bottom_to_top = true
+    draw.extruder_idx = extruder_idx
+    draw.filament_idx = filament_idx
+    draw.number_len = 5
+    let gcfg = orca.pipeline.gcode_config(orca.pipeline.parse_config(cfg_bytes))
+    let w = GCodeWriter.new(gcfg)
+    w.set_xy_offset(st.origin_x, st.origin_y)
+    w.set_is_bbl_machine(is_bbl)
+    let mut_fid: i64 = st.volume_extruder_id - 1
+    if mut_fid < 0 { mut_fid = 0 }
+    let fid = mut_fid.to_u32()
+    w.set_extruders([fid])
+    w.set_extruder(fid)
+    let g = "; start pressure advance pattern for layer\n"
+    std.text.push(mut g, calib_move_to(mut draw, mut w, sx, sy, "Move to start XY position", 0.0, -1.0))
+    std.text.push(mut g, w.travel_to_z(height_first + height_z, "Move to start Z position", false))
+    std.text.push(mut g, w.set_pressure_advance(p.start, -1))
+    std.text.push(mut g, ";")
+    std.text.push(mut g, pa_line_reserved_role(is_bbl))
+    std.text.push(mut g, "Outer wall\n")
+    std.text.push(mut g, calib_draw_box(mut draw, cfg, mut w, sx, sy, print_size_x, frame_y, wc, height_first, lw_first, speed_first * 60.0, false, 0.0))
+    std.text.push(mut g, ";")
+    std.text.push(mut g, pa_line_reserved_role(is_bbl))
+    std.text.push(mut g, "Bottom surface\n")
+    std.text.push(mut g, calib_draw_box(mut draw, cfg, mut w, sx, sy + frame_y + lsf, print_size_x, max_num_h + lsf + 1.0 * 2.0, wc, height_first, lw_first, speed_first * 60.0, true, 0.0))
+    std.text.push(mut g, ";")
+    std.text.push(mut g, pa_line_reserved_role(is_bbl))
+    std.text.push(mut g, "Outer wall\n")
+    let i: i64 = 0
+    while i < 4 {
+        let layer_height = height_first + height_z + i.to_f64() * height_layer
+        let zhop_height = layer_height + zhop
+        if i > 0 {
+            std.text.push(mut g, "; end pressure advance pattern for layer\n")
+            items.push(PaPatternItem { type_name: "Custom", print_z: height_first + (i - 1).to_f64() * height_layer, extra: g.clone() })
+            g = "; start pressure advance pattern for layer\n"
+            std.text.push(mut g, w.travel_to_z(layer_height, "Move to layer height", false))
+            std.text.push(mut g, w.reset_e(false))
+        }
+        if i == 1 {
+            draw.number_len = pattern_max_numbering_length(p, cfg, extruder_idx)
+            std.text.push(mut g, w.set_pressure_advance(p.start, -1))
+            let number_e_per_mm = draw.e_per_mm(cfg, lw, height_layer)
+            std.text.push(mut g, ";")
+            std.text.push(mut g, pa_line_reserved_role(is_bbl))
+            std.text.push(mut g, "Outer wall\n")
+            let j: i64 = 0
+            while j < num_patterns {
+                std.text.push(mut g, calib_draw_number(mut draw, cfg, mut w, pattern_glyph_start_x(p, cfg, extruder_idx, sx, j), sy + frame_y + 1.0 + lw, p.start + j.to_f64() * p.step, lw, number_e_per_mm, speed_first))
+                j = j + 2
+            }
+            let line_num = num_patterns + 2
+            std.text.push(mut g, calib_draw_number(mut draw, cfg, mut w, pattern_glyph_start_x(p, cfg, extruder_idx, sx, line_num), sy + frame_y + 1.0 + lw, flow_val, lw, number_e_per_mm, speed_first))
+            let line_num2 = num_patterns + 4
+            std.text.push(mut g, calib_draw_number(mut draw, cfg, mut w, pattern_glyph_start_x(p, cfg, extruder_idx, sx, line_num2), sy + frame_y + 1.0 + lw, accel, lw, number_e_per_mm, speed_first))
+        }
+        let mut_to_x = sx + pattern_shift
+        let mut_to_y = sy
+        let mut_side_length = 30.0
+        if i == 0 {
+            let shrink = (lsf * (wc - 1).to_f64() + (lw_first * (1.0 - 1.0 / 3.0))) / std.f64.sin(to_radians(90.0) / 2.0)
+            mut_side_length = 30.0 - shrink
+            mut_to_x = mut_to_x + shrink * std.f64.sin(to_radians(90.0) - to_radians(90.0) / 2.0)
+            mut_to_y = mut_to_y + lsf * (wc - 1).to_f64() + (lw_first * (1.0 - 1.0 / 3.0))
+        } else {
+            let trick_accel = std.f64.max(1.0, accel - 1.0).to_i64()
+            std.text.push(mut g, w.set_print_acceleration(trick_accel.to_u32()))
+            std.text.push(mut g, calib_move_to(mut draw, mut w, sx, sy, "Move to starting point", zhop_height, layer_height))
+            std.text.push(mut g, calib_draw_line(mut draw, cfg, mut w, sx, sy + frame_y, lw, height_layer, std.f64.max(1.0, speed_perim - 1.0) * 60.0, "Accel/flow trick line", 0.0))
+            std.text.push(mut g, w.set_print_acceleration(accel.to_u32()))
+        }
+        let initial_x = mut_to_x
+        let initial_y = mut_to_y
+        std.text.push(mut g, calib_move_to(mut draw, mut w, mut_to_x, mut_to_y, "Move to pattern start", zhop_height, layer_height))
+        let j: i64 = 0
+        while j < num_patterns {
+            std.text.push(mut g, w.set_pressure_advance(p.start + j.to_f64() * p.step, -1))
+            std.text.push(mut g, ";")
+            std.text.push(mut g, pa_line_reserved_role(is_bbl))
+            std.text.push(mut g, "Outer wall\n")
+            let k: i64 = 0
+            while k < wc {
+                mut_to_x = mut_to_x + std.f64.cos(to_radians(90.0) / 2.0) * mut_side_length
+                mut_to_y = mut_to_y + std.f64.sin(to_radians(90.0) / 2.0) * mut_side_length
+                let dl_height = if i == 0 { height_first } else { height_layer }
+                let dl_speed = if i == 0 { speed_first * 60.0 } else { speed_perim * 60.0 }
+                std.text.push(mut g, calib_draw_line(mut draw, cfg, mut w, mut_to_x, mut_to_y, lw, dl_height, dl_speed, "Print pattern wall", 0.0))
+                mut_to_x = mut_to_x - std.f64.cos(to_radians(90.0) / 2.0) * mut_side_length
+                mut_to_y = mut_to_y + std.f64.sin(to_radians(90.0) / 2.0) * mut_side_length
+                std.text.push(mut g, calib_draw_line(mut draw, cfg, mut w, mut_to_x, mut_to_y, lw, dl_height, dl_speed, "Print pattern wall", 0.0))
+                mut_to_y = initial_y
+                if k != wc - 1 {
+                    mut_to_x = mut_to_x + lsa
+                    std.text.push(mut g, calib_move_to(mut draw, mut w, mut_to_x, mut_to_y, "Move to start next pattern wall", zhop_height, layer_height))
+                } else if j != num_patterns - 1 {
+                    mut_to_x = mut_to_x + 2.0 + lw
+                    std.text.push(mut g, calib_move_to(mut draw, mut w, mut_to_x, mut_to_y, "Move to next pattern", zhop_height, layer_height))
+                } else if i != 3 {
+                    mut_to_x = initial_x
+                    std.text.push(mut g, calib_move_to(mut draw, mut w, mut_to_x, mut_to_y, "Move back to start position", zhop_height, layer_height))
+                    std.text.push(mut g, w.reset_e(false))
+                }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    std.text.push(mut g, w.reset_e(false))
+    std.text.push(mut g, w.set_pressure_advance(p.start, -1))
+    std.text.push(mut g, "; end pressure advance pattern for layer\n")
+    items.push(PaPatternItem { type_name: "Custom", print_z: max_layer_z, extra: g.clone() })
+    ("SingleExtruder", items)
+}
+
+// ---- calibration G-code overrides (GCode.cpp) --------------------------------------------------
+
+pub fn interpolate_value_across_layers(start_value: f64, end_value: f64, step: f64, layer_index: u64, layer_count: u64) -> f64 {
+    if layer_index <= 1u64 { return start_value }
+    let denom = if layer_count > 1u64 { (layer_count - 1u64).to_f64() } else { 1.0 }
+    let ratio = layer_index.to_f64() / denom
+    if step > 0.0 {
+        let n_bands = std.f64.round(std.f64.abs(end_value - start_value) / step).to_i64() + 1
+        let mut_band = (ratio * n_bands.to_f64()).to_i64()
+        if mut_band > n_bands - 1 { mut_band = n_bands - 1 }
+        let sign = if end_value >= start_value { 1.0 } else { -1.0 }
+        return start_value + sign * mut_band.to_f64() * step
+    }
+    start_value + ratio * (end_value - start_value)
+}
+
+pub struct CalibLayerResult {
+    pub gcode: str = ""
+    pub outer_wall_speed: f64 = -1.0
+    pub retraction_length: f64 = -1.0
+}
+
+pub fn calib_layer_gcode(p: CalibParams, cfg: GCodeConfig, layer_index: u64, layer_count: u64, print_z: f64, calib_z: f64, mut w: GCodeWriter) -> CalibLayerResult {
+    let r = CalibLayerResult {}
+    if p.mode == CALIB_PA_TOWER {
+        let v = interpolate_value_across_layers(p.start, p.end, p.step, layer_index, layer_count)
+        std.text.push(mut r.gcode, w.set_pressure_advance(v, -1))
+    } else if p.mode == CALIB_TEMP_TOWER {
+        let tool: i64 = if w.has_filament() { w.filament_id().to_i64() } else { -1 }
+        let v = interpolate_value_across_layers(p.start, p.end, 5.0, layer_index, layer_count)
+        std.text.push(mut r.gcode, w.set_temperature(v.to_u32(), false, tool))
+    } else if p.mode == CALIB_VFA_TOWER {
+        let v = interpolate_value_across_layers(p.start, p.end, p.step, layer_index, layer_count)
+        r.outer_wall_speed = std.f64.round(v)
+    } else if p.mode == CALIB_VOL_SPEED_TOWER {
+        let z = if calib_z > 0.0 { calib_z } else { 0.0 }
+        r.outer_wall_speed = std.f64.round(p.start + z * p.step)
+    } else if p.mode == CALIB_RETRACTION_TOWER {
+        let z = if calib_z - 0.4 > 0.0 { calib_z - 0.4 } else { 0.0 }
+        let length = p.start + std.f64.floor(z) * p.step
+        r.retraction_length = length
+        std.text.push(mut r.gcode, "; Calib_Retraction_tower: Z_HEIGHT: ")
+        std.text.push(mut r.gcode, format_g(calib_z))
+        std.text.push(mut r.gcode, ", length:")
+        std.text.push(mut r.gcode, format_g(length))
+        std.text.push(mut r.gcode, "\n")
+    } else if p.mode == CALIB_INPUT_SHAPING_FREQ {
+        if layer_index == 1u64 {
+            std.text.push(mut r.gcode, w.set_input_shaping(65u8, p.start, 0.0, p.shaper_type))
+        } else if p.freq_start_x == p.freq_start_y && p.freq_end_x == p.freq_end_y {
+            let f = interpolate_value_across_layers(p.freq_start_x, p.freq_end_x, 0.0, layer_index, layer_count)
+            std.text.push(mut r.gcode, w.set_input_shaping(65u8, 0.0, f, ""))
+        } else {
+            let fx = interpolate_value_across_layers(p.freq_start_x, p.freq_end_x, 0.0, layer_index, layer_count)
+            let fy = interpolate_value_across_layers(p.freq_start_y, p.freq_end_y, 0.0, layer_index, layer_count)
+            std.text.push(mut r.gcode, w.set_input_shaping(88u8, 0.0, fx, ""))
+            std.text.push(mut r.gcode, w.set_input_shaping(89u8, 0.0, fy, ""))
+        }
+    } else if p.mode == CALIB_INPUT_SHAPING_DAMP {
+        if layer_index == 1u64 {
+            std.text.push(mut r.gcode, w.set_input_shaping(88u8, 0.0, p.freq_start_x, p.shaper_type))
+            std.text.push(mut r.gcode, w.set_input_shaping(89u8, 0.0, p.freq_start_y, p.shaper_type))
+        } else {
+            let d = interpolate_value_across_layers(p.start, p.end, 0.0, layer_index, layer_count)
+            std.text.push(mut r.gcode, w.set_input_shaping(65u8, d, 0.0, ""))
+        }
+    } else if p.mode == CALIB_CORNERING {
+        let v = interpolate_value_across_layers(p.start, p.end, 0.0, layer_index, layer_count)
+        if cfg.gcode_flavor is .MarlinFirmware && cfg.machine_max_junction_deviation.len() > 0 && cfg.machine_max_junction_deviation[0] > 0.0 {
+            std.text.push(mut r.gcode, w.set_junction_deviation(v))
+        } else {
+            std.text.push(mut r.gcode, w.set_jerk_xy(v))
+        }
+    }
+    r
+}
+
+test "calib default params and dialog rules" {
+    let printer_json = "{\"gcode_flavor\":\"marlin2\",\"machine_max_junction_deviation\":[\"0.1\"],\"belt_printer\":false,\"min_layer_height\":[\"0.08\"],\"max_layer_height\":[\"0.28\"],\"nozzle_diameter\":[\"0.4\"]}"
+    let pb = std.bytes.of_str(printer_json)
+    let printer = std.json.Cursor.new(pb.view_of())
+    assert has_junction_deviation(printer)
+    let p = calib_default_params(CALIB_PA_PATTERN, printer, false)
+    assert p.start == 0.0
+    assert p.end == 0.08
+    assert p.step == 0.005
+    assert p.print_numbers
+    let t = calib_default_params(CALIB_TEMP_TOWER, printer, false)
+    assert t.start == 230.0
+    assert t.end == 190.0
+    let c = calib_default_params(CALIB_CORNERING, printer, false)
+    assert c.start == 0.0
+    assert c.end == 0.25
+    assert cornering_end_limits(printer) == (0.3, 0.25)
+    assert clamp_calib_temp(100.0) == 155.0
+    assert clamp_calib_temp(600.0) == 500.0
+    assert round_calib_temp(233.0) == 230.0
+    assert check_calib_params(p, printer) == CALIB_ERR_NONE
+    let bad = CalibParams { mode: CALIB_TEMP_TOWER, start: 190.0, end: 230.0 }
+    assert check_calib_params(bad, printer) == CALIB_ERR_RANGE
+    let belt_json = "{\"gcode_flavor\":\"marlin2\",\"belt_printer\":true}"
+    let bb = std.bytes.of_str(belt_json)
+    let belt = std.json.Cursor.new(bb.view_of())
+    assert check_calib_params(p, belt) == CALIB_ERR_BELT_METHOD
+    assert belt_temp_tower_asset(CalibParams { start: 230.0, end: 190.0 }) == "belt_temp_tower_230_190.stl"
+}
+
+test "calib params json round trip" {
+    let p = CalibParams { mode: CALIB_PA_PATTERN, start: 0.0, end: 0.08, step: 0.005, print_numbers: true, shaper_type: "MZV", accelerations: [500.0, 1000.0], speeds: [60.0] }
+    let j = p.to_json()
+    let q = CalibParams.from_json(j)
+    assert q.mode == CALIB_PA_PATTERN
+    assert q.end == 0.08
+    assert q.step == 0.005
+    assert q.print_numbers
+    assert q.shaper_type == "MZV"
+    assert q.accelerations.len() == 2
+    assert q.speeds.len() == 1
+}
+
+test "convert_number_to_string matches C++ defaultfloat" {
+    assert convert_number_to_string(0.0, 5) == "0"
+    assert convert_number_to_string(0.02, 5) == "0.02"
+    assert convert_number_to_string(0.005, 5) == "0.005"
+    assert convert_number_to_string(0.005000000000000001, 0) == "0.005"
+    assert convert_number_to_string(0.1, 5) == "0.1"
+    assert convert_number_to_string(0.015, 0) == "0.015"
+    assert convert_number_to_string(500.0, 5) == "500"
+    assert convert_number_to_string(1000.0, 5) == "1000"
+    assert convert_number_to_string(12.3456, 5) == "12.35"
+}
+
+test "find optimal pa speed caps by volumetric speed" {
+    let cfg_json = "{\"filament_max_volumetric_speed\":[\"12\"],\"nozzle_diameter\":[\"0.4\"],\"outer_wall_speed\":[\"200\"]}"
+    let b = std.bytes.of_str(cfg_json)
+    let cfg = std.json.Cursor.new(b.view_of())
+    let v = find_optimal_pa_speed(cfg, 0.42, 0.2, 0, 0)
+    // mm3_per_mm = 0.2 * (0.42 - 0.2*(1-pi/4)) = 0.2 * (0.42 - 0.04292) = 0.075416
+    // 12 / 0.075416 = 159.1 -> floor 159
+    assert v == 159.0
+}
+
+test "interpolate across layers bands" {
+    assert interpolate_value_across_layers(230.0, 190.0, 5.0, 0, 9) == 230.0
+    assert interpolate_value_across_layers(230.0, 190.0, 5.0, 1, 9) == 230.0
+    // n_bands = lround(40/5)+1 = 9; layer 2 ratio 2/8=0.25 -> band 2 -> 230 - 10 = 220
+    assert interpolate_value_across_layers(230.0, 190.0, 5.0, 2, 9) == 220.0
+    assert interpolate_value_across_layers(230.0, 190.0, 5.0, 8, 9) == 190.0
+    // gradual
+    assert interpolate_value_across_layers(0.0, 0.4, 0.0, 5, 11) == 0.2
+}
+
+test "calib layer gcode overrides" {
+    let cfg = GCodeConfig.cube20_standard()
+    let w = GCodeWriter.new(cfg.clone())
+    w.set_extruders([0])
+    w.init_extruder(0)
+    let p = CalibParams { mode: CALIB_PA_TOWER, start: 0.0, end: 0.08, step: 0.01 }
+    let r = calib_layer_gcode(p, cfg.clone(), 4, 9, 0.8, 0.8, mut w)
+    assert r.gcode.contains("M900 K")
+    let pt = CalibParams { mode: CALIB_TEMP_TOWER, start: 230.0, end: 190.0, step: 5.0 }
+    let rt = calib_layer_gcode(pt, cfg.clone(), 4, 9, 0.8, 0.8, mut w)
+    assert rt.gcode.contains("M104 S")
+    let pv = CalibParams { mode: CALIB_VFA_TOWER, start: 40.0, end: 200.0, step: 10.0 }
+    let rv = calib_layer_gcode(pv, cfg.clone(), 4, 9, 0.8, 0.8, mut w)
+    assert rv.outer_wall_speed == 120.0
+    let pr = CalibParams { mode: CALIB_RETRACTION_TOWER, start: 0.0, end: 2.0, step: 0.1 }
+    let rr = calib_layer_gcode(pr, cfg.clone(), 4, 9, 1.5, 1.5, mut w)
+    assert rr.retraction_length == 0.1
+    assert rr.gcode == "; Calib_Retraction_tower: Z_HEIGHT: 1.5, length:0.1\n"
+    let pc = CalibParams { mode: CALIB_CORNERING, start: 1.0, end: 15.0, step: 0.0 }
+    let rc = calib_layer_gcode(pc, cfg.clone(), 4, 9, 0.8, 0.8, mut w)
+    assert rc.gcode.contains("M205 J")
+    let kcfg = GCodeConfig.cube20_standard()
+    kcfg.gcode_flavor = .Klipper
+    let kw = GCodeWriter.new(kcfg.clone())
+    kw.set_extruders([0])
+    kw.init_extruder(0)
+    let pf = CalibParams { mode: CALIB_INPUT_SHAPING_FREQ, start: 0.15, freq_start_x: 15.0, freq_end_x: 110.0, freq_start_y: 15.0, freq_end_y: 110.0, shaper_type: "MZV" }
+    let rf1 = calib_layer_gcode(pf, kcfg.clone(), 1, 9, 0.4, 0.4, mut kw)
+    assert rf1.gcode.contains("SHAPER_TYPE=MZV")
+    let rf2 = calib_layer_gcode(pf, kcfg.clone(), 4, 9, 0.8, 0.8, mut kw)
+    assert rf2.gcode.contains("SHAPER_FREQ_X=")
+    let pd = CalibParams { mode: CALIB_INPUT_SHAPING_DAMP, start: 0.0, end: 0.4, freq_start_x: 30.0, freq_start_y: 30.0, shaper_type: "MZV" }
+    let rd1 = calib_layer_gcode(pd, kcfg.clone(), 1, 9, 0.4, 0.4, mut kw)
+    assert rd1.gcode.contains("SHAPER_FREQ_X=30.00")
+    let rd2 = calib_layer_gcode(pd, kcfg.clone(), 4, 9, 0.8, 0.8, mut kw)
+    assert rd2.gcode.contains("DAMPING_RATIO_X=")
+}
+
+test "pa pattern eval geometry and gcodes" {
+    let cfg_json = "{\"initial_layer_print_height\":\"0.2\",\"layer_height\":\"0.2\",\"z_offset\":\"0\",\"wall_loops\":\"3\",\"line_width\":\"0.45\",\"initial_layer_line_width\":\"0.5\",\"outer_wall_speed\":[\"60\"],\"initial_layer_speed\":[\"30\"],\"outer_wall_acceleration\":[\"500\"],\"nozzle_diameter\":[\"0.4\"],\"filament_diameter\":[\"1.75\"],\"filament_flow_ratio\":[\"1\"],\"z_hop\":[\"0.4\"],\"gcode_flavor\":\"marlin2\",\"printable_area\":[\"0x0\",\"220x0\",\"220x220\",\"0x220\"]}"
+    let state = "{\"params\":{\"mode\":2,\"filament_id\":0,\"extruder_id\":0,\"start\":0.0,\"end\":0.08,\"step\":0.005,\"print_numbers\":true},\"config\":${cfg_json},\"is_bbl\":false,\"bbox_min\":[0,0,0],\"bbox_max\":[5,5,0.8],\"volume_extruder_id\":1,\"origin\":[0,0,0],\"starting_point\":[0,0,0],\"start_fixed\":false,\"generate\":true}"
+    let out = pa_pattern_eval(state)
+    assert out.contains("\"print_size_x\":")
+    assert out.contains("\"mode\":\"SingleExtruder\"")
+    assert out.contains("\"gcodes\":[")
+    assert out.contains("start pressure advance pattern for layer")
+    assert out.contains("Glyph: 0")
+    assert out.contains("end pressure advance pattern for layer")
+}

@@ -1,0 +1,902 @@
+/// Mesh slicing: port of libslic3r TriangleMeshSlicer.cpp (slice_facet,
+/// slice_make_lines, chain_lines_by_triangle_connectivity, open polyline
+/// chaining with gap closing, make_loops, make_expolygons, slice_mesh_ex).
+namespace orca.slice
+
+@derive(Copy, Eq)
+pub enum FacetEdgeType {
+    General
+    Top
+    Bottom
+    Horizontal
+}
+
+priv fn edge_type_rank(t: FacetEdgeType) -> u32 {
+    match t {
+        .General => 0u32
+        .Top => 1u32
+        .Bottom => 2u32
+        .Horizontal => 4u32
+    }
+}
+
+pub const FLAG_NO_SEED: u32 = 0x100u32
+pub const FLAG_SKIP: u32 = 0x200u32
+
+@derive(Copy, Eq)
+pub struct IntersectionLine {
+    pub a: orca.core.Point
+    pub b: orca.core.Point
+    pub a_id: i64
+    pub b_id: i64
+    pub edge_a_id: i64
+    pub edge_b_id: i64
+    pub edge_type: FacetEdgeType
+    pub flags: u32
+}
+
+pub fn IntersectionLine.is_skipped(l: IntersectionLine) -> bool {
+    (l.flags & FLAG_SKIP) != 0u32
+}
+
+pub fn IntersectionLine.is_seed_candidate(l: IntersectionLine) -> bool {
+    (l.flags & FLAG_NO_SEED) == 0u32 && !l.is_skipped()
+}
+
+// ---------------------------------------------------------------------------
+// Face edge IDs (TriangleMesh.cpp its_face_edge_ids)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct EdgeToFace {
+    low: u32
+    high: u32
+    face: i64
+    face_edge: i64
+}
+
+/// Map from a face edge to a unique edge identifier shared by the two
+/// touching faces (even if flipped). Returns (flat ids 3 per face, num_edges).
+pub fn its_face_edge_ids(mesh: TriangleMesh) -> (Vec<u32>, u32) {
+    let nf = mesh.triangle_count()
+    let nv = mesh.vertex_count()
+    if nv <= 1048575u64 && nf <= 2097151u64 {
+        return its_face_edge_ids_packed(mesh)
+    }
+    let map: Vec<EdgeToFace> = []
+    for f in 0..nf {
+        let base = f * 3u64
+        for i in 0..3u64 {
+            let low = mesh.indices[base + i]
+            let high = mesh.indices[base + (i + 1u64) % 3u64]
+            let fe = (i + 1u64).to_i64()
+            if low > high {
+                let t = low
+                low = high
+                high = t
+                fe = -fe
+            }
+            map.push(EdgeToFace { low: low, high: high, face: f.to_i64(), face_edge: fe })
+        }
+    }
+    map.sort_by { x, y =>
+        let c = x.low.cmp(y.low)
+        if c is .Equal {
+            let c2 = x.high.cmp(y.high)
+            if c2 is .Equal {
+                let c3 = x.face.cmp(y.face)
+                if c3 is .Equal { x.face_edge.cmp(y.face_edge) } else { c3 }
+            } else { c2 }
+        } else { c }
+    }
+    let out: Vec<u32> = Vec.with_capacity(nf * 3u64)
+    for _ in 0..(nf * 3u64) { out.push(0u32) }
+    let num_edges: u32 = 0u32
+    let i: u64 = 0u64
+    while i < map.len() {
+        let ei = map[i]
+        if ei.face == -1 {
+            i += 1u64
+            continue
+        }
+        // Find neighbor with opposite orientation, else same orientation.
+        let j = i + 1u64
+        let found = false
+        while j < map.len() && map[j].low == ei.low && map[j].high == ei.high {
+            if ei.face_edge * map[j].face_edge < 0 && map[j].face != -1 {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            j = i + 1u64
+            while j < map.len() && map[j].low == ei.low && map[j].high == ei.high {
+                if map[j].face != -1 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+        let fe_i = ei.face_edge
+        let slot_i = (fe_i.abs() - 1i64).to_u64()
+        out[(ei.face.to_u64()) * 3u64 + slot_i] = num_edges
+        if found {
+            let ej = map[j]
+            let slot_j = (ej.face_edge.abs() - 1i64).to_u64()
+            out[(ej.face.to_u64()) * 3u64 + slot_j] = num_edges
+            map[j].face = -1
+        }
+        num_edges += 1u32
+        i += 1u64
+    }
+    (out, num_edges)
+}
+
+/// Compact face-edge id builder for meshes with < 2^20 vertices and < 2^21
+/// faces: packs (low, high, face, face_edge) into one u64 per face edge
+/// (8 bytes instead of 24) and sorts the u64 keys.
+priv fn its_face_edge_ids_packed(mesh: TriangleMesh) -> (Vec<u32>, u32) {
+    let nf = mesh.triangle_count()
+    let map: Vec<u64> = Vec.with_capacity(nf * 3u64)
+    for f in 0..nf {
+        let base = f * 3u64
+        for i in 0..3u64 {
+            let low0 = mesh.indices[base + i]
+            let high0 = mesh.indices[base + (i + 1u64) % 3u64]
+            let fe = (i + 1u64).to_i64()
+            let low = if low0 > high0 { high0 } else { low0 }
+            let high = if low0 > high0 { low0 } else { high0 }
+            let fe_code = if low0 > high0 { (3i64 - fe) } else { (fe + 3i64) }
+            let key = (low.to_u64() << 44u64) | (high.to_u64() << 24u64) | (f << 3u64) | fe_code.to_u64()
+            map.push(key)
+        }
+    }
+    map.sort()
+    let out: Vec<u32> = Vec.with_capacity(nf * 3u64)
+    for _ in 0..(nf * 3u64) { out.push(0u32) }
+    let num_edges: u32 = 0u32
+    let sentinel: u64 = 0x1FFFFFu64
+    let sentinel_mask: u64 = 0x1FFFFFu64 << 3u64
+    let i: u64 = 0u64
+    while i < map.len() {
+        let key = map[i]
+        let face = (key >> 3u64) & 0x1FFFFFu64
+        if face == sentinel {
+            i += 1u64
+            continue
+        }
+        let fe = (key & 7u64).to_i64() - 3i64
+        let lh = key >> 24u64
+        let j0 = i + 1u64
+        let j = j0
+        let found = false
+        while j < map.len() && (map[j] >> 24u64) == lh {
+            let fj = (map[j] >> 3u64) & 0x1FFFFFu64
+            if fj != sentinel {
+                let fej = (map[j] & 7u64).to_i64() - 3i64
+                if fe * fej < 0i64 {
+                    found = true
+                    break
+                }
+            }
+            j += 1u64
+        }
+        if !found {
+            j = j0
+            while j < map.len() && (map[j] >> 24u64) == lh {
+                let fj = (map[j] >> 3u64) & 0x1FFFFFu64
+                if fj != sentinel {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+        let slot_i = (fe.abs() - 1i64).to_u64()
+        out[face * 3u64 + slot_i] = num_edges
+        if found {
+            let keyj = map[j]
+            let facej = (keyj >> 3u64) & 0x1FFFFFu64
+            let fej = (keyj & 7u64).to_i64() - 3i64
+            let slot_j = (fej.abs() - 1i64).to_u64()
+            out[facej * 3u64 + slot_j] = num_edges
+            map[j] = (keyj & (0xFFFFFFFFFFFFFFFFu64 ^ sentinel_mask)) | sentinel_mask
+        }
+        num_edges += 1u32
+        i += 1u64
+    }
+    (out, num_edges)
+}
+
+// ---------------------------------------------------------------------------
+// slice_facet
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct IntersectionPoint {
+    x: f64
+    y: f64
+    point_id: i64
+    edge_id: i64
+}
+
+/// Round to the 1e-6 mm coord_t grid like libslic3r (floor(x + 0.5)).
+priv fn round_coord(x: f64) -> f64 {
+    (x * 1.0e6 + 0.5).floor() / 1.0e6
+}
+
+/// Slice one triangle at `slice_z`. Returns Some(line) when the facet is
+/// sliced (FacetSliceType::Slicing), None otherwise (NoSlice / Cutting).
+pub fn slice_facet(slice_z: f64, vertices: [Vec3], indices: [u32], edge_ids: [u32], idx_vertex_lowest: u64, horizontal: bool) -> Option<IntersectionLine> {
+    let points: Vec<IntersectionPoint> = []
+    let num_points: u64 = 0u64
+    let point_on_layer: i64 = -1i64
+    for j in 0..3u64 {
+        let k = (idx_vertex_lowest + j) % 3u64
+        let l = (k + 1u64) % 3u64
+        let edge_id = edge_ids[k].to_i64()
+        let ka = k
+        let kb = l
+        let kc = (k + 2u64) % 3u64
+        let a_id = indices[ka].to_i64()
+        let b_id = indices[kb].to_i64()
+        let az = vertices[ka].z
+        let bz = vertices[kb].z
+        if az == slice_z && bz == slice_z {
+            let v0 = vertices[0]
+            let v1 = vertices[1]
+            let v2 = vertices[2]
+            let slicing = true
+            let edge_type = FacetEdgeType.General
+            if horizontal {
+                edge_type = .Horizontal
+                slicing = false
+                let normal = (v1.x - v0.x) * (v2.y - v1.y) - (v1.y - v0.y) * (v2.x - v1.x)
+                if normal < 0.0 {
+                    let t = ka
+                    ka = kb
+                    kb = t
+                    let tid = a_id
+                    a_id = b_id
+                    b_id = tid
+                }
+            } else {
+                let third_below = vertices[kc].z < slice_z
+                slicing = third_below
+                if third_below {
+                    edge_type = .Top
+                    let t = ka
+                    ka = kb
+                    kb = t
+                    let tid = a_id
+                    a_id = b_id
+                    b_id = tid
+                } else {
+                    edge_type = .Bottom
+                }
+            }
+            if !slicing { return .None }
+            let a = vertices[ka]
+            let b = vertices[kb]
+            return .Some(IntersectionLine {
+                a: orca.core.Point.new(a.x, a.y),
+                b: orca.core.Point.new(b.x, b.y),
+                a_id: a_id,
+                b_id: b_id,
+                edge_a_id: -1i64,
+                edge_b_id: -1i64,
+                edge_type: edge_type,
+                flags: 0u32,
+            })
+        }
+        if az == slice_z {
+            if point_on_layer < 0 || points[point_on_layer.to_u64()].point_id != a_id {
+                point_on_layer = num_points.to_i64()
+                points.push(IntersectionPoint { x: vertices[ka].x, y: vertices[ka].y, point_id: a_id, edge_id: -1i64 })
+                num_points += 1u64
+            }
+        } else if bz == slice_z {
+            if point_on_layer < 0 || points[point_on_layer.to_u64()].point_id != b_id {
+                point_on_layer = num_points.to_i64()
+                points.push(IntersectionPoint { x: vertices[kb].x, y: vertices[kb].y, point_id: b_id, edge_id: -1i64 })
+                num_points += 1u64
+            }
+        } else if (az < slice_z && bz > slice_z) || (bz < slice_z && az > slice_z) {
+            if a_id > b_id {
+                let t = ka
+                ka = kb
+                kb = t
+                let tid = a_id
+                a_id = b_id
+                b_id = tid
+            }
+            let a = vertices[ka]
+            let b = vertices[kb]
+            let t = (slice_z - b.z) / (a.z - b.z)
+            if t <= 0.0 {
+                if point_on_layer < 0 || points[point_on_layer.to_u64()].point_id != a_id {
+                    point_on_layer = num_points.to_i64()
+                    points.push(IntersectionPoint { x: a.x, y: a.y, point_id: a_id, edge_id: -1i64 })
+                    num_points += 1u64
+                }
+            } else if t >= 1.0 {
+                if point_on_layer < 0 || points[point_on_layer.to_u64()].point_id != b_id {
+                    point_on_layer = num_points.to_i64()
+                    points.push(IntersectionPoint { x: b.x, y: b.y, point_id: b_id, edge_id: -1i64 })
+                    num_points += 1u64
+                }
+            } else {
+                let px = round_coord(b.x + (a.x - b.x) * t)
+                let py = round_coord(b.y + (a.y - b.y) * t)
+                points.push(IntersectionPoint { x: px, y: py, point_id: -1i64, edge_id: edge_id })
+                num_points += 1u64
+            }
+        }
+    }
+    if num_points == 2u64 {
+        let p1 = points[1]
+        let p0 = points[0]
+        return .Some(IntersectionLine {
+            a: orca.core.Point.new(p1.x, p1.y),
+            b: orca.core.Point.new(p0.x, p0.y),
+            a_id: p1.point_id,
+            b_id: p0.point_id,
+            edge_a_id: p1.edge_id,
+            edge_b_id: p0.edge_id,
+            edge_type: .General,
+            flags: 0u32,
+        })
+    }
+    .None
+}
+
+priv fn compare_lines(l: IntersectionLine, r: IntersectionLine) -> std.Ordering {
+    let c = l.edge_a_id.cmp(r.edge_a_id)
+    if c is .Equal {
+        let c1 = l.edge_b_id.cmp(r.edge_b_id)
+        if c1 is .Equal {
+            let c2 = l.a_id.cmp(r.a_id)
+            if c2 is .Equal {
+                let c3 = l.b_id.cmp(r.b_id)
+                if c3 is .Equal {
+                    let c4 = l.a.x.cmp(r.a.x)
+                    if c4 is .Equal {
+                        let c5 = l.a.y.cmp(r.a.y)
+                        if c5 is .Equal {
+                            let c6 = l.b.x.cmp(r.b.x)
+                            if c6 is .Equal {
+                                let c7 = l.b.y.cmp(r.b.y)
+                                if c7 is .Equal {
+                                    let c8 = edge_type_rank(l.edge_type).cmp(edge_type_rank(r.edge_type))
+                                    if c8 is .Equal { l.flags.cmp(r.flags) } else { c8 }
+                                } else { c7 }
+                            } else { c6 }
+                        } else { c5 }
+                    } else { c4 }
+                } else { c3 }
+            } else { c2 }
+        } else { c1 }
+    } else { c }
+}
+
+/// Slice all triangles at the given (f32-rounded) Z heights, returning the
+/// canonically sorted intersection lines per layer.
+pub fn slice_make_lines(mesh: TriangleMesh, zs: [f64]) -> Vec<Vec<IntersectionLine>> {
+    let lines: Vec<Vec<IntersectionLine>> = []
+    for _ in 0..zs.len() { lines.push([]) }
+    let (face_edge_ids, _num_edges) = its_face_edge_ids(mesh)
+    let nf = mesh.triangle_count()
+    for f in 0..nf {
+        let base = f * 3u64
+        let i0 = mesh.indices[base].to_u64()
+        let i1 = mesh.indices[base + 1u64].to_u64()
+        let i2 = mesh.indices[base + 2u64].to_u64()
+        let v0 = mesh.vertices[i0]
+        let v1 = mesh.vertices[i1]
+        let v2 = mesh.vertices[i2]
+        let min_z = v0.z.min(v1.z).min(v2.z)
+        let max_z = v0.z.max(v1.z).max(v2.z)
+        if min_z == max_z { continue }
+        let idx_lowest: u64 = if v1.z == min_z { 1u64 } else if v2.z == min_z { 2u64 } else { 0u64 }
+        let verts: Vec<Vec3> = [v0, v1, v2]
+        let inds: Vec<u32> = [mesh.indices[base], mesh.indices[base + 1u64], mesh.indices[base + 2u64]]
+        let eids: Vec<u32> = [face_edge_ids[base], face_edge_ids[base + 1u64], face_edge_ids[base + 2u64]]
+        for li in 0..zs.len() {
+            let z = zs[li]
+            if z < min_z || z > max_z { continue }
+            match slice_facet(z, verts, inds, eids, idx_lowest, false) {
+                .Some(il) => lines[li].push(il)
+                .None => {}
+            }
+        }
+    }
+    for li in 0..lines.len() {
+        lines[li].sort_by { l, r => compare_lines(l, r) }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Chaining
+// ---------------------------------------------------------------------------
+
+pub struct OpenPolyline {
+    pub start_point_id: i64
+    pub start_edge_id: i64
+    pub end_point_id: i64
+    pub end_edge_id: i64
+    pub points: Vec<orca.core.Point>
+    pub length: f64
+    pub consumed: bool
+}
+
+priv fn lower_bound_edge(by_edge: [u64], lines: [IntersectionLine], key: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = by_edge.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if lines[by_edge[mid]].edge_a_id < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn lower_bound_vertex(by_vertex: [u64], lines: [IntersectionLine], key: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = by_vertex.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if lines[by_vertex[mid]].a_id < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Connect sliced triangle segments into closed loops and open polylines
+/// following triangle connectivity (edge_a_id -> edge_b_id, a_id -> b_id).
+pub fn chain_lines_by_triangle_connectivity(mut lines: Vec<IntersectionLine>, mut loops: Vec<Vec<orca.core.Point>>, mut open: Vec<OpenPolyline>) {
+    let by_edge: Vec<u64> = []
+    let by_vertex: Vec<u64> = []
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.is_skipped() { continue }
+        if l.edge_a_id != -1i64 { by_edge.push(i) }
+        if l.a_id != -1i64 { by_vertex.push(i) }
+    }
+    by_edge.sort_by { x, y => lines[x].edge_a_id.cmp(lines[y].edge_a_id) }
+    by_vertex.sort_by { x, y => lines[x].a_id.cmp(lines[y].a_id) }
+    let seed: u64 = 0u64
+    while seed < lines.len() {
+        let first_idx: i64 = -1i64
+        while seed < lines.len() {
+            if lines[seed].is_seed_candidate() {
+                first_idx = seed.to_i64()
+                seed += 1u64
+                break
+            }
+            seed += 1u64
+        }
+        if first_idx < 0 { break }
+        let fi = first_idx.to_u64()
+        lines[fi].flags |= FLAG_SKIP
+        let first_line = lines[fi]
+        let loop_pts: Vec<orca.core.Point> = [first_line.a]
+        let last_idx: u64 = fi
+        loop {
+            let last_line = lines[last_idx]
+            let next_idx: i64 = -1i64
+            if last_line.edge_b_id != -1i64 {
+                let lo = lower_bound_edge(by_edge, lines, last_line.edge_b_id)
+                let k = lo
+                while k < by_edge.len() {
+                    let cand = by_edge[k]
+                    if lines[cand].edge_a_id != last_line.edge_b_id { break }
+                    if !lines[cand].is_skipped() {
+                        next_idx = cand.to_i64()
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            if next_idx < 0 && last_line.b_id != -1i64 {
+                let lo = lower_bound_vertex(by_vertex, lines, last_line.b_id)
+                let k = lo
+                while k < by_vertex.len() {
+                    let cand = by_vertex[k]
+                    if lines[cand].a_id != last_line.b_id { break }
+                    if !lines[cand].is_skipped() {
+                        next_idx = cand.to_i64()
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            if next_idx < 0 {
+                let closed = (first_line.edge_a_id != -1i64 && first_line.edge_a_id == last_line.edge_b_id) ||
+                    (first_line.a_id != -1i64 && first_line.a_id == last_line.b_id)
+                if closed {
+                    loops.push(loop_pts)
+                } else {
+                    loop_pts.push(last_line.b)
+                    open.push(OpenPolyline {
+                        start_point_id: first_line.a_id,
+                        start_edge_id: first_line.edge_a_id,
+                        end_point_id: last_line.b_id,
+                        end_edge_id: last_line.edge_b_id,
+                        points: loop_pts,
+                        length: polyline_length(loop_pts),
+                        consumed: false,
+                    })
+                }
+                break
+            }
+            let ni = next_idx.to_u64()
+            let next_line = lines[ni]
+            loop_pts.push(next_line.a)
+            lines[ni].flags |= FLAG_SKIP
+            last_idx = ni
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct OpenPolylineEnd {
+    poly: u64
+    start: bool
+}
+
+priv fn ope_id(open: [OpenPolyline], e: OpenPolylineEnd) -> i64 {
+    let p = open[e.poly]
+    let pid = if e.start { p.start_point_id } else { p.end_point_id }
+    let eid = if e.start { p.start_edge_id } else { p.end_edge_id }
+    if pid >= 0 { pid } else { -eid }
+}
+
+priv fn find_ope(open: [OpenPolyline], by_id: [OpenPolylineEnd], e: OpenPolylineEnd) -> u64 {
+    for k in 0..by_id.len() {
+        let x = by_id[k]
+        if x.poly == e.poly && x.start == e.start { return k }
+    }
+    0u64
+}
+
+/// Connect open polylines across shared triangle edges/vertices exactly.
+pub fn chain_open_polylines_exact(mut open: Vec<OpenPolyline>, mut loops: Vec<Vec<orca.core.Point>>, try_connect_reversed: bool) {
+    let by_id: Vec<OpenPolylineEnd> = []
+    for i in 0..open.len() {
+        let p = open[i]
+        if p.start_point_id != -1i64 || p.start_edge_id != -1i64 {
+            by_id.push(OpenPolylineEnd { poly: i, start: true })
+        }
+        if try_connect_reversed && (p.end_point_id != -1i64 || p.end_edge_id != -1i64) {
+            by_id.push(OpenPolylineEnd { poly: i, start: false })
+        }
+    }
+    by_id.sort_by { x, y => ope_id(open, x).cmp(ope_id(open, y)) }
+    let sorted: Vec<u64> = []
+    for i in 0..open.len() {
+        if !open[i].consumed { sorted.push(i) }
+    }
+    sorted.sort_by { x, y => open[y].length.cmp(open[x].length) }
+    for si in 0..sorted.len() {
+        let oi = sorted[si]
+        if open[oi].consumed { continue }
+        open[oi].consumed = true
+        let end = OpenPolylineEnd { poly: oi, start: false }
+        loop {
+            let end_id = ope_id(open, end)
+            let next_pos: i64 = -1i64
+            for k in 0..by_id.len() {
+                let e = by_id[k]
+                if ope_id(open, e) == end_id && !open[e.poly].consumed {
+                    next_pos = k.to_i64()
+                    break
+                }
+            }
+            if next_pos < 0 {
+                open[oi].consumed = false
+                break
+            }
+            let np = next_pos.to_u64()
+            let ne = by_id[np]
+            let npi = ne.poly
+            let npts = open[npi].points.clone()
+            if ne.start {
+                for k in 1..npts.len() { open[oi].points.push(npts[k]) }
+            } else {
+                let m = npts.len()
+                for k in 1..m { open[oi].points.push(npts[m - 1u64 - k]) }
+            }
+            open[oi].length += open[npi].length
+            open[npi].points.clear()
+            open[npi].length = 0.0
+            open[npi].consumed = true
+            if try_connect_reversed {
+                let it_end = find_ope(open, by_id, end)
+                let opp = OpenPolylineEnd { poly: npi, start: !ne.start }
+                let it_next_end = find_ope(open, by_id, opp)
+                let old_opl_pid = open[oi].end_point_id
+                let old_opl_eid = open[oi].end_edge_id
+                let old_opp_pid = if opp.start { open[npi].start_point_id } else { open[npi].end_point_id }
+                let old_opp_eid = if opp.start { open[npi].start_edge_id } else { open[npi].end_edge_id }
+                open[oi].end_point_id = old_opp_pid
+                open[oi].end_edge_id = old_opp_eid
+                if opp.start {
+                    open[npi].start_point_id = old_opl_pid
+                    open[npi].start_edge_id = old_opl_eid
+                } else {
+                    open[npi].end_point_id = old_opl_pid
+                    open[npi].end_edge_id = old_opl_eid
+                }
+                let tmp = by_id[it_end]
+                by_id[it_end] = by_id[it_next_end]
+                by_id[it_next_end] = tmp
+            }
+            let closed = (open[oi].start_edge_id != -1i64 && open[oi].start_edge_id == open[oi].end_edge_id) ||
+                (open[oi].start_point_id != -1i64 && open[oi].start_point_id == open[oi].end_point_id)
+            if closed {
+                let plen = open[oi].points.len()
+                if plen > 0u64 { open[oi].points.truncate(plen - 1u64) }
+                if open[oi].points.len() >= 3u64 {
+                    if try_connect_reversed && ring_signed_area(open[oi].points) < 0.0 {
+                        ring_reverse(mut open[oi].points)
+                    }
+                    loops.push(open[oi].points.clone())
+                }
+                open[oi].points.clear()
+                break
+            }
+        }
+    }
+}
+
+priv fn pt_dist2(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+/// Connect open polylines across shared triangle edges/vertices, closing gaps
+/// up to `max_gap` mm (with the short-loop heuristic of libslic3r).
+pub fn chain_open_polylines_close_gaps(mut open: Vec<OpenPolyline>, mut loops: Vec<Vec<orca.core.Point>>, max_gap: f64, try_connect_reversed: bool) {
+    let sorted: Vec<u64> = []
+    for i in 0..open.len() {
+        if !open[i].consumed {
+            open[i].length = polyline_length(open[i].points)
+            sorted.push(i)
+        }
+    }
+    sorted.sort_by { x, y => open[y].length.cmp(open[x].length) }
+    let max_gap2 = max_gap * max_gap
+    for si in 0..sorted.len() {
+        let oi = sorted[si]
+        if open[oi].consumed { continue }
+        open[oi].consumed = true
+        let n_joined: u64 = 1u64
+        loop {
+            let back = open[oi].points[open[oi].points.len() - 1u64]
+            let best_poly: i64 = -1i64
+            let best_start = false
+            let best_d2 = max_gap2
+            for j in 0..open.len() {
+                if open[j].consumed { continue }
+                if open[j].points.len() == 0u64 { continue }
+                let sp = open[j].points[0]
+                let d2 = pt_dist2(back, sp)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_poly = j.to_i64()
+                    best_start = true
+                }
+                if try_connect_reversed {
+                    let ep = open[j].points[open[j].points.len() - 1u64]
+                    let d2e = pt_dist2(back, ep)
+                    if d2e < best_d2 {
+                        best_d2 = d2e
+                        best_poly = j.to_i64()
+                        best_start = false
+                    }
+                }
+            }
+            let next_start = best_poly >= 0
+            let front = open[oi].points[0]
+            let closing_d2 = pt_dist2(back, front)
+            let loop_closed = closing_d2 < max_gap2
+            if next_start && loop_closed && closing_d2 < best_d2 {
+                loop_closed = closing_d2.sqrt() < 0.3 * polyline_length(open[oi].points)
+            }
+            if loop_closed {
+                if closing_d2 == 0.0 {
+                    let plen = open[oi].points.len()
+                    if plen > 0u64 { open[oi].points.truncate(plen - 1u64) }
+                }
+                if open[oi].points.len() >= 3u64 {
+                    if try_connect_reversed && n_joined > 1u64 && ring_signed_area(open[oi].points) < 0.0 {
+                        ring_reverse(mut open[oi].points)
+                    }
+                    loops.push(open[oi].points.clone())
+                }
+                open[oi].points.clear()
+                open[oi].consumed = true
+                break
+            }
+            if !next_start {
+                open[oi].consumed = false
+                break
+            }
+            let nj = best_poly.to_u64()
+            let npts = open[nj].points.clone()
+            if best_start {
+                let k: u64 = 0u64
+                if npts[0].x == back.x && npts[0].y == back.y { k = 1u64 }
+                while k < npts.len() {
+                    open[oi].points.push(npts[k])
+                    k += 1u64
+                }
+            } else {
+                let m = npts.len()
+                let k: u64 = 0u64
+                if npts[m - 1u64].x == back.x && npts[m - 1u64].y == back.y { k = 1u64 }
+                while k < m {
+                    open[oi].points.push(npts[m - 1u64 - k])
+                    k += 1u64
+                }
+            }
+            n_joined += 1u64
+            open[nj].points.clear()
+            open[nj].consumed = true
+        }
+    }
+}
+
+/// Chain intersection lines into closed loops (make_loops in TriangleMeshSlicer.cpp).
+pub fn make_loops(mut lines: Vec<IntersectionLine>) -> Vec<Vec<orca.core.Point>> {
+    let loops: Vec<Vec<orca.core.Point>> = []
+    let open: Vec<OpenPolyline> = []
+    chain_lines_by_triangle_connectivity(mut lines, mut loops, mut open)
+    chain_open_polylines_exact(mut open, mut loops, false)
+    chain_open_polylines_exact(mut open, mut loops, true)
+    let max_gap = 2.0
+    chain_open_polylines_close_gaps(mut open, mut loops, max_gap, false)
+    chain_open_polylines_close_gaps(mut open, mut loops, max_gap, true)
+    loops
+}
+
+// ---------------------------------------------------------------------------
+// make_expolygons / slice_mesh / slice_mesh_ex
+// ---------------------------------------------------------------------------
+
+/// Union loops with `fill_type`, then apply the closing/extra offset
+/// (make_expolygons in TriangleMeshSlicer.cpp).
+pub fn make_expolygons(loops: Vec<orca.geom.Polygon>, closing_radius: f64, extra_offset: f64, fill_type: FillRule) -> Vec<orca.geom.ExPolygon> {
+    let offset_out = 0.0
+    let offset_in = 0.0
+    if closing_radius >= extra_offset {
+        offset_out = closing_radius
+        offset_in = -(closing_radius - extra_offset)
+    } else {
+        offset_out = extra_offset
+        offset_in = 0.0
+    }
+    let u = union_polygons(loops, fill_type)
+    if offset_out > 0.0 && offset_in < 0.0 {
+        offset2_ex(u, offset_out, offset_in)
+    } else if offset_out > 0.0 {
+        offset_ex(u, offset_out)
+    } else if offset_in < 0.0 {
+        offset_ex(u, offset_in)
+    } else {
+        u
+    }
+}
+
+/// Slice a mesh at Z heights into per-layer polygons (slice_mesh).
+pub fn slice_mesh(mesh: TriangleMesh, zs: [f64]) -> Vec<Vec<orca.geom.Polygon>> {
+    let nl = zs.len()
+    let face_index = layer_face_index(mesh, zs)
+    let (face_edge_ids, _num_edges) = its_face_edge_ids(mesh)
+    let layers: Vec<Vec<orca.geom.Polygon>> = []
+    for li in 0..nl {
+        let z = zs[li]
+        let lines: Vec<IntersectionLine> = []
+        let tris = face_index[li]
+        for ti in 0..tris.len() {
+            let f = tris[ti].to_u64()
+            let base = f * 3u64
+            let i0 = mesh.indices[base].to_u64()
+            let i1 = mesh.indices[base + 1u64].to_u64()
+            let i2 = mesh.indices[base + 2u64].to_u64()
+            let v0 = mesh.vertices[i0]
+            let v1 = mesh.vertices[i1]
+            let v2 = mesh.vertices[i2]
+            let min_z = v0.z.min(v1.z).min(v2.z)
+            let idx_lowest: u64 = if v1.z == min_z { 1u64 } else if v2.z == min_z { 2u64 } else { 0u64 }
+            let verts: Vec<Vec3> = [v0, v1, v2]
+            let inds: Vec<u32> = [mesh.indices[base], mesh.indices[base + 1u64], mesh.indices[base + 2u64]]
+            let eids: Vec<u32> = [face_edge_ids[base], face_edge_ids[base + 1u64], face_edge_ids[base + 2u64]]
+            match slice_facet(z, verts, inds, eids, idx_lowest, false) {
+                .Some(il) => lines.push(il)
+                .None => {}
+            }
+        }
+        lines.sort_by { l, r => compare_lines(l, r) }
+        let loops = make_loops(mut lines)
+        let polys: Vec<orca.geom.Polygon> = []
+        for l in move loops { polys.push(orca.geom.Polygon { points: l }) }
+        layers.push(polys)
+    }
+    layers
+}
+
+/// Per-layer face index: for each slice z, the faces whose z-range covers it,
+/// in face order (same order as slice_make_lines pushes them).
+priv fn layer_face_index(mesh: TriangleMesh, zs: [f64]) -> Vec<Vec<u32>> {
+    let nl = zs.len()
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..nl { out.push([]) }
+    let nf = mesh.triangle_count()
+    let sorted = true
+    for li in 1..nl { if zs[li] < zs[li - 1u64] { sorted = false } }
+    if sorted {
+        for f in 0..nf {
+            let base = f * 3u64
+            let v0 = mesh.vertices[mesh.indices[base].to_u64()]
+            let v1 = mesh.vertices[mesh.indices[base + 1u64].to_u64()]
+            let v2 = mesh.vertices[mesh.indices[base + 2u64].to_u64()]
+            let min_z = v0.z.min(v1.z).min(v2.z)
+            let max_z = v0.z.max(v1.z).max(v2.z)
+            if min_z == max_z { continue }
+            let lo: u64 = 0u64
+            let hi: u64 = nl
+            while lo < hi {
+                let mid = (lo + hi) / 2u64
+                if zs[mid] < min_z { lo = mid + 1u64 } else { hi = mid }
+            }
+            let li = lo
+            while li < nl && zs[li] <= max_z {
+                out[li].push(f.to_u32())
+                li += 1u64
+            }
+        }
+    } else {
+        for f in 0..nf {
+            let base = f * 3u64
+            let v0 = mesh.vertices[mesh.indices[base].to_u64()]
+            let v1 = mesh.vertices[mesh.indices[base + 1u64].to_u64()]
+            let v2 = mesh.vertices[mesh.indices[base + 2u64].to_u64()]
+            let min_z = v0.z.min(v1.z).min(v2.z)
+            let max_z = v0.z.max(v1.z).max(v2.z)
+            if min_z == max_z { continue }
+            for li in 0..nl {
+                if zs[li] >= min_z && zs[li] <= max_z { out[li].push(f.to_u32()) }
+            }
+        }
+    }
+    out
+}
+
+/// Slice a mesh into per-layer ExPolygons (slice_mesh_ex), applying the
+/// closing radius, extra offset, fill rule and optional simplification.
+pub fn slice_mesh_ex(mesh: TriangleMesh, zs: [f64], closing_radius: f64, extra_offset: f64, fill_type: FillRule, resolution: f64) -> Vec<Vec<orca.geom.ExPolygon>> {
+    let layers_p = slice_mesh(mesh, zs)
+    let layers: Vec<Vec<orca.geom.ExPolygon>> = []
+    for lp in move layers_p {
+        let exs = make_expolygons(lp, closing_radius, extra_offset, fill_type)
+        if resolution != 0.0 {
+            let simp: Vec<orca.geom.ExPolygon> = []
+            for e in move exs {
+                let parts = expoly_simplify(e, resolution)
+                for p in move parts { simp.push(p) }
+            }
+            layers.push(simp)
+        } else {
+            layers.push(exs)
+        }
+    }
+    layers
+}
+
+/// Round a Z height to f32 precision, matching libslic3r's `std::vector<float> zs`.
+pub fn f32_round(z: f64) -> f64 {
+    z.to_f32().to_f64()
+}

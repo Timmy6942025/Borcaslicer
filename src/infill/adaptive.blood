@@ -1,0 +1,51 @@
+/// Adaptive cubic and support cubic infill (FillAdaptive.cpp).
+/// Simplified: cubic lines at the base density plus a densified cubic band
+/// near the surface boundary (the octree densification is approximated by a
+/// boundary band, since the mesh octree lives in the slice seam).
+namespace orca.infill
+
+pub fn fill_adaptive_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let dx = std.f64.sqrt(0.5) * job.z
+    let sweeps: Vec<(f64, f64)> = [(0.0, dx), (PI / 3.0, -dx), (2.0 * PI / 3.0, dx)]
+    let base = fill_surface_by_multilines(ex, job, sweeps.clone(), 0.0)
+    for p in move base { out.push(move p) }
+    // Densified band near the boundary: cubic at 3x density clipped to the band.
+    let band_outer = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    let band_inner = offset_expolygon(ex, job.overlap - 0.5 * job.spacing - 2.0 * job.spacing)
+    let band = diff_expolygons(band_outer, band_inner)
+    if band.len() > 0 {
+        let j2 = FillJob { density: job.density * 3.0, ..job.clone() }
+        let dense = fill_surface_by_multilines(ex, j2, sweeps, 0.0)
+        for e in band {
+            let clipped = clip_polylines_to_expolygon(dense, e)
+            for p in move clipped { out.push(move p) }
+        }
+    }
+    out
+}
+
+pub fn fill_support_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_adaptive_cubic(ex, job)
+}
+
+test "adaptive cubic fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_ADAPTIVE_CUBIC
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_ADAPTIVE_CUBIC, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 100.0
+}

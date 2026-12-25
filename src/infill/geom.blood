@@ -1,0 +1,1179 @@
+/// 2D geometry helpers for the infill seam: polylines, rings, expolygons,
+/// clipping, offsetting and polygon booleans (planar arrangement).
+/// Coordinates are unscaled millimetres (f64); the C++ port uses scaled
+/// integer coordinates, which is equivalent up to rounding.
+namespace orca.infill
+
+pub fn pt(x: f64, y: f64) -> orca.core.Point {
+    orca.core.Point { x: x, y: y }
+}
+
+pub fn dist(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    std.f64.hypot(a.x - b.x, a.y - b.y)
+}
+
+pub fn dist2(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+pub fn rot_point(p: orca.core.Point, angle: f64) -> orca.core.Point {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    pt(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+
+pub fn rot_point_about(p: orca.core.Point, angle: f64, center: orca.core.Point) -> orca.core.Point {
+    let q = rot_point(pt(p.x - center.x, p.y - center.y), angle)
+    pt(q.x + center.x, q.y + center.y)
+}
+
+pub fn rotate_points(move pts: Vec<orca.core.Point>, angle: f64) -> Vec<orca.core.Point> {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    for p in mut pts {
+        let x = p.x * c - p.y * s
+        let y = p.x * s + p.y * c
+        p.x = x
+        p.y = y
+    }
+    pts
+}
+
+pub fn rotate_points_about(move pts: Vec<orca.core.Point>, angle: f64, center: orca.core.Point) -> Vec<orca.core.Point> {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    for p in mut pts {
+        let dx = p.x - center.x
+        let dy = p.y - center.y
+        p.x = dx * c - dy * s + center.x
+        p.y = dx * s + dy * c + center.y
+    }
+    pts
+}
+
+pub fn translate_points(move pts: Vec<orca.core.Point>, dx: f64, dy: f64) -> Vec<orca.core.Point> {
+    for p in mut pts {
+        p.x += dx
+        p.y += dy
+    }
+    pts
+}
+
+pub fn ring_signed_area(pts: [orca.core.Point]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        acc += a.x * b.y - a.y * b.x
+    }
+    acc * 0.5
+}
+
+pub fn ring_area(pts: [orca.core.Point]) -> f64 {
+    let a = ring_signed_area(pts)
+    if a < 0.0 { -a } else { a }
+}
+
+pub fn ring_is_ccw(pts: [orca.core.Point]) -> bool {
+    ring_signed_area(pts) > 0.0
+}
+
+pub fn ring_bbox(pts: [orca.core.Point]) -> orca.core.BBox {
+    if pts.len() == 0 {
+        return orca.core.BBox { min: pt(0.0, 0.0), max: pt(0.0, 0.0) }
+    }
+    let min_x = pts[0].x
+    let min_y = pts[0].y
+    let max_x = pts[0].x
+    let max_y = pts[0].y
+    for p in pts {
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+    }
+    orca.core.BBox { min: pt(min_x, min_y), max: pt(max_x, max_y) }
+}
+
+pub fn bbox_merge(a: orca.core.BBox, b: orca.core.BBox) -> orca.core.BBox {
+    let min_x = if a.min.x < b.min.x { a.min.x } else { b.min.x }
+    let min_y = if a.min.y < b.min.y { a.min.y } else { b.min.y }
+    let max_x = if a.max.x > b.max.x { a.max.x } else { b.max.x }
+    let max_y = if a.max.y > b.max.y { a.max.y } else { b.max.y }
+    orca.core.BBox { min: pt(min_x, min_y), max: pt(max_x, max_y) }
+}
+
+pub fn bbox_merge_point(a: orca.core.BBox, p: orca.core.Point) -> orca.core.BBox {
+    let min_x = if a.min.x < p.x { a.min.x } else { p.x }
+    let min_y = if a.min.y < p.y { a.min.y } else { p.y }
+    let max_x = if a.max.x > p.x { a.max.x } else { p.x }
+    let max_y = if a.max.y > p.y { a.max.y } else { p.y }
+    orca.core.BBox { min: pt(min_x, min_y), max: pt(max_x, max_y) }
+}
+
+pub fn bbox_center(b: orca.core.BBox) -> orca.core.Point {
+    pt((b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5)
+}
+
+pub fn bbox_inflate(b: orca.core.BBox, d: f64) -> orca.core.BBox {
+    orca.core.BBox { min: pt(b.min.x - d, b.min.y - d), max: pt(b.max.x + d, b.max.y + d) }
+}
+
+pub fn bbox_contains(b: orca.core.BBox, p: orca.core.Point) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y
+}
+
+/// Ray casting point-in-ring test (even-odd).
+pub fn point_in_ring(p: orca.core.Point, ring: [orca.core.Point]) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[j]
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Even-odd test across a set of rings (contour + holes, or disjoint polygons).
+pub fn point_in_rings_evenodd(p: orca.core.Point, rings: [Polygon]) -> bool {
+    let inside = false
+    for r in rings {
+        if point_in_ring(p, r.points) { inside = !inside }
+    }
+    inside
+}
+
+pub fn point_in_expolygon(p: orca.core.Point, ex: ExPolygon) -> bool {
+    if !point_in_ring(p, ex.contour.points) { return false }
+    for h in ex.holes {
+        if point_in_ring(p, h.points) { return false }
+    }
+    true
+}
+
+pub fn expolygon_rings(ex: ExPolygon) -> Vec<Polygon> {
+    let out: Vec<Polygon> = []
+    out.push(Polygon { points: ex.contour.points.clone() })
+    for h in ex.holes {
+        out.push(Polygon { points: h.points.clone() })
+    }
+    out
+}
+
+/// Distance from point p to segment ab, and the closest point.
+pub fn closest_on_segment(p: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> (f64, orca.core.Point) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 <= 1e-24 { return (dist(p, a), a) }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let q = pt(a.x + dx * tc, a.y + dy * tc)
+    (dist(p, q), q)
+}
+
+pub fn dist_to_ring(p: orca.core.Point, ring: [orca.core.Point]) -> f64 {
+    let n = ring.len()
+    if n == 0 { return 1e30 }
+    if n == 1 { return dist(p, ring[0]) }
+    let best = 1e30
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let (d, _) = closest_on_segment(p, a, b)
+        if d < best { best = d }
+    }
+    best
+}
+
+pub fn dist_to_expolygon_boundary(p: orca.core.Point, ex: ExPolygon) -> f64 {
+    let best = dist_to_ring(p, ex.contour.points)
+    for h in ex.holes {
+        let d = dist_to_ring(p, h.points)
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Intersection of segments ab and cd. Returns (point, t, u) where t is the
+/// parameter along ab and u along cd. Parallel or collinear segments return None.
+pub fn seg_intersect(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point, d: orca.core.Point) -> Option<(orca.core.Point, f64, f64)> {
+    let rx = b.x - a.x
+    let ry = b.y - a.y
+    let sx = d.x - c.x
+    let sy = d.y - c.y
+    let denom = rx * sy - ry * sx
+    if std.f64.abs(denom) < 1e-14 { return .None }
+    let qpx = c.x - a.x
+    let qpy = c.y - a.y
+    let t = (qpx * sy - qpy * sx) / denom
+    let u = (qpx * ry - qpy * rx) / denom
+    if t < -1e-9 || t > 1.0 + 1e-9 || u < -1e-9 || u > 1.0 + 1e-9 { return .None }
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    .Some((pt(a.x + rx * tc, a.y + ry * tc), tc, u))
+}
+
+/// Proper segment intersection test (used by bridge/lightning collision checks).
+pub fn segments_cross(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point, d: orca.core.Point) -> bool {
+    let d1 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    let d2 = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+    let d3 = (d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x)
+    let d4 = (d.x - c.x) * (b.y - c.y) - (d.y - c.y) * (b.x - c.x)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// Align a coordinate down to a grid multiple (C++ align_to_grid).
+pub fn align_to_grid(coord: f64, spacing: f64) -> f64 {
+    if spacing <= 0.0 { return coord }
+    std.f64.floor(coord / spacing) * spacing
+}
+
+pub fn align_to_grid_base(coord: f64, spacing: f64, base: f64) -> f64 {
+    if spacing <= 0.0 { return coord }
+    base + std.f64.floor((coord - base) / spacing) * spacing
+}
+
+pub fn align_point_to_grid(p: orca.core.Point, spacing: orca.core.Point, base: orca.core.Point) -> orca.core.Point {
+    pt(align_to_grid_base(p.x, spacing.x, base.x), align_to_grid_base(p.y, spacing.y, base.y))
+}
+
+/// Douglas-Peucker simplification of an open polyline.
+pub fn simplify_dp(pts: [orca.core.Point], tol: f64) -> Vec<orca.core.Point> {
+    let n = pts.len()
+    if n <= 2 || tol <= 0.0 {
+        let out: Vec<orca.core.Point> = []
+        for p in pts { out.push(p) }
+        return out
+    }
+    let keep: Vec<bool> = []
+    for _ in 0..n { keep.push(false) }
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0, n - 1))
+    while stack.len() > 0 {
+        let seg = stack.pop() ?? (0, 0)
+        let i0 = seg.0
+        let i1 = seg.1
+        if i1 <= i0 + 1 { continue }
+        let a = pts[i0]
+        let b = pts[i1]
+        let mut_best = -1.0
+        let mut_idx = i0
+        for i in (i0 + 1)..i1 {
+            let (d, _) = closest_on_segment(pts[i], a, b)
+            if d > mut_best {
+                mut_best = d
+                mut_idx = i
+            }
+        }
+        if mut_best > tol {
+            keep[mut_idx] = true
+            stack.push((i0, mut_idx))
+            stack.push((mut_idx, i1))
+        }
+    }
+    let out: Vec<orca.core.Point> = []
+    for i in 0..n {
+        if keep[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+/// Clip a polyline against a set of rings using the even-odd rule.
+pub fn clip_polyline_to_rings(pl: Polyline, rings: [Polygon]) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let n = pl.points.len()
+    if n < 2 { return out }
+    let cur = Polyline.new()
+    for si in 0..(n - 1) {
+        let a = pl.points[si]
+        let b = pl.points[si + 1]
+        let ts: Vec<f64> = [0.0, 1.0]
+        for r in rings {
+            let m = r.points.len()
+            if m < 2 { continue }
+            for j in 0..m {
+                let c = r.points[j]
+                let d = r.points[(j + 1) % m]
+                if seg_intersect(a, b, c, d) is .Some(hit) {
+                    let t = hit.1
+                    if t > 1e-9 && t < 1.0 - 1e-9 { ts.push(t) }
+                }
+            }
+        }
+        ts.sort()
+        for k in 0..(ts.len() - 1) {
+            let t0 = ts[k]
+            let t1 = ts[k + 1]
+            if t1 - t0 < 1e-9 { continue }
+            let tm = (t0 + t1) * 0.5
+            let mid = pt(a.x + (b.x - a.x) * tm, a.y + (b.y - a.y) * tm)
+            if point_in_rings_evenodd(mid, rings) {
+                let p0 = pt(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0)
+                let p1 = pt(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1)
+                if cur.points.len() == 0 {
+                    cur.points.push(p0)
+                } else {
+                    let last = cur.points[cur.points.len() - 1]
+                    if dist(last, p0) > 1e-7 {
+                        out.push(cur.clone())
+                        cur.points.clear()
+                        cur.points.push(p0)
+                    }
+                }
+                cur.points.push(p1)
+            } else if cur.points.len() > 0 {
+                out.push(cur.clone())
+                cur.points.clear()
+            }
+        }
+    }
+    if cur.points.len() >= 2 {
+        out.push(cur)
+    }
+    out
+}
+
+pub fn clip_polyline_to_expolygon(pl: Polyline, ex: ExPolygon) -> Vec<Polyline> {
+    let rings = expolygon_rings(ex)
+    clip_polyline_to_rings(pl, rings)
+}
+
+pub fn clip_polylines_to_expolygon(polylines: Vec<Polyline>, ex: ExPolygon) -> Vec<Polyline> {
+    let rings = expolygon_rings(ex)
+    let out: Vec<Polyline> = []
+    for pl in polylines {
+        let parts = clip_polyline_to_rings(pl, rings)
+        for part in move parts { out.push(move part) }
+    }
+    out
+}
+
+pub fn clip_polylines_to_polygons(polylines: Vec<Polyline>, polys: Vec<Polygon>) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    for pl in polylines {
+        let parts = clip_polyline_to_rings(pl, polys)
+        for part in move parts { out.push(move part) }
+    }
+    out
+}
+
+/// Polyline type: an open sequence of points.
+pub struct Polyline {
+    pub points: Vec<orca.core.Point>
+}
+
+pub fn Polyline.new() -> Polyline {
+    Polyline { points: [] }
+}
+
+pub fn Polyline.from_points(move points: Vec<orca.core.Point>) -> Polyline {
+    Polyline { points: points }
+}
+
+pub fn Polyline.len(p: Polyline) -> u64 {
+    p.points.len()
+}
+
+pub fn Polyline.push(mut p: Polyline, q: orca.core.Point) {
+    p.points.push(q)
+}
+
+pub fn Polyline.reverse(mut p: Polyline) {
+    let n = p.points.len()
+    if n < 2 { return }
+    for i in 0..(n / 2) {
+        let j = n - 1 - i
+        let tmp = p.points[i]
+        p.points[i] = p.points[j]
+        p.points[j] = tmp
+    }
+}
+
+pub fn Polyline.translate(mut p: Polyline, dx: f64, dy: f64) {
+    for q in mut p.points {
+        q.x += dx
+        q.y += dy
+    }
+}
+
+pub fn Polyline.rotate(mut p: Polyline, angle: f64) {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    for q in mut p.points {
+        let x = q.x * c - q.y * s
+        let y = q.x * s + q.y * c
+        q.x = x
+        q.y = y
+    }
+}
+
+pub fn Polyline.rotate_about(mut p: Polyline, angle: f64, center: orca.core.Point) {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    for q in mut p.points {
+        let dx = q.x - center.x
+        let dy = q.y - center.y
+        q.x = dx * c - dy * s + center.x
+        q.y = dx * s + dy * c + center.y
+    }
+}
+
+pub fn Polyline.length(p: Polyline) -> f64 {
+    let acc = 0.0
+    let n = p.points.len()
+    if n < 2 { return 0.0 }
+    for i in 1..n {
+        acc += dist(p.points[i - 1], p.points[i])
+    }
+    acc
+}
+
+pub fn Polyline.simplify(mut p: Polyline, tol: f64) {
+    let pts = simplify_dp(p.points, tol)
+    p.points = pts
+}
+
+pub fn Polyline.clip_end(mut p: Polyline, d: f64) {
+    if d <= 0.0 || p.points.len() < 2 { return }
+    let mut_d = d
+    while mut_d > 0.0 && p.points.len() >= 2 {
+        let n = p.points.len()
+        let last = p.points[n - 1]
+        let prev = p.points[n - 2]
+        let seg = dist(last, prev)
+        if seg > mut_d {
+            let t = mut_d / seg
+            p.points[n - 1] = pt(last.x + (prev.x - last.x) * t, last.y + (prev.y - last.y) * t)
+            return
+        }
+        mut_d -= seg
+        p.points.pop() ?? last
+    }
+    if p.points.len() < 2 {
+        p.points.clear()
+    }
+}
+
+pub fn Polyline.append(mut p: Polyline, move other: Polyline) {
+    for q in move other.points {
+        p.points.push(q)
+    }
+}
+
+pub fn Polyline.is_valid(p: Polyline) -> bool {
+    p.points.len() >= 2
+}
+
+pub fn Polyline.first_point(p: Polyline) -> orca.core.Point {
+    p.points[0]
+}
+
+pub fn Polyline.last_point(p: Polyline) -> orca.core.Point {
+    p.points[p.points.len() - 1]
+}
+
+/// Polygon type: a closed ring (no repeated last point).
+pub struct Polygon {
+    pub points: Vec<orca.core.Point>
+}
+
+pub fn Polygon.new(move points: Vec<orca.core.Point>) -> Polygon {
+    Polygon { points: points }
+}
+
+pub fn Polygon.area(p: Polygon) -> f64 {
+    ring_area(p.points)
+}
+
+pub fn Polygon.bbox(p: Polygon) -> orca.core.BBox {
+    ring_bbox(p.points)
+}
+
+pub fn Polygon.contains(p: Polygon, q: orca.core.Point) -> bool {
+    point_in_ring(q, p.points)
+}
+
+pub fn Polygon.reverse(mut p: Polygon) {
+    let n = p.points.len()
+    if n < 2 { return }
+    for i in 0..(n / 2) {
+        let j = n - 1 - i
+        let tmp = p.points[i]
+        p.points[i] = p.points[j]
+        p.points[j] = tmp
+    }
+}
+
+pub fn Polygon.centroid(p: Polygon) -> orca.core.Point {
+    let n = p.points.len()
+    if n == 0 { return pt(0.0, 0.0) }
+    let a = ring_signed_area(p.points)
+    if std.f64.abs(a) < 1e-12 {
+        let sx = 0.0
+        let sy = 0.0
+        for q in p.points {
+            sx += q.x
+            sy += q.y
+        }
+        return pt(sx / n.to_f64(), sy / n.to_f64())
+    }
+    let cx = 0.0
+    let cy = 0.0
+    for i in 0..n {
+        let q = p.points[i]
+        let r = p.points[(i + 1) % n]
+        let f = q.x * r.y - r.x * q.y
+        cx += (q.x + r.x) * f
+        cy += (q.y + r.y) * f
+    }
+    pt(cx / (6.0 * a), cy / (6.0 * a))
+}
+
+/// ExPolygon: outer contour (CCW) and holes (CW).
+pub struct ExPolygon {
+    pub contour: Polygon
+    pub holes: Vec<Polygon>
+}
+
+pub fn ExPolygon.new(move contour: Polygon) -> ExPolygon {
+    ExPolygon { contour: contour, holes: [] }
+}
+
+pub fn ExPolygon.area(ex: ExPolygon) -> f64 {
+    let a = ex.contour.area()
+    for h in ex.holes {
+        a -= h.area()
+    }
+    a
+}
+
+pub fn ExPolygon.bbox(ex: ExPolygon) -> orca.core.BBox {
+    ex.contour.bbox()
+}
+
+pub fn ExPolygon.contains(ex: ExPolygon, p: orca.core.Point) -> bool {
+    point_in_expolygon(p, ex)
+}
+
+pub fn ExPolygon.translate(mut ex: ExPolygon, dx: f64, dy: f64) {
+    for p in mut ex.contour.points {
+        p.x += dx
+        p.y += dy
+    }
+    for h in mut ex.holes {
+        for p in mut h.points {
+            p.x += dx
+            p.y += dy
+        }
+    }
+}
+
+pub fn ExPolygon.rotate(mut ex: ExPolygon, angle: f64) {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    for p in mut ex.contour.points {
+        let x = p.x * c - p.y * s
+        let y = p.x * s + p.y * c
+        p.x = x
+        p.y = y
+    }
+    for h in mut ex.holes {
+        for p in mut h.points {
+            let x = p.x * c - p.y * s
+            let y = p.x * s + p.y * c
+            p.x = x
+            p.y = y
+        }
+    }
+}
+
+pub fn rect_expolygon(x0: f64, y0: f64, x1: f64, y1: f64) -> ExPolygon {
+    let pts: Vec<orca.core.Point> = [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)]
+    ExPolygon { contour: Polygon { points: pts }, holes: [] }
+}
+
+pub fn circle_polygon(cx: f64, cy: f64, r: f64, n: u64) -> Polygon {
+    let pts: Vec<orca.core.Point> = []
+    for i in 0..n {
+        let a = 2.0 * PI * i.to_f64() / n.to_f64()
+        pts.push(pt(cx + r * std.f64.cos(a), cy + r * std.f64.sin(a)))
+    }
+    Polygon { points: pts }
+}
+
+pub const PI: f64 = 3.14159265358979323846
+pub const EPS: f64 = 1e-9
+
+test "ring area and point in ring" {
+    let sq: Vec<orca.core.Point> = [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0)]
+    assert ring_area(sq) == 100.0
+    assert ring_is_ccw(sq)
+    assert point_in_ring(pt(5.0, 5.0), sq)
+    assert !point_in_ring(pt(15.0, 5.0), sq)
+    let bb = ring_bbox(sq)
+    assert bb.width() == 10.0 && bb.height() == 10.0
+}
+
+test "polyline length and simplify" {
+    let p = Polyline.from_points([pt(0.0, 0.0), pt(5.0, 0.0), pt(10.0, 0.0), pt(10.0, 5.0)])
+    assert p.length() == 15.0
+    p.simplify(0.01)
+    assert p.len() == 3
+    let q = Polyline.from_points([pt(0.0, 0.0), pt(10.0, 0.0)])
+    q.clip_end(3.0)
+    assert std.f64.abs(q.last_point().x - 7.0) < 1e-9
+}
+
+test "clip polyline to square" {
+    let ex = rect_expolygon(0.0, 0.0, 10.0, 10.0)
+    let pl = Polyline.from_points([pt(-5.0, 5.0), pt(15.0, 5.0)])
+    let parts = clip_polyline_to_expolygon(pl, ex)
+    assert parts.len() == 1
+    assert std.f64.abs(parts[0].first_point().x - 0.0) < 1e-6
+    assert std.f64.abs(parts[0].last_point().x - 10.0) < 1e-6
+}
+
+test "align to grid" {
+    assert align_to_grid(5.3, 2.0) == 4.0
+    assert align_to_grid(-0.5, 2.0) == -2.0
+    assert align_to_grid_base(5.3, 2.0, 1.0) == 5.0
+}
+
+/// Quantized point key for the planar arrangement (1e-6 mm grid).
+pub fn qkey(p: orca.core.Point) -> u64 {
+    let qx = std.f64.round(p.x * 1000000.0).to_i64()
+    let qy = std.f64.round(p.y * 1000000.0).to_i64()
+    (qx.to_u64() << 32) | (qy.to_u64() & 0xFFFFFFFF)
+}
+
+pub fn dir_key(a: orca.core.Point, b: orca.core.Point) -> u64 {
+    (qkey(a) << 20) ^ (qkey(b) & 0xFFFFF)
+}
+
+pub struct Face {
+    pub pts: Vec<orca.core.Point>
+    pub area: f64
+    pub sample: orca.core.Point
+}
+
+pub fn winding_number(p: orca.core.Point, ring: [orca.core.Point]) -> i64 {
+    let n = ring.len()
+    let wn: i64 = 0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        if a.y <= p.y {
+            if b.y > p.y && ((b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)) > 0.0 {
+                wn += 1
+            }
+        } else {
+            if b.y <= p.y && ((b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)) < 0.0 {
+                wn -= 1
+            }
+        }
+    }
+    wn
+}
+
+/// Build the bounded faces of the planar arrangement of a set of rings.
+pub fn build_faces(rings: Vec<Polygon>) -> Vec<Face> {
+    let segs: Vec<(orca.core.Point, orca.core.Point)> = []
+    for r in rings {
+        let n = r.points.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            let a = r.points[i]
+            let b = r.points[(i + 1) % n]
+            if dist(a, b) > 1e-9 { segs.push((a, b)) }
+        }
+    }
+    let ns = segs.len()
+    let faces: Vec<Face> = []
+    if ns < 3 { return faces }
+    let nodes: Vec<orca.core.Point> = []
+    let node_map: Map<u64, u64> = Map.new()
+    let edge_set: Map<u64, bool> = Map.new()
+    let edges: Vec<(u64, u64)> = []
+    for i in 0..ns {
+        let a = segs[i].0
+        let b = segs[i].1
+        let rx = b.x - a.x
+        let ry = b.y - a.y
+        let r2 = rx * rx + ry * ry
+        let ts: Vec<f64> = [0.0, 1.0]
+        for j in 0..ns {
+            if j == i { continue }
+            let c = segs[j].0
+            let d = segs[j].1
+            let sx = d.x - c.x
+            let sy = d.y - c.y
+            let denom = rx * sy - ry * sx
+            if std.f64.abs(denom) > 1e-14 {
+                let qpx = c.x - a.x
+                let qpy = c.y - a.y
+                let t = (qpx * sy - qpy * sx) / denom
+                let u = (qpx * ry - qpy * rx) / denom
+                if t > 1e-9 && t < 1.0 - 1e-9 && u > -1e-9 && u < 1.0 + 1e-9 {
+                    ts.push(t)
+                }
+            } else {
+                let cross = (c.x - a.x) * ry - (c.y - a.y) * rx
+                if std.f64.abs(cross) < 1e-7 * std.f64.sqrt(r2) {
+                    let tc = ((c.x - a.x) * rx + (c.y - a.y) * ry) / r2
+                    let td = ((d.x - a.x) * rx + (d.y - a.y) * ry) / r2
+                    if tc > 1e-9 && tc < 1.0 - 1e-9 { ts.push(tc) }
+                    if td > 1e-9 && td < 1.0 - 1e-9 { ts.push(td) }
+                }
+            }
+        }
+        ts.sort()
+        for k in 0..(ts.len() - 1) {
+            let t0 = ts[k]
+            let t1 = ts[k + 1]
+            if t1 - t0 < 1e-9 { continue }
+            let p0 = pt(a.x + rx * t0, a.y + ry * t0)
+            let p1 = pt(a.x + rx * t1, a.y + ry * t1)
+            let k0 = qkey(p0)
+            let k1 = qkey(p1)
+            if k0 == k1 { continue }
+            let u = match node_map.lookup(k0) {
+                .Some(v) => v
+                .None => {
+                    let id = nodes.len()
+                    nodes.push(p0)
+                    node_map.insert(k0, id)
+                    id
+                }
+            }
+            let v = match node_map.lookup(k1) {
+                .Some(v) => v
+                .None => {
+                    let id = nodes.len()
+                    nodes.push(p1)
+                    node_map.insert(k1, id)
+                    id
+                }
+            }
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let ek = (lo << 32) | hi
+            if !edge_set.contains(ek) {
+                edge_set.insert(ek, true)
+                edges.push((lo, hi))
+            }
+        }
+    }
+    let nn = nodes.len()
+    let adj: Vec<Vec<u64>> = []
+    for _ in 0..nn { adj.push([]) }
+    for e in edges {
+        adj[e.0].push(e.1)
+        adj[e.1].push(e.0)
+    }
+    for u in 0..nn {
+        let items: Vec<(f64, u64)> = []
+        for v in adj[u] {
+            let dx = nodes[v].x - nodes[u].x
+            let dy = nodes[v].y - nodes[u].y
+            items.push((std.f64.atan2(dy, dx), v))
+        }
+        items.sort_by { a, b => a.0.cmp(b.0) }
+        let sorted: Vec<u64> = []
+        for it in items { sorted.push(it.1) }
+        adj[u] = sorted
+    }
+    let visited: Map<u64, bool> = Map.new()
+    for u0 in 0..nn {
+        for v0 in adj[u0] {
+            let dk0 = (u0 << 32) | v0
+            if visited.contains(dk0) { continue }
+            let loop_pts: Vec<orca.core.Point> = []
+            let cu = u0
+            let cv = v0
+            let guard: u64 = 0
+            while guard < 100000 {
+                guard += 1
+                let dk = (cu << 32) | cv
+                if visited.contains(dk) { break }
+                visited.insert(dk, true)
+                loop_pts.push(nodes[cu])
+                let deg = adj[cv].len()
+                if deg == 0 { break }
+                let pos: u64 = 0
+                for k in 0..deg {
+                    if adj[cv][k] == cu { pos = k }
+                }
+                let nxt = adj[cv][(pos + deg - 1) % deg]
+                cu = cv
+                cv = nxt
+                if cu == u0 && cv == v0 { break }
+            }
+            if loop_pts.len() < 3 { continue }
+            let area = ring_signed_area(loop_pts)
+            if std.f64.abs(area) > 1e-9 {
+                let sample = face_sample(loop_pts)
+                faces.push(Face { pts: loop_pts, area: area, sample: sample })
+            }
+        }
+    }
+    faces
+}
+
+/// A point strictly inside a CCW face: offset from the midpoint of its longest edge.
+pub fn face_sample(pts: [orca.core.Point]) -> orca.core.Point {
+    let n = pts.len()
+    let best_i: u64 = 0
+    let best_len = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let l = dist(a, b)
+        if l > best_len {
+            best_len = l
+            best_i = i
+        }
+    }
+    let a = pts[best_i]
+    let b = pts[(best_i + 1) % n]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = if best_len > 1e-12 { best_len } else { 1.0 }
+    let eps = if best_len * 0.001 < 1e-4 { best_len * 0.001 } else { 1e-4 }
+    pt((a.x + b.x) * 0.5 - dy / l * eps, (a.y + b.y) * 0.5 + dx / l * eps)
+}
+
+/// Extract boundary loops of the kept faces (outer loops CCW, holes CW).
+pub fn boundary_loops(faces: Vec<Face>, keep: Vec<bool>) -> Vec<Polygon> {
+    let kept_lists: Vec<Vec<u64>> = []
+    let kept_idx: Map<u64, u64> = Map.new()
+    let bedges: Vec<(orca.core.Point, orca.core.Point)> = []
+    for fi in 0..faces.len() {
+        if !keep[fi] { continue }
+        let pts = faces[fi].pts
+        let n = pts.len()
+        for i in 0..n {
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            let ka = qkey(a)
+            let kb = qkey(b)
+            if kept_idx.lookup(ka) is .Some(id) {
+                kept_lists[id].push(kb)
+            } else {
+                let id = kept_lists.len()
+                kept_lists.push([kb])
+                kept_idx.insert(ka, id)
+            }
+        }
+    }
+    for fi in 0..faces.len() {
+        if !keep[fi] { continue }
+        let pts = faces[fi].pts
+        let n = pts.len()
+        for i in 0..n {
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            let ka = qkey(a)
+            let kb = qkey(b)
+            let mut_found = false
+            if kept_idx.lookup(kb) is .Some(id) {
+                for k in kept_lists[id] {
+                    if k == ka { mut_found = true }
+                }
+            }
+            if !mut_found {
+                bedges.push((a, b))
+            }
+        }
+    }
+    let nb = bedges.len()
+    let used: Vec<bool> = []
+    for _ in 0..nb { used.push(false) }
+    let out: Vec<Polygon> = []
+    for start in 0..nb {
+        if used[start] { continue }
+        let loop_pts: Vec<orca.core.Point> = []
+        let cur: u64 = start
+        let guard: u64 = 0
+        while guard < 100000 {
+            guard += 1
+            if used[cur] { break }
+            used[cur] = true
+            let a = bedges[cur].0
+            let b = bedges[cur].1
+            loop_pts.push(a)
+            let kb = qkey(b)
+            let next: u64 = nb
+            let best_turn = 10.0
+            for j in 0..nb {
+                if used[j] { continue }
+                if qkey(bedges[j].0) != kb { continue }
+                let c = bedges[j].1
+                let in_ang = std.f64.atan2(a.y - b.y, a.x - b.x)
+                let out_ang = std.f64.atan2(c.y - b.y, c.x - b.x)
+                let mut_turn = in_ang - out_ang
+                while mut_turn <= 0.0 { mut_turn += 2.0 * PI }
+                while mut_turn > 2.0 * PI { mut_turn -= 2.0 * PI }
+                if mut_turn < best_turn {
+                    best_turn = mut_turn
+                    next = j
+                }
+            }
+            if next >= nb { break }
+            cur = next
+        }
+        if loop_pts.len() >= 3 {
+            out.push(Polygon { points: loop_pts })
+        }
+    }
+    out
+}
+
+/// Boolean operation on two sets of rings: 0 = union, 1 = intersection, 2 = a minus b.
+pub fn boolean_rings(a: Vec<Polygon>, b: Vec<Polygon>, op: u32) -> Vec<Polygon> {
+    let all: Vec<Polygon> = []
+    for r in a { all.push(Polygon { points: r.points.clone() }) }
+    for r in b { all.push(Polygon { points: r.points.clone() }) }
+    let faces = build_faces(all)
+    let keep: Vec<bool> = []
+    for f in faces {
+        let in_a = point_in_rings_evenodd(f.sample, a)
+        let in_b = point_in_rings_evenodd(f.sample, b)
+        let k = if op == 0 { in_a || in_b } else if op == 1 { in_a && in_b } else { in_a && !in_b }
+        keep.push(k)
+    }
+    boundary_loops(faces, keep)
+}
+
+pub fn assemble_expolygons(loops: Vec<Polygon>) -> Vec<ExPolygon> {
+    let outers: Vec<Polygon> = []
+    let holes: Vec<Polygon> = []
+    for l in loops {
+        if ring_signed_area(l.points) > 0.0 {
+            outers.push(l.clone())
+        } else {
+            holes.push(l.clone())
+        }
+    }
+    let out: Vec<ExPolygon> = []
+    for o in move outers {
+        out.push(ExPolygon { contour: move o, holes: [] })
+    }
+    let swallowed: Vec<bool> = []
+    for _ in 0..out.len() { swallowed.push(false) }
+    for h in holes {
+        let probe = if h.points.len() > 0 { h.points[0] } else { pt(0.0, 0.0) }
+        let best: u64 = 1000000
+        let best_area = 1e30
+        for i in 0..out.len() {
+            if point_in_ring(probe, out[i].contour.points) {
+                let a = ring_area(out[i].contour.points)
+                if a < best_area {
+                    best_area = a
+                    best = i
+                }
+            }
+        }
+        if best < 1000000 {
+            out[best].holes.push(h.clone())
+        } else {
+            // An unassigned hole that contains an outer means the offset
+            // collapsed that region (e.g. a thin ring shrunk past its width).
+            for i in 0..out.len() {
+                let c = out[i].contour.points
+                if c.len() > 0 && point_in_ring(c[0], h.points) {
+                    swallowed[i] = true
+                }
+            }
+        }
+    }
+    let kept: Vec<ExPolygon> = []
+    for i in 0..out.len() {
+        if !swallowed[i] { kept.push(out[i].clone()) }
+    }
+    kept
+}
+
+pub fn union_expolygons(a: Vec<ExPolygon>, b: Vec<ExPolygon>) -> Vec<ExPolygon> {
+    let ra: Vec<Polygon> = []
+    for e in a { for r in move expolygon_rings(e) { ra.push(move r) } }
+    let rb: Vec<Polygon> = []
+    for e in b { for r in move expolygon_rings(e) { rb.push(move r) } }
+    assemble_expolygons(boolean_rings(ra, rb, 0))
+}
+
+pub fn diff_expolygons(a: Vec<ExPolygon>, b: Vec<ExPolygon>) -> Vec<ExPolygon> {
+    let ra: Vec<Polygon> = []
+    for e in a { for r in move expolygon_rings(e) { ra.push(move r) } }
+    let rb: Vec<Polygon> = []
+    for e in b { for r in move expolygon_rings(e) { rb.push(move r) } }
+    assemble_expolygons(boolean_rings(ra, rb, 2))
+}
+
+pub fn intersection_expolygons(a: Vec<ExPolygon>, b: Vec<ExPolygon>) -> Vec<ExPolygon> {
+    let ra: Vec<Polygon> = []
+    for e in a { for r in move expolygon_rings(e) { ra.push(move r) } }
+    let rb: Vec<Polygon> = []
+    for e in b { for r in move expolygon_rings(e) { rb.push(move r) } }
+    assemble_expolygons(boolean_rings(ra, rb, 1))
+}
+
+/// Raw miter offset of a closed ring (no self-intersection cleanup).
+pub fn offset_ring_raw(ring: [orca.core.Point], delta: f64, miter_limit: f64) -> Vec<orca.core.Point> {
+    let n = ring.len()
+    let out: Vec<orca.core.Point> = []
+    if n < 3 { return out }
+    let s = if ring_is_ccw(ring) { 1.0 } else { -1.0 }
+    let a_pts: Vec<orca.core.Point> = []
+    let b_pts: Vec<orca.core.Point> = []
+    let nx: Vec<f64> = []
+    let ny: Vec<f64> = []
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l = std.f64.hypot(dx, dy)
+        if l < 1e-12 { continue }
+        let ox = s * dy / l * delta
+        let oy = -s * dx / l * delta
+        a_pts.push(pt(a.x + ox, a.y + oy))
+        b_pts.push(pt(b.x + ox, b.y + oy))
+        nx.push(ox)
+        ny.push(oy)
+    }
+    let m = a_pts.len()
+    if m < 3 { return out }
+    for i in 0..m {
+        let prev = (i + m - 1) % m
+        let p0 = a_pts[prev]
+        let p1 = b_pts[prev]
+        let q0 = a_pts[i]
+        let q1 = b_pts[i]
+        let rx = p1.x - p0.x
+        let ry = p1.y - p0.y
+        let sx = q1.x - q0.x
+        let sy = q1.y - q0.y
+        let denom = rx * sy - ry * sx
+        let vx = ring[i].x
+        let vy = ring[i].y
+        if std.f64.abs(denom) > 1e-12 {
+            let t = ((q0.x - p0.x) * sy - (q0.y - p0.y) * sx) / denom
+            let ix = p0.x + rx * t
+            let iy = p0.y + ry * t
+            let md = std.f64.hypot(ix - vx, iy - vy)
+            if md <= miter_limit * std.f64.abs(delta) + 1e-9 {
+                out.push(pt(ix, iy))
+            } else {
+                out.push(pt((p1.x + q0.x) * 0.5, (p1.y + q0.y) * 0.5))
+            }
+        } else {
+            out.push(pt((p1.x + q0.x) * 0.5, (p1.y + q0.y) * 0.5))
+        }
+    }
+    out
+}
+
+/// Offset a closed ring, resolving self-intersections by keeping faces with positive winding.
+pub fn offset_ring(ring: [orca.core.Point], delta: f64, miter_limit: f64) -> Vec<Polygon> {
+    let out: Vec<Polygon> = []
+    if ring.len() < 3 { return out }
+    if std.f64.abs(delta) < 1e-12 {
+        let pts: Vec<orca.core.Point> = []
+        for p in ring { pts.push(p) }
+        out.push(Polygon { points: pts })
+        return out
+    }
+    let raw = offset_ring_raw(ring, delta, miter_limit)
+    if raw.len() < 3 { return out }
+    let raw_ring = Polygon { points: raw }
+    let faces = build_faces([Polygon { points: raw_ring.points.clone() }])
+    let keep: Vec<bool> = []
+    for f in faces {
+        let wn = winding_number(f.sample, raw_ring.points)
+        keep.push(wn > 0)
+    }
+    boundary_loops(faces, keep)
+}
+
+/// Offset an expolygon: contour grows by delta, holes shrink by delta.
+pub fn offset_expolygon(ex: ExPolygon, delta: f64) -> Vec<ExPolygon> {
+    let loops: Vec<Polygon> = []
+    let cl = offset_ring(ex.contour.points, delta, 4.0)
+    for l in move cl { loops.push(move l) }
+    for h in ex.holes {
+        let rev: Vec<orca.core.Point> = []
+        let n = h.points.len()
+        for i in 0..n {
+            rev.push(h.points[n - 1 - i])
+        }
+        let hl = offset_ring(rev, -delta, 4.0)
+        for l in move hl {
+            let mut_l = move l
+            mut_l.reverse()
+            loops.push(move mut_l)
+        }
+    }
+    assemble_expolygons(loops)
+}
+
+pub fn offset_expolygons(exs: Vec<ExPolygon>, delta: f64) -> Vec<ExPolygon> {
+    let out: Vec<ExPolygon> = []
+    for ex in exs {
+        let parts = offset_expolygon(ex, delta)
+        for p in move parts { out.push(move p) }
+    }
+    out
+}
+
+pub fn opening_expolygons(exs: Vec<ExPolygon>, r: f64) -> Vec<ExPolygon> {
+    let eroded = offset_expolygons(exs, -r)
+    if eroded.len() == 0 { return [] }
+    offset_expolygons(eroded, r)
+}
+
+test "offset square inward and outward" {
+    let sq: Vec<orca.core.Point> = [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0)]
+    let inner = offset_ring(sq, -2.0, 4.0)
+    assert inner.len() == 1
+    assert std.f64.abs(inner[0].area() - 36.0) < 1e-6
+    let outer = offset_ring(sq, 2.0, 4.0)
+    assert outer.len() == 1
+    assert std.f64.abs(outer[0].area() - 196.0) < 1e-6
+}
+
+test "boolean union and diff of squares" {
+    let a: Vec<Polygon> = [Polygon { points: [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0)] }]
+    let b: Vec<Polygon> = [Polygon { points: [pt(5.0, 0.0), pt(15.0, 0.0), pt(15.0, 10.0), pt(5.0, 10.0)] }]
+    let u = assemble_expolygons(boolean_rings(a, b, 0))
+    assert u.len() == 1
+    assert std.f64.abs(u[0].area() - 150.0) < 1e-6
+    let i = assemble_expolygons(boolean_rings(a, b, 1))
+    assert i.len() == 1
+    assert std.f64.abs(i[0].area() - 50.0) < 1e-6
+    let d = assemble_expolygons(boolean_rings(a, b, 2))
+    assert d.len() == 1
+    assert std.f64.abs(d[0].area() - 50.0) < 1e-6
+}
+
+test "offset expolygon with hole" {
+    let ex = ExPolygon {
+        contour: Polygon { points: [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0), pt(0.0, 20.0)] }
+        holes: [Polygon { points: [pt(8.0, 8.0), pt(8.0, 12.0), pt(12.0, 12.0), pt(12.0, 8.0)] }]
+    }
+    let shrunk = offset_expolygon(ex, -1.0)
+    assert shrunk.len() == 1
+    assert std.f64.abs(shrunk[0].area() - (18.0 * 18.0 - 6.0 * 6.0)) < 1e-6
+}

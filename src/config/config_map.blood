@@ -1,0 +1,660 @@
+/// DynamicPrintConfig equivalent: typed option map, defaults, legacy application,
+/// variant expansion, cardinality enforcement, validation and profile serialization.
+namespace orca.config
+
+pub struct DynamicConfig {
+    pub values: Map<str, Value>
+}
+
+@derive(Eq)
+pub enum ApplyOutcome {
+    Applied
+    Dropped
+    BadValue { key: str, detail: str }
+}
+
+pub struct ValidationIssue {
+    pub key: str
+    pub kind: str
+    pub detail: str
+}
+
+pub fn DynamicConfig.new() -> DynamicConfig {
+    DynamicConfig { values: Map.new() }
+}
+
+pub fn is_filament_override_key(key: str) -> bool {
+    if key == "filament_retract_length_nc" { return true }
+    if key == "filament_ironing_flow" || key == "filament_ironing_spacing" || key == "filament_ironing_inset" || key == "filament_ironing_speed" { return true }
+    if key == "filament_retraction_length" || key == "filament_z_hop" || key == "filament_z_hop_types" { return true }
+    if key == "filament_retract_lift_above" || key == "filament_retract_lift_below" || key == "filament_retract_lift_enforce" { return true }
+    if key == "filament_retraction_speed" || key == "filament_deretraction_speed" || key == "filament_retract_restart_extra" { return true }
+    if key == "filament_retraction_minimum_travel" || key == "filament_retract_length_toolchange" || key == "filament_retract_restart_extra_toolchange" { return true }
+    if key == "filament_wipe_distance" || key == "filament_retract_when_changing_layer" || key == "filament_wipe" { return true }
+    if key == "filament_retract_before_wipe" || key == "filament_retract_after_wipe" { return true }
+    if key == "filament_long_retractions_when_cut" || key == "filament_retraction_distances_when_cut" { return true }
+    false
+}
+
+/// Replace a nullable vector default with all-nil elements (PresetBundle sets the
+/// filament override keys of the default filament preset to nil).
+pub fn nil_default(v: Value) -> Value {
+    match v {
+        .Bools(xs) => {
+            let out: Vec<Option<bool>> = []
+            for i in 0..xs.len() { out.push(.None) }
+            .Bools(out)
+        }
+        .Ints(xs) => {
+            let out: Vec<Option<i64>> = []
+            for i in 0..xs.len() { out.push(.None) }
+            .Ints(out)
+        }
+        .Floats(xs) => {
+            let out: Vec<Option<f64>> = []
+            for i in 0..xs.len() { out.push(.None) }
+            .Floats(out)
+        }
+        .Percents(xs) => {
+            let out: Vec<Option<f64>> = []
+            for i in 0..xs.len() { out.push(.None) }
+            .Percents(out)
+        }
+        .FloatOrPercents(xs) => {
+            let out: Vec<Option<FloatOrPercent>> = []
+            for i in 0..xs.len() { out.push(.None) }
+            .FloatOrPercents(out)
+        }
+        .Enums(xs) => {
+            let out: Vec<Option<str>> = []
+            for i in 0..xs.len() { out.push(.None) }
+            .Enums(out)
+        }
+        _ => v,
+    }
+}
+
+/// Fresh PrintConfig defaults: every schema option default, with the nullable filament
+/// override keys set to nil like PresetBundle's default filament preset.
+pub fn DynamicConfig.from_defaults(schema: Schema) -> DynamicConfig {
+    let values: Map<str, Value> = Map.with_capacity(schema.options.len())
+    schema.options.for_each { k, opt => {
+        let d = if opt.nullable && is_filament_override_key(k) {
+            nil_default(opt.default.clone())
+        } else {
+            opt.default.clone()
+        }
+        values.insert(k.clone(), d)
+    } }
+    DynamicConfig { values: values }
+}
+
+pub fn DynamicConfig.get(c: DynamicConfig, key: str) -> Option<view Value> {
+    c.values.get_view(key)
+}
+
+pub fn DynamicConfig.get_cloned(c: DynamicConfig, key: str) -> Option<Value> {
+    match c.values.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn DynamicConfig.set(mut c: DynamicConfig, key: str, move value: Value) {
+    c.values.insert(key.clone(), value)
+}
+
+pub fn DynamicConfig.contains(c: DynamicConfig, key: str) -> bool {
+    c.values.contains(key)
+}
+
+pub fn DynamicConfig.remove(mut c: DynamicConfig, key: str) {
+    let _ = c.values.remove(key)
+}
+
+pub fn DynamicConfig.len(c: DynamicConfig) -> u64 {
+    c.values.len()
+}
+
+pub fn DynamicConfig.keys(c: DynamicConfig) -> Vec<str> {
+    c.values.keys()
+}
+
+/// Apply one raw profile key/value: legacy key rename and value migration first, then
+/// typed parsing. Bad values leave the existing value untouched (C++ substitution).
+pub fn DynamicConfig.apply_raw(mut c: DynamicConfig, schema: Schema, key: str, raw: RawValue) -> ApplyOutcome {
+    match apply_legacy(schema, key, raw) {
+        .Drop => .Dropped,
+        .Keep { key: k, value: v } => {
+            let .Some(opt) = schema.options.get_view(k) else {
+                return .Dropped
+            }
+            try {
+                let val = parse_value(opt, v)?
+                c.values.insert_str_view(k, val)
+                ApplyOutcome.Applied
+            } catch {
+                ConfigError.BadValue { key: bk, detail } => ApplyOutcome.BadValue { key: bk, detail: detail },
+                _ => ApplyOutcome.BadValue { key: k.clone(), detail: "parse" },
+            }
+        }
+    }
+}
+
+/// Apply a resolved preset's raw config on top of this config. Resolved configs are
+/// already legacy-migrated, so values are parsed directly against the schema.
+pub fn DynamicConfig.apply_resolved(mut c: DynamicConfig, schema: Schema, resolved: ResolvedPreset) -> Vec<ApplyOutcome> {
+    let out: Vec<ApplyOutcome> = []
+    resolved.config.for_each { k, v => {
+        if schema.options.get_view(k) is .Some(opt) {
+            let outcome = try {
+                let val = parse_value(opt, v.clone())?
+                c.values.insert_str_view(k, val)
+                ApplyOutcome.Applied
+            } catch {
+                ConfigError.BadValue { key: bk, detail } => ApplyOutcome.BadValue { key: bk, detail: detail },
+                _ => ApplyOutcome.BadValue { key: k.clone(), detail: "parse" },
+            }
+            out.push(outcome)
+        }
+    } }
+    out
+}
+
+pub fn DynamicConfig.apply_map(mut c: DynamicConfig, schema: Schema, raw: Map<str, RawValue>) -> Vec<ApplyOutcome> {
+    let out: Vec<ApplyOutcome> = []
+    raw.for_each { k, v => {
+        out.push(c.apply_raw(schema, k, v.clone()))
+    } }
+    out
+}
+
+/// Resize a vector value to n elements: truncate when longer, pad with the first element
+/// when shorter, and fill from the schema default when empty (ConfigOptionVector::resize).
+pub fn resize_value(v: Value, n: u64, default: Value) -> Value {
+    match v {
+        .Bools(xs) => {
+            if xs.is_empty() {
+                if default is .Bools(ds) && !ds.is_empty() { return .Bools(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Bools(xs.clone())
+            }
+            .Bools(resize_vec(xs.clone(), n, .Some(false)))
+        }
+        .Ints(xs) => {
+            if xs.is_empty() {
+                if default is .Ints(ds) && !ds.is_empty() { return .Ints(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Ints(xs.clone())
+            }
+            .Ints(resize_vec(xs.clone(), n, .Some(0)))
+        }
+        .Floats(xs) => {
+            if xs.is_empty() {
+                if default is .Floats(ds) && !ds.is_empty() { return .Floats(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Floats(xs.clone())
+            }
+            .Floats(resize_vec(xs.clone(), n, .Some(0.0)))
+        }
+        .Percents(xs) => {
+            if xs.is_empty() {
+                if default is .Percents(ds) && !ds.is_empty() { return .Percents(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Percents(xs.clone())
+            }
+            .Percents(resize_vec(xs.clone(), n, .Some(0.0)))
+        }
+        .FloatOrPercents(xs) => {
+            if xs.is_empty() {
+                if default is .FloatOrPercents(ds) && !ds.is_empty() { return .FloatOrPercents(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .FloatOrPercents(xs.clone())
+            }
+            .FloatOrPercents(resize_vec(xs.clone(), n, .Some(FloatOrPercent { value: 0.0, percent: false })))
+        }
+        .Enums(xs) => {
+            if xs.is_empty() {
+                if default is .Enums(ds) && !ds.is_empty() { return .Enums(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Enums(xs.clone())
+            }
+            .Enums(resize_vec(xs.clone(), n, .None))
+        }
+        .Strings(xs) => {
+            if xs.is_empty() {
+                if default is .Strings(ds) && !ds.is_empty() { return .Strings(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Strings(xs.clone())
+            }
+            .Strings(resize_vec(xs.clone(), n, ""))
+        }
+        .Points(xs) => {
+            if xs.is_empty() {
+                if default is .Points(ds) && !ds.is_empty() { return .Points(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .Points(xs.clone())
+            }
+            .Points(resize_vec(xs.clone(), n, orca.core.Point.new(0.0, 0.0)))
+        }
+        .PointsGroups(xs) => {
+            if xs.is_empty() {
+                if default is .PointsGroups(ds) && !ds.is_empty() { return .PointsGroups(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .PointsGroups(xs.clone())
+            }
+            .PointsGroups(resize_vec(xs.clone(), n, ""))
+        }
+        .IntsGroups(xs) => {
+            if xs.is_empty() {
+                if default is .IntsGroups(ds) && !ds.is_empty() { return .IntsGroups(resize_vec(xs.clone(), n, ds[0].clone())) }
+                return .IntsGroups(xs.clone())
+            }
+            .IntsGroups(resize_vec(xs.clone(), n, ""))
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn resize_vec<T: std.Clone>(xs: Vec<T>, n: u64, fill: T) -> Vec<T> {
+    let out: Vec<T> = []
+    if n == 0 { return out }
+    if xs.is_empty() {
+        for i in 0..n { out.push(fill.clone()) }
+        return out
+    }
+    for i in 0..n {
+        if i < xs.len() { out.push(xs[i].clone()) } else { out.push(xs[0].clone()) }
+    }
+    out
+}
+
+/// Variant expansion (Preset::extend_default_config_length): resize every variant option
+/// to the printer/process/filament variant counts derived from the config itself.
+pub fn DynamicConfig.expand_variants(mut c: DynamicConfig, schema: Schema) {
+    let machine_len: u64 = 1
+    let filament_len: u64 = 1
+    let process_len: u64 = 1
+    if c.values.get_view("nozzle_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() { machine_len = xs.len() }
+    }
+    if c.values.get_view("printer_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { machine_len = xs.len() }
+    }
+    if c.values.get_view("filament_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { filament_len = xs.len() }
+    }
+    if c.values.get_view("print_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { process_len = xs.len() }
+    }
+    let keys = c.values.keys()
+    for k in keys {
+        let .Some(opt) = schema.options.get_view(k) else { continue }
+        let vc = opt.variant_class
+        if vc == VariantClass.None { continue }
+        let n = if vc == .PerProcessVariant { process_len } else if vc == .PerFilamentVariant { filament_len } else if vc == .PerExtruderVariant { machine_len } else { machine_len * 2 }
+        if c.values.get_view(k) is .Some(v) {
+            let nv = resize_value(v.clone(), n, opt.default.clone())
+            c.values.insert_str_view(k, nv)
+        }
+    }
+}
+
+/// Cardinality enforcement (DynamicPrintConfig::enforce_cardinality): resize every per-N
+/// option to the axis counts of the config.
+pub fn DynamicConfig.enforce_cardinality(mut c: DynamicConfig, schema: Schema) {
+    let extruders: u64 = 1
+    let filaments: u64 = 1
+    let extruder_variant: u64 = 1
+    let filament_variant: u64 = 1
+    let process_variant: u64 = 1
+    if c.values.get_view("nozzle_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() { extruders = xs.len() }
+    }
+    if c.values.get_view("filament_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() { filaments = xs.len() }
+    }
+    if c.values.get_view("printer_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { extruder_variant = xs.len() }
+    }
+    if c.values.get_view("filament_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { filament_variant = xs.len() }
+    }
+    if c.values.get_view("print_extruder_variant") is .Some(v) {
+        if v is .Strings(xs) && !xs.is_empty() { process_variant = xs.len() }
+    }
+    if extruder_variant < extruders { extruder_variant = extruders }
+    if filament_variant < filaments { filament_variant = filaments }
+    if process_variant < extruders { process_variant = extruders }
+    let keys = c.values.keys()
+    for k in keys {
+        let .Some(opt) = schema.options.get_view(k) else { continue }
+        let card = opt.cardinality
+        if card == .Scalar || card == .Custom { continue }
+        let n = if card == .PerExtruder { extruders } else if card == .PerFilament { filaments } else if card == .PerExtruderVariant { extruder_variant } else if card == .PerExtruderVariantDual { extruder_variant * 2 } else if card == .PerFilamentVariant { filament_variant } else { process_variant }
+        if c.values.get_view(k) is .Some(v) {
+            let nv = resize_value(v.clone(), n, opt.default.clone())
+            c.values.insert_str_view(k, nv)
+        }
+    }
+}
+
+/// Size the flush volume tables to the project's filament and extruder counts the way
+/// the CLI does before export: the matrix becomes filaments^2 x extruders zeros, the
+/// multiplier is resized to the extruder count when it differs, and the flush vector
+/// grows to two values per filament when there are multiple filaments.
+pub fn DynamicConfig.size_flush_volumes_matrix(mut c: DynamicConfig) {
+    let filaments: u64 = 1
+    let extruders: u64 = 1
+    if c.values.get_view("filament_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() { filaments = xs.len() }
+    }
+    if c.values.get_view("nozzle_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() { extruders = xs.len() }
+    }
+    let new_mat: Vec<Option<f64>> = []
+    for i in 0..(filaments * filaments * extruders) { new_mat.push(.Some(0.0)) }
+    c.values.insert("flush_volumes_matrix", .Floats(new_mat))
+    let mult_len: u64 = if c.values.get_view("flush_multiplier") is .Some(v) && v is .Floats(xs) { xs.len() } else { 0 }
+    if mult_len != extruders {
+        let new_mult: Vec<Option<f64>> = []
+        for i in 0..extruders { new_mult.push(.Some(1.0)) }
+        c.values.insert("flush_multiplier", .Floats(new_mult))
+    }
+    if filaments > 1 {
+        let vec_len: u64 = if c.values.get_view("flush_volumes_vector") is .Some(v) && v is .Floats(xs) { xs.len() } else { 0 }
+        if vec_len != 2 * filaments {
+            let new_vec: Vec<Option<f64>> = []
+            for i in 0..(2 * filaments) { new_vec.push(.Some(140.0)) }
+            c.values.insert("flush_volumes_vector", .Floats(new_vec))
+        }
+    }
+}
+
+/// Keys whose values differ between two configs, sorted.
+pub fn DynamicConfig.diff_keys(c: DynamicConfig, other: DynamicConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    c.values.for_each { k, v => {
+        match other.values.get_view(k) {
+            .Some(ov) => if !values_equal(v, ov) { out.push(k.clone()) },
+            .None => out.push(k.clone()),
+        }
+    } }
+    other.values.for_each { k, v => {
+        if !c.values.contains(k) { out.push(k.clone()) }
+    } }
+    out.sort()
+    out
+}
+
+/// Validate a config against the schema: unknown keys, type mismatches, enum membership,
+/// min/max bounds, plus the core semantic checks of Slic3r::validate().
+pub fn DynamicConfig.validate(c: DynamicConfig, schema: Schema) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+    let keys = c.values.keys()
+    for k in keys {
+        let .Some(v) = c.values.get_view(k) else { continue }
+        let .Some(opt) = schema.options.get_view(k) else {
+            issues.push(ValidationIssue { key: k.clone(), kind: "unknown", detail: "not in schema" })
+            continue
+        }
+        let vt = v.type_name()
+        let ot = opt.type.name()
+        if vt != ot {
+            issues.push(ValidationIssue { key: k.clone(), kind: "type", detail: "expected $ot got $vt" })
+            continue
+        }
+        // enum membership
+        if opt.type == .Enum {
+            if v is .Enum(s) {
+                if !schema.enum_accepts(opt, s) {
+                    issues.push(ValidationIssue { key: k.clone(), kind: "enum", detail: "invalid enum value $s" })
+                }
+            }
+        } else if opt.type == .Enums {
+            if v is .Enums(xs) {
+                for x in xs {
+                    if x is .Some(s) {
+                        if !schema.enum_accepts(opt, s) {
+                            issues.push(ValidationIssue { key: k.clone(), kind: "enum", detail: "invalid enum value $s" })
+                        }
+                    }
+                }
+            }
+        } else if opt.type == .Strings && !opt.enum_values.is_empty() {
+            if v is .Strings(xs) {
+                for x in xs {
+                    if !schema.enum_accepts(opt, x) {
+                        issues.push(ValidationIssue { key: k.clone(), kind: "enum", detail: "invalid enum value $x" })
+                    }
+                }
+            }
+        }
+        // min/max bounds
+        if opt.min.is_some() || opt.max.is_some() {
+            check_bounds(opt, v, mut issues)
+        }
+    }
+    // core semantic checks from Slic3r::validate()
+    check_positive(c, "layer_height", mut issues)
+    check_positive(c, "initial_layer_print_height", mut issues)
+    check_positive(c, "bridge_flow", mut issues)
+    check_positive(c, "internal_bridge_flow", mut issues)
+    check_positive(c, "extruder_clearance_radius", mut issues)
+    check_positive(c, "extruder_clearance_height_to_rod", mut issues)
+    check_positive(c, "extruder_clearance_height_to_lid", mut issues)
+    check_positive(c, "nozzle_height", mut issues)
+    check_min_value(c, "filament_diameter", 1.0, mut issues)
+    check_min_value(c, "nozzle_diameter", 0.005, mut issues)
+    check_min_value(c, "filament_flow_ratio", 0.000001, mut issues)
+    check_non_negative(c, "wall_loops", mut issues)
+    check_non_negative(c, "top_shell_layers", mut issues)
+    check_non_negative(c, "bottom_shell_layers", mut issues)
+    check_non_negative(c, "skirt_height", mut issues)
+    if c.values.get_view("spiral_mode") is .Some(v) && v is .Bool(true) {
+        if c.values.get_view("wall_loops") is .Some(w) && w is .Int(n) && n != 1 {
+            issues.push(ValidationIssue { key: "wall_loops", kind: "semantic", detail: "spiral vase mode requires one wall loop" })
+        }
+        if c.values.get_view("sparse_infill_density") is .Some(d) && d is .Percent(p) && p > 0.0 {
+            issues.push(ValidationIssue { key: "sparse_infill_density", kind: "semantic", detail: "spiral vase mode requires zero infill" })
+        }
+    }
+    issues
+}
+
+priv fn check_bounds(opt: OptionDef, v: Value, mut issues: Vec<ValidationIssue>) {
+    match v {
+        .Float(x) => check_num(opt, x, mut issues),
+        .Percent(x) => check_num(opt, x, mut issues),
+        .Int(x) => check_num(opt, x.to_f64(), mut issues),
+        .Floats(xs) => {
+            for x in xs {
+                if x is .Some(n) { check_num(opt, n, mut issues) }
+            }
+        }
+        .Percents(xs) => {
+            for x in xs {
+                if x is .Some(n) { check_num(opt, n, mut issues) }
+            }
+        }
+        .Ints(xs) => {
+            for x in xs {
+                if x is .Some(n) { check_num(opt, n.to_f64(), mut issues) }
+            }
+        }
+        .FloatOrPercents(xs) => {
+            for x in xs {
+                if x is .Some(f) { check_num(opt, f.value, mut issues) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_num(opt: OptionDef, x: f64, mut issues: Vec<ValidationIssue>) {
+    if opt.min is .Some(lo) && x < lo - 1.0e-4 {
+        issues.push(ValidationIssue { key: opt.key.clone(), kind: "range", detail: "below min" })
+    }
+    if opt.max is .Some(hi) && x > hi + 1.0e-4 {
+        issues.push(ValidationIssue { key: opt.key.clone(), kind: "range", detail: "above max" })
+    }
+}
+
+priv fn check_positive(c: DynamicConfig, key: str, mut issues: Vec<ValidationIssue>) {
+    if c.values.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(x) && x <= 0.0 {
+            issues.push(ValidationIssue { key: key.clone(), kind: "semantic", detail: "must be positive" })
+        }
+    }
+}
+
+priv fn check_non_negative(c: DynamicConfig, key: str, mut issues: Vec<ValidationIssue>) {
+    if c.values.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(x) && x < 0.0 {
+            issues.push(ValidationIssue { key: key.clone(), kind: "semantic", detail: "must be non-negative" })
+        }
+    }
+}
+
+priv fn check_min_value(c: DynamicConfig, key: str, lo: f64, mut issues: Vec<ValidationIssue>) {
+    if c.values.get_view(key) is .Some(v) {
+        match v {
+            .Float(x) => if x < lo { issues.push(ValidationIssue { key: key.clone(), kind: "semantic", detail: "below minimum" }) },
+            .Floats(xs) => {
+                for x in xs {
+                    if x is .Some(n) && n < lo {
+                        issues.push(ValidationIssue { key: key.clone(), kind: "semantic", detail: "below minimum" })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Serialize the config as a profile JSON object (string or array-of-string values).
+pub fn DynamicConfig.to_profile_json(c: DynamicConfig) -> str {
+    let out: str = "{"
+    let first: bool = true
+    c.values.for_each { k, v => {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"")
+        out.push(c_escape(k))
+        out.push("\":")
+        match value_to_raw(v.clone()) {
+            .Str(s) => {
+                out.push("\"")
+                out.push(c_escape(s))
+                out.push("\"")
+            }
+            .List(xs) => {
+                out.push("[")
+                for i in 0..xs.len() {
+                    if i > 0 { out.push(",") }
+                    out.push("\"")
+                    out.push(c_escape(xs[i]))
+                    out.push("\"")
+                }
+                out.push("]")
+            }
+        }
+    } }
+    out.push("}")
+    out
+}
+
+test "defaults include every option and nil filament overrides" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/Users/Timothy/.capy/work/orcaslicer-config/out/config-schema.json")?
+        let schema = Schema.from_json(text)?
+        let cfg = DynamicConfig.from_defaults(schema)
+        assert cfg.len() == 950
+        assert cfg.get("layer_height") is .Some(v) && v == .Float(0.2)
+        assert cfg.get("filament_retract_after_wipe") is .Some(v) && v is .Percents(xs) && xs.len() == 1 && xs[0] == .None
+        assert cfg.get("filament_retraction_length") is .Some(v) && v is .Floats(xs) && xs.len() == 1 && xs[0] == .None
+        assert cfg.get("filament_ironing_flow") is .Some(v) && v is .Percents(xs) && xs.len() == 1 && xs[0] == .None
+        assert cfg.get("filament_volume_map") is .Some(v) && v is .Ints(xs) && xs.len() == 1 && xs[0] == .Some(0)
+        assert cfg.get("filament_colour_type") is .Some(v) && v is .Strings(xs) && xs.len() == 1 && xs[0] == "1"
+        assert cfg.validate(schema).len() == 0
+    }
+}
+
+test "apply_raw migrates legacy keys and values" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/Users/Timothy/.capy/work/orcaslicer-config/out/config-schema.json")?
+        let schema = Schema.from_json(text)?
+        let cfg = DynamicConfig.from_defaults(schema)
+        assert cfg.apply_raw(schema, "enable_wipe_tower", .Str("1")) == .Applied
+        assert cfg.get("enable_prime_tower") is .Some(v) && v == .Bool(true)
+        assert !cfg.contains("enable_wipe_tower")
+        assert cfg.apply_raw(schema, "enable_arc_fitting", .Str("1")) == .Applied
+        assert cfg.get("enable_arc_fitting") is .Some(v) && v == .Enum("enabled")
+        assert cfg.apply_raw(schema, "ironing_pattern", .Str("zig-zag")) == .Applied
+        assert cfg.get("ironing_pattern") is .Some(v) && v == .Enum("rectilinear")
+        assert cfg.apply_raw(schema, "wall_direction", .Str("auto")) == .Applied
+        assert cfg.get("wall_direction") is .Some(v) && v == .Enum("ccw")
+        assert cfg.apply_raw(schema, "ensure_vertical_shell_thickness", .Str("1")) == .Applied
+        assert cfg.get("ensure_vertical_shell_thickness") is .Some(v) && v == .Enum("ensure_all")
+        assert cfg.apply_raw(schema, "support_type", .Str("tree")) == .Applied
+        assert cfg.get("support_type") is .Some(v) && v == .Enum("tree(manual)")
+        assert cfg.apply_raw(schema, "support_interface_speed", .Str("100%")) == .Dropped
+        assert cfg.apply_raw(schema, "spaghetti_detector", .Str("1")) == .Dropped
+        assert cfg.apply_raw(schema, "extruder_clearance_max_radius", .Str("68")) == .Applied
+        assert cfg.get("extruder_clearance_radius") is .Some(v) && v == .Float(68.0)
+        assert cfg.apply_raw(schema, "wall_infill_order", .Str("inner wall/outer wall/infill")) == .Applied
+        assert cfg.get("wall_sequence") is .Some(v) && v == .Enum("inner wall/outer wall")
+        assert cfg.apply_raw(schema, "rotate_solid_infill_direction", .Str("1")) == .Applied
+        assert cfg.get("solid_infill_rotate_template") is .Some(v) && v == .String("0,90")
+        assert cfg.apply_raw(schema, "infill_extruder", .Str("1")) == .Applied
+        assert cfg.get("sparse_infill_filament_id") is .Some(v) && v == .Int(0)
+        assert cfg.apply_raw(schema, "top_one_wall_type", .Str("all")) == .Applied
+        assert cfg.get("only_one_wall_top") is .Some(v) && v == .Bool(true)
+        assert cfg.apply_raw(schema, "prime_tower_rib_wall", .Str("0")) == .Dropped
+        assert cfg.apply_raw(schema, "prime_tower_rib_wall", .Str("1")) == .Applied
+        assert cfg.get("wipe_tower_wall_type") is .Some(v) && v == .Enum("rib")
+        assert cfg.apply_raw(schema, "ixex_carriage_width_x", .Str("5")) == .Applied
+        assert cfg.get("imex_nozzle_clearance_x") is .Some(v) && v == .Float(5.0)
+        assert cfg.apply_raw(schema, "filament_type", .List(["ASA-Aero"])) == .Applied
+        assert cfg.get("filament_type") is .Some(v) && v is .Strings(xs) && xs[0] == "ASA-AERO"
+        assert cfg.apply_raw(schema, "nozzle_volume_type", .List(["Normal"])) == .Applied
+        assert cfg.get("nozzle_volume_type") is .Some(v) && v is .Enums(xs) && xs[0] == .Some("Standard")
+    }
+}
+
+test "variant expansion and cardinality resize vectors" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/Users/Timothy/.capy/work/orcaslicer-config/out/config-schema.json")?
+        let schema = Schema.from_json(text)?
+        let cfg = DynamicConfig.from_defaults(schema)
+        cfg.set("nozzle_diameter", .Floats([.Some(0.4)]))
+        cfg.set("printer_extruder_variant", .Strings(["Direct Drive Standard", "Direct Drive High Flow"]))
+        cfg.set("filament_extruder_variant", .Strings(["Direct Drive Standard", "Direct Drive High Flow"]))
+        cfg.set("print_extruder_variant", .Strings(["Direct Drive Standard", "Direct Drive High Flow"]))
+        cfg.set("outer_wall_speed", .Floats([.Some(200.0), .Some(350.0)]))
+        cfg.set("slow_down_min_speed", .Floats([.Some(20.0), .Some(20.0)]))
+        cfg.expand_variants(schema)
+        cfg.enforce_cardinality(schema)
+        assert cfg.get("outer_wall_speed") is .Some(v) && v is .Floats(xs) && xs.len() == 2 && xs[1] == .Some(350.0)
+        assert cfg.get("slow_down_min_speed") is .Some(v) && v is .Floats(xs) && xs.len() == 1 && xs[0] == .Some(20.0)
+        assert cfg.get("filament_retract_after_wipe") is .Some(v) && v is .Percents(xs) && xs.len() == 2 && xs[0] == .None
+    }
+}
+
+test "validation reports unknown enum range and semantic issues" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/Users/Timothy/.capy/work/orcaslicer-config/out/config-schema.json")?
+        let schema = Schema.from_json(text)?
+        let cfg = DynamicConfig.from_defaults(schema)
+        cfg.set("sparse_infill_pattern", .Enum("bogus"))
+        cfg.set("layer_height", .Float(0.0))
+        cfg.set("support_threshold_angle", .Int(120))
+        cfg.set("not_a_key", .Int(1))
+        let issues = cfg.validate(schema)
+        let has_enum: bool = false
+        let has_range: bool = false
+        let has_unknown: bool = false
+        let has_semantic: bool = false
+        for it in issues {
+            if it.kind == "enum" && it.key == "sparse_infill_pattern" { has_enum = true }
+            if it.kind == "range" && it.key == "support_threshold_angle" { has_range = true }
+            if it.kind == "unknown" && it.key == "not_a_key" { has_unknown = true }
+            if it.kind == "semantic" && it.key == "layer_height" { has_semantic = true }
+        }
+        assert has_enum
+        assert has_range
+        assert has_unknown
+        assert has_semantic
+    }
+}

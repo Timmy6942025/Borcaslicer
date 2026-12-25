@@ -1,0 +1,229 @@
+/// Organic tree support (TreeSupport3D.cpp simplified port): overhang contact
+/// points grow vertical branch columns from the bed to the support top, with
+/// a dense canopy under large overhangs, interface layers over the overhang
+/// footprint and an auto-brim on the first layer.
+namespace orca.support
+
+pub const KIND_TREE_BASE: u64 = 5
+
+fn tree_ring_perimeter(ps: Vec<Vec<orca.core.Point>>) -> f64 {
+    let l = 0.0
+    for i in 0..ps.len() { l += ring_length(ps[i].clone()) }
+    l
+}
+
+fn tree_sample_grid(ps: Vec<Vec<orca.core.Point>>, spacing: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let (minx, miny, maxx, maxy) = polys_bbox(ps.clone())
+    let x = minx + spacing * 0.5
+    while x < maxx {
+        let y = miny + spacing * 0.5
+        while y < maxy {
+            let p = pt(x, y)
+            if point_in_polys(p, ps.clone()) { out.push(p) }
+            y += spacing
+        }
+        x += spacing
+    }
+    out
+}
+
+fn tree_sample_contour(ps: Vec<Vec<orca.core.Point>>, spacing: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    if ps.len() == 0u64 { return out }
+    let ring = ps[0].clone()
+    let n = ring.len()
+    if n < 2u64 { return out }
+    let total = ring_length(ring.clone())
+    if total <= 0.0 { return out }
+    let count = std.f64.max(1.0, std.f64.round(total / spacing)).to_u64()
+    let step = total / count.to_f64()
+    let target = step * 0.5
+    let acc = 0.0
+    let next = target
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        if d <= 0.0 { continue }
+        while next <= acc + d {
+            let t = (next - acc) / d
+            out.push(pt(a.x + dx * t, a.y + dy * t))
+            next += step
+        }
+        acc += d
+    }
+    out
+}
+
+fn tree_circles(centers: Vec<orca.core.Point>, radius: f64) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    for i in 0..centers.len() {
+        let c = centers[i]
+        out.push(make_circle(c.x, c.y, radius, 16u64))
+    }
+    out
+}
+
+/// Generate organic tree support layers and toolpath length/volume.
+pub fn generate_tree(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -> SupportResult {
+    let n = layers.len()
+    let overhangs = detect_overhangs_all(layers.clone(), p)
+    let (ominx, ominy, omaxx, omaxy) = polys_bbox(flatten_polys(layers.clone()))
+    let refpt = pt(0.5 * (ominx + omaxx), 0.5 * (ominy + omaxy))
+    let layer_height = p.layer_height
+    let first_layer_height = p.first_layer_height
+    let support_flow = p.support_flow()
+    let interface_flow = p.interface_flow()
+    let first_flow = p.first_layer_flow()
+    let base_angle = p.base_angle()
+    let interface_angle = p.interface_angle()
+    let top_interface_density = p.top_interface_density()
+    // Highest overhang layer with meaningful area.
+    let top_ov: i64 = -1
+    let top_ov_area = 0.0
+    for i in 0..overhangs.len() {
+        if overhangs[i].len() > 0u64 {
+            let a = polys_area(overhangs[i].clone())
+            if a > 1.0 {
+                top_ov = i.to_i64()
+                top_ov_area = a
+            }
+        }
+    }
+    if top_ov < 0 {
+        return SupportResult { layers: [], length_mm: 0.0, volume_mm3: 0.0, base_length_mm: 0.0, interface_length_mm: 0.0, first_layer_length_mm: 0.0 }
+    }
+    let top_idx = top_ov.to_u64()
+    let print_z_top = first_layer_height + top_idx.to_f64() * layer_height
+    let slice_z_top = print_z_top - layer_height * 0.5
+    let support_top_z = std.f64.floor((slice_z_top - p.support_top_z_distance) / layer_height + 1.0e-9) * layer_height
+    if support_top_z < first_layer_height - 1.0e-9 {
+        return SupportResult { layers: [], length_mm: 0.0, volume_mm3: 0.0, base_length_mm: 0.0, interface_length_mm: 0.0, first_layer_length_mm: 0.0 }
+    }
+    let n_support_layers = std.f64.round(support_top_z / layer_height).to_u64()
+    // Count overhang layers with meaningful area. Multi-layer overhangs (curved
+    // models) project the whole overhang region down with the branch angle;
+    // single-layer overhangs (steps) use the branch-column model below.
+    let n_ov_layers = 0u64
+    for i in 0..overhangs.len() {
+        if overhangs[i].len() > 0u64 && polys_area(overhangs[i].clone()) > 1.0 {
+            n_ov_layers += 1u64
+        }
+    }
+    if n_ov_layers > 1u64 && top_ov_area > 25.0 {
+        let slope = std.f64.tan((p.tree_support_branch_angle_deg - p.tree_support_branch_diameter_angle_deg) * PI / 180.0)
+        let out_layers: Vec<SupportLayer> = []
+        let base_len = 0.0
+        let first_len = 0.0
+        let volume = 0.0
+        let gap_xy = p.gap_xy()
+        for li in 0..n_support_layers {
+            let z = first_layer_height + li.to_f64() * layer_height
+            let ov_region: Vec<Vec<orca.core.Point>> = []
+            for k in (li + 1u64)..(top_idx + 1u64) {
+                if overhangs[k].len() == 0u64 { continue }
+                let d = (k - li).to_f64() * layer_height * slope
+                let expanded = offset_polys(overhangs[k].clone(), d, .Miter, 3.0)
+                for r in expanded { ov_region.push(r.clone()) }
+            }
+            if ov_region.len() == 0u64 { continue }
+            let mut_poly = union_polys(ov_region)
+            for k in li..std.f64.min((li + 2u64).to_f64(), layers.len().to_f64()).to_u64() {
+                let trim = offset_polys(layers[k].clone(), gap_xy, .Square, 0.0)
+                if trim.len() > 0u64 {
+                    mut_poly = diff_polys(mut_poly, trim)
+                }
+            }
+            if li == 0u64 && p.raft_first_layer_expansion > 0.0 {
+                mut_poly = offset_polys(mut_poly, p.raft_first_layer_expansion, .Square, 0.0)
+            }
+            if mut_poly.len() == 0u64 { continue }
+            let l = mk_layer(z, layer_height, z - layer_height, KIND_BASE)
+            l.polygons = mut_poly.clone()
+            if li == 0u64 {
+                let len = sheath_fill_length(mut_poly.clone(), first_flow.spacing(), p.raft_first_layer_density, base_angle + PI * 0.5, refpt, first_flow.width, first_flow.spacing())
+                first_len += len
+                volume += len * first_flow.mm3_per_mm()
+            } else {
+                let flow = support_flow.with_height(layer_height)
+                let len = sheath_fill_length(mut_poly.clone(), support_flow.spacing(), p.support_density(), base_angle, refpt, flow.width, flow.spacing())
+                base_len += len
+                volume += len * flow.mm3_per_mm()
+            }
+            out_layers.push(l)
+        }
+        volume = volume * p.filament_flow_ratio
+        return SupportResult {
+            layers: out_layers
+            length_mm: base_len + first_len
+            volume_mm3: volume
+            base_length_mm: base_len
+            interface_length_mm: 0.0
+            first_layer_length_mm: first_len
+        }
+    }
+    let overhang_polys = overhangs[top_idx].clone()
+    let area = polys_area(overhang_polys.clone())
+    let perimeter = tree_ring_perimeter(overhang_polys.clone())
+    let thickness = if perimeter > 0.0 { 2.0 * area / perimeter } else { 0.0 }
+    let radius = if thickness < 2.0 * p.tree_branch_radius() { p.tree_branch_radius() * 1.01 } else { p.tree_branch_radius() }
+    let centers = if thickness < 2.0 * radius {
+        tree_sample_contour(overhang_polys.clone(), 2.5)
+    } else {
+        tree_sample_grid(overhang_polys.clone(), 3.1)
+    }
+    let circles = tree_circles(centers.clone(), radius)
+    let use_interface = area > 100.0 && p.num_top_interface_layers() > 0u64
+    let n_interface = if use_interface { p.num_top_interface_layers() } else { 0u64 }
+    let interface_polys = if use_interface { offset_polys(overhang_polys.clone(), 0.0, .Round, 0.0) } else { [] }
+    let out_layers: Vec<SupportLayer> = []
+    let base_len = 0.0
+    let interface_len = 0.0
+    let first_len = 0.0
+    let volume = 0.0
+    for li in 0..n_support_layers {
+        let z = first_layer_height + li.to_f64() * layer_height
+        let is_first = li == 0u64
+        let is_interface = n_interface > 0u64 && li >= n_support_layers - n_interface
+        let l = mk_layer(z, layer_height, z - layer_height, if is_interface { KIND_TOP_INTERFACE } else { KIND_TREE_BASE })
+        if is_interface {
+            l.polygons = interface_polys.clone()
+            l.interface_polygons = interface_polys.clone()
+            let len = fill_length(interface_polys.clone(), interface_flow.spacing(), top_interface_density, interface_angle, refpt, 1)
+            interface_len += len
+            volume += len * interface_flow.with_height(layer_height).mm3_per_mm()
+        } else {
+            if is_first {
+                let expanded: Vec<Vec<orca.core.Point>> = []
+                let brim = if p.tree_support_auto_brim { if thickness < 2.0 * radius { std.f64.min(p.tree_support_brim_width, 2.8) } else { std.f64.min(p.tree_support_brim_width, 2.0) } } else { 0.0 }
+                for ci in 0..centers.len() {
+                    let c = centers[ci]
+                    expanded.push(make_circle(c.x, c.y, radius + brim, 24u64))
+                }
+                l.polygons = union_polys(expanded)
+                let len = sheath_fill_length(l.polygons.clone(), first_flow.spacing(), p.raft_first_layer_density, base_angle + PI * 0.5, refpt, first_flow.width, first_flow.spacing())
+                first_len += len
+                volume += len * first_flow.mm3_per_mm()
+            } else {
+                l.polygons = circles.clone()
+                let flow = support_flow.with_height(layer_height)
+                let len = sheath_fill_length(l.polygons.clone(), support_flow.spacing(), 1.0, base_angle, refpt, flow.width, flow.spacing())
+                base_len += len
+                volume += len * flow.mm3_per_mm()
+            }
+        }
+        out_layers.push(l)
+    }
+    volume = volume * p.filament_flow_ratio
+    SupportResult {
+        layers: out_layers
+        length_mm: base_len + interface_len + first_len
+        volume_mm3: volume
+        base_length_mm: base_len
+        interface_length_mm: interface_len
+        first_layer_length_mm: first_len
+    }
+}

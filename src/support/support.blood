@@ -1,0 +1,22 @@
+/// Support generation seam (port of libslic3r/Support): overhang detection,
+/// organic/tree supports and support material layers. Wave 2 owner fills in
+/// `generate_supports`.
+namespace orca.support
+
+/// Whether a surface at `angle_deg` from vertical needs support given the
+/// configured threshold angle (OrcaSlicer `support_threshold_angle`).
+pub fn needs_support(angle_deg: f64, threshold_deg: f64) -> bool {
+    angle_deg > threshold_deg
+}
+
+/// Convert a support threshold angle to radians for geometry code.
+pub fn threshold_radians(threshold_deg: f64) -> f64 {
+    threshold_deg * 3.141592653589793 / 180.0
+}
+
+test "support threshold" {
+    assert needs_support(45.0, 30.0)
+    assert !needs_support(20.0, 30.0)
+    assert !needs_support(30.0, 30.0)
+    assert threshold_radians(180.0) == 3.141592653589793
+}

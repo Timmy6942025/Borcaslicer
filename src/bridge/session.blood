@@ -1,0 +1,1592 @@
+/// Session state machine for the `orca_session_*` C ABI.
+///
+/// Phase 0 behaviour: accepts the full scene (objects, volumes, mesh chunks,
+/// paint blobs, instances), validates descriptors and the memory budget, and
+/// emits a canned slice/export event stream plus a minimal result blob. The
+/// state machine, TLV encoding, result sections and scratch contract are the
+/// real ones; later phases replace the canned slice/export bodies.
+namespace orca.bridge
+
+const SESSION_MAGIC: u32 = 0x4F524353
+
+const ST_BUILDING: u32 = 0
+const ST_PREPARED: u32 = 1
+const ST_SLICING: u32 = 2
+const ST_SLICE_DONE: u32 = 3
+const ST_EXPORT_READY: u32 = 4
+const ST_EXPORTING: u32 = 5
+const ST_EXPORT_DONE: u32 = 6
+const ST_FAILED: u32 = 7
+
+@derive(Copy)
+pub struct Session {
+    pub magic: u32
+    pub state: u32
+    pub step_no: u32
+    pub cancel: u32
+    pub last_need: u32
+    pub progress_phase: u32
+    pub progress_layer: u32
+    pub progress_layers: u32
+    pub in_object: u32
+    pub in_volume: u32
+    pub object_count: u32
+    pub volume_count: u32
+    pub instance_count: u32
+    pub vertex_count: u32
+    pub index_count: u32
+    pub paint_count: u32
+    pub cur_object_id: u32
+    pub cur_volume_id: u32
+    pub cur_volume_v_start: u32
+    pub cur_volume_i_start: u32
+    pub cur_object_vol_start: u32
+    pub cur_object_inst_start: u32
+    pub config: RawBuf
+    pub runtime: RawBuf
+    pub objects: RawBuf
+    pub volumes: RawBuf
+    pub instances: RawBuf
+    pub volume_ranges: RawBuf
+    pub object_meta: RawBuf
+    pub verts: RawBuf
+    pub indices: RawBuf
+    pub paints: RawBuf
+    pub export_opts: RawBuf
+    pub warnings: RawBuf
+    pub result: RawBuf
+    pub gcode: RawBuf
+    pub layer_table: RawBuf
+    pub support_table: RawBuf
+    pub result_phase: u32
+    pub export_flags: u32
+    pub export_chunk_hint: u32
+    pub export_offset: u32
+    pub live_bytes: u64
+    pub peak_bytes: u64
+    pub budget_bytes: u64
+    pub error_code: i32
+    pub sliced: u32
+    pub total_e: f64
+    pub retract_e: f64
+    pub extrude_moves: u64
+    pub travel_moves: u64
+    pub time_estimate_s: f64
+    pub first_layer_time_s: f64
+    pub filament_length_mm: f64
+    pub filament_volume_mm3: f64
+    pub filament_weight_g: f64
+    pub filament_cost: f64
+    pub support_volume_mm3: f64
+    pub support_length_mm: f64
+    pub support_interface_length_mm: f64
+    pub support_first_layer_length_mm: f64
+    pub support_base_length_mm: f64
+    pub layer_count: u32
+    pub gcode_layer_count: u32
+    pub support_layer_count: u32
+    pub print_z_max: f64
+    pub layer_height: f64
+    pub first_layer_height: f64
+    pub raft_layers: u32
+    pub filament_count: u32
+    pub warnings_count: u32
+    pub label_object_enabled: u32
+    pub spiral_vase_mode: u32
+    pub preview_ptr: u32
+    pub preview_active: u32
+    pub preview_stats_sent: u32
+}
+
+fn new_session(sz: u32) -> Session {
+    Session {
+        magic: SESSION_MAGIC,
+        state: ST_BUILDING,
+        step_no: 0,
+        cancel: 0,
+        last_need: 0,
+        progress_phase: PHASE_IDLE,
+        progress_layer: 0,
+        progress_layers: 0,
+        in_object: 0,
+        in_volume: 0,
+        object_count: 0,
+        volume_count: 0,
+        instance_count: 0,
+        vertex_count: 0,
+        index_count: 0,
+        paint_count: 0,
+        cur_object_id: 0,
+        cur_volume_id: 0,
+        cur_volume_v_start: 0,
+        cur_volume_i_start: 0,
+        cur_object_vol_start: 0,
+        cur_object_inst_start: 0,
+        config: raw_empty(),
+        runtime: raw_empty(),
+        objects: raw_empty(),
+        volumes: raw_empty(),
+        instances: raw_empty(),
+        volume_ranges: raw_empty(),
+        object_meta: raw_empty(),
+        verts: raw_empty(),
+        indices: raw_empty(),
+        paints: raw_empty(),
+        export_opts: raw_empty(),
+        warnings: raw_empty(),
+        result: raw_empty(),
+        gcode: raw_empty(),
+        layer_table: raw_empty(),
+        support_table: raw_empty(),
+        result_phase: 0,
+        export_flags: 0,
+        export_chunk_hint: 0,
+        export_offset: 0,
+        live_bytes: sz.to_u64(),
+        peak_bytes: sz.to_u64(),
+        budget_bytes: MEMORY_BUDGET_BYTES,
+        error_code: 0,
+        sliced: 0,
+        total_e: 0.0,
+        retract_e: 0.0,
+        extrude_moves: 0,
+        travel_moves: 0,
+        time_estimate_s: 0.0,
+        first_layer_time_s: 0.0,
+        filament_length_mm: 0.0,
+        filament_volume_mm3: 0.0,
+        filament_weight_g: 0.0,
+        filament_cost: 0.0,
+        support_volume_mm3: 0.0,
+        support_length_mm: 0.0,
+        support_interface_length_mm: 0.0,
+        support_first_layer_length_mm: 0.0,
+        support_base_length_mm: 0.0,
+        layer_count: 0,
+        gcode_layer_count: 0,
+        support_layer_count: 0,
+        print_z_max: 0.0,
+        layer_height: 0.0,
+        first_layer_height: 0.0,
+        raft_layers: 0,
+        filament_count: 0,
+        warnings_count: 0,
+        label_object_enabled: 0,
+        spiral_vase_mode: 0,
+        preview_ptr: 0,
+        preview_active: 0,
+        preview_stats_sent: 0,
+    }
+}
+
+fn load_session(sid: i32) -> Option<Session> needs { std.Unsafe } {
+    if sid <= 0 { return .None }
+    let p = std.ffi.MutPtr.from_raw<Session>(sid.to_u32().to_u64())
+    let s = p.read()
+    if s.magic != SESSION_MAGIC { return .None }
+    .Some(s)
+}
+
+fn store_session(sid: i32, s: Session) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<Session>(sid.to_u32().to_u64())
+    p.write(s)
+}
+
+fn apply_live(mut s: Session, nl: u64) {
+    s.live_bytes = nl
+    if nl > s.peak_bytes { s.peak_bytes = nl }
+}
+
+fn load_preview(s: Session) -> PreviewState needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<PreviewState>(s.preview_ptr.to_u64())
+    p.read()
+}
+
+fn store_preview(s: Session, st: PreviewState) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<PreviewState>(s.preview_ptr.to_u64())
+    p.write(st)
+}
+
+fn free_preview(mut s: Session) needs { Heap, std.Unsafe } {
+    if s.preview_ptr != 0 {
+        let p = std.ffi.MutPtr.from_raw<PreviewState>(s.preview_ptr.to_u64())
+        let st = p.read()
+        let sz = std.mem.size_of<PreviewState>()
+        let l = orca.bridge.preview_state_free(mut st, s.live_bytes)
+        Heap.free(s.preview_ptr, sz.to_u32())
+        s.preview_ptr = 0
+        s.preview_active = 0
+        s.preview_stats_sent = 0
+        apply_live(mut s, l - sz)
+    }
+}
+
+fn raw_read_f64(b: RawBuf, off: u64) -> f64 needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(b.ptr.to_u64())
+    let lo = p.read_at(off).to_u64() | (p.read_at(off + 1u64).to_u64() << 8) | (p.read_at(off + 2u64).to_u64() << 16) | (p.read_at(off + 3u64).to_u64() << 24)
+    let hi = p.read_at(off + 4u64).to_u64() | (p.read_at(off + 5u64).to_u64() << 8) | (p.read_at(off + 6u64).to_u64() << 16) | (p.read_at(off + 7u64).to_u64() << 24)
+    std.f64.from_bits(lo | (hi << 32u64))
+}
+
+fn preview_prepare(mut s: Session) needs { Heap, std.Unsafe } {
+    free_preview(mut s)
+    let cfg_vec = effective_config(s)
+    let pcfg = orca.pipeline.parse_config(cfg_vec.view_of())
+    let gcfg = orca.pipeline.gcode_config(pcfg)
+    let x_off: f64 = if s.runtime.len >= 32u32 { raw_read_f64(s.runtime, 8u64) } else { 0.0 }
+    let y_off: f64 = if s.runtime.len >= 32u32 { raw_read_f64(s.runtime, 16u64) } else { 0.0 }
+    let gvec = raw_to_u8_vec(s.gcode)
+    let gstr = try { std.text.from_utf8_slice(gvec.view_of())? } catch { std.Malformed { .. } => "" }
+    if gstr.len() == 0 { return }
+    let pb = orca.bridge.preview_build(gcfg, gstr, x_off, y_off, s.live_bytes, s.budget_bytes)
+    if !pb.ok { return }
+    let fg: [u8] = pb.final_gcode
+    let (ok_g, nl_g) = raw_replace(mut s.gcode, fg, pb.live, s.budget_bytes)
+    if !ok_g {
+        apply_live(mut s, nl_g)
+        let l = orca.bridge.preview_state_free(mut pb.state, pb.live)
+        return
+    }
+    apply_live(mut s, nl_g)
+    let sz = std.mem.size_of<PreviewState>().to_u32()
+    let ptr = Heap.alloc(sz, 16)
+    if ptr == 0 {
+        let l = orca.bridge.preview_state_free(mut pb.state, pb.live)
+        return
+    }
+    apply_live(mut s, s.live_bytes + sz.to_u64())
+    s.preview_ptr = ptr
+    store_preview(s, pb.state)
+    s.preview_active = 1
+}
+
+fn free_all(mut s: Session) needs { Heap, std.Unsafe } {
+    free_preview(mut s)
+    let live = s.live_bytes
+    live = raw_free(mut s.config, live)
+    live = raw_free(mut s.runtime, live)
+    live = raw_free(mut s.objects, live)
+    live = raw_free(mut s.volumes, live)
+    live = raw_free(mut s.instances, live)
+    live = raw_free(mut s.volume_ranges, live)
+    live = raw_free(mut s.object_meta, live)
+    live = raw_free(mut s.verts, live)
+    live = raw_free(mut s.indices, live)
+    live = raw_free(mut s.paints, live)
+    live = raw_free(mut s.export_opts, live)
+    live = raw_free(mut s.warnings, live)
+    live = raw_free(mut s.result, live)
+    live = raw_free(mut s.gcode, live)
+    live = raw_free(mut s.layer_table, live)
+    live = raw_free(mut s.support_table, live)
+    s.live_bytes = live
+}
+
+fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+fn valid_config(c: [u8]) -> bool {
+    let n = c.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n && is_ws(c[i]) { i += 1 }
+    if i >= n || c[i] != '{' { return false }
+    let j: u64 = n
+    while j > i && is_ws(c[j - 1]) { j -= 1 }
+    if j == 0 || c[j - 1] != '}' { return false }
+    true
+}
+
+fn valid_runtime(r: [u8]) -> bool {
+    let n = r.len()
+    if n == 0 { return true }
+    if n < 80 { return false }
+    let sz = read_u16_slice(r, 0)
+    sz >= 80 && sz.to_u64() <= n
+}
+
+pub fn session_create(config_json: [u8], runtime: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    if !valid_config(config_json) { return E_BAD_CONFIG }
+    if !valid_runtime(runtime) { return E_INVALID_ARG }
+    let sz = std.mem.size_of<Session>().to_u32()
+    let p = Heap.alloc(sz, 16)
+    if p == 0 || p >= 0x80000000 { return E_OOM_BUDGET }
+    let s = new_session(sz)
+    let (ok1, l1) = raw_append_bytes(mut s.config, config_json, s.live_bytes, s.budget_bytes)
+    apply_live(mut s, l1)
+    if !ok1 {
+        free_all(mut s)
+        Heap.free(p, sz)
+        return E_OOM_BUDGET
+    }
+    let (ok2, l2) = raw_append_bytes(mut s.runtime, runtime, s.live_bytes, s.budget_bytes)
+    apply_live(mut s, l2)
+    if !ok2 {
+        free_all(mut s)
+        Heap.free(p, sz)
+        return E_OOM_BUDGET
+    }
+    store_session(p.to_i32(), s)
+    p.to_i32()
+}
+
+pub fn session_set_runtime(sid: i32, runtime: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if !valid_runtime(runtime) { return E_INVALID_ARG }
+    let (ok, nl) = raw_replace(mut s.runtime, runtime, s.live_bytes, s.budget_bytes)
+    if !ok { return E_OOM_BUDGET }
+    apply_live(mut s, nl)
+    store_session(sid, s)
+    0
+}
+
+pub fn session_begin_object(sid: i32, desc: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_object != 0 { return E_BAD_STATE }
+    if desc.len() < 44 { return E_BAD_MODEL }
+    let dsize = read_u16_slice(desc, 0)
+    if dsize < 44 || dsize.to_u64() > desc.len() { return E_BAD_MODEL }
+    let object_id = read_u32_slice(desc, 4)
+    let name_len = read_u32_slice(desc, 8)
+    let input_file_len = read_u32_slice(desc, 12)
+    let config_json_len = read_u32_slice(desc, 16)
+    let layer_ranges_len = read_u32_slice(desc, 20)
+    let layer_profile_len = read_u32_slice(desc, 24)
+    let total = name_len.to_u64() + input_file_len.to_u64() + config_json_len.to_u64() + layer_ranges_len.to_u64() + layer_profile_len.to_u64()
+    if dsize.to_u64() + total > desc.len() { return E_BAD_MODEL }
+    let (ok1, l1) = raw_append_u32(mut s.objects, desc.len().to_u32(), s.live_bytes, s.budget_bytes)
+    if !ok1 { return E_OOM_BUDGET }
+    apply_live(mut s, l1)
+    let (ok2, l2) = raw_append_bytes(mut s.objects, desc, s.live_bytes, s.budget_bytes)
+    if !ok2 { return E_OOM_BUDGET }
+    apply_live(mut s, l2)
+    s.cur_object_id = object_id
+    s.cur_object_vol_start = s.volume_count
+    s.cur_object_inst_start = s.instance_count
+    s.in_object = 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_begin_volume(sid: i32, desc: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_object == 0 || s.in_volume != 0 { return E_BAD_STATE }
+    if desc.len() < 168 { return E_BAD_MODEL }
+    let dsize = read_u16_slice(desc, 0)
+    if dsize < 168 || dsize.to_u64() > desc.len() { return E_BAD_MODEL }
+    let volume_id = read_u32_slice(desc, 4)
+    let volume_type = read_i32_slice(desc, 8)
+    if volume_type < -1 || volume_type > 11 { return E_BAD_MODEL }
+    let name_len = read_u32_slice(desc, 12)
+    let config_json_len = read_u32_slice(desc, 16)
+    let total = name_len.to_u64() + config_json_len.to_u64()
+    if dsize.to_u64() + total > desc.len() { return E_BAD_MODEL }
+    let (ok1, l1) = raw_append_u32(mut s.volumes, desc.len().to_u32(), s.live_bytes, s.budget_bytes)
+    if !ok1 { return E_OOM_BUDGET }
+    apply_live(mut s, l1)
+    let (ok2, l2) = raw_append_bytes(mut s.volumes, desc, s.live_bytes, s.budget_bytes)
+    if !ok2 { return E_OOM_BUDGET }
+    apply_live(mut s, l2)
+    s.cur_volume_id = volume_id
+    s.cur_volume_v_start = s.vertex_count
+    s.cur_volume_i_start = s.index_count
+    s.in_volume = 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_volume_vertices(sid: i32, xyz: [f32]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_volume == 0 { return E_BAD_STATE }
+    if xyz.len() % 3 != 0 { return E_BAD_MODEL }
+    if xyz.len() == 0 { return 0 }
+    let (ok, nl) = raw_append_f32s(mut s.verts, xyz, s.live_bytes, s.budget_bytes)
+    if !ok { return E_OOM_BUDGET }
+    apply_live(mut s, nl)
+    s.vertex_count += (xyz.len() / 3).to_u32()
+    store_session(sid, s)
+    0
+}
+
+pub fn session_volume_indices(sid: i32, idx: [u32]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_volume == 0 { return E_BAD_STATE }
+    if idx.len() % 3 != 0 { return E_BAD_MODEL }
+    if idx.len() == 0 { return 0 }
+    let (ok, nl) = raw_append_u32s(mut s.indices, idx, s.live_bytes, s.budget_bytes)
+    if !ok { return E_OOM_BUDGET }
+    apply_live(mut s, nl)
+    s.index_count += (idx.len() / 3).to_u32()
+    store_session(sid, s)
+    0
+}
+
+pub fn session_volume_paint(sid: i32, kind: u32, data: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_volume == 0 { return E_BAD_STATE }
+    if kind > PAINT_PAINTED_MODIFIER { return E_INVALID_ARG }
+    let (ok0, l0) = raw_append_u32(mut s.paints, s.volume_count, s.live_bytes, s.budget_bytes)
+    if !ok0 { return E_OOM_BUDGET }
+    apply_live(mut s, l0)
+    let (ok1, l1) = raw_append_u32(mut s.paints, kind, s.live_bytes, s.budget_bytes)
+    if !ok1 { return E_OOM_BUDGET }
+    apply_live(mut s, l1)
+    let (ok2, l2) = raw_append_u32(mut s.paints, data.len().to_u32(), s.live_bytes, s.budget_bytes)
+    if !ok2 { return E_OOM_BUDGET }
+    apply_live(mut s, l2)
+    let (ok3, l3) = raw_append_bytes(mut s.paints, data, s.live_bytes, s.budget_bytes)
+    if !ok3 { return E_OOM_BUDGET }
+    apply_live(mut s, l3)
+    s.paint_count += 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_end_volume(sid: i32) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_volume == 0 { return E_BAD_STATE }
+    let v_start = s.cur_volume_v_start
+    let v_count = s.vertex_count - v_start
+    let i_start = s.cur_volume_i_start
+    let i_count = s.index_count - i_start
+    let (ok, nl) = raw_append_u32x4(mut s.volume_ranges, v_start, v_count, i_start, i_count, s.live_bytes, s.budget_bytes)
+    if !ok { return E_OOM_BUDGET }
+    apply_live(mut s, nl)
+    s.in_volume = 0
+    s.volume_count += 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_add_instance(sid: i32, desc: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_object == 0 || s.in_volume != 0 { return E_BAD_STATE }
+    // Canonical OrcaInstanceDesc is 160 bytes (natural alignment, see orca_slicer_abi.h);
+    // the packed 156-byte form is tolerated for older shims.
+    if desc.len() < 156 { return E_BAD_MODEL }
+    let dsize = read_u16_slice(desc, 0)
+    if dsize < 156 || dsize.to_u64() > desc.len() { return E_BAD_MODEL }
+    let (ok1, l1) = raw_append_u32(mut s.instances, desc.len().to_u32(), s.live_bytes, s.budget_bytes)
+    if !ok1 { return E_OOM_BUDGET }
+    apply_live(mut s, l1)
+    let (ok2, l2) = raw_append_bytes(mut s.instances, desc, s.live_bytes, s.budget_bytes)
+    if !ok2 { return E_OOM_BUDGET }
+    apply_live(mut s, l2)
+    s.instance_count += 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_end_object(sid: i32) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_object == 0 || s.in_volume != 0 { return E_BAD_STATE }
+    let vol_start = s.cur_object_vol_start
+    let vol_count = s.volume_count - vol_start
+    let inst_start = s.cur_object_inst_start
+    let inst_count = s.instance_count - inst_start
+    let (ok, nl) = raw_append_u32x4(mut s.object_meta, vol_start, vol_count, inst_start, inst_count, s.live_bytes, s.budget_bytes)
+    if !ok { return E_OOM_BUDGET }
+    apply_live(mut s, nl)
+    s.in_object = 0
+    s.object_count += 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_prepare(sid: i32) -> i32 needs { std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_BUILDING { return E_BAD_STATE }
+    if s.in_object != 0 || s.in_volume != 0 { return E_BAD_STATE }
+    if s.object_count == 0 { return E_BAD_MODEL }
+    s.state = ST_PREPARED
+    s.step_no = 0
+    s.progress_phase = PHASE_PREPARE
+    s.progress_layer = 0
+    s.progress_layers = 0
+    store_session(sid, s)
+    0
+}
+
+fn finish_step(sid: i32, orig: Session, next: Session, ev: [u8], mut out: [u8]) -> u32 needs { std.Unsafe } {
+    if ev.len() > out.len() {
+        let s = orig
+        s.last_need = ev.len().to_u32()
+        store_session(sid, s)
+        return NEED_SPACE
+    }
+    let n = copy_to_out(ev, mut out)
+    let s = next
+    s.last_need = 0
+    store_session(sid, s)
+    n
+}
+
+fn finish_step_error(sid: i32, orig: Session, next: Session, ev: [u8], mut out: [u8], code: u32) -> u32 needs { std.Unsafe } {
+    if ev.len() > out.len() {
+        let s = orig
+        s.last_need = ev.len().to_u32()
+        store_session(sid, s)
+        return NEED_SPACE
+    }
+    let _ = copy_to_out(ev, mut out)
+    let s = next
+    s.last_need = 0
+    store_session(sid, s)
+    code
+}
+
+fn first_object_name(objects: RawBuf) -> str needs { std.Unsafe } {
+    let v = raw_to_u8_vec(objects)
+    let d = v.view_of()
+    if d.len() < 48 { return "object" }
+    let desc_len = read_u32_slice(d, 0)
+    if desc_len.to_u64() < 44 || 4 + desc_len.to_u64() > d.len() { return "object" }
+    let name_len = read_u32_slice(d, 12)
+    if 4 + 44 + name_len.to_u64() > d.len() { return "object" }
+    let nb = std.bytes.Bytes.with_capacity(name_len.to_u64())
+    for i in 0..name_len.to_u64() { nb.push_byte(d[4 + 44 + i]) }
+    nb.to_str() ?? "object"
+}
+
+/// Extract the `config_json` blob from an OrcaObjectDesc at `base` (descriptor
+/// bytes, `dlen` long, without the 4-byte record length prefix). Returns empty
+/// when the descriptor is malformed or carries no config.
+fn object_desc_config(d: [u8], base: u64, dlen: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if dlen < 44u64 || base + dlen > d.len() { return out }
+    let name_len = read_u32_slice(d, base + 8u64).to_u64()
+    let input_len = read_u32_slice(d, base + 12u64).to_u64()
+    let cfg_len = read_u32_slice(d, base + 16u64).to_u64()
+    let cfg_off = base + 44u64 + name_len + input_len
+    if cfg_len == 0u64 || cfg_off + cfg_len > base + dlen { return out }
+    for i in 0..cfg_len { out.push(d[cfg_off + i]) }
+    out
+}
+
+/// Extract the `config_json` blob from an OrcaVolumeDesc at `base`.
+fn volume_desc_config(d: [u8], base: u64, dlen: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if dlen < 168u64 || base + dlen > d.len() { return out }
+    let name_len = read_u32_slice(d, base + 12u64).to_u64()
+    let cfg_len = read_u32_slice(d, base + 16u64).to_u64()
+    let cfg_off = base + 168u64 + name_len
+    if cfg_len == 0u64 || cfg_off + cfg_len > base + dlen { return out }
+    for i in 0..cfg_len { out.push(d[cfg_off + i]) }
+    out
+}
+
+fn collect_object_configs(objects: RawBuf) -> Vec<Vec<u8>> needs { std.Unsafe } {
+    let out: Vec<Vec<u8>> = []
+    let v = raw_to_u8_vec(objects)
+    let d = v.view_of()
+    let off: u64 = 0
+    while off + 4u64 <= d.len() {
+        let dlen = read_u32_slice(d, off).to_u64()
+        if dlen == 0u64 || off + 4u64 + dlen > d.len() { break }
+        let c = object_desc_config(d, off + 4u64, dlen)
+        if c.len() > 0u64 { out.push(c) }
+        off += 4u64 + dlen
+    }
+    out
+}
+
+fn collect_volume_configs(volumes: RawBuf) -> Vec<Vec<u8>> needs { std.Unsafe } {
+    let out: Vec<Vec<u8>> = []
+    let v = raw_to_u8_vec(volumes)
+    let d = v.view_of()
+    let off: u64 = 0
+    while off + 4u64 <= d.len() {
+        let dlen = read_u32_slice(d, off).to_u64()
+        if dlen == 0u64 || off + 4u64 + dlen > d.len() { break }
+        let c = volume_desc_config(d, off + 4u64, dlen)
+        if c.len() > 0u64 { out.push(c) }
+        off += 4u64 + dlen
+    }
+    out
+}
+
+/// Effective pipeline config: the session print config with the first
+/// object's config overrides applied, then every volume's config overrides in
+/// volume order (precedence volume > object > print). The combined mesh is
+/// sliced as one object, so multi-object scenes with differing per-object
+/// overrides use the first object's config (per-object slicing is a follow-up).
+fn effective_config(s: Session) -> Vec<u8> needs { std.Unsafe } {
+    let base = raw_to_u8_vec(s.config)
+    let obj_cfgs = collect_object_configs(s.objects)
+    let vol_cfgs = collect_volume_configs(s.volumes)
+    let overrides: Vec<[u8]> = []
+    if obj_cfgs.len() > 0u64 { overrides.push(obj_cfgs[0u64].view_of()) }
+    for i in 0..vol_cfgs.len() { overrides.push(vol_cfgs[i].view_of()) }
+    orca.pipeline.merge_config_chain(base.view_of(), overrides.view_of())
+}
+
+pub struct CombinedMesh {
+    pub verts: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+/// 4x4 identity matrix in row-major order (column-vector convention).
+pub fn mat4_identity() -> [f64; 16] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+pub fn mat4_is_identity(m: [f64]) -> bool {
+    if m.len() < 16u64 { return false }
+    if m[0] != 1.0 || m[5] != 1.0 || m[10] != 1.0 || m[15] != 1.0 { return false }
+    if m[1] != 0.0 || m[2] != 0.0 || m[3] != 0.0 { return false }
+    if m[4] != 0.0 || m[6] != 0.0 || m[7] != 0.0 { return false }
+    if m[8] != 0.0 || m[9] != 0.0 || m[11] != 0.0 { return false }
+    if m[12] != 0.0 || m[13] != 0.0 || m[14] != 0.0 { return false }
+    true
+}
+
+priv fn mat4_copy(m: [f64]) -> [f64; 16] {
+    [m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]]
+}
+
+/// Row-major 4x4 multiply: result applies `b` first, then `a` (a * b).
+pub fn mat4_mul(a: [f64], b: [f64]) -> [f64; 16] {
+    if mat4_is_identity(a) { return mat4_copy(b) }
+    if mat4_is_identity(b) { return mat4_copy(a) }
+    [
+        a[0] * b[0] + a[1] * b[4] + a[2] * b[8] + a[3] * b[12],
+        a[0] * b[1] + a[1] * b[5] + a[2] * b[9] + a[3] * b[13],
+        a[0] * b[2] + a[1] * b[6] + a[2] * b[10] + a[3] * b[14],
+        a[0] * b[3] + a[1] * b[7] + a[2] * b[11] + a[3] * b[15],
+        a[4] * b[0] + a[5] * b[4] + a[6] * b[8] + a[7] * b[12],
+        a[4] * b[1] + a[5] * b[5] + a[6] * b[9] + a[7] * b[13],
+        a[4] * b[2] + a[5] * b[6] + a[6] * b[10] + a[7] * b[14],
+        a[4] * b[3] + a[5] * b[7] + a[6] * b[11] + a[7] * b[15],
+        a[8] * b[0] + a[9] * b[4] + a[10] * b[8] + a[11] * b[12],
+        a[8] * b[1] + a[9] * b[5] + a[10] * b[9] + a[11] * b[13],
+        a[8] * b[2] + a[9] * b[6] + a[10] * b[10] + a[11] * b[14],
+        a[8] * b[3] + a[9] * b[7] + a[10] * b[11] + a[11] * b[15],
+        a[12] * b[0] + a[13] * b[4] + a[14] * b[8] + a[15] * b[12],
+        a[12] * b[1] + a[13] * b[5] + a[14] * b[9] + a[15] * b[13],
+        a[12] * b[2] + a[13] * b[6] + a[14] * b[10] + a[15] * b[14],
+        a[12] * b[3] + a[13] * b[7] + a[14] * b[11] + a[15] * b[15],
+    ]
+}
+
+/// Determinant of the upper-left 3x3 linear part (negative = mirror).
+pub fn mat4_det3(m: [f64]) -> f64 {
+    m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
+}
+
+const WELD_QUANT: f64 = 10000.0
+
+@derive(Copy, Eq, Hash)
+priv struct WeldKey {
+    qx: i64
+    qy: i64
+    qz: i64
+}
+
+priv fn weld_quant(v: f64) -> i64 {
+    let s = v * WELD_QUANT
+    if s >= 0.0 { (s + 0.5).to_i64() } else { (s - 0.5).to_i64() }
+}
+
+/// Weld a triangle-soup volume: every vertex belongs to one triangle corner, so
+/// shared corners are duplicated. Quantize positions to a 1e-4 mm grid, map
+/// duplicates to the first occurrence, drop degenerate triangles, and return
+/// the welded local vertices + remapped local indices.
+priv fn weld_soup(verts: [f32], v_start: u64, v_count: u64, indices: [u32], i_start: u64, i_count: u64) -> (Vec<f32>, Vec<u32>) {
+    let out_v: Vec<f32> = Vec.with_capacity(v_count * 3u64)
+    let out_i: Vec<u32> = Vec.with_capacity(i_count * 3u64)
+    let remap: Vec<u32> = Vec.with_capacity(v_count)
+    let map: Map<WeldKey, u32> = Map.new()
+    for li in 0..v_count {
+        let f = (v_start + li) * 3u64
+        let x = verts[f]
+        let y = verts[f + 1u64]
+        let z = verts[f + 2u64]
+        let key = WeldKey { qx: weld_quant(x.to_f64()), qy: weld_quant(y.to_f64()), qz: weld_quant(z.to_f64()) }
+        let id = match map.lookup(key) {
+            .Some(existing) => existing
+            .None => {
+                let nid = (out_v.len() / 3u64).to_u32()
+                out_v.push(x)
+                out_v.push(y)
+                out_v.push(z)
+                map.insert(key, nid)
+                nid
+            }
+        }
+        remap.push(id)
+    }
+    for t in i_start..i_start + i_count {
+        let k = t * 3u64
+        let g0 = indices[k]
+        let g1 = indices[k + 1u64]
+        let g2 = indices[k + 2u64]
+        if g0 < v_start || g1 < v_start || g2 < v_start { continue }
+        let l0 = g0.to_u64() - v_start
+        let l1 = g1.to_u64() - v_start
+        let l2 = g2.to_u64() - v_start
+        if l0 >= v_count || l1 >= v_count || l2 >= v_count { continue }
+        let a = remap[l0]
+        let b = remap[l1]
+        let c = remap[l2]
+        if a != b && b != c && a != c {
+            out_i.push(a)
+            out_i.push(b)
+            out_i.push(c)
+        }
+    }
+    (out_v, out_i)
+}
+
+/// Append one transformed copy of a local mesh (vertices `lv`, triangles `li`).
+priv fn append_local_mesh(mut out_verts: Vec<f32>, mut out_indices: Vec<u32>, lv: [f32], li: [u32], m: [f64], base_vertex: u32) -> u32 {
+    let identity = mat4_is_identity(m)
+    let flip = mat4_det3(m) < 0.0
+    let nv = lv.len() / 3u64
+    for i in 0..nv {
+        let f = i * 3u64
+        if identity {
+            out_verts.push(lv[f])
+            out_verts.push(lv[f + 1u64])
+            out_verts.push(lv[f + 2u64])
+        } else {
+            let x = lv[f].to_f64()
+            let y = lv[f + 1u64].to_f64()
+            let z = lv[f + 2u64].to_f64()
+            let px = m[0] * x + m[1] * y + m[2] * z + m[3]
+            let py = m[4] * x + m[5] * y + m[6] * z + m[7]
+            let pz = m[8] * x + m[9] * y + m[10] * z + m[11]
+            out_verts.push(px.to_f32())
+            out_verts.push(py.to_f32())
+            out_verts.push(pz.to_f32())
+        }
+    }
+    let nt = li.len() / 3u64
+    for t in 0..nt {
+        let k = t * 3u64
+        let i0 = li[k]
+        let i1 = li[k + 1u64]
+        let i2 = li[k + 2u64]
+        out_indices.push(base_vertex + i0)
+        if flip {
+            out_indices.push(base_vertex + i2)
+            out_indices.push(base_vertex + i1)
+        } else {
+            out_indices.push(base_vertex + i1)
+            out_indices.push(base_vertex + i2)
+        }
+    }
+    base_vertex + nv.to_u32()
+}
+
+/// Append one transformed copy of a volume's vertices and triangles.
+/// `v_start`/`v_count` are vertex counts; `i_start`/`i_count` are triangle counts.
+/// Triangle-soup volumes (v_count == 3 * i_count, no shared vertices) are welded
+/// first; indexed meshes are copied bit-exact. Identity transforms copy the
+/// original f32 bits unchanged; negative determinants flip triangle winding.
+pub fn append_transformed_volume(mut out_verts: Vec<f32>, mut out_indices: Vec<u32>, verts: [f32], indices: [u32], v_start: u64, v_count: u64, i_start: u64, i_count: u64, m: [f64], base_vertex: u32) -> u32 {
+    if i_count > 0u64 && v_count == i_count * 3u64 {
+        let (wv, wi) = weld_soup(verts, v_start, v_count, indices, i_start, i_count)
+        return append_local_mesh(mut out_verts, mut out_indices, wv.view_of(), wi.view_of(), m, base_vertex)
+    }
+    let identity = mat4_is_identity(m)
+    let flip = mat4_det3(m) < 0.0
+    let v_end = v_start + v_count
+    for i in v_start..v_end {
+        let f = i * 3u64
+        if identity {
+            out_verts.push(verts[f])
+            out_verts.push(verts[f + 1u64])
+            out_verts.push(verts[f + 2u64])
+        } else {
+            let x = verts[f].to_f64()
+            let y = verts[f + 1u64].to_f64()
+            let z = verts[f + 2u64].to_f64()
+            let px = m[0] * x + m[1] * y + m[2] * z + m[3]
+            let py = m[4] * x + m[5] * y + m[6] * z + m[7]
+            let pz = m[8] * x + m[9] * y + m[10] * z + m[11]
+            out_verts.push(px.to_f32())
+            out_verts.push(py.to_f32())
+            out_verts.push(pz.to_f32())
+        }
+    }
+    let t_end = i_start + i_count
+    for t in i_start..t_end {
+        let k = t * 3u64
+        let i0 = indices[k]
+        let i1 = indices[k + 1u64]
+        let i2 = indices[k + 2u64]
+        out_indices.push(base_vertex + i0)
+        if flip {
+            out_indices.push(base_vertex + i2)
+            out_indices.push(base_vertex + i1)
+        } else {
+            out_indices.push(base_vertex + i1)
+            out_indices.push(base_vertex + i2)
+        }
+    }
+    base_vertex + v_count.to_u32()
+}
+
+priv fn parse_volume_transforms(volumes: [u8]) -> Vec<[f64; 16]> {
+    let out: Vec<[f64; 16]> = []
+    let off: u64 = 0
+    while off + 4u64 <= volumes.len() {
+        let dlen = read_u32_slice(volumes, off).to_u64()
+        if dlen < 168u64 || off + 4u64 + dlen > volumes.len() { break }
+        let base = off + 4u64 + 32u64
+        out.push([
+            read_f64_slice(volumes, base), read_f64_slice(volumes, base + 8u64), read_f64_slice(volumes, base + 16u64), read_f64_slice(volumes, base + 24u64),
+            read_f64_slice(volumes, base + 32u64), read_f64_slice(volumes, base + 40u64), read_f64_slice(volumes, base + 48u64), read_f64_slice(volumes, base + 56u64),
+            read_f64_slice(volumes, base + 64u64), read_f64_slice(volumes, base + 72u64), read_f64_slice(volumes, base + 80u64), read_f64_slice(volumes, base + 88u64),
+            read_f64_slice(volumes, base + 96u64), read_f64_slice(volumes, base + 104u64), read_f64_slice(volumes, base + 112u64), read_f64_slice(volumes, base + 120u64),
+        ])
+        off += 4u64 + dlen
+    }
+    out
+}
+
+priv fn parse_instance_transforms(instances: [u8]) -> Vec<[f64; 16]> {
+    let out: Vec<[f64; 16]> = []
+    let off: u64 = 0
+    while off + 4u64 <= instances.len() {
+        let dlen = read_u32_slice(instances, off).to_u64()
+        if dlen < 156u64 || off + 4u64 + dlen > instances.len() { break }
+        let base = off + 4u64 + 24u64
+        out.push([
+            read_f64_slice(instances, base), read_f64_slice(instances, base + 8u64), read_f64_slice(instances, base + 16u64), read_f64_slice(instances, base + 24u64),
+            read_f64_slice(instances, base + 32u64), read_f64_slice(instances, base + 40u64), read_f64_slice(instances, base + 48u64), read_f64_slice(instances, base + 56u64),
+            read_f64_slice(instances, base + 64u64), read_f64_slice(instances, base + 72u64), read_f64_slice(instances, base + 80u64), read_f64_slice(instances, base + 88u64),
+            read_f64_slice(instances, base + 96u64), read_f64_slice(instances, base + 104u64), read_f64_slice(instances, base + 112u64), read_f64_slice(instances, base + 120u64),
+        ])
+        off += 4u64 + dlen
+    }
+    out
+}
+
+priv fn append_object_copy(mut out_verts: Vec<f32>, mut out_indices: Vec<u32>, verts: [f32], indices: [u32], volume_ranges: [u32], vol_transforms: Vec<[f64; 16]>, vol_start: u64, vol_count: u64, inst_m: [f64], base_vertex: u32) -> u32 {
+    let base = base_vertex
+    for vi in vol_start..vol_start + vol_count {
+        if vi * 4u64 + 4u64 > volume_ranges.len() { break }
+        let v_start = volume_ranges[vi * 4u64].to_u64()
+        let v_count = volume_ranges[vi * 4u64 + 1u64].to_u64()
+        let i_start = volume_ranges[vi * 4u64 + 2u64].to_u64()
+        let i_count = volume_ranges[vi * 4u64 + 3u64].to_u64()
+        let vm = if vi < vol_transforms.len() { vol_transforms[vi] } else { mat4_identity() }
+        let m = mat4_mul(inst_m, vm)
+        base = append_transformed_volume(mut out_verts, mut out_indices, verts, indices, v_start, v_count, i_start, i_count, m, base)
+    }
+    base
+}
+
+/// Build the combined mesh for all objects: each instance contributes its own
+/// copy of the object's volumes transformed by instance.transform * volume.transform.
+pub fn build_combined_mesh(verts: [f32], indices: [u32], volumes: [u8], instances: [u8], volume_ranges: [u32], object_meta: [u32]) -> CombinedMesh {
+    let vol_transforms = parse_volume_transforms(volumes)
+    let inst_transforms = parse_instance_transforms(instances)
+    let out_verts: Vec<f32> = []
+    let out_indices: Vec<u32> = []
+    let base_vertex: u32 = 0
+    let n_obj = object_meta.len() / 4u64
+    if n_obj == 0u64 {
+        let n_vol = volume_ranges.len() / 4u64
+        if inst_transforms.len() == 0u64 {
+            base_vertex = append_object_copy(mut out_verts, mut out_indices, verts, indices, volume_ranges, vol_transforms, 0u64, n_vol, mat4_identity(), base_vertex)
+        } else {
+            for ii in 0..inst_transforms.len() {
+                let im = inst_transforms[ii]
+                base_vertex = append_object_copy(mut out_verts, mut out_indices, verts, indices, volume_ranges, vol_transforms, 0u64, n_vol, im, base_vertex)
+            }
+        }
+    } else {
+        for oi in 0..n_obj {
+            let vol_start = object_meta[oi * 4u64].to_u64()
+            let vol_count = object_meta[oi * 4u64 + 1u64].to_u64()
+            let inst_start = object_meta[oi * 4u64 + 2u64].to_u64()
+            let inst_count = object_meta[oi * 4u64 + 3u64].to_u64()
+            if inst_count == 0u64 {
+                base_vertex = append_object_copy(mut out_verts, mut out_indices, verts, indices, volume_ranges, vol_transforms, vol_start, vol_count, mat4_identity(), base_vertex)
+            } else {
+                for ii in inst_start..inst_start + inst_count {
+                    let im = if ii < inst_transforms.len() { inst_transforms[ii] } else { mat4_identity() }
+                    base_vertex = append_object_copy(mut out_verts, mut out_indices, verts, indices, volume_ranges, vol_transforms, vol_start, vol_count, im, base_vertex)
+                }
+            }
+        }
+    }
+    CombinedMesh { verts: out_verts, indices: out_indices }
+}
+
+fn runtime_blob(r: [u8], off: u64, len: u64) -> [u8] {
+    if len == 0u64 || off + len > r.len() { return [] }
+    r[off..off + len]
+}
+
+/// Trailing calib-params JSON blob of the runtime descriptor (OrcaRuntime.calib_params_len).
+fn runtime_calib_params(r: [u8]) -> [u8] {
+    if r.len() < 80u64 { return [] }
+    let l = read_u32_slice(r, 32u64).to_u64()
+    runtime_blob(r, 80u64, l)
+}
+
+/// Trailing per-plate custom G-codes JSON blob (OrcaRuntime.custom_gcodes_len).
+fn runtime_custom_gcodes(r: [u8]) -> [u8] {
+    if r.len() < 80u64 { return [] }
+    let l0 = read_u32_slice(r, 32u64).to_u64()
+    let l1 = read_u32_slice(r, 36u64).to_u64()
+    let l2 = read_u32_slice(r, 40u64).to_u64()
+    let l3 = read_u32_slice(r, 44u64).to_u64()
+    let l4 = read_u32_slice(r, 48u64).to_u64()
+    let l5 = read_u32_slice(r, 56u64).to_u64()
+    let off = 80u64 + l0 + l1 + l2 + l3 + l4
+    runtime_blob(r, off, l5)
+}
+
+/// Plate origin (x, y) from the runtime descriptor; (0, 0) when absent.
+fn runtime_plate_origin(r: [u8]) -> (f64, f64) {
+    if r.len() < 32u64 { return (0.0, 0.0) }
+    (read_f64_slice(r, 8u64), read_f64_slice(r, 16u64))
+}
+
+/// Layer height profile (z, height pairs) from the first object descriptor.
+fn first_object_layer_profile(d: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if d.len() < 48u64 { return out }
+    let desc_len = read_u32_slice(d, 0).to_u64()
+    if desc_len < 44u64 || 4u64 + desc_len > d.len() { return out }
+    let name_len = read_u32_slice(d, 12).to_u64()
+    let input_len = read_u32_slice(d, 16).to_u64()
+    let cfg_len = read_u32_slice(d, 20).to_u64()
+    let ranges_len = read_u32_slice(d, 24).to_u64()
+    let profile_len = read_u32_slice(d, 28).to_u64()
+    let off = 4u64 + 44u64 + name_len + input_len + cfg_len + ranges_len
+    if profile_len == 0u64 || profile_len % 8u64 != 0u64 || off + profile_len > 4u64 + desc_len { return out }
+    let n = profile_len / 8u64
+    for i in 0..n { out.push(read_f64_slice(d, off + i * 8u64)) }
+    out
+}
+
+/// Seam paint enforcer/blocker triangles from the session's paint records,
+/// transformed into plate-local world coordinates (same frame as the mesh).
+fn collect_seam_paint(paints: [u8], verts: [f32], indices: [u32], ranges: [u32], meta: [u32], volumes: [u8], instances: [u8], ox: f64, oy: f64) -> PaintTris {
+    let out = PaintTris { enforcers: [], blockers: [] }
+    if paints.len() == 0u64 { return out }
+    let vol_transforms = parse_volume_transforms(volumes)
+    let inst_transforms = parse_instance_transforms(instances)
+    let n_vol = ranges.len() / 4u64
+    let n_obj = meta.len() / 4u64
+    let off: u64 = 0
+    while off + 12u64 <= paints.len() {
+        let vol_idx = read_u32_slice(paints, off).to_u64()
+        let kind = read_u32_slice(paints, off + 4u64)
+        let len = read_u32_slice(paints, off + 8u64).to_u64()
+        if off + 12u64 + len > paints.len() { break }
+        if kind == PAINT_SEAM && vol_idx < n_vol {
+            let v_start = ranges[vol_idx * 4u64].to_u64()
+            let v_count = ranges[vol_idx * 4u64 + 1u64].to_u64()
+            let i_start = ranges[vol_idx * 4u64 + 2u64].to_u64()
+            let i_count = ranges[vol_idx * 4u64 + 3u64].to_u64()
+            let blob: Vec<u8> = Vec.with_capacity(len)
+            for i in 0..len { blob.push(paints[off + 12u64 + i]) }
+            let vm = if vol_idx < vol_transforms.len() { vol_transforms[vol_idx] } else { mat4_identity() }
+            let inst_start: u64 = 0u64
+            let inst_count: u64 = 0u64
+            for oi in 0..n_obj {
+                let vs = meta[oi * 4u64].to_u64()
+                let vc = meta[oi * 4u64 + 1u64].to_u64()
+                if vol_idx >= vs && vol_idx < vs + vc {
+                    inst_start = meta[oi * 4u64 + 2u64].to_u64()
+                    inst_count = meta[oi * 4u64 + 3u64].to_u64()
+                }
+            }
+            if inst_count == 0u64 {
+                decode_seam_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, vm, ox, oy, mut out)
+            } else {
+                for ii in inst_start..inst_start + inst_count {
+                    let im = if ii < inst_transforms.len() { inst_transforms[ii] } else { mat4_identity() }
+                    let m = mat4_mul(im, vm)
+                    decode_seam_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, m, ox, oy, mut out)
+                }
+            }
+        }
+        off += 12u64 + len
+    }
+    out
+}
+
+fn emit_warnings_from_raw(mut ev: std.bytes.Bytes, warnings: RawBuf) needs { std.Unsafe } {
+    let v = raw_to_u8_vec(warnings)
+    let d = v.view_of()
+    let off: u64 = 0
+    while off + 16 <= d.len() {
+        let level = read_u16_slice(d, off)
+        let mtype = read_u16_slice(d, off + 2)
+        let wstep = read_u32_slice(d, off + 4)
+        let obj = read_u32_slice(d, off + 8)
+        let tlen = read_u32_slice(d, off + 12)
+        if off + 16 + tlen.to_u64() > d.len() { break }
+        let tb = std.bytes.Bytes.with_capacity(tlen.to_u64())
+        for i in 0..tlen.to_u64() { tb.push_byte(d[off + 16 + i]) }
+        let text = tb.to_str() ?? ""
+        push_warning_event(mut ev, level.to_u16(), mtype.to_u16(), wstep, obj, text)
+        off += 16 + tlen.to_u64()
+    }
+}
+
+/// Build a TriangleMesh directly from raw f32 vertex / u32 index buffers in
+/// linear memory (no intermediate copies).
+fn build_mesh_raw(verts_ptr: u64, vcount: u64, indices_ptr: u64, icount: u64) -> orca.slice.TriangleMesh needs { std.Unsafe } {
+    let vs: Vec<orca.slice.Vec3> = Vec.with_capacity(vcount)
+    let vp = std.ffi.Ptr.from_raw<f32>(verts_ptr)
+    for i in 0..vcount {
+        let f = i * 3u64
+        vs.push(orca.slice.Vec3.new(vp.read_at(f).to_f64(), vp.read_at(f + 1u64).to_f64(), vp.read_at(f + 2u64).to_f64()))
+    }
+    let idx: Vec<u32> = Vec.with_capacity(icount)
+    let ip = std.ffi.Ptr.from_raw<u32>(indices_ptr)
+    for i in 0..icount { idx.push(ip.read_at(i)) }
+    orca.slice.TriangleMesh.new(move vs, move idx)
+}
+
+/// run_pipeline_full_ext reading the mesh directly from raw linear-memory buffers.
+fn run_pipeline_raw(config_json: [u8], verts_ptr: u64, vcount: u64, indices_ptr: u64, icount: u64, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8]) -> orca.pipeline.PipelineResult needs { std.Unsafe } {
+    let cfg = orca.pipeline.parse_config(config_json)
+    let mesh = build_mesh_raw(verts_ptr, vcount, indices_ptr, icount)
+    let calib = orca.gcode.CalibParams {}
+    if calib_json.len() > 0u64 {
+        let s = try { std.text.from_utf8_slice(calib_json)? } catch { std.Malformed { .. } => "" }
+        if s.len() > 0 { calib = orca.gcode.CalibParams.from_json(s) }
+    }
+    let custom = orca.gcode.CustomGCodeInfo {}
+    if custom_gcodes_json.len() > 0u64 {
+        let s = try { std.text.from_utf8_slice(custom_gcodes_json)? } catch { std.Malformed { .. } => "" }
+        if s.len() > 0 { custom = orca.gcode.CustomGCodeInfo.from_json_strict(s) }
+    }
+    orca.pipeline.run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, config_json, calib, custom)
+}
+
+/// True when the scene is one object with one indexed volume, identity
+/// transforms and no paint: the pipeline can read the session's raw vertex and
+/// index buffers directly without building a combined mesh copy.
+fn is_simple_identity_scene(s: Session) -> bool needs { std.Unsafe } {
+    if s.object_count != 1u32 || s.volume_count != 1u32 || s.instance_count > 1u32 { return false }
+    if s.verts.len == 0u32 || s.indices.len == 0u32 { return false }
+    let vcount = s.verts.len.to_u64() / 12u64
+    let icount = s.indices.len.to_u64() / 4u64
+    if icount == 0u64 || vcount == icount * 3u64 { return false }
+    let vv = raw_to_u8_vec(s.volumes)
+    let vt = parse_volume_transforms(vv.view_of())
+    if vt.len() != 1u64 || !mat4_is_identity(vt[0u64]) { return false }
+    if s.instance_count == 1u32 {
+        let iv = raw_to_u8_vec(s.instances)
+        let it = parse_instance_transforms(iv.view_of())
+        if it.len() != 1u64 || !mat4_is_identity(it[0u64]) { return false }
+    }
+    true
+}
+
+fn slice_step(sid: i32, mut s: Session, mut out: [u8]) -> u32 needs { Heap, std.Unsafe } {
+    let ev = std.bytes.Bytes.with_capacity(256)
+    if s.cancel != 0 {
+        push_error_event(mut ev, E_CANCELLED, "cancelled")
+        s.state = ST_FAILED
+        s.error_code = E_CANCELLED
+        return finish_step_error(sid, s, s, ev.view_of(), mut out, E_CANCELLED.to_u32())
+    }
+    s.state = ST_SLICING
+    if s.step_no == 0 {
+        if s.sliced == 0 {
+            let cfg_vec = effective_config(s)
+            let rt_vec = raw_to_u8_vec(s.runtime)
+            let (ox, oy) = runtime_plate_origin(rt_vec.view_of())
+            let objects_vec = raw_to_u8_vec(s.objects)
+            let profile = first_object_layer_profile(objects_vec.view_of())
+            let name = first_object_name(s.objects)
+            let calib_blob = runtime_calib_params(rt_vec.view_of())
+            let custom_blob = runtime_custom_gcodes(rt_vec.view_of())
+            let res = if is_simple_identity_scene(s) && ox == 0.0 && oy == 0.0 && s.paints.len == 0u32 {
+                run_pipeline_raw(cfg_vec.view_of(), s.verts.ptr.to_u64(), s.verts.len.to_u64() / 12u64, s.indices.ptr.to_u64(), s.indices.len.to_u64() / 4u64, name, profile.view_of(), [], [], calib_blob, custom_blob)
+            } else {
+                let raw_verts = raw_to_f32_vec(s.verts)
+                let raw_indices = raw_to_u32_vec(s.indices)
+                let volumes_vec = raw_to_u8_vec(s.volumes)
+                let instances_vec = raw_to_u8_vec(s.instances)
+                let ranges_vec = raw_to_u32_vec(s.volume_ranges)
+                let meta_vec = raw_to_u32_vec(s.object_meta)
+                let mesh = build_combined_mesh(raw_verts.view_of(), raw_indices.view_of(), volumes_vec.view_of(), instances_vec.view_of(), ranges_vec.view_of(), meta_vec.view_of())
+                if ox != 0.0 || oy != 0.0 {
+                    let nv = mesh.verts.len() / 3u64
+                    for i in 0..nv {
+                        let f = i * 3u64
+                        mesh.verts[f] = (mesh.verts[f].to_f64() - ox).to_f32()
+                        mesh.verts[f + 1u64] = (mesh.verts[f + 1u64].to_f64() - oy).to_f32()
+                    }
+                }
+                let paints_vec = raw_to_u8_vec(s.paints)
+                let paint = collect_seam_paint(paints_vec.view_of(), raw_verts.view_of(), raw_indices.view_of(), ranges_vec.view_of(), meta_vec.view_of(), volumes_vec.view_of(), instances_vec.view_of(), ox, oy)
+                orca.pipeline.run_pipeline_full_ext(cfg_vec.view_of(), mesh.verts.view_of(), mesh.indices.view_of(), name, profile.view_of(), paint.enforcers.view_of(), paint.blockers.view_of(), calib_blob, custom_blob)
+            }
+            let live_v = raw_free(mut s.verts, s.live_bytes)
+            apply_live(mut s, live_v)
+            let live_i = raw_free(mut s.indices, s.live_bytes)
+            apply_live(mut s, live_i)
+            let (ok_g, nl_g) = raw_replace_str(mut s.gcode, res.gcode, s.live_bytes, s.budget_bytes)
+            if !ok_g {
+                apply_live(mut s, nl_g)
+                s.state = ST_FAILED
+                s.error_code = E_OOM_BUDGET
+                store_session(sid, s)
+                return E_OOM_BUDGET.to_u32()
+            }
+            apply_live(mut s, nl_g)
+            let lt = std.bytes.Bytes.with_capacity(res.layers.len() * 24u64)
+            for i in 0..res.layers.len() {
+                let l = res.layers[i]
+                lt.push_u64_le(l.print_z.to_bits())
+                lt.push_u64_le(l.slice_z.to_bits())
+                lt.push_u64_le(l.height.to_bits())
+            }
+            let (ok_lt, nl_lt) = raw_replace(mut s.layer_table, lt.view_of(), s.live_bytes, s.budget_bytes)
+            if !ok_lt {
+                apply_live(mut s, nl_lt)
+                s.state = ST_FAILED
+                s.error_code = E_OOM_BUDGET
+                store_session(sid, s)
+                return E_OOM_BUDGET.to_u32()
+            }
+            apply_live(mut s, nl_lt)
+            let st = std.bytes.Bytes.with_capacity(res.support_layers.len() * 24u64)
+            for i in 0..res.support_layers.len() {
+                let sl = res.support_layers[i]
+                st.push_u64_le(sl.print_z.to_bits())
+                st.push_u64_le((sl.print_z - sl.height * 0.5).to_bits())
+                st.push_u64_le(sl.height.to_bits())
+            }
+            let (ok_st, nl_st) = raw_replace(mut s.support_table, st.view_of(), s.live_bytes, s.budget_bytes)
+            if !ok_st {
+                apply_live(mut s, nl_st)
+                s.state = ST_FAILED
+                s.error_code = E_OOM_BUDGET
+                store_session(sid, s)
+                return E_OOM_BUDGET.to_u32()
+            }
+            apply_live(mut s, nl_st)
+            let wp = encode_warnings(res.warnings)
+            let (ok_w, nl_w) = raw_replace(mut s.warnings, wp.view_of(), s.live_bytes, s.budget_bytes)
+            if !ok_w {
+                apply_live(mut s, nl_w)
+                s.state = ST_FAILED
+                s.error_code = E_OOM_BUDGET
+                store_session(sid, s)
+                return E_OOM_BUDGET.to_u32()
+            }
+            apply_live(mut s, nl_w)
+            s.total_e = res.total_e
+            s.retract_e = res.retract_e
+            s.extrude_moves = res.extrude_moves
+            s.travel_moves = res.travel_moves
+            s.time_estimate_s = res.time_estimate_s
+            s.first_layer_time_s = res.first_layer_time_s
+            s.filament_length_mm = res.filament_length_mm
+            s.filament_volume_mm3 = res.filament_volume_mm3
+            s.filament_weight_g = res.filament_weight_g
+            s.filament_cost = res.filament_cost
+            s.support_volume_mm3 = res.support_volume_mm3
+            s.support_length_mm = res.support_length_mm
+            s.support_interface_length_mm = res.support_interface_length_mm
+            s.support_first_layer_length_mm = res.support_first_layer_length_mm
+            s.support_base_length_mm = res.support_base_length_mm
+            s.layer_count = res.layer_count.to_u32()
+            s.gcode_layer_count = res.gcode_layer_count.to_u32()
+            s.support_layer_count = res.support_layer_count.to_u32()
+            s.print_z_max = res.print_z_max
+            s.layer_height = res.layer_height
+            s.first_layer_height = res.first_layer_height
+            s.raft_layers = res.raft_layers.to_u32()
+            s.filament_count = res.filament_count.to_u32()
+            s.warnings_count = res.warnings.len().to_u32()
+            s.label_object_enabled = if res.label_object_enabled { 1u32 } else { 0u32 }
+            s.spiral_vase_mode = if res.spiral_vase_mode { 1u32 } else { 0u32 }
+            let lst = std.bytes.Bytes.with_capacity(res.layers.len() * 64u64)
+            for i in 0..res.layers.len() {
+                let packed = pack_expolygons(res.layers[i].slices.view_of())
+                let pv = packed.view_of()
+                lst.push_u32_le(pv.len().to_u32())
+                lst.push_bytes(pv)
+            }
+            let model_vol = if res.filament_volume_mm3 > res.support_volume_mm3 { res.filament_volume_mm3 - res.support_volume_mm3 } else { 0.0 }
+            let sres = build_slice_result(s.object_count, s.filament_count, res.filament_volume_mm3, model_vol, res.support_volume_mm3, res.time_estimate_s, res.travel_moves, res.layer_count.to_u32(), res.support_layer_count.to_u32(), res.layer_height, res.first_layer_height, res.print_z_max, res.raft_layers.to_u32(), res.gcode_layer_count.to_u32(), s.layer_table, s.support_table, lst.view_of(), s.warnings, res.filaments, res.skirt, res.conflicts, res.wipe_tower)
+            let (ok_res, nl_res) = raw_replace(mut s.result, sres.view_of(), s.live_bytes, s.budget_bytes)
+            if !ok_res {
+                apply_live(mut s, nl_res)
+                s.state = ST_FAILED
+                s.error_code = E_OOM_BUDGET
+                store_session(sid, s)
+                return E_OOM_BUDGET.to_u32()
+            }
+            apply_live(mut s, nl_res)
+            s.sliced = 1
+            store_session(sid, s)
+        }
+        let orig = s
+        push_status_event(mut ev, 0, 0, 0xFFFFFFFF, 0, 0, 0, "Preparing to slice")
+        push_step_event(mut ev, 0, 0, PS_WIPE_TOWER, 0)
+        push_step_event(mut ev, 0, 1, PS_WIPE_TOWER, 0)
+        push_step_event(mut ev, 0, 0, PS_SKIRT_BRIM, 0)
+        push_step_event(mut ev, 1, 0, POS_SLICE, 0)
+        emit_warnings_from_raw(mut ev, s.warnings)
+        let n = s.layer_count
+        let l1: u32 = if n > 0 { 1u32 } else { 0u32 }
+        let msg = "Slicing layer "
+        std.text.push_u64(mut msg, l1.to_u64())
+        std.text.push(mut msg, "/")
+        std.text.push_u64(mut msg, n.to_u64())
+        push_status_event(mut ev, 10, 0, 0xFFFFFFFF, 0, 0, 0, msg)
+        s.progress_phase = PHASE_SLICE
+        s.progress_layers = n
+        s.progress_layer = l1
+        s.step_no = 1
+        return finish_step(sid, orig, s, ev.view_of(), mut out)
+    }
+    if s.step_no < 9 {
+        let n = s.layer_count
+        let pct: u32 = 10 + s.step_no * 10
+        let layer: u32 = if n > 0 { (n.to_u64() * pct.to_u64() / 100u64).to_u32() } else { 0u32 }
+        let l = if layer < 1 && n > 0 { 1u32 } else { layer }
+        let msg = "Slicing layer "
+        std.text.push_u64(mut msg, l.to_u64())
+        std.text.push(mut msg, "/")
+        std.text.push_u64(mut msg, n.to_u64())
+        push_status_event(mut ev, pct.to_u16(), 0, 0xFFFFFFFF, 0, 0, 0, msg)
+        s.progress_layer = l
+        s.progress_layers = n
+        s.step_no += 1
+        return finish_step(sid, s, s, ev.view_of(), mut out)
+    }
+    let n = s.layer_count
+    push_step_event(mut ev, 1, 1, POS_SLICE, 0)
+    push_step_event(mut ev, 0, 1, PS_SKIRT_BRIM, 0)
+    push_status_event(mut ev, 100, 0, 0xFFFFFFFF, 0, 0, 0, "Slicing complete")
+    push_done_event(mut ev)
+    if ev.len() > out.len() {
+        s.last_need = ev.len().to_u32()
+        store_session(sid, s)
+        return NEED_SPACE
+    }
+    s.result_phase = RESULT_PHASE_SLICE.to_u32()
+    s.state = ST_SLICE_DONE
+    s.progress_phase = PHASE_SLICE
+    s.progress_layer = n
+    s.progress_layers = n
+    s.step_no = 10
+    finish_step(sid, s, s, ev.view_of(), mut out)
+}
+
+fn export_step(sid: i32, mut s: Session, mut out: [u8]) -> u32 needs { Heap, std.Unsafe } {
+    let ev = std.bytes.Bytes.with_capacity(512)
+    let orig = s
+    if s.cancel != 0 {
+        push_error_event(mut ev, E_CANCELLED, "cancelled")
+        free_preview(mut s)
+        s.state = ST_FAILED
+        s.error_code = E_CANCELLED
+        return finish_step_error(sid, s, s, ev.view_of(), mut out, E_CANCELLED.to_u32())
+    }
+    let total = s.gcode.len.to_u64()
+    let chunk_cap: u64 = if s.export_chunk_hint == 0 { 65536 } else { s.export_chunk_hint.to_u64() }
+    if s.step_no == 0 {
+        push_status_event(mut ev, 0, 0, 0xFFFFFFFF, 0, 0, 0, "Exporting G-code")
+        push_step_event(mut ev, 0, 0, PS_GCODE_EXPORT, 0)
+    }
+    let has_preview = s.preview_active != 0 && s.preview_ptr != 0
+    let saved_state = preview_state_empty()
+    let saved_ins = std.bytes.Bytes.with_capacity(256)
+    let preview_done = true
+    if has_preview {
+        saved_state = load_preview(s)
+        if saved_state.pending_ins_len > 0 {
+            let p = std.ffi.Ptr.from_raw<u8>(saved_state.pending_ins.ptr.to_u64())
+            let k: u64 = 0
+            while k < saved_state.pending_ins_len.to_u64() {
+                saved_ins.push_byte(p.read_at(k))
+                k = k + 1
+            }
+        }
+        if s.preview_stats_sent == 0 {
+            let st = load_preview(s)
+            let stats_chunk = raw_read_chunk(st.stats, 0u64, st.stats.len.to_u64())
+            push_preview_stats_event(mut ev, stats_chunk.view_of())
+            s.preview_stats_sent = 1
+        }
+        let st = load_preview(s)
+        if st.stream_move < st.move_count || st.pending_off != PREVIEW_PENDING_NONE {
+            let pmax: u64 = if chunk_cap > 65536u64 { chunk_cap } else { 131072u64 }
+            let chunk = orca.bridge.preview_next_chunk(mut st, pmax)
+            if chunk.len() > 0 {
+                push_preview_moves_event(mut ev, (chunk.len() / 100u64).to_u32(), chunk.view_of())
+            }
+            store_preview(s, st)
+        }
+        preview_done = st.stream_move >= st.move_count && st.pending_off == PREVIEW_PENDING_NONE
+    }
+    let off = s.export_offset.to_u64()
+    let gcode_done = off >= total
+    let chunk_n: u64 = 0
+    if off < total {
+        let remaining = total - off
+        chunk_n = if remaining < chunk_cap { remaining } else { chunk_cap }
+        let chunk = raw_read_chunk(s.gcode, off, chunk_n)
+        push_gcode_chunk(mut ev, off, chunk.view_of())
+        if off + chunk_n >= total { gcode_done = true }
+    }
+    let final_step = gcode_done && preview_done
+    if final_step {
+        push_step_event(mut ev, 0, 1, PS_GCODE_EXPORT, 0)
+        push_status_event(mut ev, 100, 0, 0xFFFFFFFF, 0, 0, 0, "Export complete")
+        push_done_event(mut ev)
+    }
+    if ev.len() > out.len() {
+        if has_preview {
+            store_preview(s, saved_state)
+            if saved_ins.len() > 0 {
+                let p = std.ffi.MutPtr.from_raw<u8>(saved_state.pending_ins.ptr.to_u64())
+                let k: u64 = 0
+                while k < saved_ins.len() {
+                    p.write_at(k, saved_ins.byte(k))
+                    k = k + 1
+                }
+            }
+        }
+        orig.last_need = ev.len().to_u32()
+        store_session(sid, orig)
+        return NEED_SPACE
+    }
+    s.state = ST_EXPORTING
+    s.progress_phase = PHASE_EXPORT
+    s.progress_layers = 1
+    if s.step_no == 0 { s.progress_layer = 0 }
+    if off < total {
+        s.export_offset = (off + chunk_n).to_u32()
+    }
+    if off < total || has_preview {
+        s.step_no += 1
+    }
+    if final_step {
+        free_preview(mut s)
+        let model_vol = if s.filament_volume_mm3 > s.support_volume_mm3 { s.filament_volume_mm3 - s.support_volume_mm3 } else { 0.0 }
+        let res = build_export_result(s.object_count, s.filament_count, s.filament_volume_mm3, model_vol, s.support_volume_mm3, s.time_estimate_s, s.travel_moves, s.label_object_enabled != 0, s.spiral_vase_mode != 0, s.first_layer_time_s.to_f32(), s.warnings)
+        let (ok, nl) = raw_replace(mut s.result, res.view_of(), s.live_bytes, s.budget_bytes)
+        if !ok {
+            apply_live(mut s, nl)
+            s.state = ST_FAILED
+            s.error_code = E_OOM_BUDGET
+            store_session(sid, s)
+            return E_OOM_BUDGET.to_u32()
+        }
+        apply_live(mut s, nl)
+        s.result_phase = RESULT_PHASE_EXPORT.to_u32()
+        s.state = ST_EXPORT_DONE
+        s.progress_layer = 1
+    }
+    finish_step(sid, orig, s, ev.view_of(), mut out)
+}
+
+pub fn session_step(sid: i32, mut out: [u8]) -> u32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG.to_u32() }
+    let s = s0
+    if s.state == ST_PREPARED || s.state == ST_SLICING {
+        return slice_step(sid, mut s, mut out)
+    }
+    if s.state == ST_EXPORT_READY || s.state == ST_EXPORTING {
+        return export_step(sid, mut s, mut out)
+    }
+    if s.state == ST_SLICE_DONE || s.state == ST_EXPORT_DONE || s.state == ST_FAILED {
+        return 0
+    }
+    E_BAD_STATE.to_u32()
+}
+
+pub fn session_result(sid: i32, mut out: [u8]) -> u32 needs { std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG.to_u32() }
+    let s = s0
+    if s.result_phase == 0 || s.result.len == 0 { return E_BAD_STATE.to_u32() }
+    if s.result.len.to_u64() > out.len() {
+        s.last_need = s.result.len
+        store_session(sid, s)
+        return NEED_SPACE
+    }
+    let n = raw_copy_to_out(s.result, mut out)
+    s.last_need = 0
+    store_session(sid, s)
+    n
+}
+
+pub fn session_export_begin(sid: i32, opts: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG }
+    let s = s0
+    if s.state != ST_SLICE_DONE { return E_BAD_STATE }
+    if opts.len() < 24 { return E_INVALID_ARG }
+    let osize = read_u16_slice(opts, 0)
+    if osize < 24 || osize.to_u64() > opts.len() { return E_INVALID_ARG }
+    let flags = read_u16_slice(opts, 2)
+    let chunk_hint = read_u32_slice(opts, 4)
+    let output_path_len = read_u32_slice(opts, 8)
+    let thumbnails_len = read_u32_slice(opts, 12)
+    if osize.to_u64() + output_path_len.to_u64() + thumbnails_len.to_u64() > opts.len() { return E_INVALID_ARG }
+    let (ok, nl) = raw_replace(mut s.export_opts, opts, s.live_bytes, s.budget_bytes)
+    if !ok { return E_OOM_BUDGET }
+    apply_live(mut s, nl)
+    s.export_flags = flags
+    s.export_chunk_hint = chunk_hint
+    s.export_offset = 0
+    s.step_no = 0
+    if (flags & EXPORT_FLAG_PREVIEW.to_u32()) != 0 {
+        preview_prepare(mut s)
+    }
+    s.state = ST_EXPORT_READY
+    s.progress_phase = PHASE_EXPORT
+    s.progress_layer = 0
+    s.progress_layers = 1
+    store_session(sid, s)
+    0
+}
+
+pub fn session_last_need(sid: i32) -> u32 needs { std.Unsafe } {
+    let .Some(s) = load_session(sid) else { return 0 }
+    s.last_need
+}
+
+pub fn session_progress(sid: i32) -> u64 needs { std.Unsafe } {
+    let .Some(s) = load_session(sid) else { return 0 }
+    (s.progress_phase.to_u64() << 48) | (s.progress_layer.to_u64() << 24) | s.progress_layers.to_u64()
+}
+
+pub fn session_cancel(sid: i32) needs { std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return }
+    let s = s0
+    s.cancel = 1
+    store_session(sid, s)
+}
+
+pub fn session_destroy(sid: i32) needs { Heap, std.Unsafe } {
+    if sid <= 0 { return }
+    let p = std.ffi.MutPtr.from_raw<Session>(sid.to_u32().to_u64())
+    let s0 = p.read()
+    if s0.magic != SESSION_MAGIC { return }
+    let s = s0
+    free_all(mut s)
+    s.magic = 0
+    p.write(s)
+    Heap.free(sid.to_u32(), std.mem.size_of<Session>().to_u32())
+}
+
+pub fn session_memory_stats(sid: i32, mut out: [u32]) -> u32 needs { std.Unsafe } {
+    let .Some(s0) = load_session(sid) else { return E_INVALID_ARG.to_u32() }
+    if out.len() < 8 {
+        let s = s0
+        s.last_need = 32
+        store_session(sid, s)
+        return NEED_SPACE
+    }
+    out[0] = (s0.live_bytes & 0xFFFFFFFF).to_u32()
+    out[1] = (s0.live_bytes >> 32).to_u32()
+    out[2] = (s0.peak_bytes & 0xFFFFFFFF).to_u32()
+    out[3] = (s0.peak_bytes >> 32).to_u32()
+    out[4] = (s0.budget_bytes & 0xFFFFFFFF).to_u32()
+    out[5] = (s0.budget_bytes >> 32).to_u32()
+    out[6] = 0
+    out[7] = 0
+    32
+}
+
+const PREVIEW_SLOT: std.ffi.CStr = std.ffi.cstr_static("ORCA_BRIDGE_PREVIEW_LAST_NEED_SLOT_00000000000000000000000000000000")
+
+fn preview_slot_addr() -> u64 {
+    if std.os.target() is .Wasm {
+        std.ffi.CStr.as_ptr(PREVIEW_SLOT)
+    } else {
+        0
+    }
+}
+
+fn set_preview_last_need(v: u32) needs { std.Unsafe } {
+    let a = preview_slot_addr()
+    if a != 0 {
+        let p = std.ffi.MutPtr.from_raw<u32>(a)
+        p.write(v)
+    }
+}
+
+pub fn support_preview_last_need() -> u32 needs { std.Unsafe } {
+    let a = preview_slot_addr()
+    if a == 0 { return 0 }
+    let p = std.ffi.Ptr.from_raw<u32>(a)
+    p.read()
+}
+
+pub fn support_preview(config_json: [u8], runtime: [u8], object_desc: [u8], verts: [f32], idx: [u32], paint: [u8], mut out: [u8]) -> i32 needs { Heap, std.Unsafe } {
+    if !valid_config(config_json) { return E_BAD_CONFIG }
+    if !valid_runtime(runtime) { return E_INVALID_ARG }
+    if object_desc.len() < 44 { return E_BAD_MODEL }
+    let dsize = read_u16_slice(object_desc, 0)
+    if dsize < 44 || dsize.to_u64() > object_desc.len() { return E_BAD_MODEL }
+    if verts.len() % 3 != 0 { return E_BAD_MODEL }
+    if idx.len() % 3 != 0 { return E_BAD_MODEL }
+    let obj_cfg = object_desc_config(object_desc, 0u64, object_desc.len())
+    let ov: [[u8]] = [obj_cfg.view_of()]
+    let eff = orca.pipeline.merge_config_chain(config_json, ov)
+    let (layers, warnings) = orca.pipeline.support_preview_entities(eff.view_of(), verts, idx)
+    let res = build_support_preview_result(layers, warnings)
+    if res.len() > out.len() {
+        set_preview_last_need(res.len().to_u32())
+        return NEED_SPACE.to_i32()
+    }
+    let n = copy_to_out(res.view_of(), mut out)
+    set_preview_last_need(0)
+    n.to_i32()
+}
+
+test "config and runtime validation" {
+    assert valid_config(b"{}")
+    assert valid_config(b"  {\"layer_height\": \"0.2\"}\n")
+    assert !valid_config(b"")
+    assert !valid_config(b"[]")
+    assert !valid_config(b"{")
+    assert valid_runtime(b"")
+    assert !valid_runtime(b"short")
+    let rt = std.bytes.Bytes.zeroed(80)
+    let buf = rt.slice_mut(0, 80)
+    buf[0] = 80
+    assert valid_runtime(buf)
+    buf[0] = 79
+    assert !valid_runtime(buf)
+}
+
+test "warning payload encodes records" {
+    let warns: Vec<str> = []
+    warns.push("tree support fallback")
+    let wp = encode_warnings(warns)
+    let d = wp.view_of()
+    assert d.len() == 16 + 21
+    assert read_u16_slice(d, 0) == 1
+    assert read_u32_slice(d, 12) == 21
+}

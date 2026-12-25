@@ -1,0 +1,368 @@
+/// Tests for per-object/volume config merging and triangle-soup welding in the
+/// bridge session.
+namespace orca.bridge
+
+fn st_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+fn st_cube_verts() -> [f32; 24] {
+    [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0]
+}
+
+fn st_cube_indices() -> [u32; 36] {
+    [0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+}
+
+fn st_mat4_translate(tx: f64, ty: f64, tz: f64) -> [f64; 16] {
+    [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, ty, 0.0, 0.0, 1.0, tz, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn st_mat4_scale(sx: f64, sy: f64, sz: f64) -> [f64; 16] {
+    [sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, sz, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn soup_st_cube_verts() -> Vec<f32> {
+    let v = st_cube_verts()
+    let idx = st_cube_indices()
+    let out: Vec<f32> = Vec.with_capacity(108)
+    for k in 0..36u64 {
+        let b = idx[k].to_u64() * 3u64
+        out.push(v[b])
+        out.push(v[b + 1u64])
+        out.push(v[b + 2u64])
+    }
+    out
+}
+
+fn soup_st_cube_indices() -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(36)
+    for k in 0..36u64 { out.push(k.to_u32()) }
+    out
+}
+
+/// 24-vertex indexed cube: each face has its own 4 vertices, so positions are
+/// duplicated but the mesh is indexed (v_count != 3 * i_count).
+fn indexed_dup_cube() -> (Vec<f32>, Vec<u32>) {
+    let cv = st_cube_verts()
+    let faces: [u32; 24] = [0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7]
+    let verts: Vec<f32> = Vec.with_capacity(72)
+    let idx: Vec<u32> = Vec.with_capacity(36)
+    for f in 0..6u64 {
+        for j in 0..4u64 {
+            let c = faces[f * 4u64 + j].to_u64() * 3u64
+            verts.push(cv[c])
+            verts.push(cv[c + 1u64])
+            verts.push(cv[c + 2u64])
+        }
+        let b = (f * 4u64).to_u32()
+        idx.push(b)
+        idx.push(b + 1u32)
+        idx.push(b + 2u32)
+        idx.push(b)
+        idx.push(b + 2u32)
+        idx.push(b + 3u32)
+    }
+    (verts, idx)
+}
+
+fn st_bounds(verts: [f32]) -> (f64, f64, f64, f64, f64, f64) {
+    let minx: f64 = 1.0e30
+    let maxx: f64 = -1.0e30
+    let miny: f64 = 1.0e30
+    let maxy: f64 = -1.0e30
+    let minz: f64 = 1.0e30
+    let maxz: f64 = -1.0e30
+    let n = verts.len() / 3u64
+    for i in 0..n {
+        let x = verts[i * 3u64].to_f64()
+        let y = verts[i * 3u64 + 1u64].to_f64()
+        let z = verts[i * 3u64 + 2u64].to_f64()
+        if x < minx { minx = x }
+        if x > maxx { maxx = x }
+        if y < miny { miny = y }
+        if y > maxy { maxy = y }
+        if z < minz { minz = z }
+        if z > maxz { maxz = z }
+    }
+    (minx, maxx, miny, maxy, minz, maxz)
+}
+
+fn st_volume_desc_raw(cfg: str, m: [f64; 16]) -> Vec<u8> {
+    let name = "part"
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_u16_le(168)
+    b.push_u16_le(0)
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_u32_le(name.len().to_u32())
+    b.push_u32_le(cfg.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(8)
+    b.push_u32_le(12)
+    for k in 0..16u64 { b.push_u64_le(m[k].to_bits()) }
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_str(name)
+    b.push_str(cfg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn st_volume_desc_bytes(cfg: str, m: [f64; 16]) -> Vec<u8> {
+    let raw = st_volume_desc_raw(cfg, m)
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 4u64)
+    let n = raw.len().to_u32()
+    out.push((n & 0xFF).to_u8())
+    out.push(((n >> 8) & 0xFF).to_u8())
+    out.push(((n >> 16) & 0xFF).to_u8())
+    out.push(((n >> 24) & 0xFF).to_u8())
+    for i in 0..raw.len() { out.push(raw[i]) }
+    out
+}
+
+fn st_instance_desc_bytes(m: [f64; 16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(164)
+    b.push_u32_le(160)
+    b.push_u16_le(160)
+    b.push_u16_le(0)
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    for k in 0..16u64 { b.push_u64_le(m[k].to_bits()) }
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn object_desc_bytes(name: str, cfg: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u16_le(44)
+    b.push_u16_le(0)
+    b.push_u32_le(1)
+    b.push_u32_le(name.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(cfg.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_str(name)
+    b.push_str(cfg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "triangle soup cube welds to 8 vertices and 12 triangles" {
+    let verts = soup_st_cube_verts()
+    let idx = soup_st_cube_indices()
+    let vols = st_volume_desc_bytes("{}", mat4_identity())
+    let insts = st_instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 4] = [0, 36, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 24u64
+    assert mesh.indices.len() == 36u64
+    let (minx, maxx, miny, maxy, minz, maxz) = st_bounds(mesh.verts.view_of())
+    assert st_near(minx, 0.0) && st_near(maxx, 10.0)
+    assert st_near(miny, 0.0) && st_near(maxy, 10.0)
+    assert st_near(minz, 0.0) && st_near(maxz, 10.0)
+}
+
+test "triangle soup near-duplicate positions weld on the quantized grid" {
+    let verts = soup_st_cube_verts()
+    let vs = verts.items.slice_mut(3u64, 4u64)
+    vs[0] = 0.000001
+    let idx = soup_st_cube_indices()
+    let vols = st_volume_desc_bytes("{}", mat4_identity())
+    let insts = st_instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 4] = [0, 36, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 24u64
+    assert mesh.indices.len() == 36u64
+}
+
+test "triangle soup drops degenerate triangles" {
+    let verts = soup_st_cube_verts()
+    let idx = soup_st_cube_indices()
+    for k in 0..3u64 {
+        verts.push(0.0)
+        verts.push(0.0)
+        verts.push(0.0)
+    }
+    idx.push(36u32)
+    idx.push(37u32)
+    idx.push(38u32)
+    let vols = st_volume_desc_bytes("{}", mat4_identity())
+    let insts = st_instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 4] = [0, 39, 0, 13]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 24u64
+    assert mesh.indices.len() == 36u64
+}
+
+test "indexed mesh with duplicate positions stays bit-exact" {
+    let (verts, idx) = indexed_dup_cube()
+    let vols = st_volume_desc_bytes("{}", mat4_identity())
+    let insts = st_instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 4] = [0, 24, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let mesh = build_combined_mesh(verts, idx, vols.view_of(), insts.view_of(), ranges, meta)
+    assert mesh.verts.len() == 72u64
+    assert mesh.indices.len() == 36u64
+    for i in 0..72u64 { assert mesh.verts[i].to_bits() == verts[i].to_bits() }
+    for i in 0..36u64 { assert mesh.indices[i] == idx[i] }
+}
+
+test "triangle soup follows volume and instance transforms and mirror winding" {
+    let verts = soup_st_cube_verts()
+    let idx = soup_st_cube_indices()
+    let ranges: [u32; 4] = [0, 36, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+
+    let vols_t = st_volume_desc_bytes("{}", st_mat4_translate(30.0, 30.0, 10.0))
+    let insts_id = st_instance_desc_bytes(mat4_identity())
+    let mesh_t = build_combined_mesh(verts, idx, vols_t.view_of(), insts_id.view_of(), ranges, meta)
+    assert mesh_t.verts.len() == 24u64
+    let (x0, x1, y0, y1, z0, z1) = st_bounds(mesh_t.verts.view_of())
+    assert st_near(x0, 30.0) && st_near(x1, 40.0)
+    assert st_near(y0, 30.0) && st_near(y1, 40.0)
+    assert st_near(z0, 10.0) && st_near(z1, 20.0)
+
+    let vols_id = st_volume_desc_bytes("{}", mat4_identity())
+    let insts_m = st_instance_desc_bytes(st_mat4_scale(-1.0, 1.0, 1.0))
+    let mesh_m = build_combined_mesh(verts, idx, vols_id.view_of(), insts_m.view_of(), ranges, meta)
+    assert mesh_m.verts.len() == 24u64
+    let (m0, m1, _, _, _, _) = st_bounds(mesh_m.verts.view_of())
+    assert st_near(m0, -10.0) && st_near(m1, 0.0)
+    assert mesh_m.indices[0] == 0u32
+    assert mesh_m.indices[1] == 2u32
+    assert mesh_m.indices[2] == 1u32
+}
+
+test "triangle soup slices identically to the indexed cube" {
+    let cv = st_cube_verts()
+    let ci = st_cube_indices()
+    let sv = soup_st_cube_verts()
+    let si = soup_st_cube_indices()
+    let vols = st_volume_desc_bytes("{}", mat4_identity())
+    let insts = st_instance_desc_bytes(mat4_identity())
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let ranges_s: [u32; 4] = [0, 36, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let indexed = build_combined_mesh(cv, ci, vols.view_of(), insts.view_of(), ranges, meta)
+    let soup = build_combined_mesh(sv.view_of(), si.view_of(), vols.view_of(), insts.view_of(), ranges_s, meta)
+    let cfg = "{\"name\":\"print\",\"layer_height\":\"0.2\",\"wall_loops\":\"2\",\"machine_start_gcode\":\"G28 ; home\\n\",\"machine_end_gcode\":\"M84 ; end\\n\"}"
+    let cfg_b = std.bytes.of_str(cfg)
+    let a = orca.pipeline.run_pipeline(cfg_b.view_of(), indexed.verts.view_of(), indexed.indices.view_of(), "cube")
+    let b = orca.pipeline.run_pipeline(cfg_b.view_of(), soup.verts.view_of(), soup.indices.view_of(), "cube")
+    assert a.layer_count == b.layer_count
+    assert a.total_e == b.total_e
+    assert a.gcode == b.gcode
+}
+
+test "object desc config extraction reads the config_json blob" {
+    let desc = object_desc_bytes("cube", "{\"wall_loops\":\"3\"}")
+    let cfg = object_desc_config(desc.view_of(), 0u64, desc.len())
+    assert cfg.len() == 18u64
+    assert (std.bytes.to_str(cfg.view_of()) ?? "") == "{\"wall_loops\":\"3\"}"
+    let vdesc = st_volume_desc_raw("{\"layer_height\":\"0.4\"}", mat4_identity())
+    let vcfg = volume_desc_config(vdesc.view_of(), 0u64, vdesc.len())
+    assert (std.bytes.to_str(vcfg.view_of()) ?? "") == "{\"layer_height\":\"0.4\"}"
+}
+
+
+fn st_runtime_origin(ox: f64, oy: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(80)
+    b.push_u16_le(80)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u64_le(ox.to_bits())
+    b.push_u64_le(oy.to_bits())
+    let z: f64 = 0.0
+    b.push_u64_le(z.to_bits())
+    for i in 0..12u64 { b.push_u32_le(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn st_object_record_profile(name: str, cfg: str, profile: [f64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + profile.len() * 8u64)
+    b.push_u32_le((44u64 + name.len() + cfg.len() + profile.len() * 8u64).to_u32())
+    b.push_u16_le(44)
+    b.push_u16_le(0)
+    b.push_u32_le(1)
+    b.push_u32_le(name.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(cfg.len().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le((profile.len() * 8u64).to_u32())
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_str(name)
+    b.push_str(cfg)
+    for i in 0..profile.len() { b.push_u64_le(profile[i].to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "runtime plate origin reads the xy doubles" {
+    let rt = st_runtime_origin(264.0, 12.5)
+    let (ox, oy) = runtime_plate_origin(rt.view_of())
+    assert ox == 264.0 && oy == 12.5
+    let (zx, zy) = runtime_plate_origin(b"short")
+    assert zx == 0.0 && zy == 0.0
+}
+
+test "object desc layer profile extraction reads f64 pairs" {
+    let profile: [f64; 6] = [0.0, 0.2, 5.0, 0.1, 10.0, 0.2]
+    let rec = st_object_record_profile("cube", "{}", profile)
+    let got = first_object_layer_profile(rec.view_of())
+    assert got.len() == 6u64
+    assert got[1] == 0.2 && got[3] == 0.1 && got[4] == 10.0
+    let none = object_desc_bytes("cube", "{}")
+    let rec0: Vec<u8> = Vec.with_capacity(none.len() + 4u64)
+    rec0.push(none.len().to_u32().to_u8())
+    rec0.push(((none.len().to_u32() >> 8) & 0xFF).to_u8())
+    rec0.push(((none.len().to_u32() >> 16) & 0xFF).to_u8())
+    rec0.push(((none.len().to_u32() >> 24) & 0xFF).to_u8())
+    for i in 0..none.len() { rec0.push(none[i]) }
+    assert first_object_layer_profile(rec0.view_of()).len() == 0u64
+}
+
+test "collect seam paint transforms volume triangles and applies plate origin" {
+    let verts = st_cube_verts()
+    let idx = st_cube_indices()
+    let ranges: [u32; 4] = [0, 8, 0, 12]
+    let meta: [u32; 4] = [0, 1, 0, 1]
+    let vols = st_volume_desc_bytes("{}", st_mat4_translate(294.0, 30.0, 0.0))
+    let insts = st_instance_desc_bytes(mat4_identity())
+    // Paint record: volume 0, seam kind, blob with enforcers on triangles 6 and 7 (+X face).
+    let blob: [u8; 33] = [2, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 4, 0, 0, 0, 0x44]
+    let paints: Vec<u8> = Vec.with_capacity(12u64 + 33u64)
+    paints.push(0u8)
+    paints.push(0u8)
+    paints.push(0u8)
+    paints.push(0u8)
+    paints.push(1u8)
+    paints.push(0u8)
+    paints.push(0u8)
+    paints.push(0u8)
+    paints.push(33u8)
+    paints.push(0u8)
+    paints.push(0u8)
+    paints.push(0u8)
+    for i in 0..33u64 { paints.push(blob[i]) }
+    let out = collect_seam_paint(paints.view_of(), verts, idx, ranges, meta, vols.view_of(), insts.view_of(), 264.0, 0.0)
+    assert out.enforcers.len() == 18u64
+    assert out.blockers.len() == 0u64
+    assert out.enforcers[0] == 40.0 && out.enforcers[1] == 30.0 && out.enforcers[2] == 0.0
+    // Supports paint is ignored for seam overrides.
+    paints[4] = 0u8
+    let out2 = collect_seam_paint(paints.view_of(), verts, idx, ranges, meta, vols.view_of(), insts.view_of(), 264.0, 0.0)
+    assert out2.enforcers.len() == 0u64
+}

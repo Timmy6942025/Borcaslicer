@@ -1,0 +1,1207 @@
+/// Polygon and polyline offsetting, ported from Clipper2's ClipperOffset
+/// (as vendored and wrapped by OrcaSlicer's ClipperUtils).
+namespace orca.geom
+
+// ---------------------------------------------------------------------------
+// Vector helpers (double precision, matching Clipper2 PointD math).
+// ---------------------------------------------------------------------------
+
+priv fn dpt(x: f64, y: f64) -> orca.core.Point {
+    orca.core.Point.new(x, y)
+}
+
+priv fn dlen(v: orca.core.Point) -> f64 {
+    (v.x * v.x + v.y * v.y).sqrt()
+}
+
+priv fn dnorm(v: orca.core.Point) -> orca.core.Point {
+    let h = dlen(v)
+    if h.abs() < 0.001 {
+        dpt(0.0, 0.0)
+    } else {
+        dpt(v.x / h, v.y / h)
+    }
+}
+
+priv fn unit_normal(a: IPoint, b: IPoint) -> orca.core.Point {
+    if a == b {
+        return dpt(0.0, 0.0)
+    }
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let inv = 1.0 / (dx * dx + dy * dy).sqrt()
+    dpt(dy * inv, -dx * inv)
+}
+
+priv fn push_round(mut out: Vec<IPoint>, x: f64, y: f64) {
+    out.push(IPoint.new(x.round().to_i64(), y.round().to_i64()))
+}
+
+priv fn dperp(pt: IPoint, n: orca.core.Point, delta: f64) -> IPoint {
+    IPoint.new(
+        (pt.x.to_f64() + n.x * delta).round().to_i64(),
+        (pt.y.to_f64() + n.y * delta).round().to_i64(),
+    )
+}
+
+priv fn dperp_d(pt: IPoint, n: orca.core.Point, delta: f64) -> orca.core.Point {
+    dpt(pt.x.to_f64() + n.x * delta, pt.y.to_f64() + n.y * delta)
+}
+
+/// Clipper2 GetLineIntersectPt for double-precision segments.
+priv fn dline_intersect(a1: orca.core.Point, a2: orca.core.Point, b1: orca.core.Point, b2: orca.core.Point) -> orca.core.Point {
+    let dx1 = a2.x - a1.x
+    let dy1 = a2.y - a1.y
+    let dx2 = b2.x - b1.x
+    let dy2 = b2.y - b1.y
+    let det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0 {
+        return a1
+    }
+    let t = ((a1.x - b1.x) * dy2 - (a1.y - b1.y) * dx2) / det
+    if t <= 0.0 {
+        return a1
+    }
+    if t >= 1.0 {
+        return a2
+    }
+    dpt(a1.x + t * dx1, a1.y + t * dy1)
+}
+
+// ---------------------------------------------------------------------------
+// Offset state and group.
+// ---------------------------------------------------------------------------
+
+priv struct OffsetGroup {
+    paths_in: Vec<Vec<IPoint>>
+    areas: Vec<f64>
+    outer_idx: u64
+    outer_sign: i32
+    is_reversed: bool
+    join_type: JoinType
+    end_type: EndType
+}
+
+priv struct OffsetState {
+    delta: f64
+    group_delta: f64
+    temp_lim: f64
+    steps_per_rad: f64
+    step_sin: f64
+    step_cos: f64
+    norms: Vec<orca.core.Point>
+    solution: Vec<Vec<IPoint>>
+    join_type: JoinType
+    miter_limit: f64
+    arc_tolerance: f64
+    reverse_solution: bool
+}
+
+priv fn to_ipolygons(move paths: Vec<Vec<IPoint>>) -> Vec<IPolygon> {
+    let out = Vec.with_capacity<IPolygon>(paths.len())
+    for p in move paths {
+        out.push(IPolygon.new(p))
+    }
+    out
+}
+
+priv fn single_path_group(move p: Vec<IPoint>) -> Vec<Vec<IPoint>> {
+    let out = Vec.with_capacity<Vec<IPoint>>(1)
+    out.push(p)
+    out
+}
+
+priv fn is_closed_path(et: EndType) -> bool {
+    et == .ClosedPolygon || et == .ClosedLine
+}
+
+priv fn is_flat(path: Vec<IPoint>) -> bool {
+    let n = path.len()
+    if n == 0 {
+        return true
+    }
+    let p0 = path[0]
+    let found = false
+    let p1 = p0
+    for i in 1..n {
+        if path[i] != p0 {
+            p1 = path[i]
+            found = true
+            break
+        }
+    }
+    if !found {
+        return true
+    }
+    for i in 0..n {
+        if orient_i(p0, p1, path[i]) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_duplicates(path: Vec<IPoint>, is_closed: bool) -> Vec<IPoint> {
+    let out = Vec.new<IPoint>()
+    for p in path {
+        if out.len() == 0 || out[out.len() - 1] != p {
+            out.push(p)
+        }
+    }
+    if is_closed {
+        while out.len() > 1 && out[out.len() - 1] == out[0] {
+            let _ = out.pop() ?? IPoint.new(0, 0)
+        }
+    }
+    out
+}
+
+priv fn same_offset_pt(a: IPoint, b: IPoint, shortest2: f64) -> bool {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    if shortest2 > 0.0 {
+        dx * dx + dy * dy < shortest2
+    } else {
+        dx == 0.0 && dy == 0.0
+    }
+}
+
+/// OrcaSlicer append_offset_path: drop vertices closer than `shortest` to the
+/// last kept one; closed polygons need at least three vertices.
+pub fn append_offset_path(path: Vec<IPoint>, shortest: f64, end: EndType) -> Option<Vec<IPoint>> {
+    let n = path.len()
+    if n == 0 {
+        return .None
+    }
+    let high = n - 1
+    let shortest2 = shortest * shortest
+    if end == .ClosedPolygon || end == .ClosedLine {
+        while high > 0 && same_offset_pt(path[high], path[0], shortest2) {
+            high -= 1
+        }
+    }
+    let dst = Vec.with_capacity<IPoint>(high + 1)
+    dst.push(path[0])
+    let last: u64 = 0
+    for i in 1..=high {
+        if !same_offset_pt(path[i], path[last], shortest2) {
+            dst.push(path[i])
+            last = i
+        }
+    }
+    if end == .ClosedPolygon && dst.len() < 3 {
+        return .None
+    }
+    .Some(dst)
+}
+
+// ---------------------------------------------------------------------------
+// ClipperOffset core.
+// ---------------------------------------------------------------------------
+
+priv fn set_arc_steps(mut st: OffsetState, delta: f64) {
+    let abs_delta = delta.abs()
+    let arc_tol = if st.arc_tolerance > 1.0e-12 {
+        std.f64.min(abs_delta, st.arc_tolerance)
+    } else {
+        abs_delta * 0.002
+    }
+    let ratio = 1.0 - arc_tol / abs_delta
+    let steps_per_360 = std.f64.min(PI / ratio.acos(), abs_delta * PI)
+    st.step_sin = (2.0 * PI / steps_per_360).sin()
+    st.step_cos = (2.0 * PI / steps_per_360).cos()
+    if delta < 0.0 {
+        st.step_sin = -st.step_sin
+    }
+    st.steps_per_rad = steps_per_360 / (2.0 * PI)
+}
+
+priv fn build_normals(mut st: OffsetState, path: Vec<IPoint>) {
+    st.norms = Vec.new<orca.core.Point>()
+    let n = path.len()
+    if n == 0 {
+        return
+    }
+    for i in 0..(n - 1) {
+        st.norms.push(unit_normal(path[i], path[i + 1]))
+    }
+    st.norms.push(unit_normal(path[n - 1], path[0]))
+}
+
+priv fn do_bevel(mut st: OffsetState, path: Vec<IPoint>, j: u64, k: u64, mut path_out: Vec<IPoint>) {
+    let nj = st.norms[j]
+    let nk = st.norms[k]
+    if j == k {
+        let abs_delta = st.group_delta.abs()
+        push_round(mut path_out, path[j].x.to_f64() - abs_delta * nj.x, path[j].y.to_f64() - abs_delta * nj.y)
+        push_round(mut path_out, path[j].x.to_f64() + abs_delta * nj.x, path[j].y.to_f64() + abs_delta * nj.y)
+    } else {
+        push_round(mut path_out, path[j].x.to_f64() + st.group_delta * nk.x, path[j].y.to_f64() + st.group_delta * nk.y)
+        push_round(mut path_out, path[j].x.to_f64() + st.group_delta * nj.x, path[j].y.to_f64() + st.group_delta * nj.y)
+    }
+}
+
+priv fn do_miter(mut st: OffsetState, path: Vec<IPoint>, j: u64, k: u64, cos_a: f64, mut path_out: Vec<IPoint>) {
+    if cos_a <= -1.0 + 1.0e-12 {
+        path_out.push(path[j])
+        return
+    }
+    let q = st.group_delta / (cos_a + 1.0)
+    let x = path[j].x.to_f64() + (st.norms[k].x + st.norms[j].x) * q
+    let y = path[j].y.to_f64() + (st.norms[k].y + st.norms[j].y) * q
+    push_round(mut path_out, x, y)
+}
+
+priv fn do_square(mut st: OffsetState, path: Vec<IPoint>, j: u64, k: u64, mut path_out: Vec<IPoint>) {
+    let nj = st.norms[j]
+    let nk = st.norms[k]
+    let vec = if j == k {
+        dpt(nj.y, -nj.x)
+    } else {
+        dnorm(dpt(-nk.y + nj.y, nk.x - nj.x))
+    }
+    let abs_delta = st.group_delta.abs()
+    let ptq = dpt(path[j].x.to_f64() + abs_delta * vec.x, path[j].y.to_f64() + abs_delta * vec.y)
+    let pt1 = dpt(ptq.x + st.group_delta * vec.y, ptq.y + st.group_delta * (-vec.x))
+    let pt2 = dpt(ptq.x + st.group_delta * (-vec.y), ptq.y + st.group_delta * vec.x)
+    let pt3 = dperp_d(path[k], nk, st.group_delta)
+    let pt4 = if j == k {
+        dpt(pt3.x + vec.x * st.group_delta, pt3.y + vec.y * st.group_delta)
+    } else {
+        dperp_d(path[j], nk, st.group_delta)
+    }
+    let pt = dline_intersect(pt1, pt2, pt3, pt4)
+    let refl = dpt(ptq.x + (ptq.x - pt.x), ptq.y + (ptq.y - pt.y))
+    if j == k {
+        push_round(mut path_out, refl.x, refl.y)
+        push_round(mut path_out, pt.x, pt.y)
+    } else {
+        push_round(mut path_out, pt.x, pt.y)
+        push_round(mut path_out, refl.x, refl.y)
+    }
+}
+
+priv fn do_round(mut st: OffsetState, path: Vec<IPoint>, j: u64, k: u64, angle: f64, mut path_out: Vec<IPoint>) {
+    let steps_f = (st.steps_per_rad * angle.abs()).round()
+    let step_count = if steps_f < 0.0 { 0 } else { steps_f.to_u64() }
+    let pt = path[j]
+    let nj = st.norms[j]
+    let nk = st.norms[k]
+    let ox = nk.x * st.group_delta
+    let oy = nk.y * st.group_delta
+    if j == k {
+        ox = -ox
+        oy = -oy
+    }
+    push_round(mut path_out, pt.x.to_f64() + ox, pt.y.to_f64() + oy)
+    let i: u64 = 1
+    while i < step_count {
+        let nx = ox * st.step_cos - st.step_sin * oy
+        let ny = ox * st.step_sin + oy * st.step_cos
+        ox = nx
+        oy = ny
+        push_round(mut path_out, pt.x.to_f64() + ox, pt.y.to_f64() + oy)
+        i += 1
+    }
+    path_out.push(dperp(pt, nj, st.group_delta))
+}
+
+priv fn is_short_concave_join(path: Vec<IPoint>, j: u64, k: u64, delta: f64, sin_a: f64, cos_a: f64) -> bool {
+    if cos_a <= -0.999 {
+        return false
+    }
+    let x = (delta * sin_a).abs() / (1.0 + cos_a)
+    let next = if j + 1 == path.len() { 0 } else { j + 1 }
+    let d1 = IPoint.dist2(path[k], path[j])
+    let d2 = IPoint.dist2(path[j], path[next])
+    4.0 * x * x <= d1 && 4.0 * x * x <= d2
+}
+
+priv fn offset_point(mut st: OffsetState, group: OffsetGroup, path: Vec<IPoint>, j: u64, k: u64, mut path_out: Vec<IPoint>) {
+    if path[j] == path[k] {
+        return
+    }
+    let nj = st.norms[j]
+    let nk = st.norms[k]
+    let sin_a = nj.y * nk.x - nk.y * nj.x
+    let cos_a = nj.x * nk.x + nj.y * nk.y
+    if sin_a > 1.0 {
+        sin_a = 1.0
+    } else if sin_a < -1.0 {
+        sin_a = -1.0
+    }
+    if st.group_delta.abs() <= 1.0e-12 {
+        path_out.push(path[j])
+        return
+    }
+    let concave = false
+    if cos_a > -0.999 {
+        concave = sin_a * st.group_delta < 0.0
+    } else if group.end_type == .ClosedPolygon {
+        let next = if j + 1 == path.len() { 0 } else { j + 1 }
+        let s = orient_i(path[k], path[j], path[next])
+        concave = (s > 0 && st.group_delta < 0.0) || (s < 0 && st.group_delta > 0.0)
+    }
+    if concave && is_closed_path(group.end_type) && is_short_concave_join(path, j, k, st.group_delta, sin_a, cos_a) {
+        do_miter(mut st, path, j, k, cos_a, mut path_out)
+    } else if concave {
+        path_out.push(dperp(path[j], nk, st.group_delta))
+        path_out.push(path[j])
+        path_out.push(dperp(path[j], nj, st.group_delta))
+    } else if cos_a > 0.999 && st.join_type != .Round {
+        do_miter(mut st, path, j, k, cos_a, mut path_out)
+    } else if st.join_type == .Miter {
+        if cos_a > st.temp_lim - 1.0 {
+            do_miter(mut st, path, j, k, cos_a, mut path_out)
+        } else {
+            do_square(mut st, path, j, k, mut path_out)
+        }
+    } else if st.join_type == .Round {
+        do_round(mut st, path, j, k, sin_a.atan2(cos_a), mut path_out)
+    } else if st.join_type == .Bevel {
+        do_bevel(mut st, path, j, k, mut path_out)
+    } else {
+        do_square(mut st, path, j, k, mut path_out)
+    }
+}
+
+priv fn offset_polygon(mut st: OffsetState, group: OffsetGroup, path: Vec<IPoint>, mut path_out: Vec<IPoint>) {
+    path_out.truncate(0)
+    let n = path.len()
+    let j: u64 = 0
+    let k: u64 = n - 1
+    while j < n {
+        offset_point(mut st, group, path, j, k, mut path_out)
+        k = j
+        j += 1
+    }
+    if group.is_reversed {
+        path_out.reverse()
+    }
+    st.solution.push(path_out.clone())
+}
+
+priv fn offset_open_joined(mut st: OffsetState, group: OffsetGroup, path: Vec<IPoint>, mut path_out: Vec<IPoint>) {
+    offset_polygon(mut st, group, path, mut path_out)
+    let rev = path.clone()
+    rev.reverse()
+    let n = st.norms.len()
+    let new_norms = Vec.with_capacity<orca.core.Point>(n)
+    for i in 0..n {
+        let idx = (2 * n - 2 - i) % n
+        let v = st.norms[idx]
+        new_norms.push(dpt(-v.x, -v.y))
+    }
+    st.norms = new_norms
+    offset_polygon(mut st, group, rev, mut path_out)
+}
+
+priv fn offset_open_path(mut st: OffsetState, group: OffsetGroup, path: Vec<IPoint>, end_type: EndType, mut path_out: Vec<IPoint>) {
+    let abs_delta = st.group_delta.abs()
+    if abs_delta <= 1.0e-12 {
+        path_out.push(path[0])
+    } else if end_type == .OpenButt {
+        do_bevel(mut st, path, 0, 0, mut path_out)
+    } else if end_type == .OpenRound {
+        do_round(mut st, path, 0, 0, PI, mut path_out)
+    } else {
+        do_square(mut st, path, 0, 0, mut path_out)
+    }
+    let high_i = path.len() - 1
+    let j: u64 = 1
+    let k: u64 = 0
+    while j < high_i {
+        offset_point(mut st, group, path, j, k, mut path_out)
+        k = j
+        j += 1
+    }
+    let i = high_i
+    while i > 0 {
+        let prev = st.norms[i - 1]
+        st.norms[i] = dpt(-prev.x, -prev.y)
+        i -= 1
+    }
+    st.norms[0] = st.norms[high_i]
+    if abs_delta <= 1.0e-12 {
+        path_out.push(path[high_i])
+    } else if end_type == .OpenButt {
+        do_bevel(mut st, path, high_i, high_i, mut path_out)
+    } else if end_type == .OpenRound {
+        do_round(mut st, path, high_i, high_i, PI, mut path_out)
+    } else {
+        do_square(mut st, path, high_i, high_i, mut path_out)
+    }
+    let jj = high_i - 1
+    let kk = high_i
+    while jj > 0 {
+        offset_point(mut st, group, path, jj, kk, mut path_out)
+        kk = jj
+        jj -= 1
+    }
+    st.solution.push(path_out.clone())
+}
+
+priv fn ellipse_path(center: IPoint, rx: f64, ry: f64, steps_in: f64) -> Vec<IPoint> {
+    let steps = steps_in.to_u64()
+    if steps <= 2 {
+        let needed = PI * ((rx + ry) / 2.0).sqrt()
+        steps = std.f64.max(1.0, needed).to_u64()
+    }
+    let si = (2.0 * PI / steps.to_f64()).sin()
+    let co = (2.0 * PI / steps.to_f64()).cos()
+    let dx = co
+    let dy = si
+    let out = Vec.with_capacity<IPoint>(steps)
+    push_round(mut out, center.x.to_f64() + rx, center.y.to_f64())
+    let i: u64 = 1
+    while i < steps {
+        push_round(mut out, center.x.to_f64() + rx * dx, center.y.to_f64() + ry * dy)
+        let x = dx * co - dy * si
+        dy = dy * co + dx * si
+        dx = x
+        i += 1
+    }
+    out
+}
+
+priv fn do_group_offset(mut st: OffsetState, group: OffsetGroup) {
+    if group.end_type == .ClosedPolygon {
+        let delta = if group.outer_sign != 0 { st.delta } else { st.delta.abs() }
+        st.group_delta = if group.is_reversed { -delta } else { delta }
+    } else {
+        st.group_delta = st.delta.abs()
+    }
+    let abs_delta = st.group_delta.abs()
+    st.join_type = group.join_type
+    if group.join_type == .Round || group.end_type == .OpenRound {
+        set_arc_steps(mut st, st.group_delta)
+    }
+    for pi in 0..group.paths_in.len() {
+        let path = group.paths_in[pi].clone()
+        let path_len = path.len()
+        let path_out = Vec.new<IPoint>()
+        build_normals(mut st, path)
+        if path_len == 1 {
+            let point_delta = if group.end_type == .ClosedPolygon { st.delta } else { st.delta.abs() }
+            if point_delta < 1.0 {
+                continue
+            }
+            let pt = path[0]
+            if group.join_type == .Round {
+                let radius = abs_delta
+                let steps = (st.steps_per_rad * 2.0 * PI).ceil()
+                path_out = ellipse_path(pt, radius, radius, steps)
+            } else {
+                let d = abs_delta.ceil().to_i64()
+                path_out.push(IPoint.new(pt.x - d, pt.y - d))
+                path_out.push(IPoint.new(pt.x + d, pt.y - d))
+                path_out.push(IPoint.new(pt.x + d, pt.y + d))
+                path_out.push(IPoint.new(pt.x - d, pt.y + d))
+            }
+            st.solution.push(path_out)
+            continue
+        }
+        let end_type = group.end_type
+        if path_len == 2 && end_type == .ClosedLine {
+            end_type = if group.join_type == .Round { .OpenRound } else { .OpenSquare }
+        }
+        if end_type == .ClosedPolygon {
+            let flat = is_flat(path)
+            if flat && st.delta < 0.0 {
+                continue
+            }
+            offset_polygon(mut st, group, path, mut path_out)
+        } else if end_type == .ClosedLine {
+            offset_open_joined(mut st, group, path, mut path_out)
+        } else {
+            offset_open_path(mut st, group, path, end_type, mut path_out)
+        }
+    }
+}
+
+/// Run one ClipperOffset group (AddPaths + Execute) and return the unioned result.
+priv fn run_offset(move paths_in: Vec<Vec<IPoint>>, delta: f64, join: JoinType, miter_limit: f64, end_type: EndType, reverse_solution: bool, cap_tolerance: f64) -> Vec<IPolygon> {
+    let max_arc_tol = delta.abs() * 0.25
+    let arc_tol = 0.0
+    let miter_lim = 2.0
+    if join == .Round {
+        arc_tol = if miter_limit > 0.0 { std.f64.min(miter_limit, max_arc_tol) } else { 0.25 }
+    } else {
+        miter_lim = std.f64.max(miter_limit, 2.0)
+        arc_tol = std.f64.min(if cap_tolerance > 0.0 { cap_tolerance } else { 0.25 }, max_arc_tol)
+    }
+    let is_joined = end_type == .ClosedPolygon || end_type == .ClosedLine
+    let paths = Vec.new<Vec<IPoint>>()
+    for p in move paths_in {
+        let sp = strip_duplicates(p, is_joined)
+        if sp.len() > 0 {
+            paths.push(sp)
+        }
+    }
+    let areas = Vec.new<f64>()
+    let outer_idx: u64 = 0
+    let outer_sign: i32 = 0
+    if end_type == .ClosedPolygon {
+        for p in paths {
+            areas.push(ipolygon_area(IPolygon.new(p.clone())))
+        }
+        let largest_abs = 0.0
+        for i in 0..areas.len() {
+            let ab = areas[i].abs()
+            if ab > largest_abs {
+                largest_abs = ab
+                outer_idx = i
+                if areas[i] > 0.0 {
+                    outer_sign = 1
+                } else if areas[i] < 0.0 {
+                    outer_sign = -1
+                } else {
+                    outer_sign = 0
+                }
+            }
+        }
+    }
+    let group = OffsetGroup {
+        paths_in: paths,
+        areas: areas,
+        outer_idx: outer_idx,
+        outer_sign: outer_sign,
+        is_reversed: outer_sign < 0,
+        join_type: join,
+        end_type: end_type,
+    }
+    let st = OffsetState {
+        delta: delta,
+        group_delta: 0.0,
+        temp_lim: 0.0,
+        steps_per_rad: 0.0,
+        step_sin: 0.0,
+        step_cos: 0.0,
+        norms: Vec.new<orca.core.Point>(),
+        solution: Vec.new<Vec<IPoint>>(),
+        join_type: join,
+        miter_limit: miter_lim,
+        arc_tolerance: arc_tol,
+        reverse_solution: reverse_solution,
+    }
+    if delta.abs() < 0.5 {
+        if end_type == .ClosedPolygon {
+            for p in group.paths_in {
+                let q = p.clone()
+                if group.is_reversed {
+                    q.reverse()
+                }
+                st.solution.push(q)
+            }
+        }
+    } else {
+        st.temp_lim = if st.miter_limit <= 1.0 { 2.0 } else { 2.0 / (st.miter_limit * st.miter_limit) }
+        do_group_offset(mut st, group)
+    }
+    if st.solution.len() == 0 {
+        return Vec.new<IPolygon>()
+    }
+    let out = union_fill_scaled(to_ipolygons(st.solution.clone()), .Positive)
+    if reverse_solution {
+        for p in mut out {
+            ipolygon_reverse(mut p)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// OrcaSlicer c2_offset_closed / c2_offset_expolygons wrappers.
+// ---------------------------------------------------------------------------
+
+priv fn offset_as_group(paths: Vec<Vec<IPoint>>, areas: Vec<f64>) -> bool {
+    if paths.len() == 0 {
+        return true
+    }
+    let best_idx: u64 = 0
+    let best_abs = 0.0
+    for i in 0..areas.len() {
+        let ab = areas[i].abs()
+        if ab > best_abs {
+            best_abs = ab
+            best_idx = i
+        }
+    }
+    if areas[best_idx] < 0.0 {
+        return false
+    }
+    let contours = Vec.new<orca.core.BBox>()
+    for i in 0..paths.len() {
+        if areas[i] > 0.0 {
+            contours.push(ipolygon_bbox(IPolygon.new(paths[i].clone())))
+        }
+    }
+    for i in 0..paths.len() {
+        if areas[i] < 0.0 {
+            let hole = ipolygon_bbox(IPolygon.new(paths[i].clone()))
+            let enclosed = false
+            for r in contours {
+                if r.min.x < hole.min.x && r.max.x > hole.max.x && r.min.y < hole.min.y && r.max.y > hole.max.y {
+                    enclosed = true
+                    break
+                }
+            }
+            if !enclosed {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn offset_closed_paths(move paths: Vec<Vec<IPoint>>, delta: f64, join: JoinType, miter_limit: f64) -> Vec<IPolygon> {
+    let areas = Vec.with_capacity<f64>(paths.len())
+    for p in paths {
+        areas.push(ipolygon_area(IPolygon.new(p.clone())))
+    }
+    if offset_as_group(paths, areas) {
+        if delta < 0.0 {
+            let all_zero = true
+            for a in areas {
+                if a != 0.0 {
+                    all_zero = false
+                }
+            }
+            if all_zero {
+                return Vec.new<IPolygon>()
+            }
+        }
+        return run_offset(paths.clone(), delta, join, miter_limit, .ClosedPolygon, false, 0.0)
+    }
+    let offsetted = Vec.new<IPolygon>()
+    for i in 0..paths.len() {
+        if areas[i] == 0.0 && delta < 0.0 {
+            continue
+        }
+        let hole = areas[i] < 0.0
+        let d = if hole { -delta } else { delta }
+        let single = run_offset(single_path_group(paths[i].clone()), d, join, miter_limit, .ClosedPolygon, hole, 0.0)
+        for p in move single {
+            offsetted.push(p)
+        }
+    }
+    let fill: FillType = if delta > 0.0 { .NonZero } else { .Positive }
+    union_fill_scaled(offsetted, fill)
+}
+
+priv fn offset_expolygons_paths(expolygons: Vec<IExPolygon>, delta: f64) -> Vec<Vec<IPoint>> {
+    let shortest = (delta * CLIPPER_OFFSET_SHORTEST_EDGE_FACTOR).abs()
+    let paths = Vec.new<Vec<IPoint>>()
+    for e in expolygons {
+        if append_offset_path(e.contour.points, shortest, .ClosedPolygon) is .Some(cp) {
+            let area = ipolygon_area(IPolygon.new(cp.clone()))
+            if area == 0.0 {
+                if delta < 0.0 {
+                    continue
+                }
+            } else {
+                if area < 0.0 {
+                    cp.reverse()
+                }
+                paths.push(cp)
+                for h in e.holes {
+                    if append_offset_path(h.points, shortest, .ClosedPolygon) is .Some(hp) {
+                        let harea = ipolygon_area(IPolygon.new(hp.clone()))
+                        if harea == 0.0 {
+                            continue
+                        }
+                        if harea > 0.0 {
+                            hp.reverse()
+                        }
+                        paths.push(hp)
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+// ---------------------------------------------------------------------------
+// Scaled public API (coordinates and delta in OrcaSlicer scaled units).
+// ---------------------------------------------------------------------------
+
+pub fn offset_scaled(paths: Vec<IPolygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IPolygon> {
+    let shortest = (delta * CLIPPER_OFFSET_SHORTEST_EDGE_FACTOR).abs()
+    let ps = Vec.new<Vec<IPoint>>()
+    for p in paths {
+        if append_offset_path(p.points, shortest, .ClosedPolygon) is .Some(sp) {
+            ps.push(sp)
+        }
+    }
+    offset_closed_paths(ps, delta, join, miter_limit)
+}
+
+pub fn offset_ex_scaled(paths: Vec<IPolygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IExPolygon> {
+    assemble_expolygons(offset_scaled(paths, delta, join, miter_limit))
+}
+
+pub fn offset_expolygons_scaled(expolygons: Vec<IExPolygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IPolygon> {
+    let paths = offset_expolygons_paths(expolygons, delta)
+    run_offset(paths, delta, join, miter_limit, .ClosedPolygon, false, 0.0)
+}
+
+pub fn offset_expolygon_scaled(expolygon: IExPolygon, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IPolygon> {
+    offset_expolygons_scaled([expolygon.clone()], delta, join, miter_limit)
+}
+
+pub fn offset_ex_expolygons_scaled(expolygons: Vec<IExPolygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IExPolygon> {
+    assemble_expolygons(offset_expolygons_scaled(expolygons, delta, join, miter_limit))
+}
+
+pub fn offset_ex_expolygon_scaled(expolygon: IExPolygon, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IExPolygon> {
+    assemble_expolygons(offset_expolygon_scaled(expolygon, delta, join, miter_limit))
+}
+
+pub fn offset_polyline_scaled(polyline: Vec<IPoint>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT, end_type: EndType = .OpenButt, cap_tolerance: f64 = 0.0) -> Vec<IPolygon> {
+    if end_type == .ClosedPolygon {
+        return offset_scaled([IPolygon.new(polyline.clone())], delta, join, miter_limit)
+    }
+    let shortest = (delta * CLIPPER_OFFSET_SHORTEST_EDGE_FACTOR).abs()
+    let ps = Vec.new<Vec<IPoint>>()
+    if append_offset_path(polyline, shortest, end_type) is .Some(sp) {
+        ps.push(sp)
+    }
+    run_offset(ps, delta, join, miter_limit, end_type, false, cap_tolerance)
+}
+
+pub fn offset_polylines_scaled(polylines: Vec<Vec<IPoint>>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT, end_type: EndType = .OpenButt, cap_tolerance: f64 = 0.0) -> Vec<IPolygon> {
+    if end_type == .ClosedPolygon {
+        let ps = Vec.new<IPolygon>()
+        for pl in polylines {
+            ps.push(IPolygon.new(pl.clone()))
+        }
+        return offset_scaled(ps, delta, join, miter_limit)
+    }
+    let shortest = (delta * CLIPPER_OFFSET_SHORTEST_EDGE_FACTOR).abs()
+    let ps = Vec.new<Vec<IPoint>>()
+    for pl in polylines {
+        if append_offset_path(pl, shortest, end_type) is .Some(sp) {
+            ps.push(sp)
+        }
+    }
+    run_offset(ps, delta, join, miter_limit, end_type, false, cap_tolerance)
+}
+
+pub fn offset2_ex_scaled(expolygons: Vec<IExPolygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IExPolygon> {
+    let first = offset_expolygons_scaled(expolygons, delta1, join, miter_limit)
+    assemble_expolygons(offset_scaled(first, delta2, join, miter_limit))
+}
+
+pub fn closing_ex_scaled(polygons: Vec<IPolygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IExPolygon> {
+    let first = offset_scaled(polygons, delta1, join, miter_limit)
+    assemble_expolygons(offset_scaled(first, -delta2, join, miter_limit))
+}
+
+pub fn closing_scaled(polygons: Vec<IPolygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IPolygon> {
+    let first = offset_scaled(polygons, delta1, join, miter_limit)
+    offset_scaled(first, -delta2, join, miter_limit)
+}
+
+pub fn opening_ex_scaled(polygons: Vec<IPolygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IExPolygon> {
+    let first = offset_scaled(polygons, -delta1, join, miter_limit)
+    assemble_expolygons(offset_scaled(first, delta2, join, miter_limit))
+}
+
+pub fn opening_scaled(polygons: Vec<IPolygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IPolygon> {
+    let first = offset_scaled(polygons, -delta1, join, miter_limit)
+    offset_scaled(first, delta2, join, miter_limit)
+}
+
+pub fn contour_to_polygons_scaled(polygon: IPolygon, line_width: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<IPolygon> {
+    offset_polyline_scaled(polygon.points, line_width * 0.5, join, miter_limit, .ClosedLine, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// mm (f64) wrappers matching OrcaSlicer's ClipperUtils API.
+// ---------------------------------------------------------------------------
+
+pub fn offset(polygons: Vec<Polygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<Polygon> {
+    from_scaled_polygons(offset_scaled(to_scaled_polygons(polygons), delta / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn offset_ex(polygons: Vec<Polygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<ExPolygon> {
+    from_scaled_expolygons(offset_ex_scaled(to_scaled_polygons(polygons), delta / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn offset_expolygon(expolygon: ExPolygon, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<Polygon> {
+    from_scaled_polygons(offset_expolygon_scaled(to_scaled_expolygon(expolygon), delta / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn offset_expolygons(expolygons: Vec<ExPolygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<Polygon> {
+    from_scaled_polygons(offset_expolygons_scaled(to_scaled_expolygons(expolygons), delta / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn offset_ex_expolygon(expolygon: ExPolygon, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<ExPolygon> {
+    from_scaled_expolygons(offset_ex_expolygon_scaled(to_scaled_expolygon(expolygon), delta / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn offset_ex_expolygons(expolygons: Vec<ExPolygon>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<ExPolygon> {
+    from_scaled_expolygons(offset_ex_expolygons_scaled(to_scaled_expolygons(expolygons), delta / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn offset_polyline(polyline: Polyline, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT, end_type: EndType = .OpenButt, cap_tolerance: f64 = 0.0) -> Vec<Polygon> {
+    from_scaled_polygons(offset_polyline_scaled(to_scaled_polyline(polyline), delta / SCALING_FACTOR, join, miter_limit, end_type, cap_tolerance / SCALING_FACTOR))
+}
+
+pub fn offset_polylines(polylines: Vec<Polyline>, delta: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT, end_type: EndType = .OpenButt, cap_tolerance: f64 = 0.0) -> Vec<Polygon> {
+    let scaled = Vec.new<Vec<IPoint>>()
+    for pl in polylines {
+        scaled.push(to_scaled_polyline(pl))
+    }
+    from_scaled_polygons(offset_polylines_scaled(scaled, delta / SCALING_FACTOR, join, miter_limit, end_type, cap_tolerance / SCALING_FACTOR))
+}
+
+pub fn offset2_ex(expolygons: Vec<ExPolygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<ExPolygon> {
+    from_scaled_expolygons(offset2_ex_scaled(to_scaled_expolygons(expolygons), delta1 / SCALING_FACTOR, delta2 / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn closing(polygons: Vec<Polygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<Polygon> {
+    from_scaled_polygons(closing_scaled(to_scaled_polygons(polygons), delta1 / SCALING_FACTOR, delta2 / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn closing_ex(polygons: Vec<Polygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<ExPolygon> {
+    from_scaled_expolygons(closing_ex_scaled(to_scaled_polygons(polygons), delta1 / SCALING_FACTOR, delta2 / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn opening(polygons: Vec<Polygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<Polygon> {
+    from_scaled_polygons(opening_scaled(to_scaled_polygons(polygons), delta1 / SCALING_FACTOR, delta2 / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn opening_ex(polygons: Vec<Polygon>, delta1: f64, delta2: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<ExPolygon> {
+    from_scaled_expolygons(opening_ex_scaled(to_scaled_polygons(polygons), delta1 / SCALING_FACTOR, delta2 / SCALING_FACTOR, join, miter_limit))
+}
+
+pub fn contour_to_polygons(polygon: Polygon, line_width: f64, join: JoinType = .Miter, miter_limit: f64 = DEFAULT_MITER_LIMIT) -> Vec<Polygon> {
+    from_scaled_polygons(contour_to_polygons_scaled(to_scaled_polygon(polygon), line_width / SCALING_FACTOR, join, miter_limit))
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+priv fn osq_i(x0: i64, y0: i64, x1: i64, y1: i64) -> IPolygon {
+    IPolygon.new([
+        IPoint.new(x0, y0),
+        IPoint.new(x1, y0),
+        IPoint.new(x1, y1),
+        IPoint.new(x0, y1),
+    ])
+}
+
+priv fn osq_mm(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
+    Polygon.new([
+        orca.core.Point.new(x0, y0),
+        orca.core.Point.new(x1, y0),
+        orca.core.Point.new(x1, y1),
+        orca.core.Point.new(x0, y1),
+    ])
+}
+
+test "offset square miter grows and shrinks" {
+    let a = osq_i(0, 0, 10_000_000, 10_000_000)
+    let g = offset_scaled([a.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 1
+    assert g[0].points.len() == 4
+    assert ipolygon_area(g[0]) == 144_000_000_000_000.0
+    let s = offset_scaled([a], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].points.len() == 4
+    assert ipolygon_area(s[0]) == 64_000_000_000_000.0
+}
+
+test "offset square join and bevel" {
+    let a = osq_i(0, 0, 10_000_000, 10_000_000)
+    let sq = offset_scaled([a.clone()], 1_000_000.0, .Square, 3.0)
+    assert sq.len() == 1
+    assert sq[0].points.len() == 8
+    assert ipolygon_area(sq[0]) == 143_313_709_524_408.0
+    let bv = offset_scaled([a], 1_000_000.0, .Bevel, 3.0)
+    assert bv.len() == 1
+    assert bv[0].points.len() == 8
+    assert ipolygon_area(bv[0]) == 142_000_000_000_000.0
+}
+
+test "offset square round join" {
+    let a = osq_i(0, 0, 10_000_000, 10_000_000)
+    let r = offset_scaled([a], 1_000_000.0, .Round, 12_500.0)
+    assert r.len() == 1
+    assert r[0].points.len() == 24
+    assert ipolygon_area(r[0]) == 143_090_135_964_612.0
+}
+
+test "offset polygon with hole" {
+    let outer = osq_i(0, 0, 20_000_000, 20_000_000)
+    let hole = IPolygon.new([
+        IPoint.new(5_000_000, 5_000_000),
+        IPoint.new(5_000_000, 15_000_000),
+        IPoint.new(15_000_000, 15_000_000),
+        IPoint.new(15_000_000, 5_000_000),
+    ])
+    let g = offset_scaled([outer.clone(), hole.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 2
+    let ex = offset_ex_scaled([outer.clone(), hole.clone()], 1_000_000.0, .Miter, 3.0)
+    assert ex.len() == 1
+    assert ex[0].holes.len() == 1
+    assert (ex[0].area() - 420_000_000_000_000.0).abs() < 1.0
+    let s = offset_ex_scaled([outer, hole], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].holes.len() == 1
+    assert (s[0].area() - 180_000_000_000_000.0).abs() < 1.0
+}
+
+test "offset L shape miter and round" {
+    let l = IPolygon.new([
+        IPoint.new(0, 0),
+        IPoint.new(10_000_000, 0),
+        IPoint.new(10_000_000, 3_000_000),
+        IPoint.new(3_000_000,3_000_000),
+        IPoint.new(3_000_000, 10_000_000),
+        IPoint.new(0, 10_000_000),
+    ])
+    let g = offset_scaled([l.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 1
+    assert g[0].points.len() == 6
+    assert ipolygon_area(g[0]) == 95_000_000_000_000.0
+    let s = offset_scaled([l.clone()], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].points.len() == 6
+    assert ipolygon_area(s[0]) == 15_000_000_000_000.0
+    let r = offset_scaled([l], 1_000_000.0, .Round, 12_500.0)
+    assert r.len() == 1
+    assert r[0].points.len() == 31
+    assert ipolygon_area(r[0]) == 93_862_669_955_765.0
+}
+
+test "offset open polyline caps" {
+    let pl = Vec.new<IPoint>()
+    pl.push(IPoint.new(0, 0))
+    pl.push(IPoint.new(10_000_000, 0))
+    let butt = offset_polyline_scaled(pl.clone(), 1_000_000.0, .Miter, 3.0, .OpenButt, 0.0)
+    assert butt.len() == 1
+    assert butt[0].points.len() == 4
+    assert ipolygon_area(butt[0]) == 20_000_000_000_000.0
+    let sq = offset_polyline_scaled(pl.clone(), 1_000_000.0, .Miter, 3.0, .OpenSquare, 0.0)
+    assert sq.len() == 1
+    assert sq[0].points.len() == 4
+    assert ipolygon_area(sq[0]) == 24_000_000_000_000.0
+    let rd = offset_polyline_scaled(pl, 1_000_000.0, .Round, 12_500.0, .OpenRound, 12_500.0)
+    assert rd.len() == 1
+    assert rd[0].points.len() == 22
+    assert ipolygon_area(rd[0]) == 23_090_091_567_340.0
+}
+
+test "offset open polyline L shape" {
+    let pl = Vec.new<IPoint>()
+    pl.push(IPoint.new(0, 0))
+    pl.push(IPoint.new(10_000_000, 0))
+    pl.push(IPoint.new(10_000_000, 10_000_000))
+    let butt = offset_polyline_scaled(pl.clone(), 1_000_000.0, .Miter, 3.0, .OpenButt, 0.0)
+    assert butt.len() == 1
+    assert butt[0].points.len() == 6
+    assert ipolygon_area(butt[0]) == 40_000_000_000_000.0
+    let sq = offset_polyline_scaled(pl.clone(), 1_000_000.0, .Miter, 3.0, .OpenSquare, 0.0)
+    assert sq.len() == 1
+    assert sq[0].points.len() == 6
+    assert ipolygon_area(sq[0]) == 44_000_000_000_000.0
+    let rd = offset_polyline_scaled(pl, 1_000_000.0, .Round, 12_500.0, .OpenRound, 12_500.0)
+    assert rd.len() == 1
+    assert rd[0].points.len() == 29
+    assert ipolygon_area(rd[0]) == 42_862_625_558_493.0
+}
+
+test "offset disjoint and overlapping polygons" {
+    let a = osq_i(0, 0, 10_000_000, 10_000_000)
+    let b = osq_i(20_000_000, 0, 30_000_000, 10_000_000)
+    let out = offset_scaled([a.clone(), b], 1_000_000.0, .Miter, 3.0)
+    assert out.len() == 2
+    assert ipolygon_area(out[0]) == 144_000_000_000_000.0
+    assert ipolygon_area(out[1]) == 144_000_000_000_000.0
+    let c = osq_i(5_000_000, 0, 15_000_000, 10_000_000)
+    let merged = offset_scaled([a, c], 1_000_000.0, .Miter, 3.0)
+    assert merged.len() == 1
+    assert merged[0].points.len() == 4
+    assert ipolygon_area(merged[0]) == 204_000_000_000_000.0
+}
+
+test "offset lone clockwise polygon shrinks" {
+    let cw = IPolygon.new([
+        IPoint.new(0, 0),
+        IPoint.new(0, 10_000_000),
+        IPoint.new(10_000_000, 10_000_000),
+        IPoint.new(10_000_000, 0),
+    ])
+    let g = offset_scaled([cw.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 1
+    assert g[0].points.len() == 4
+    assert ipolygon_area(g[0]) == 64_000_000_000_000.0
+    let s = offset_scaled([cw], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 0
+}
+
+test "offset expolygon and offset2" {
+    let outer = osq_i(0, 0, 20_000_000, 20_000_000)
+    let hole = IPolygon.new([
+        IPoint.new(5_000_000, 5_000_000),
+        IPoint.new(5_000_000, 15_000_000),
+        IPoint.new(15_000_000, 15_000_000),
+        IPoint.new(15_000_000, 5_000_000),
+    ])
+    let ex = IExPolygon.new(outer, [hole])
+    let g = offset_expolygon_scaled(ex.clone(), 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 2
+    let s = offset_ex_expolygon_scaled(ex, -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].holes.len() == 1
+    assert (s[0].area() - 180_000_000_000_000.0).abs() < 1.0
+}
+
+test "closing and opening" {
+    let a = osq_i(0, 0, 10_000_000, 10_000_000)
+    let c = closing_scaled([a.clone()], 1_000_000.0, 1_000_000.0, .Miter, 3.0)
+    assert c.len() == 1
+    assert ipolygon_area(c[0]) == 100_000_000_000_000.0
+    let o = opening_scaled([a], 1_000_000.0, 1_000_000.0, .Miter, 3.0)
+    assert o.len() == 1
+    assert ipolygon_area(o[0]) == 100_000_000_000_000.0
+}
+
+test "offset mm wrappers" {
+    let a = osq_mm(0.0, 0.0, 10.0, 10.0)
+    let g = offset([a.clone()], 1.0, .Miter, 3.0)
+    assert g.len() == 1
+    assert (polygons_area(g) - 144.0).abs() < 1.0e-6
+    let ex = offset_ex([a], -1.0, .Miter, 3.0)
+    assert ex.len() == 1
+    assert (ex[0].area() - 64.0).abs() < 1.0e-6
+}
+
+test "offset degenerate and empty inputs" {
+    let empty = offset_scaled(Vec.new<IPolygon>(), 1_000_000.0)
+    assert empty.len() == 0
+    let tiny = IPolygon.new([IPoint.new(0, 0), IPoint.new(1_000_000, 0), IPoint.new(1_000_000, 1_000_000)])
+    let out = offset_scaled([tiny], 1_000_000.0, .Miter, 3.0)
+    assert out.len() == 1
+    assert ipolygon_area(out[0]) > 0.0
+}
+
+test "offset concave U shape" {
+    let u = IPolygon.new([
+        IPoint.new(0, 0),
+        IPoint.new(10_000_000, 0),
+        IPoint.new(10_000_000, 10_000_000),
+        IPoint.new(7_000_000, 10_000_000),
+        IPoint.new(7_000_000, 3_000_000),
+        IPoint.new(3_000_000, 3_000_000),
+        IPoint.new(3_000_000, 7_000_000),
+        IPoint.new(0, 7_000_000),
+    ])
+    let g = offset_scaled([u.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 1
+    assert g[0].points.len() == 8
+    assert ipolygon_area(g[0]) == 115_000_000_000_000.0
+    let s = offset_scaled([u], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].points.len() == 8
+    assert ipolygon_area(s[0]) == 19_000_000_000_000.0
+}
+
+test "offset star polygon" {
+    let star = IPolygon.new([
+        IPoint.new(0, 10_000_000),
+        IPoint.new(-2_351_141, 3_236_068),
+        IPoint.new(-9_510_565, 3_090_170),
+        IPoint.new(-3_804_226, -1_236_068),
+        IPoint.new(-5_877_853, -8_090_170),
+        IPoint.new(0, -4_000_000),
+        IPoint.new(5_877_853, -8_090_170),
+        IPoint.new(3_804_226, -1_236_068),
+        IPoint.new(9_510_565, 3_090_170),
+        IPoint.new(2_351_141, 3_236_068),
+    ])
+    let g = offset_scaled([star.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 1
+    assert g[0].points.len() == 15
+    assert ipolygon_area(g[0]) == 192_797_771_153_772.0
+    let s = offset_scaled([star], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].points.len() == 10
+    assert ipolygon_area(s[0]) == 56_852_996_265_600.0
+}
+
+test "offset shrinking with round and square joins" {
+    let a = osq_i(0, 0, 10_000_000, 10_000_000)
+    let r = offset_scaled([a.clone()], -1_000_000.0, .Round, 12_500.0)
+    assert r.len() == 1
+    assert r[0].points.len() == 4
+    assert ipolygon_area(r[0]) == 64_000_000_000_000.0
+    let sq = offset_scaled([a], -1_000_000.0, .Square, 3.0)
+    assert sq.len() == 1
+    assert sq[0].points.len() == 4
+    assert ipolygon_area(sq[0]) == 64_000_000_000_000.0
+}
+
+test "offset polygon with two holes" {
+    let outer = osq_i(0, 0, 20_000_000, 20_000_000)
+    let h1 = IPolygon.new([
+        IPoint.new(3_000_000, 3_000_000),
+        IPoint.new(3_000_000, 8_000_000),
+        IPoint.new(8_000_000, 8_000_000),
+        IPoint.new(8_000_000, 3_000_000),
+    ])
+    let h2 = IPolygon.new([
+        IPoint.new(12_000_000, 12_000_000),
+        IPoint.new(12_000_000, 17_000_000),
+        IPoint.new(17_000_000, 17_000_000),
+        IPoint.new(17_000_000, 12_000_000),
+    ])
+    let g = offset_scaled([outer.clone(), h1.clone(), h2.clone()], 1_000_000.0, .Miter, 3.0)
+    assert g.len() == 3
+    let ex = offset_ex_scaled([outer.clone(), h1.clone(), h2.clone()], 1_000_000.0, .Miter, 3.0)
+    assert ex.len() == 1
+    assert ex[0].holes.len() == 2
+    assert (ex[0].area() - 466_000_000_000_000.0).abs() < 1.0
+    let s = offset_ex_scaled([outer, h1, h2], -1_000_000.0, .Miter, 3.0)
+    assert s.len() == 1
+    assert s[0].holes.len() == 2
+    assert (s[0].area() - 226_000_000_000_000.0).abs() < 1.0
+}
+
+test "offset open polyline joins and caps" {
+    let pl = Vec.new<IPoint>()
+    pl.push(IPoint.new(0, 0))
+    pl.push(IPoint.new(10_000_000, 0))
+    pl.push(IPoint.new(10_000_000, 10_000_000))
+    let rd = offset_polyline_scaled(pl.clone(), 1_000_000.0, .Round, 12_500.0, .OpenButt, 0.0)
+    assert rd.len() == 1
+    assert rd[0].points.len() == 11
+    assert ipolygon_area(rd[0]) == 39_772_533_991_153.0
+    let sq = offset_polyline_scaled(pl, 1_000_000.0, .Square, 3.0, .OpenSquare, 0.0)
+    assert sq.len() == 1
+    assert sq[0].points.len() == 7
+    assert ipolygon_area(sq[0]) == 43_828_427_381_102.0
+}
+
+test "offset2 with hole preserves shape" {
+    let outer = osq_i(0, 0, 20_000_000, 20_000_000)
+    let hole = IPolygon.new([
+        IPoint.new(5_000_000, 5_000_000),
+        IPoint.new(5_000_000, 15_000_000),
+        IPoint.new(15_000_000, 15_000_000),
+        IPoint.new(15_000_000, 5_000_000),
+    ])
+    let ex = IExPolygon.new(outer, [hole])
+    let c = offset2_ex_scaled([ex.clone()], 1_000_000.0, -1_000_000.0, .Miter, 3.0)
+    assert c.len() == 1
+    assert c[0].holes.len() == 1
+    assert (c[0].area() - 300_000_000_000_000.0).abs() < 1.0
+    let o = offset2_ex_scaled([ex], -1_000_000.0, 1_000_000.0, .Miter, 3.0)
+    assert o.len() == 1
+    assert o[0].holes.len() == 1
+    assert (o[0].area() - 300_000_000_000_000.0).abs() < 1.0
+}

@@ -1,0 +1,1072 @@
+/// Slicing pipeline glue: config JSON -> slice -> arachne walls / infill /
+/// supports -> G-code -> stats. This is the real replacement for the Phase 0
+/// canned bridge session content.
+namespace orca.pipeline
+
+const PIPE_PI: f64 = 3.141592653589793238
+
+pub struct SupportLayerInfo {
+    pub print_z: f64
+    pub height: f64
+    pub bottom_z: f64
+    pub kind: u64
+    pub polygons: Vec<Vec<orca.core.Point>>
+    pub interface_polygons: Vec<Vec<orca.core.Point>>
+}
+
+pub struct PipelineLayer {
+    pub print_z: f64
+    pub height: f64
+    pub slice_z: f64
+    pub paths: Vec<orca.gcode.ExtrusionPath>
+    pub slices: Vec<orca.geom.ExPolygon>
+}
+
+/// Per-plate filament state for the FILAMENTS result section (spec §4.6.3).
+pub struct FilamentsInfo {
+    pub filament_maps: Vec<i32>
+    pub limit_filament_maps: u32
+    pub filament_map_mode: u32
+    pub slice_used_filaments: Vec<u32>
+    pub slice_used_filaments_first_layer: Vec<u32>
+    pub slice_used_mixed_filaments: Vec<u32>
+    pub layer_filaments: Vec<Vec<u32>>
+    pub filament_change_sequence: Vec<u32>
+    pub nozzle_change_sequence: Vec<u32>
+    pub optimal_assignment: Vec<i32>
+    pub used_mixed_filaments: Vec<u32>
+    pub filament_change_count_map: Vec<(i32, i32, i32)>
+    pub support_used: bool
+    pub has_spiral_mode: bool
+    pub spiral_vase_mode: bool
+    pub precise_z_height_overridden: bool
+    pub is_dynamic_group_reorder: bool
+    pub sequential_dynamic_orderings: Vec<Vec<Vec<u32>>>
+}
+
+/// Skirt/brim extrusions and first-layer convex hull for the SKIRT section
+/// (spec §4.6.9).
+pub struct SkirtInfo {
+    pub paths: Vec<orca.gcode.ExtrusionPath>
+    pub first_layer_convex_hull: Vec<orca.core.Point>
+}
+
+/// One sequential-print conflict record for the CONFLICT section (spec §4.6.6).
+pub struct ConflictInfo {
+    pub obj_name1: str
+    pub obj_name2: str
+    pub height: f64
+    pub layer: u32
+    pub obj1_kind: u32
+    pub obj1_object_id: u32
+    pub obj1_instance_id: u32
+    pub obj2_kind: u32
+    pub obj2_object_id: u32
+    pub obj2_instance_id: u32
+}
+
+/// Wipe tower geometry for the WIPE_TOWER section (spec §4.6.4).
+pub struct WipeTowerInfo {
+    pub has_wipe_tower: bool
+    pub depth: f64
+    pub width: f64
+    pub brim_width: f64
+    pub height: f64
+    pub bbx: [f64; 4]
+    pub rib_offset: f64
+    pub number_of_toolchanges: u32
+    pub used_filament: u32
+    pub z_and_depth: Vec<(f64, f64)>
+    pub mesh_verts: Vec<f32>
+    pub mesh_indices: Vec<u32>
+    pub brim_verts: Vec<f32>
+    pub brim_indices: Vec<u32>
+}
+
+/// One support preview layer with its extrusion entities (spec §4.6.10).
+pub struct SupportPreviewLayer {
+    pub print_z: f64
+    pub height: f64
+    pub kind: u64
+    pub entities: Vec<orca.gcode.ExtrusionPath>
+}
+
+pub struct PipelineResult {
+    pub gcode: str
+    pub layers: Vec<PipelineLayer>
+    pub stats: orca.gcode.GCodeStats
+    pub layer_count: u64
+    pub gcode_layer_count: u64
+    pub support_layer_count: u64
+    pub support_layers: Vec<SupportLayerInfo>
+    pub warnings: Vec<str>
+    pub print_z_max: f64
+    pub layer_height: f64
+    pub first_layer_height: f64
+    pub raft_layers: u64
+    pub object_name: str
+    pub filament_count: u64
+    pub filament_length_mm: f64
+    pub filament_volume_mm3: f64
+    pub filament_weight_g: f64
+    pub filament_cost: f64
+    pub time_estimate_s: f64
+    pub first_layer_time_s: f64
+    pub feature_e: Vec<(str, f64)>
+    pub feature_sections: Vec<(str, u64)>
+    pub extrude_moves: u64
+    pub travel_moves: u64
+    pub retract_e: f64
+    pub total_e: f64
+    pub support_volume_mm3: f64
+    pub support_length_mm: f64
+    pub support_interface_length_mm: f64
+    pub support_first_layer_length_mm: f64
+    pub support_base_length_mm: f64
+    pub wall_generator: str
+    pub support_style: str
+    pub support_type: str
+    pub label_object_enabled: bool
+    pub spiral_vase_mode: bool
+    pub filaments: FilamentsInfo
+    pub skirt: SkirtInfo
+    pub conflicts: Vec<ConflictInfo>
+    pub wipe_tower: WipeTowerInfo
+}
+
+/// Build a TriangleMesh from the ABI vertex/index buffers (f32 xyz, u32 tris).
+pub fn build_mesh(verts: [f32], indices: [u32]) -> orca.slice.TriangleMesh {
+    let nv = verts.len() / 3u64
+    let vs: Vec<orca.slice.Vec3> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        vs.push(orca.slice.Vec3.new(verts[i * 3u64].to_f64(), verts[i * 3u64 + 1u64].to_f64(), verts[i * 3u64 + 2u64].to_f64()))
+    }
+    let idx: Vec<u32> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() { idx.push(indices[i]) }
+    orca.slice.TriangleMesh.new(move vs, move idx)
+}
+
+
+fn map_role(r: orca.slice.ExtrusionRole) -> orca.gcode.ExtrusionRole {
+    match r {
+        .None => .None
+        .Perimeter => .Perimeter
+        .ExternalPerimeter => .ExternalPerimeter
+        .OverhangPerimeter => .OverhangPerimeter
+        .InternalInfill => .InternalInfill
+        .SolidInfill => .SolidInfill
+        .TopSolidInfill => .TopSolidInfill
+        .BottomSurface => .BottomSurface
+        .Ironing => .Ironing
+        .BridgeInfill => .BridgeInfill
+        .InternalBridgeInfill => .InternalBridgeInfill
+        .GapFill => .GapFill
+        .Skirt => .Skirt
+        .Brim => .Brim
+        .SupportMaterial => .SupportMaterial
+        .SupportMaterialInterface => .SupportMaterialInterface
+        .SupportTransition => .SupportTransition
+        .WipeTower => .WipeTower
+        .Custom => .Custom
+        .Mixed => .Mixed
+    }
+}
+
+pub fn to_infill_ex(e: orca.geom.ExPolygon) -> orca.infill.ExPolygon {
+    let contour = orca.infill.Polygon { points: e.contour.points.clone() }
+    let holes: Vec<orca.infill.Polygon> = []
+    for h in e.holes {
+        holes.push(orca.infill.Polygon { points: h.points.clone() })
+    }
+    orca.infill.ExPolygon { contour: contour, holes: holes }
+}
+
+pub fn to_gcode_points(pts: [orca.core.Point]) -> Vec<orca.gcode.PathPoint> {
+    let out: Vec<orca.gcode.PathPoint> = []
+    for p in pts { out.push(orca.gcode.PathPoint { x: p.x, y: p.y }) }
+    out
+}
+
+fn slice_entity_to_paths(e: orca.slice.ExtrusionEntity, z: f64, setup: orca.gcode.SeamPosition, enforcers: [f64], blockers: [f64], nozzle_diameter: f64, has_anchor: bool, ax: f64, ay: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    match e {
+        .Loop(l) => {
+            if l.paths.len() == 1u64 {
+                let poly = l.polygon()
+                if poly.len() >= 2u64 {
+                    let p0 = l.paths[0]
+                    let path = orca.gcode.ExtrusionPath {
+                        role: map_role(p0.role)
+                        points: to_gcode_points(poly)
+                        closed: true
+                        width: p0.width
+                        height: p0.height
+                        has_seam: true
+                    }
+                    let n = poly.len()
+                    let xs: Vec<f64> = Vec.with_capacity(n)
+                    let ys: Vec<f64> = Vec.with_capacity(n)
+                    for k in 0..n {
+                        xs.push(poly[k].x)
+                        ys.push(poly[k].y)
+                    }
+                    let width = if p0.width > 0.0 { p0.width } else { nozzle_diameter }
+                    let (sx, sy, has) = orca.gcode.pick_painted_seam_point(xs, ys, z, width, setup, enforcers, blockers, nozzle_diameter)
+                    if has {
+                        out.push(apply_painted_seam_at(path, sx, sy))
+                    } else if has_anchor && map_role(p0.role) is .Perimeter {
+                        out.push(align_seam_to_point(path, ax, ay))
+                    } else {
+                        out.push(path)
+                    }
+                }
+            } else {
+                for i in 0..l.paths.len() {
+                    let p = l.paths[i]
+                    if p.points.len() < 2u64 { continue }
+                    out.push(orca.gcode.ExtrusionPath {
+                        role: map_role(p.role)
+                        points: to_gcode_points(p.points)
+                        closed: false
+                        width: p.width
+                        height: p.height
+                    })
+                }
+            }
+        }
+        .Path(p) => {
+            if p.points.len() >= 2u64 {
+                out.push(orca.gcode.ExtrusionPath {
+                    role: map_role(p.role)
+                    points: to_gcode_points(p.points)
+                    closed: false
+                    width: p.width
+                    height: p.height
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn polylines_to_paths(polylines: Vec<orca.infill.Polyline>, role: orca.gcode.ExtrusionRole, width: f64, height: f64, flow_ratio: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    for pl in polylines {
+        if pl.points.len() < 2u64 { continue }
+        out.push(orca.gcode.ExtrusionPath {
+            role: role
+            points: to_gcode_points(pl.points)
+            closed: false
+            width: width
+            height: height
+            flow_ratio: flow_ratio
+        })
+    }
+    out
+}
+
+fn vw_to_paths(vws: Vec<orca.infill.VWPolyline>, role: orca.gcode.ExtrusionRole, height: f64, flow_ratio: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    for vw in vws {
+        if vw.points.len() < 2u64 { continue }
+        let width = orca.infill.flow_width_from_spacing(vw.spacing, height)
+        out.push(orca.gcode.ExtrusionPath {
+            role: role
+            points: to_gcode_points(vw.points)
+            closed: vw.closed
+            width: width
+            height: height
+            flow_ratio: flow_ratio
+        })
+    }
+    out
+}
+
+pub fn base_flow_ratio(cfg: PipelineConfig, first_layer: bool) -> f64 {
+    let f = cfg.filament_flow_ratio * cfg.print_flow_ratio
+    if first_layer { f = f * cfg.first_layer_flow_ratio }
+    f
+}
+
+fn rotated_bbox_width(ex: orca.infill.ExPolygon, angle: f64) -> f64 {
+    let r = ex.clone()
+    r.rotate(-angle)
+    let bb = r.bbox()
+    bb.max.x - bb.min.x
+}
+
+/// Width of a solid fill after Fill::_adjust_solid_spacing (matches
+/// Fill::fill_surface_extrusion's Flow::with_spacing).
+fn solid_fill_width(ex: orca.infill.ExPolygon, base_width: f64, height: f64, job_angle: f64, layer_angle: f64) -> f64 {
+    let spacing = orca.infill.flow_spacing(base_width, height)
+    let mut_angle = job_angle + PIPE_PI * 0.5 + layer_angle
+    let w = rotated_bbox_width(ex, mut_angle)
+    let adj = orca.infill.adjust_solid_spacing(w, spacing)
+    orca.infill.flow_width_from_spacing(adj, height)
+}
+
+fn solid_job(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, pattern: u32, base_width: f64, angle_deg: f64) -> orca.infill.FillJob {
+    let spacing = orca.infill.flow_spacing(base_width, layer_height)
+    orca.infill.FillJob {
+        pattern: pattern
+        density: 1.0
+        spacing: spacing
+        angle: angle_deg * PIPE_PI / 180.0
+        fixed_angle: false
+        layer_id: layer_idx.to_u32()
+        has_layer_id: true
+        thickness_layers: 1u32
+        z: print_z
+        overlap: 0.0
+        multiline: 1u32
+        dont_adjust: false
+        monotonic: pattern == orca.infill.IP_MONOTONIC || pattern == orca.infill.IP_MONOTONIC_LINE
+        anchor_length: 1000.0
+        anchor_length_max: 1000.0
+        resolution: cfg.resolution
+        layer_height: layer_height
+        nozzle_diameter: cfg.nozzle_diameter
+        loop_clipping: cfg.seam_gap
+    }
+}
+
+fn fill_solid_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, pattern: u32, base_width: f64, angle_deg: f64) -> (Vec<orca.infill.Polyline>, f64) {
+    let job = solid_job(cfg, layer_idx, layer_height, print_z, pattern, base_width, angle_deg)
+    let layer_angle = if pattern == orca.infill.IP_ALIGNED_RECTILINEAR { 0.0 } else { orca.infill.default_layer_angle(layer_idx.to_u32()) }
+    let width = if pattern == orca.infill.IP_CONCENTRIC_INTERNAL { base_width } else { solid_fill_width(ex, base_width, layer_height, job.angle, layer_angle) }
+    let polylines = if pattern == orca.infill.IP_MONOTONIC_LINE {
+        // FillMonotonicLine emits each line from outer contour to outer contour
+        // (FillRectilinear's monotonic path traverses to the outer offset
+        // overlap - (0.5 - 0.45)*spacing); anchor_length_max=0 keeps lines separate.
+        let j2 = orca.infill.FillJob { anchor_length_max: 0.0, overlap: 0.45 * job.spacing, ..job.clone() }
+        orca.infill.fill_surface_by_lines(ex, j2, 0.0, 0.0, layer_angle, true)
+    } else {
+        orca.infill.fill_solid(ex, job, pattern)
+    }
+    (polylines, width)
+}
+
+fn fill_sparse_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, object_bbox: orca.core.BBox) -> Vec<orca.infill.Polyline> {
+    let base_width = cfg.sparse_infill_line_width
+    let spacing = orca.infill.flow_spacing(base_width, cfg.layer_height)
+    let job = orca.infill.FillJob {
+        pattern: cfg.sparse_infill_pattern
+        density: cfg.gcode.sparse_infill_density
+        spacing: spacing
+        angle: cfg.infill_direction_deg * PIPE_PI / 180.0
+        fixed_angle: false
+        layer_id: layer_idx.to_u32()
+        has_layer_id: true
+        thickness_layers: 1u32
+        z: print_z
+        overlap: 0.0
+        multiline: 1u32
+        dont_adjust: true
+        monotonic: false
+        anchor_length: cfg.infill_anchor_mm
+        anchor_length_max: cfg.infill_anchor_max_mm
+        resolution: cfg.resolution
+        layer_height: cfg.layer_height
+        bbox_min_x: object_bbox.min.x
+        bbox_min_y: object_bbox.min.y
+        bbox_max_x: object_bbox.max.x
+        bbox_max_y: object_bbox.max.y
+        has_bbox: true
+    }
+    orca.infill.fill_surface(cfg.sparse_infill_pattern, ex, job)
+}
+
+fn bridge_flow_width(cfg: PipelineConfig, layer_height: f64, internal: bool) -> (f64, f64) {
+    // LayerRegion::bridging_flow for the golden profile: thick_internal_bridges=1,
+    // thick_bridges=0, bridge_line_width=0.4, bridge_flow=0.95.
+    let bridge_width = if cfg.bridge_line_width > 0.0 { cfg.bridge_line_width } else { cfg.nozzle_diameter }
+    if internal {
+        let d = bridge_width * std.f64.sqrt(cfg.bridge_flow)
+        (d, d)
+    } else {
+        let base = orca.slice.Flow.new(bridge_width, layer_height, cfg.nozzle_diameter)
+        let f = base.with_flow_ratio(cfg.bridge_flow)
+        (f.width, f.height)
+    }
+}
+
+fn fill_bridge_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, internal: bool, bridge_angle: f64) -> (Vec<orca.infill.Polyline>, f64, f64) {
+    let (w, h) = bridge_flow_width(cfg, layer_height, internal)
+    let spacing = if internal { w + 0.05 } else { orca.infill.flow_spacing(w, h) }
+    let angle = if bridge_angle >= 0.0 { bridge_angle } else { cfg.solid_infill_direction_deg * PIPE_PI / 180.0 }
+    let job = orca.infill.FillJob {
+        pattern: orca.infill.IP_RECTILINEAR
+        density: 1.0
+        spacing: spacing
+        angle: angle
+        fixed_angle: true
+        layer_id: layer_idx.to_u32()
+        has_layer_id: true
+        thickness_layers: 1u32
+        z: print_z
+        overlap: 0.0
+        multiline: 1u32
+        dont_adjust: true
+        monotonic: false
+        anchor_length: 1000.0
+        anchor_length_max: 1000.0
+        resolution: cfg.resolution
+        layer_height: layer_height
+        bridge_angle: angle
+    }
+    let polylines = orca.infill.fill_bridge(ex, job)
+    (polylines, w, h)
+}
+
+/// Convert one layer's fill surfaces to G-code extrusion paths.
+fn fill_layer(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, surfaces: Vec<orca.slice.Surface>, object_bbox: orca.core.BBox, first_layer: bool, fill_no_overlap: Vec<orca.geom.ExPolygon>) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    let base_ratio = base_flow_ratio(cfg, first_layer)
+    for si in 0..surfaces.len() {
+        let surf = surfaces[si]
+        let ex = to_infill_ex(surf.expolygon)
+        match surf.surface_type {
+            .Bottom => {
+                let pattern = cfg.bottom_surface_pattern
+                let base_width = if first_layer { cfg.initial_layer_line_width } else { cfg.line_width }
+                let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ex, pattern, base_width, cfg.solid_infill_direction_deg)
+                let ratio = base_ratio * cfg.bottom_solid_infill_flow_ratio
+                let paths = polylines_to_paths(pls, .BottomSurface, width, layer_height, ratio)
+                for p in move paths { out.push(p) }
+            }
+            .Top => {
+                let pattern = cfg.top_surface_pattern
+                let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ex, pattern, cfg.top_surface_line_width, cfg.solid_infill_direction_deg)
+                let ratio = base_ratio * cfg.top_solid_infill_flow_ratio
+                let paths = polylines_to_paths(pls, .TopSolidInfill, width, layer_height, ratio)
+                for p in move paths { out.push(p) }
+            }
+            .InternalSolid => {
+                let pattern = cfg.internal_solid_infill_pattern
+                if cfg.detect_narrow_internal_solid_infill {
+                    let job = solid_job(cfg, layer_idx, layer_height, print_z, pattern, cfg.internal_solid_infill_line_width, cfg.solid_infill_direction_deg)
+                    let (normal, narrow) = orca.infill.split_solid_surface_job([ex.clone()], job.clone())
+                    if narrow.len() == 0u64 {
+                        let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ex, pattern, cfg.internal_solid_infill_line_width, cfg.solid_infill_direction_deg)
+                        let paths = polylines_to_paths(pls, .SolidInfill, width, layer_height, base_ratio)
+                        for p in move paths { out.push(p) }
+                    } else {
+                        for ne in normal {
+                            let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ne, pattern, cfg.internal_solid_infill_line_width, cfg.solid_infill_direction_deg)
+                            let paths = polylines_to_paths(pls, .SolidInfill, width, layer_height, base_ratio)
+                            for p in move paths { out.push(p) }
+                        }
+                        let no_ov: Vec<orca.infill.ExPolygon> = []
+                        for oi in 0..fill_no_overlap.len() {
+                            let o = fill_no_overlap[oi].clone()
+                            let holes: Vec<orca.infill.Polygon> = []
+                            for h in o.holes { holes.push(orca.infill.Polygon { points: h.points.clone() }) }
+                            no_ov.push(orca.infill.ExPolygon { contour: orca.infill.Polygon { points: o.contour.points.clone() }, holes: holes })
+                        }
+                        for na in narrow {
+                            let clipped: Vec<orca.infill.ExPolygon> = if no_ov.len() > 0u64 { orca.infill.intersection_expolygons([na.clone()], no_ov.clone()) } else { [na.clone()] }
+                            for ce in clipped {
+                                let vws = orca.infill.fill_concentric_internal_vw(ce, job.clone())
+                                let paths = vw_to_paths(vws, .SolidInfill, layer_height, base_ratio)
+                                for p in move paths { out.push(p) }
+                            }
+                        }
+                    }
+                } else {
+                    let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ex, pattern, cfg.internal_solid_infill_line_width, cfg.solid_infill_direction_deg)
+                    let paths = polylines_to_paths(pls, .SolidInfill, width, layer_height, base_ratio)
+                    for p in move paths { out.push(p) }
+                }
+            }
+            .Internal => {
+                let pls = fill_sparse_surface(cfg, layer_idx, layer_height, print_z, ex, object_bbox)
+                let paths = polylines_to_paths(pls, .InternalInfill, cfg.sparse_infill_line_width, layer_height, base_ratio)
+                for p in move paths { out.push(p) }
+            }
+            .BottomBridge => {
+                let (pls, w, h) = fill_bridge_surface(cfg, layer_idx, layer_height, print_z, ex, false, surf.bridge_angle)
+                let paths = polylines_to_paths(pls, .BridgeInfill, w, h, base_ratio)
+                for p in move paths { out.push(p) }
+            }
+            .InternalBridge => {
+                let (pls, w, h) = fill_bridge_surface(cfg, layer_idx, layer_height, print_z, ex, true, surf.bridge_angle)
+                let ratio = base_ratio * cfg.internal_bridge_flow
+                let paths = polylines_to_paths(pls, .InternalBridgeInfill, w, h, ratio)
+                for p in move paths { out.push(p) }
+            }
+            .InternalVoid => {}
+            .Perimeter => {}
+            .InternalAfterExternalBridge => {}
+            .SecondInternalBridge => {}
+        }
+    }
+    out
+}
+
+fn layer_wall_paths(layer: orca.slice.LayerResult, setup: orca.gcode.SeamPosition, enforcers: [f64], blockers: [f64], nozzle_diameter: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let has_paint = enforcers.len() > 0u64 || blockers.len() > 0u64
+    let anchor_x: f64 = 0.0
+    let anchor_y: f64 = 0.0
+    let has_anchor = false
+    if has_paint {
+        // Anchor inner walls to the painted outer wall seam (aligned strategy).
+        for i in 0..layer.perimeters.entities.len() {
+            let e = layer.perimeters.entities[i].clone()
+            match e {
+                .Loop(l) => {
+                    if l.paths.len() == 1u64 && l.paths[0].role is .ExternalPerimeter {
+                        let poly = l.polygon()
+                        if poly.len() >= 3u64 {
+                            let n = poly.len()
+                            let xs: Vec<f64> = Vec.with_capacity(n)
+                            let ys: Vec<f64> = Vec.with_capacity(n)
+                            for k in 0..n {
+                                xs.push(poly[k].x)
+                                ys.push(poly[k].y)
+                            }
+                            let p0 = l.paths[0]
+                            let width = if p0.width > 0.0 { p0.width } else { nozzle_diameter }
+                            let (sx, sy, has) = orca.gcode.pick_painted_seam_point(xs, ys, layer.slice_z, width, setup, enforcers, blockers, nozzle_diameter)
+                            if has {
+                                anchor_x = sx
+                                anchor_y = sy
+                                has_anchor = true
+                            }
+                        }
+                    }
+                }
+                .Path(p) => {}
+            }
+        }
+    }
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    for i in 0..layer.perimeters.entities.len() {
+        let ps = slice_entity_to_paths(layer.perimeters.entities[i].clone(), layer.slice_z, setup, enforcers, blockers, nozzle_diameter, has_anchor, anchor_x, anchor_y)
+        for k in 0..ps.len() { out.push(ps[k].clone()) }
+    }
+    for i in 0..layer.gap_fill.entities.len() {
+        let ps = slice_entity_to_paths(layer.gap_fill.entities[i].clone(), layer.slice_z, setup, enforcers, blockers, nozzle_diameter, false, 0.0, 0.0)
+        for k in 0..ps.len() { out.push(ps[k].clone()) }
+    }
+    out
+}
+
+fn build_filaments_info(cfg: PipelineConfig, layer_count: u64, support_used: bool) -> FilamentsInfo {
+    let maps: Vec<i32> = []
+    for i in 0..cfg.filament_map.len() { maps.push(cfg.filament_map[i].to_i32()) }
+    let used: Vec<u32> = []
+    let used_first: Vec<u32> = []
+    if layer_count > 0u64 && cfg.filament_count > 0u64 {
+        used.push(0u32)
+        used_first.push(0u32)
+    }
+    let layer_filaments: Vec<Vec<u32>> = []
+    for i in 0..layer_count {
+        let ex: Vec<u32> = []
+        ex.push(0u32)
+        layer_filaments.push(ex)
+    }
+    let empty_u32: Vec<u32> = []
+    let empty_i32: Vec<i32> = []
+    let empty_map: Vec<(i32, i32, i32)> = []
+    let empty_ord: Vec<Vec<Vec<u32>>> = []
+    FilamentsInfo {
+        filament_maps: maps
+        limit_filament_maps: 0u32
+        filament_map_mode: 0u32
+        slice_used_filaments: used
+        slice_used_filaments_first_layer: used_first
+        slice_used_mixed_filaments: empty_u32.clone()
+        layer_filaments: layer_filaments
+        filament_change_sequence: empty_u32.clone()
+        nozzle_change_sequence: empty_u32.clone()
+        optimal_assignment: empty_i32
+        used_mixed_filaments: empty_u32
+        filament_change_count_map: empty_map
+        support_used: support_used
+        has_spiral_mode: cfg.spiral_mode
+        spiral_vase_mode: cfg.spiral_mode
+        precise_z_height_overridden: false
+        is_dynamic_group_reorder: false
+        sequential_dynamic_orderings: empty_ord
+    }
+}
+
+fn loop_to_path(ring: Vec<orca.core.Point>, role: orca.gcode.ExtrusionRole, width: f64, height: f64) -> orca.gcode.ExtrusionPath {
+    let pts: Vec<orca.gcode.PathPoint> = []
+    for i in 0..ring.len() {
+        let p = ring[i]
+        pts.push(orca.gcode.PathPoint { x: p.x, y: p.y })
+    }
+    orca.gcode.ExtrusionPath { role: role, points: pts, closed: true, width: width, height: height }
+}
+
+fn skirt_brim_paths(slice_cfg: orca.slice.PrintConfig, print: orca.slice.PrintResult) -> Vec<orca.gcode.ExtrusionPath> {
+    let sb = slice_cfg.skirt_brim.clone()
+    let sflow = orca.slice.skirt_flow(sb.clone())
+    let bflow = orca.slice.brim_flow(sb.clone())
+    let paths: Vec<orca.gcode.ExtrusionPath> = []
+    for i in 0..print.skirt.len() {
+        let lp = print.skirt[i].clone()
+        if lp.len() >= 2u64 { paths.push(loop_to_path(lp, .Skirt, sflow.width, sflow.height)) }
+    }
+    for i in 0..print.brim.loops.len() {
+        let lp = print.brim.loops[i].clone()
+        if lp.len() >= 2u64 { paths.push(loop_to_path(lp, .Brim, bflow.width, bflow.height)) }
+    }
+    paths
+}
+
+fn build_skirt_info(slice_cfg: orca.slice.PrintConfig, print: orca.slice.PrintResult, first_slices: Vec<orca.geom.ExPolygon>) -> SkirtInfo {
+    let paths = skirt_brim_paths(slice_cfg, print)
+    let hull_pts: Vec<orca.core.Point> = []
+    for ei in 0..first_slices.len() {
+        let c = first_slices[ei].contour.points.clone()
+        for k in 0..c.len() { hull_pts.push(c[k]) }
+    }
+    let hull = orca.slice.convex_hull(hull_pts)
+    SkirtInfo { paths: paths, first_layer_convex_hull: hull }
+}
+
+fn build_wipe_tower_info(cfg: PipelineConfig, print: orca.slice.PrintResult, print_z_max: f64) -> WipeTowerInfo {
+    let has_wt = cfg.enable_prime_tower && cfg.filament_count > 1u64
+    let z_and_depth: Vec<(f64, f64)> = []
+    let mesh_verts: Vec<f32> = []
+    let mesh_indices: Vec<u32> = []
+    let brim_verts: Vec<f32> = []
+    let brim_indices: Vec<u32> = []
+    if !has_wt {
+        return WipeTowerInfo {
+            has_wipe_tower: false
+            depth: 0.0
+            width: 0.0
+            brim_width: 0.0
+            height: 0.0
+            bbx: [0.0, 0.0, 0.0, 0.0]
+            rib_offset: 0.0
+            number_of_toolchanges: 0u32
+            used_filament: 0u32
+            z_and_depth: z_and_depth
+            mesh_verts: mesh_verts
+            mesh_indices: mesh_indices
+            brim_verts: brim_verts
+            brim_indices: brim_indices
+        }
+    }
+    let g = print.wipe_tower.clone()
+    for i in 0..g.layers.len() {
+        let lp = g.layers[i].clone()
+        z_and_depth.push((lp.z + lp.height, lp.depth))
+    }
+    let fp = orca.slice.wipe_tower_footprint(g.clone())
+    let min_x = 0.0
+    let min_y = 0.0
+    let max_x = 0.0
+    let max_y = 0.0
+    if fp.len() > 0u64 {
+        min_x = fp[0].x
+        max_x = fp[0].x
+        min_y = fp[0].y
+        max_y = fp[0].y
+        for i in 1..fp.len() {
+            let p = fp[i]
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+        }
+    }
+    WipeTowerInfo {
+        has_wipe_tower: true
+        depth: g.depth
+        width: g.width
+        brim_width: g.brim_width
+        height: print_z_max
+        bbx: [min_x, min_y, max_x, max_y]
+        rib_offset: 0.0
+        number_of_toolchanges: 0u32
+        used_filament: 0u32
+        z_and_depth: z_and_depth
+        mesh_verts: mesh_verts
+        mesh_indices: mesh_indices
+        brim_verts: brim_verts
+        brim_indices: brim_indices
+    }
+}
+
+/// Run the full pipeline for a parsed config and mesh.
+pub fn run_pipeline_cfg(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str) -> PipelineResult {
+    run_pipeline_cfg_full(cfg, mesh, object_name, [], [], [])
+}
+
+/// Run the full pipeline with an object layer height profile and painted seam
+/// enforcer/blocker triangles (flat xyz triples in the mesh's coordinate space).
+pub fn run_pipeline_cfg_full(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64]) -> PipelineResult {
+    run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, [], orca.gcode.CalibParams {}, orca.gcode.CustomGCodeInfo {})
+}
+
+fn custom_tag_line(is_bbl: bool, pause: bool) -> str {
+    if pause {
+        if is_bbl { "; PAUSE_PRINTING\n" } else { ";PAUSE_PRINT\n" }
+    } else {
+        if is_bbl { "; CUSTOM_GCODE\n" } else { ";CUSTOM_GCODE\n" }
+    }
+}
+
+fn custom_item_text(cfg: PipelineConfig, it: orca.gcode.CustomGCodeItem) -> str {
+    let is_bbl = cfg.is_bbl_machine
+    let s = ""
+    if it.type is .PausePrint {
+        std.text.push(mut s, custom_tag_line(is_bbl, true))
+        std.text.push(mut s, cfg.machine_pause_gcode.clone())
+        std.text.push(mut s, "\n")
+    } else if it.type is .Template {
+        std.text.push(mut s, custom_tag_line(is_bbl, false))
+        std.text.push(mut s, cfg.template_custom_gcode.clone())
+        std.text.push(mut s, "\n")
+    } else {
+        std.text.push(mut s, custom_tag_line(is_bbl, false))
+        std.text.push(mut s, it.extra.clone())
+        std.text.push(mut s, "\n")
+    }
+    s
+}
+
+fn attach_custom_gcodes(move plans_in: Vec<orca.gcode.LayerPlan>, cfg: PipelineConfig, info: orca.gcode.CustomGCodeInfo) -> Vec<orca.gcode.LayerPlan> {
+    let plans = plans_in
+    if info.gcodes.len() == 0 || plans.len() == 0 { return plans }
+    let items = info.gcodes.clone()
+    items.sort_by { a, b => if a.print_z < b.print_z { .Less } else if a.print_z > b.print_z { .Greater } else { .Equal } }
+    let mut_it = items.len()
+    let print_z_above = -1.0e300
+    let i = plans.len()
+    while i > 0 {
+        i = i - 1
+        let lt_z = plans[i].print_z
+        while mut_it > 0 {
+            let it = items[mut_it - 1]
+            if (print_z_above > lt_z && it.print_z > 0.5 * (lt_z + print_z_above)) || it.type is .ToolChange {
+                mut_it = mut_it - 1
+            } else {
+                break
+            }
+        }
+        print_z_above = lt_z
+        if mut_it == 0 { break }
+        let it = items[mut_it - 1]
+        let print_z_below = if i > 0 { plans[i - 1].print_z } else { 0.0 }
+        if it.print_z > 0.5 * (print_z_below + lt_z) {
+            plans[i].custom_gcode = custom_item_text(cfg.clone(), it)
+            mut_it = mut_it - 1
+        }
+    }
+    plans
+}
+
+fn pa_line_body(config_json: [u8], gcfg: orca.gcode.GCodeConfig, calib: orca.gcode.CalibParams) -> str {
+    let c = std.json.Cursor.new(config_json)
+    let line = orca.gcode.PaLine.new(c, 0u64)
+    let fast0 = orca.gcode.find_optimal_pa_speed(c, line.line_width, line.height_layer, 0, 0)
+    let slow = std.f64.max(10.0, fast0 / 10.0)
+    let mut_fast = fast0
+    if mut_fast < slow + 5.0 { mut_fast = slow + 5.0 }
+    line.fast_speed = mut_fast
+    line.slow_speed = slow
+    line.draw_numbers = calib.print_numbers
+    let w = orca.gcode.GCodeWriter.new(gcfg.clone())
+    w.set_extruders([0u32])
+    w.init_extruder(0u32)
+    w.set_is_bbl_machine(gcfg.is_bbl_machine)
+    let is_bbl = gcfg.is_bbl_machine
+    let body = ""
+    if is_bbl { std.text.push(mut body, "; CHANGE_LAYER\n") } else { std.text.push(mut body, ";LAYER_CHANGE\n") }
+    let accel = orca.pipeline.cfg_f64_vec(c, "outer_wall_acceleration") ?? []
+    if accel.len() > 0 && accel[0] > 0.0 {
+        std.text.push(mut body, w.set_print_acceleration(std.f64.floor(accel[0] + 0.5).to_u32()))
+    }
+    let jerk = orca.pipeline.cfg_f64_vec(c, "outer_wall_jerk") ?? []
+    if jerk.len() > 0 && jerk[0] > 0.0 {
+        std.text.push(mut body, w.set_jerk_xy(jerk[0]))
+    }
+    let count = std.f64.ceil((calib.end - calib.start) / calib.step).to_i64() + 1
+    std.text.push(mut body, orca.gcode.pa_line_generate_test(mut line, c, mut w, calib.start, calib.step, count))
+    body
+}
+
+/// Run the full pipeline with calibration params and per-plate custom G-codes
+/// (the runtime blob trailing JSON payloads).
+pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], config_json: [u8], calib: orca.gcode.CalibParams, custom: orca.gcode.CustomGCodeInfo) -> PipelineResult {
+    let warnings: Vec<str> = []
+    let slice_cfg = slice_config(cfg)
+    let bb = mesh.bbox()
+    slice_cfg.skirt_brim.model_height = bb.max.z - bb.min.z
+    let gcfg = gcode_config(cfg.clone())
+    let use_arachne = cfg.wall_generator == "arachne"
+    let skip_classic = use_arachne && cfg.skirt_loops == 0u64 && cfg.brim_type == "no_brim" && !(cfg.enable_prime_tower && cfg.filament_count > 1u64)
+    let print: orca.slice.PrintResult = if skip_classic {
+        orca.slice.PrintResult {
+            layers: []
+            skirt: []
+            brim: orca.slice.BrimResult { area: [], loops: [], puts_outer_walls_first: false }
+            wipe_tower: orca.slice.WipeTowerGeometry { width: 0.0, depth: 0.0, perimeter_width: 0.0, pos_x: 0.0, pos_y: 0.0, rotation_deg: 0.0, brim_width: 0.0, layers: [] }
+            stats: orca.slice.PrintStats { layer_count: 0u64, perimeter_length: 0.0, perimeter_volume: 0.0, inner_wall_volume: 0.0, outer_wall_volume: 0.0, overhang_wall_volume: 0.0, gap_fill_length: 0.0, gap_fill_volume: 0.0, fill_area_solid: 0.0, fill_area_sparse: 0.0, fill_area_bridge: 0.0, fill_area_top: 0.0, fill_area_bottom: 0.0 }
+        }
+    } else {
+        orca.slice.run_print_profile(mesh, slice_cfg, layer_profile)
+    }
+    let seam_setup = parse_seam_position(cfg.seam_position)
+    let object_bbox = orca.core.BBox { min: orca.core.Point { x: bb.min.x, y: bb.min.y }, max: orca.core.Point { x: bb.max.x, y: bb.max.y } }
+    let mut_n = print.layers.len()
+    let mut_first_slices: Vec<orca.geom.ExPolygon> = []
+    let layers: Vec<PipelineLayer> = []
+    let support_slices: Vec<Vec<orca.geom.ExPolygon>> = []
+    if use_arachne {
+        let alayers = run_print_arachne_profile(cfg, mesh, layer_profile, enforcers, blockers)
+        mut_n = alayers.len()
+        if alayers.len() > 0u64 { mut_first_slices = alayers[0u64].slices.clone() }
+        let bilayers: Vec<BridgeInfillLayer> = []
+        for i in 0..alayers.len() {
+            let lr = alayers[i]
+            bilayers.push(BridgeInfillLayer { print_z: lr.print_z, height: lr.height, slices: [], fill_expolygons: lr.fill_expolygons.clone(), fill_surfaces: lr.fill_surfaces.clone() })
+        }
+        apply_bridge_over_infill(cfg, mut bilayers, object_bbox)
+        let bridged = bilayers
+        let ai: u64 = 0u64
+        for lr in move alayers {
+            let paths: Vec<orca.gcode.ExtrusionPath> = []
+            for p in move lr.wall_paths { paths.push(p) }
+            let fills = fill_layer(cfg, ai, lr.height, lr.print_z, bridged[ai].fill_surfaces, object_bbox, ai == 0u64, lr.fill_no_overlap)
+            for p in move fills { paths.push(p) }
+            let iron = make_ironing_paths(cfg, ai, lr.print_z, ai + 1u64 == mut_n, lr.slices, lr.typed_slices, bridged[ai].fill_surfaces, object_bbox)
+            for p in move iron { paths.push(p) }
+            if cfg.enable_support { support_slices.push(lr.slices.clone()) }
+            layers.push(PipelineLayer { print_z: lr.print_z, height: lr.height, slice_z: lr.slice_z, paths: paths, slices: lr.slices })
+            ai += 1u64
+        }
+    } else {
+        if print.layers.len() > 0u64 { mut_first_slices = print.layers[0u64].slices.clone() }
+        let bilayers: Vec<BridgeInfillLayer> = []
+        for i in 0..mut_n {
+            let lr = print.layers[i]
+            bilayers.push(BridgeInfillLayer { print_z: lr.print_z, height: lr.height, slices: [], fill_expolygons: lr.fill_expolygons.clone(), fill_surfaces: lr.fill_surfaces.clone() })
+        }
+        apply_bridge_over_infill(cfg, mut bilayers, object_bbox)
+        let bridged = bilayers
+        for i in 0..mut_n {
+            let lr = print.layers[i]
+            let paths: Vec<orca.gcode.ExtrusionPath> = []
+            let walls = layer_wall_paths(lr, seam_setup, enforcers, blockers, slice_cfg.nozzle_diameter)
+            for p in move walls { paths.push(p) }
+            let fills = fill_layer(cfg, i, lr.height, lr.print_z, bridged[i].fill_surfaces, object_bbox, i == 0u64, lr.fill_no_overlap)
+            for p in move fills { paths.push(p) }
+            let iron = make_ironing_paths(cfg, i, lr.print_z, i + 1u64 == mut_n, lr.slices, lr.typed_slices, bridged[i].fill_surfaces, object_bbox)
+            for p in move iron { paths.push(p) }
+            if cfg.enable_support { support_slices.push(lr.slices.clone()) }
+            layers.push(PipelineLayer { print_z: lr.print_z, height: lr.height, slice_z: lr.slice_z, paths: paths, slices: lr.slices.clone() })
+        }
+    }
+    // Support material: generate support layers and toolpaths, then merge them
+    // into the G-code layer list by print_z (support first at equal z).
+    let sup = generate_support(cfg, support_slices, object_bbox)
+    support_slices.clear()
+    let is_tree_support = std.text.starts_with(cfg.support_type, "tree") || cfg.support_style == "tree" || cfg.support_style == "organic" || cfg.support_style == "default"
+    if is_tree_support && sup.layers.len() > 0u64 {
+        let sup_first = support_rings_to_expolys(sup.layers[0u64].info.polygons.clone())
+        if sup_first.len() > 0u64 {
+            print.brim = orca.slice.make_brim_with_support(mut_first_slices, slice_cfg.skirt_brim.clone(), sup_first)
+        }
+    }
+    for i in 0..sup.warnings.len() { warnings.push(sup.warnings[i].clone()) }
+    let merged: Vec<PipelineLayer> = []
+    let result_layers: Vec<PipelineLayer> = []
+    let sup_used: Vec<bool> = []
+    for k in 0..sup.layers.len() { sup_used.push(false) }
+    for l in move layers {
+        let paths: Vec<orca.gcode.ExtrusionPath> = []
+        for si in 0..sup.layers.len() {
+            if !sup_used[si] && (sup.layers[si].print_z - l.print_z).abs() < 1.0e-6 {
+                sup_used[si] = true
+                for pi in 0..sup.layers[si].paths.len() { paths.push(sup.layers[si].paths[pi].clone()) }
+            }
+        }
+        for p in move l.paths { paths.push(p) }
+        merged.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: paths, slices: [] })
+        result_layers.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: [], slices: l.slices })
+    }
+    let sup_grouped: Vec<bool> = []
+    for k in 0..sup.layers.len() { sup_grouped.push(false) }
+    for si in 0..sup.layers.len() {
+        if sup_used[si] || sup_grouped[si] { continue }
+        let z = sup.layers[si].print_z
+        let h = sup.layers[si].height
+        let paths: Vec<orca.gcode.ExtrusionPath> = []
+        for sj in si..sup.layers.len() {
+            if !sup_used[sj] && !sup_grouped[sj] && (sup.layers[sj].print_z - z).abs() < 1.0e-6 {
+                sup_grouped[sj] = true
+                if sup.layers[sj].height < h { h = sup.layers[sj].height }
+                for pi in 0..sup.layers[sj].paths.len() { paths.push(sup.layers[sj].paths[pi].clone()) }
+            }
+        }
+        merged.push(PipelineLayer { print_z: z, height: h, slice_z: z - h * 0.5, paths: paths, slices: [] })
+    }
+    merged.sort_by { a, b => if a.print_z < b.print_z { .Less } else if a.print_z > b.print_z { .Greater } else { .Equal } }
+    let sb_paths = skirt_brim_paths(slice_cfg, print)
+    let merged_final: Vec<PipelineLayer> = []
+    let mfi: u64 = 0u64
+    for l in move merged {
+        if mfi == 0u64 && sb_paths.len() > 0u64 {
+            let paths: Vec<orca.gcode.ExtrusionPath> = Vec.with_capacity(sb_paths.len() + l.paths.len())
+            for pi in 0..sb_paths.len() { paths.push(sb_paths[pi].clone()) }
+            for p in move l.paths { paths.push(p) }
+            merged_final.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: paths, slices: l.slices })
+        } else {
+            merged_final.push(l)
+        }
+        mfi += 1u64
+    }
+    let print_z_max = if merged_final.len() > 0u64 { merged_final[merged_final.len() - 1u64].print_z } else { 0.0 }
+    let plans: Vec<orca.gcode.LayerPlan> = []
+    let prev_z = 0.0
+    for l in move merged_final {
+        let dh = l.print_z - prev_z
+        prev_z = l.print_z
+        plans.push(orca.gcode.LayerPlan {
+            print_z: l.print_z
+            height: dh
+            object_name: object_name.clone()
+            object_id: 0u32
+            copy_id: 0u32
+            paths: l.paths
+        })
+    }
+    let plans = attach_custom_gcodes(move plans, cfg.clone(), custom)
+    let meta = orca.gcode.PrintMeta {
+        total_layers: plans.len().to_u32()
+        max_z_height: print_z_max
+        filament_density: cfg.filament_density
+        filament_diameter: cfg.filament_diameter
+        filament_count: cfg.filament_count.to_u32()
+        generated_by: "OrcaSlicer 2.6.0-dev"
+        generated_at: "2026-12-23 at 19:26:50"
+    }
+    let gcode_layer_count = plans.len()
+    let raw_body = if calib.mode == orca.gcode.CALIB_PA_LINE { pa_line_body(config_json, gcfg.clone(), calib.clone()) } else { "" }
+    let gen = orca.gcode.GCodeGenerator.new(gcfg)
+    if calib.mode == orca.gcode.CALIB_PA_LINE {
+        gen.set_raw_body(raw_body)
+    } else if calib.mode != orca.gcode.CALIB_NONE {
+        gen.set_calib(calib.clone())
+    }
+    let gcode = gen.generate(plans, meta)
+    plans.clear()
+    let stats = orca.gcode.compute_stats(gcode, gcfg)
+    let support_layer_count = sup.layers.len()
+    let support_layers: Vec<SupportLayerInfo> = []
+    for sl in move sup.layers { support_layers.push(sl.info) }
+    let filaments = build_filaments_info(cfg, mut_n, support_layer_count > 0u64)
+    let skirt = build_skirt_info(slice_cfg, print, mut_first_slices)
+    let conflicts: Vec<ConflictInfo> = []
+    let wipe_tower = build_wipe_tower_info(cfg, print, print_z_max)
+    PipelineResult {
+        gcode: gcode
+        layers: result_layers
+        stats: stats.clone()
+        layer_count: mut_n
+        gcode_layer_count: gcode_layer_count
+        support_layer_count: support_layer_count
+        support_layers: support_layers
+        warnings: warnings
+        print_z_max: print_z_max
+        layer_height: cfg.layer_height
+        first_layer_height: cfg.first_layer_height
+        raft_layers: cfg.raft_layers
+        object_name: object_name.clone()
+        filament_count: cfg.filament_count
+        filament_length_mm: stats.filament_length_mm
+        filament_volume_mm3: stats.filament_volume_mm3
+        filament_weight_g: stats.filament_weight_g
+        filament_cost: stats.filament_cost
+        time_estimate_s: stats.time_estimate_s
+        first_layer_time_s: stats.first_layer_time_s
+        feature_e: stats.feature_e.clone()
+        feature_sections: stats.feature_sections.clone()
+        extrude_moves: stats.extrude_moves
+        travel_moves: stats.travel_moves
+        retract_e: stats.retract_e
+        total_e: stats.total_e
+        support_volume_mm3: sup.volume_mm3
+        support_length_mm: sup.length_mm
+        support_interface_length_mm: sup.interface_length_mm
+        support_first_layer_length_mm: sup.first_layer_length_mm
+        support_base_length_mm: sup.base_length_mm
+        wall_generator: cfg.wall_generator.clone()
+        support_style: cfg.support_style.clone()
+        support_type: cfg.support_type.clone()
+        label_object_enabled: cfg.gcode_label_objects
+        spiral_vase_mode: cfg.spiral_mode
+        filaments: filaments
+        skirt: skirt
+        conflicts: conflicts
+        wipe_tower: wipe_tower
+    }
+}
+
+pub fn run_pipeline(config_json: [u8], verts: [f32], indices: [u32], object_name: str) -> PipelineResult {
+    run_pipeline_full(config_json, verts, indices, object_name, [], [], [])
+}
+
+
+pub fn run_pipeline_full(config_json: [u8], verts: [f32], indices: [u32], object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64]) -> PipelineResult {
+    run_pipeline_full_ext(config_json, verts, indices, object_name, layer_profile, enforcers, blockers, [], [])
+}
+
+pub fn run_pipeline_full_ext(config_json: [u8], verts: [f32], indices: [u32], object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8]) -> PipelineResult {
+    let cfg = parse_config(config_json)
+    let mesh = build_mesh(verts, indices)
+    let calib = orca.gcode.CalibParams {}
+    if calib_json.len() > 0u64 {
+        let s = try { std.text.from_utf8_slice(calib_json)? } catch { std.Malformed { .. } => "" }
+        if s.len() > 0 { calib = orca.gcode.CalibParams.from_json(s) }
+    }
+    let custom = orca.gcode.CustomGCodeInfo {}
+    if custom_gcodes_json.len() > 0u64 {
+        let s = try { std.text.from_utf8_slice(custom_gcodes_json)? } catch { std.Malformed { .. } => "" }
+        if s.len() > 0 { custom = orca.gcode.CustomGCodeInfo.from_json_strict(s) }
+    }
+    run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, config_json, calib, custom)
+}
+
+pub fn support_preview_layers(config_json: [u8], verts: [f32], indices: [u32]) -> (Vec<SupportLayerInfo>, Vec<str>) {
+    let cfg = parse_config(config_json)
+    let mesh = build_mesh(verts, indices)
+    let slice_cfg = slice_config(cfg)
+    let print = orca.slice.run_print(mesh.clone(), slice_cfg)
+    let bb = mesh.bbox()
+    let object_bbox = orca.core.BBox { min: orca.core.Point { x: bb.min.x, y: bb.min.y }, max: orca.core.Point { x: bb.max.x, y: bb.max.y } }
+    let slices: Vec<Vec<orca.geom.ExPolygon>> = []
+    for i in 0..print.layers.len() { slices.push(print.layers[i].slices.clone()) }
+    let sup = generate_support(cfg, slices, object_bbox)
+    let layers: Vec<SupportLayerInfo> = []
+    for i in 0..sup.layers.len() { layers.push(sup.layers[i].info.clone()) }
+    (layers, sup.warnings)
+}
+
+/// Support preview layers carrying the support toolpath extrusion entities
+/// (spec §4.6.10) instead of raw polygons.
+pub fn support_preview_entities(config_json: [u8], verts: [f32], indices: [u32]) -> (Vec<SupportPreviewLayer>, Vec<str>) {
+    let cfg = parse_config(config_json)
+    let mesh = build_mesh(verts, indices)
+    let slice_cfg = slice_config(cfg)
+    let print = orca.slice.run_print(mesh.clone(), slice_cfg)
+    let bb = mesh.bbox()
+    let object_bbox = orca.core.BBox { min: orca.core.Point { x: bb.min.x, y: bb.min.y }, max: orca.core.Point { x: bb.max.x, y: bb.max.y } }
+    let slices: Vec<Vec<orca.geom.ExPolygon>> = []
+    for i in 0..print.layers.len() { slices.push(print.layers[i].slices.clone()) }
+    let sup = generate_support(cfg, slices, object_bbox)
+    let layers: Vec<SupportPreviewLayer> = []
+    for i in 0..sup.layers.len() {
+        let l = sup.layers[i].clone()
+        layers.push(SupportPreviewLayer { print_z: l.print_z, height: l.height, kind: l.info.kind, entities: l.paths.clone() })
+    }
+    (layers, sup.warnings)
+}

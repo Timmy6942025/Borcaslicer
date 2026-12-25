@@ -1,0 +1,3812 @@
+/// Full G-code processor: the Blood port of libslic3r/GCode/GCodeProcessor.cpp used by the GUI
+/// for load_gcode, export_gcode_from_previous_file, reload_gcode_moves, statistics, the G-code
+/// viewer and multi-extruder validation. Reuses LayerTimer for time estimation and the same
+/// 100-byte packed move record layout as the preview stream.
+namespace orca.gcode
+
+pub const PROC_MOVE_BYTES: u64 = 100
+pub const PROC_ROLE_COUNT: u64 = 20
+pub const PROC_STATS_MAGIC: u32 = 0x47435053
+pub const PROC_STATS_VERSION: u32 = 1
+pub const PROC_MAX_OVERHANG_PERCENTAGE: f64 = 1000.0
+
+// EMoveType values (GCodeProcessor.hpp)
+pub const PM_NOOP: u32 = 0
+pub const PM_RETRACT: u32 = 1
+pub const PM_UNRETRACT: u32 = 2
+pub const PM_SEAM: u32 = 3
+pub const PM_TOOL_CHANGE: u32 = 4
+pub const PM_COLOR_CHANGE: u32 = 5
+pub const PM_PAUSE_PRINT: u32 = 6
+pub const PM_CUSTOM_GCODE: u32 = 7
+pub const PM_TRAVEL: u32 = 8
+pub const PM_WIPE: u32 = 9
+pub const PM_EXTRUDE: u32 = 10
+
+// ExtrusionRole values (ExtrusionEntity.hpp order, same as the preview role bytes)
+pub const PR_NONE: u32 = 0
+pub const PR_PERIMETER: u32 = 1
+pub const PR_EXTERNAL_PERIMETER: u32 = 2
+pub const PR_OVERHANG_PERIMETER: u32 = 3
+pub const PR_INTERNAL_INFILL: u32 = 4
+pub const PR_SOLID_INFILL: u32 = 5
+pub const PR_TOP_SOLID_INFILL: u32 = 6
+pub const PR_BOTTOM_SURFACE: u32 = 7
+pub const PR_IRONING: u32 = 8
+pub const PR_BRIDGE_INFILL: u32 = 9
+pub const PR_INTERNAL_BRIDGE_INFILL: u32 = 10
+pub const PR_GAP_FILL: u32 = 11
+pub const PR_SKIRT: u32 = 12
+pub const PR_BRIM: u32 = 13
+pub const PR_SUPPORT_MATERIAL: u32 = 14
+pub const PR_SUPPORT_MATERIAL_INTERFACE: u32 = 15
+pub const PR_SUPPORT_TRANSITION: u32 = 16
+pub const PR_WIPE_TOWER: u32 = 17
+pub const PR_CUSTOM: u32 = 18
+pub const PR_MIXED: u32 = 19
+
+// CustomGCode::Type values (CustomGCode.hpp)
+pub const CG_COLOR_CHANGE: i32 = 0
+pub const CG_PAUSE_PRINT: i32 = 1
+pub const CG_TOOL_CHANGE: i32 = 2
+pub const CG_TEMPLATE: i32 = 3
+pub const CG_CUSTOM: i32 = 4
+
+pub const PROC_EPS: f64 = 1e-4
+pub const PROC_DEFAULT_TOOLPATH_WIDTH: f64 = 0.45
+pub const PROC_DEFAULT_TOOLPATH_HEIGHT: f64 = 0.2
+pub const PROC_DEFAULT_ACCELERATION: f64 = 1500.0
+pub const PROC_DEFAULT_RETRACT_ACCELERATION: f64 = 1500.0
+pub const PROC_DEFAULT_TRAVEL_ACCELERATION: f64 = 1250.0
+pub const PROC_INCHES_TO_MM: f64 = 25.4
+pub const PROC_MMMIN_TO_MMSEC: f64 = 1.0 / 60.0
+pub const PROC_DEFAULT_FILAMENT_DENSITY: f64 = 1.245
+pub const PROC_DEFAULT_FILAMENT_COST: f64 = 25.0
+pub const PROC_MIN_EXTRUDERS_COUNT: u64 = 16
+pub const PROC_MAX_EXTRUDERS: u64 = 16
+
+fn p_is_word_end_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 59u8 || b == 0u8
+}
+
+fn p_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+fn p_f32(v: f64) -> f64 {
+    v.to_f32().to_f64()
+}
+
+fn p_parse_number_at(s: str, start: u64) -> (f64, u64, bool) {
+    let n = s.len()
+    let i = start
+    while i < n && p_is_ws_byte(std.text.byte(s, i)) { i = i + 1 }
+    let begin = i
+    if i < n && (std.text.byte(s, i) == 43u8 || std.text.byte(s, i) == 45u8) { i = i + 1 }
+    let digits: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 48u8 && b <= 57u8 {
+            i = i + 1
+            digits = digits + 1
+        } else {
+            break
+        }
+    }
+    if i < n && std.text.byte(s, i) == 46u8 {
+        i = i + 1
+        while i < n {
+            let b = std.text.byte(s, i)
+            if b >= 48u8 && b <= 57u8 {
+                i = i + 1
+                digits = digits + 1
+            } else {
+                break
+            }
+        }
+    }
+    if digits == 0 { return (0.0, start, false) }
+    if i < n && (std.text.byte(s, i) == 101u8 || std.text.byte(s, i) == 69u8) {
+        let save = i
+        i = i + 1
+        if i < n && (std.text.byte(s, i) == 43u8 || std.text.byte(s, i) == 45u8) { i = i + 1 }
+        let ed: u64 = 0
+        while i < n {
+            let b = std.text.byte(s, i)
+            if b >= 48u8 && b <= 57u8 {
+                i = i + 1
+                ed = ed + 1
+            } else {
+                break
+            }
+        }
+        if ed == 0 { i = save }
+    }
+    let tok = s[begin..i].clone()
+    let v = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => return (0.0, start, false) }
+    (v, i, true)
+}
+
+fn p_parse_f64(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let v = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+fn p_parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let v = try { std.num.parse_i64(t)? } catch { std.Malformed { .. } => return .None, _ => return .None }
+    .Some(v)
+}
+
+fn p_find(s: str, needle: str) -> Option<u64> {
+    let v = try { std.text.find(s, needle)? } catch { std.NotFound { .. } => return .None }
+    .Some(v)
+}
+
+fn p_rfind(s: str, needle: str) -> Option<u64> {
+    let v = try { std.text.rfind(s, needle)? } catch { std.NotFound { .. } => return .None }
+    .Some(v)
+}
+
+fn p_word_value(raw: str, ch: u8) -> (f64, bool) {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if b == ch {
+            let prev_ok = i == 0 || p_is_word_end_byte(std.text.byte(raw, i - 1u64)) || std.text.byte(raw, i - 1u64) == 41u8
+            if prev_ok {
+                let (v, end, ok) = p_parse_number_at(raw, i + 1u64)
+                if ok && (end >= n || p_is_word_end_byte(std.text.byte(raw, end))) {
+                    return (p_f32(v), true)
+                }
+            }
+        }
+        i = i + 1
+    }
+    (0.0, false)
+}
+
+fn p_has_word(raw: str, ch: u8) -> bool {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if b == ch {
+            let prev_ok = i == 0 || p_is_word_end_byte(std.text.byte(raw, i - 1u64))
+            if prev_ok {
+                let next_ok = i + 1u64 >= n || p_is_word_end_byte(std.text.byte(raw, i + 1u64)) || std.text.byte(raw, i + 1u64) == 45u8 || std.text.byte(raw, i + 1u64) == 43u8 || (std.text.byte(raw, i + 1u64) >= 48u8 && std.text.byte(raw, i + 1u64) <= 57u8) || std.text.byte(raw, i + 1u64) == 46u8
+                if next_ok { return true }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn p_role_from_name(name: str) -> u32 {
+    let t = name.trim()
+    if t == "Inner wall" { return PR_PERIMETER }
+    if t == "Outer wall" { return PR_EXTERNAL_PERIMETER }
+    if t == "Overhang wall" { return PR_OVERHANG_PERIMETER }
+    if t == "Sparse infill" { return PR_INTERNAL_INFILL }
+    if t == "Internal solid infill" { return PR_SOLID_INFILL }
+    if t == "Top surface" { return PR_TOP_SOLID_INFILL }
+    if t == "Bottom surface" { return PR_BOTTOM_SURFACE }
+    if t == "Ironing" { return PR_IRONING }
+    if t == "Bridge" { return PR_BRIDGE_INFILL }
+    if t == "Internal Bridge" { return PR_INTERNAL_BRIDGE_INFILL }
+    if t == "Gap infill" { return PR_GAP_FILL }
+    if t == "Skirt" { return PR_SKIRT }
+    if t == "Brim" { return PR_BRIM }
+    if t == "Support" { return PR_SUPPORT_MATERIAL }
+    if t == "Support interface" { return PR_SUPPORT_MATERIAL_INTERFACE }
+    if t == "Support transition" { return PR_SUPPORT_TRANSITION }
+    if t == "Prime tower" { return PR_WIPE_TOWER }
+    if t == "Custom" { return PR_CUSTOM }
+    if t == "Multiple" { return PR_MIXED }
+    PR_NONE
+}
+
+fn p_role_is_perimeter(role: u32) -> bool {
+    role == PR_PERIMETER || role == PR_EXTERNAL_PERIMETER || role == PR_OVERHANG_PERIMETER
+}
+
+fn p_role_measures_overhang(role: u32) -> bool {
+    p_role_is_perimeter(role) || role == PR_TOP_SOLID_INFILL || role == PR_BOTTOM_SURFACE || role == PR_BRIDGE_INFILL
+}
+
+fn p_role_is_support(role: u32) -> bool {
+    role == PR_SUPPORT_MATERIAL || role == PR_SUPPORT_MATERIAL_INTERFACE || role == PR_SUPPORT_TRANSITION
+}
+
+fn p_parse_flavor(s: str) -> GCodeFlavor {
+    let t = s.trim()
+    if t == "marlin2" { return .MarlinFirmware }
+    if t == "marlin" { return .MarlinLegacy }
+    if t == "klipper" { return .Klipper }
+    if t == "reprapfirmware" { return .RepRapFirmware }
+    if t == "repetier" { return .Repetier }
+    if t == "sprinter" { return .RepRapSprinter }
+    if t == "teacup" { return .Teacup }
+    if t == "makerware" { return .MakerWare }
+    if t == "sailfish" { return .Sailfish }
+    if t == "mach3" { return .Mach3 }
+    if t == "machinekit" { return .Machinekit }
+    if t == "smoothie" { return .Smoothie }
+    if t == "no_extrusion" { return .NoExtrusion }
+    .MarlinFirmware
+}
+
+fn p_bed_type_from_name(s: str) -> u32 {
+    let t = s.trim()
+    if t == "Default Plate" || t == "default_plate" { return 0u32 }
+    if t == "Cool Plate" || t == "cool_plate" { return 1u32 }
+    if t == "Engineering Plate" || t == "eng_plate" { return 2u32 }
+    if t == "High Temp Plate" || t == "hot_plate" { return 3u32 }
+    if t == "Textured PEI Plate" || t == "textured_plate" { return 4u32 }
+    if t == "Textured Cool Plate" || t == "textured_cool_plate" { return 5u32 }
+    if t == "Supertack Plate" || t == "supertack_plate" { return 6u32 }
+    0u32
+}
+
+fn p_nozzle_type_from_name(s: str) -> u32 {
+    let t = s.trim()
+    if t == "hardened_steel" { return 1u32 }
+    if t == "stainless_steel" { return 2u32 }
+    if t == "tungsten_carbide" { return 3u32 }
+    if t == "brass" { return 4u32 }
+    if t == "e3d" { return 5u32 }
+    0u32
+}
+
+fn p_extruder_type_from_name(s: str) -> u32 {
+    let t = s.trim()
+    if t == "Bowden" || t == "bowden" { return 1u32 }
+    0u32
+}
+
+fn p_json_escape(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            if i > start { std.text.push(mut out, s[start..i].clone()) }
+            if b == 34u8 {
+                std.text.push(mut out, "\\\"")
+            } else if b == 92u8 {
+                std.text.push(mut out, "\\\\")
+            } else if b == 10u8 {
+                std.text.push(mut out, "\\n")
+            } else if b == 13u8 {
+                std.text.push(mut out, "\\r")
+            } else {
+                std.text.push(mut out, "\\t")
+            }
+            start = i + 1u64
+        }
+        i = i + 1
+    }
+    if start < n { std.text.push(mut out, s[start..n].clone()) }
+    out
+}
+
+fn p_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && std.text.byte(t, 0) == 34u8 && std.text.byte(t, t.len() - 1u64) == 34u8 {
+        return t[1..(t.len() - 1u64)].clone()
+    }
+    t.clone()
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Config JSON helpers (same shape as the preset JSON: scalars as strings, vectors as arrays of
+// strings; the G-code config block is converted to this shape first).
+// ---------------------------------------------------------------------------------------------------
+fn p_cfg_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn p_json_val_str(v: std.json.Cursor) -> Option<str> {
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        .Str => {
+            let s = try { v.as_str()? } catch { std.json.Bad { .. } => return .None }
+            .Some(s.clone())
+        },
+        .Number => {
+            let raw = try { v.raw()? } catch { std.json.Bad { .. } => return .None }
+            .Some(std.text.from_utf8_slice(raw) ?? "")
+        },
+        .Bool => {
+            let b = try { v.as_bool()? } catch { std.json.Bad { .. } => return .None }
+            .Some(if b { "1" } else { "0" })
+        },
+        .Array => {
+            let e = try { v.index(0)? } catch { std.json.Bad { .. } => return .None }
+            p_json_val_str(e)
+        },
+        _ => .None,
+    }
+}
+
+fn p_cfg_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match p_cfg_field(c, key) {
+        .None => .None,
+        .Some(v) => p_json_val_str(v),
+    }
+}
+
+fn p_cfg_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match p_cfg_str(c, key) {
+        .None => .None,
+        .Some(s) => {
+            let t = s.trim()
+            if t.len() == 0 || t == "nil" { return .None }
+            if std.text.ends_with(t, "%") {
+                let body = t[0..(t.len() - 1u64)]
+                return p_parse_f64(body)
+            }
+            p_parse_f64(t)
+        }
+    }
+}
+
+fn p_cfg_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match p_cfg_str(c, key) {
+        .None => .None,
+        .Some(s) => {
+            let t = s.trim()
+            if t == "1" || t == "true" || t == "True" || t == "yes" || t == "enabled" { return .Some(true) }
+            if t == "0" || t == "false" || t == "False" || t == "no" || t == "disabled" { return .Some(false) }
+            .None
+        }
+    }
+}
+
+fn p_cfg_str_vec(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let v = match p_cfg_field(c, key) {
+        .None => return .None,
+        .Some(x) => x,
+    }
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => return .None }
+    let out: Vec<str> = []
+    if k is .Array {
+        let cur = v
+        loop {
+            let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match e {
+                .None => break,
+                .Some(el) => {
+                    match p_json_val_str(el) {
+                        .None => {}
+                        .Some(s) => out.push(s),
+                    }
+                }
+            }
+        }
+    } else {
+        match p_json_val_str(v) {
+            .None => {}
+            .Some(s) => {
+                // The G-code config block writes vectors as comma separated strings.
+                if std.text.contains(s, ",") {
+                    let n = s.len()
+                    let start: u64 = 0
+                    let i: u64 = 0
+                    while i <= n {
+                        if i == n || std.text.byte(s, i) == 44u8 {
+                            out.push(s[start..i].clone())
+                            start = i + 1u64
+                        }
+                        i = i + 1
+                    }
+                } else {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn p_cfg_f64_vec(c: std.json.Cursor, key: str) -> Option<Vec<f64>> {
+    match p_cfg_str_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<f64> = []
+            for s in xs {
+                let t = s.trim()
+                if t.len() == 0 || t == "nil" { continue }
+                match p_parse_f64(t) {
+                    .None => {}
+                    .Some(x) => out.push(x),
+                }
+            }
+            .Some(out)
+        }
+    }
+}
+
+fn p_cfg_i64_vec(c: std.json.Cursor, key: str) -> Option<Vec<i64>> {
+    match p_cfg_f64_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<i64> = []
+            for x in xs { out.push(x.to_i64()) }
+            .Some(out)
+        }
+    }
+}
+
+fn p_cfg_bool_vec(c: std.json.Cursor, key: str) -> Option<Vec<bool>> {
+    match p_cfg_str_vec(c, key) {
+        .None => .None,
+        .Some(xs) => {
+            let out: Vec<bool> = []
+            for s in xs {
+                let t = s.trim()
+                if t == "1" || t == "true" { out.push(true) }
+                else if t == "0" || t == "false" { out.push(false) }
+            }
+            .Some(out)
+        }
+    }
+}
+
+fn p_vec_at(v: Vec<f64>, idx: u64) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    if idx < v.len() { return v[idx] }
+    v[v.len() - 1u64]
+}
+
+fn p_str_at(v: Vec<str>, idx: u64) -> str {
+    if v.len() == 0 { return "" }
+    if idx < v.len() { return v[idx].clone() }
+    v[v.len() - 1u64].clone()
+}
+
+fn p_bool_at(v: Vec<bool>, idx: u64) -> bool {
+    if v.len() == 0 { return false }
+    if idx < v.len() { return v[idx] }
+    v[v.len() - 1u64]
+}
+
+fn p_i64_at(v: Vec<i64>, idx: u64) -> i64 {
+    if v.len() == 0 { return 0 }
+    if idx < v.len() { return v[idx] }
+    v[v.len() - 1u64]
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Processor configuration (parsed from the preset JSON or from the G-code config block).
+// ---------------------------------------------------------------------------------------------------
+pub struct ProcConfig {
+    pub flavor: GCodeFlavor = .MarlinFirmware
+    pub is_bbl: bool = false
+    pub printer_model: str = ""
+    pub filament_count: u64 = 1
+    pub filament_diameter: Vec<f64> = [1.75]
+    pub filament_density: Vec<f64> = [1.245]
+    pub filament_cost: Vec<f64> = [25.0]
+    pub filament_type: Vec<str> = ["PLA"]
+    pub filament_colour: Vec<str> = ["#F2754E"]
+    pub filament_is_support: Vec<bool> = [false]
+    pub filament_vitrification_temperature: Vec<f64> = [0.0]
+    pub required_nozzle_HRC: Vec<f64> = [0.0]
+    pub nozzle_temperature: Vec<f64> = [190.0]
+    pub nozzle_temperature_initial_layer: Vec<f64> = [190.0]
+    pub filament_map: Vec<i64> = [0]
+    pub master_extruder_id: i64 = 1
+    pub extruder_offset_x: Vec<f64> = [0.0]
+    pub extruder_offset_y: Vec<f64> = [0.0]
+    pub nozzle_diameter: Vec<f64> = [0.4]
+    pub nozzle_volume: Vec<f64> = [0.0]
+    pub nozzle_hrc: i64 = 0
+    pub nozzle_type: Vec<str> = ["undefine"]
+    pub extruder_type: Vec<str> = ["Direct Drive"]
+    pub printer_extruder_variant: Vec<str> = []
+    pub printer_extruder_id: Vec<i64> = []
+    pub physical_extruder_map: Vec<i64> = [0]
+    pub is_imex: bool = false
+    pub single_extruder_multi_material: bool = false
+    pub wipe_tower_type: u32 = 0
+    pub enable_prime_tower: bool = false
+    pub enable_filament_ramming: bool = false
+    pub parking_pos_retraction: f64 = 0.0
+    pub extra_loading_move: f64 = 0.0
+    pub preheat_time: f64 = 0.0
+    pub preheat_steps: u64 = 1
+    pub ooze_prevention: bool = false
+    pub disable_m73: bool = false
+    pub has_scarf_joint_seam: bool = false
+    pub spiral_mode: bool = false
+    pub z_offset: f64 = 0.0
+    pub initial_layer_print_height: f64 = 0.2
+    pub printable_height: f64 = 250.0
+    pub printable_area: Vec<f64> = []
+    pub bed_exclude_area: Vec<f64> = []
+    pub wrapping_exclude_area: Vec<f64> = []
+    pub extruder_printable_height: Vec<f64> = []
+    pub curr_bed_type: u32 = 0
+    pub belt_printer: bool = false
+    pub belt_slice_rotation: str = ""
+    pub belt_slice_rotation_angle: f64 = 0.0
+    pub gcode_remap_x: str = ""
+    pub gcode_remap_y: str = ""
+    pub gcode_remap_z: str = ""
+    pub belt_frame_tilt_decouple: bool = false
+    pub belt_frame_tilt_angle: f64 = 0.0
+    pub machine_max_acceleration_extruding: Vec<f64> = [2500.0]
+    pub machine_max_acceleration_retracting: Vec<f64> = [500.0]
+    pub machine_max_acceleration_travel: Vec<f64> = [2500.0]
+    pub machine_max_acceleration_x: Vec<f64> = [2500.0]
+    pub machine_max_acceleration_y: Vec<f64> = [2500.0]
+    pub machine_max_acceleration_z: Vec<f64> = [500.0]
+    pub machine_max_acceleration_e: Vec<f64> = [5000.0]
+    pub machine_max_speed_x: Vec<f64> = [250.0]
+    pub machine_max_speed_y: Vec<f64> = [250.0]
+    pub machine_max_speed_z: Vec<f64> = [5.0]
+    pub machine_max_speed_e: Vec<f64> = [40.0]
+    pub machine_max_jerk_x: Vec<f64> = [10.0]
+    pub machine_max_jerk_y: Vec<f64> = [10.0]
+    pub machine_max_jerk_z: Vec<f64> = [0.4]
+    pub machine_max_jerk_e: Vec<f64> = [5.0]
+    pub machine_max_junction_deviation: Vec<f64> = [0.1]
+    pub machine_min_extruding_rate: Vec<f64> = [0.0]
+    pub machine_min_travel_rate: Vec<f64> = [0.0]
+    pub machine_load_filament_time: f64 = 0.0
+    pub machine_unload_filament_time: f64 = 0.0
+    pub machine_tool_change_time: f64 = 0.0
+    pub machine_max_printed_mass: f64 = 0.0
+    pub time_cost: f64 = 0.0
+    pub enable_pre_heating: bool = false
+    pub has_filament_switcher: bool = false
+    pub extruder_max_nozzle_count: Vec<i64> = [1]
+    pub hotend_cooling_rate: Vec<f64> = [2.0]
+    pub hotend_heating_rate: Vec<f64> = [2.0]
+    pub filament_pre_cooling_temperature: Vec<f64> = [0.0]
+    pub filament_preheat_temperature_delta: Vec<f64> = [10.0]
+    pub high_precision_gcode: bool = false
+    pub retraction_length: Vec<f64> = [0.8]
+    pub retraction_speed: Vec<f64> = [40.0]
+    pub deretraction_speed: Vec<f64> = [30.0]
+    pub retract_restart_extra: Vec<f64> = [0.0]
+    pub use_firmware_retraction: bool = false
+}
+
+fn p_set_f64(mut dst: Vec<f64>, c: std.json.Cursor, key: str) {
+    match p_cfg_f64_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn p_set_str(mut dst: Vec<str>, c: std.json.Cursor, key: str) {
+    match p_cfg_str_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn p_set_bool(mut dst: Vec<bool>, c: std.json.Cursor, key: str) {
+    match p_cfg_bool_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn p_set_i64(mut dst: Vec<i64>, c: std.json.Cursor, key: str) {
+    match p_cfg_i64_vec(c, key) {
+        .None => {}
+        .Some(xs) => if xs.len() > 0 { dst = xs },
+    }
+}
+
+fn p_set_f64_scalar(mut dst: f64, c: std.json.Cursor, key: str) {
+    match p_cfg_f64(c, key) {
+        .None => {}
+        .Some(v) => dst = v,
+    }
+}
+
+fn p_set_bool_scalar(mut dst: bool, c: std.json.Cursor, key: str) {
+    match p_cfg_bool(c, key) {
+        .None => {}
+        .Some(v) => dst = v,
+    }
+}
+
+fn p_set_str_scalar(mut dst: str, c: std.json.Cursor, key: str) {
+    match p_cfg_str(c, key) {
+        .None => {}
+        .Some(v) => dst = p_strip_quotes(v),
+    }
+}
+
+pub fn proc_config_from_json(json: str) -> ProcConfig {
+    let cfg = ProcConfig {}
+    let root = std.json.Cursor.new(json)
+    let c = root
+    match p_cfg_str(c, "gcode_flavor") {
+        .None => {}
+        .Some(s) => cfg.flavor = p_parse_flavor(s),
+    }
+    p_set_str_scalar(mut cfg.printer_model, c, "printer_model")
+    p_set_bool_scalar(mut cfg.single_extruder_multi_material, c, "single_extruder_multi_material")
+    p_set_bool_scalar(mut cfg.is_imex, c, "is_imex")
+    p_set_bool_scalar(mut cfg.enable_prime_tower, c, "enable_prime_tower")
+    p_set_bool_scalar(mut cfg.enable_filament_ramming, c, "enable_filament_ramming")
+    p_set_bool_scalar(mut cfg.ooze_prevention, c, "ooze_prevention")
+    p_set_bool_scalar(mut cfg.disable_m73, c, "disable_m73")
+    p_set_bool_scalar(mut cfg.has_scarf_joint_seam, c, "has_scarf_joint_seam")
+    p_set_bool_scalar(mut cfg.spiral_mode, c, "spiral_mode")
+    p_set_bool_scalar(mut cfg.belt_printer, c, "belt_printer")
+    p_set_bool_scalar(mut cfg.belt_frame_tilt_decouple, c, "belt_frame_tilt_decouple")
+    p_set_bool_scalar(mut cfg.enable_pre_heating, c, "enable_pre_heating")
+    p_set_bool_scalar(mut cfg.has_filament_switcher, c, "has_filament_switcher")
+    p_set_bool_scalar(mut cfg.high_precision_gcode, c, "high_precision_gcode")
+    p_set_bool_scalar(mut cfg.use_firmware_retraction, c, "use_firmware_retraction")
+    p_set_f64_scalar(mut cfg.z_offset, c, "z_offset")
+    p_set_f64_scalar(mut cfg.initial_layer_print_height, c, "initial_layer_print_height")
+    p_set_f64_scalar(mut cfg.printable_height, c, "printable_height")
+    p_set_f64_scalar(mut cfg.belt_slice_rotation_angle, c, "belt_slice_rotation_angle")
+    p_set_f64_scalar(mut cfg.belt_frame_tilt_angle, c, "belt_frame_tilt_angle")
+    p_set_f64_scalar(mut cfg.parking_pos_retraction, c, "parking_pos_retraction")
+    p_set_f64_scalar(mut cfg.extra_loading_move, c, "extra_loading_move")
+    p_set_f64_scalar(mut cfg.preheat_time, c, "preheat_time")
+    p_set_f64_scalar(mut cfg.machine_load_filament_time, c, "machine_load_filament_time")
+    p_set_f64_scalar(mut cfg.machine_unload_filament_time, c, "machine_unload_filament_time")
+    p_set_f64_scalar(mut cfg.machine_tool_change_time, c, "machine_tool_change_time")
+    p_set_f64_scalar(mut cfg.machine_max_printed_mass, c, "machine_max_printed_mass")
+    p_set_f64_scalar(mut cfg.time_cost, c, "time_cost")
+    p_set_str_scalar(mut cfg.belt_slice_rotation, c, "belt_slice_rotation")
+    p_set_str_scalar(mut cfg.gcode_remap_x, c, "gcode_remap_x")
+    p_set_str_scalar(mut cfg.gcode_remap_y, c, "gcode_remap_y")
+    p_set_str_scalar(mut cfg.gcode_remap_z, c, "gcode_remap_z")
+    match p_cfg_str(c, "curr_bed_type") {
+        .None => {}
+        .Some(s) => cfg.curr_bed_type = p_bed_type_from_name(s),
+    }
+    match p_cfg_str(c, "wipe_tower_type") {
+        .None => {}
+        .Some(s) => {
+            let t = s.trim()
+            if t == "type2" || t == "Type2" || t == "2" { cfg.wipe_tower_type = 1u32 } else { cfg.wipe_tower_type = 0u32 }
+        }
+    }
+    match p_cfg_f64(c, "preheat_steps") {
+        .None => {}
+        .Some(v) => if v >= 1.0 { cfg.preheat_steps = v.to_u64() },
+    }
+    match p_cfg_f64(c, "nozzle_hrc") {
+        .None => {}
+        .Some(v) => cfg.nozzle_hrc = v.to_i64(),
+    }
+    match p_cfg_f64(c, "master_extruder_id") {
+        .None => {}
+        .Some(v) => cfg.master_extruder_id = v.to_i64(),
+    }
+    p_set_f64(mut cfg.filament_diameter, c, "filament_diameter")
+    p_set_f64(mut cfg.filament_density, c, "filament_density")
+    p_set_f64(mut cfg.filament_cost, c, "filament_cost")
+    p_set_str(mut cfg.filament_type, c, "filament_type")
+    p_set_str(mut cfg.filament_colour, c, "filament_colour")
+    p_set_bool(mut cfg.filament_is_support, c, "filament_is_support")
+    p_set_f64(mut cfg.filament_vitrification_temperature, c, "temperature_vitrification")
+    p_set_f64(mut cfg.required_nozzle_HRC, c, "required_nozzle_HRC")
+    p_set_f64(mut cfg.nozzle_temperature, c, "nozzle_temperature")
+    p_set_f64(mut cfg.nozzle_temperature_initial_layer, c, "nozzle_temperature_initial_layer")
+    p_set_i64(mut cfg.filament_map, c, "filament_map")
+    p_set_f64(mut cfg.nozzle_diameter, c, "nozzle_diameter")
+    p_set_f64(mut cfg.nozzle_volume, c, "nozzle_volume")
+    p_set_str(mut cfg.nozzle_type, c, "nozzle_type")
+    p_set_str(mut cfg.extruder_type, c, "extruder_type")
+    p_set_str(mut cfg.printer_extruder_variant, c, "printer_extruder_variant")
+    p_set_i64(mut cfg.printer_extruder_id, c, "printer_extruder_id")
+    p_set_i64(mut cfg.physical_extruder_map, c, "physical_extruder_map")
+    p_set_i64(mut cfg.extruder_max_nozzle_count, c, "extruder_max_nozzle_count")
+    p_set_f64(mut cfg.hotend_cooling_rate, c, "hotend_cooling_rate")
+    p_set_f64(mut cfg.hotend_heating_rate, c, "hotend_heating_rate")
+    p_set_f64(mut cfg.filament_pre_cooling_temperature, c, "filament_pre_cooling_temperature")
+    p_set_f64(mut cfg.filament_preheat_temperature_delta, c, "filament_preheat_temperature_delta")
+    p_set_f64(mut cfg.machine_max_acceleration_extruding, c, "machine_max_acceleration_extruding")
+    p_set_f64(mut cfg.machine_max_acceleration_retracting, c, "machine_max_acceleration_retracting")
+    p_set_f64(mut cfg.machine_max_acceleration_travel, c, "machine_max_acceleration_travel")
+    p_set_f64(mut cfg.machine_max_acceleration_x, c, "machine_max_acceleration_x")
+    p_set_f64(mut cfg.machine_max_acceleration_y, c, "machine_max_acceleration_y")
+    p_set_f64(mut cfg.machine_max_acceleration_z, c, "machine_max_acceleration_z")
+    p_set_f64(mut cfg.machine_max_acceleration_e, c, "machine_max_acceleration_e")
+    p_set_f64(mut cfg.machine_max_speed_x, c, "machine_max_speed_x")
+    p_set_f64(mut cfg.machine_max_speed_y, c, "machine_max_speed_y")
+    p_set_f64(mut cfg.machine_max_speed_z, c, "machine_max_speed_z")
+    p_set_f64(mut cfg.machine_max_speed_e, c, "machine_max_speed_e")
+    p_set_f64(mut cfg.machine_max_jerk_x, c, "machine_max_jerk_x")
+    p_set_f64(mut cfg.machine_max_jerk_y, c, "machine_max_jerk_y")
+    p_set_f64(mut cfg.machine_max_jerk_z, c, "machine_max_jerk_z")
+    p_set_f64(mut cfg.machine_max_jerk_e, c, "machine_max_jerk_e")
+    p_set_f64(mut cfg.machine_max_junction_deviation, c, "machine_max_junction_deviation")
+    p_set_f64(mut cfg.machine_min_extruding_rate, c, "machine_min_extruding_rate")
+    p_set_f64(mut cfg.machine_min_travel_rate, c, "machine_min_travel_rate")
+    p_set_f64(mut cfg.retraction_length, c, "retraction_length")
+    p_set_f64(mut cfg.retraction_speed, c, "retraction_speed")
+    p_set_f64(mut cfg.deretraction_speed, c, "deretraction_speed")
+    p_set_f64(mut cfg.retract_restart_extra, c, "retract_restart_extra")
+    // extruder_offset is a point list ("0x2" or ["0x2", ...]): parse from raw strings.
+    match p_cfg_str_vec(c, "extruder_offset") {
+        .None => {}
+        .Some(xs) => {
+            let ox: Vec<f64> = []
+            let oy: Vec<f64> = []
+            for s in xs {
+                let t = s.trim()
+                let xpos = p_find(t, "x")
+                match xpos {
+                    .None => {
+                        match p_parse_f64(t) {
+                            .None => {}
+                            .Some(v) => { ox.push(v); oy.push(0.0) }
+                        }
+                    },
+                    .Some(pos) => {
+                        let a = p_parse_f64(t[0..pos].clone())
+                        let b = p_parse_f64(t[pos + 1u64..].clone())
+                        match a {
+                            .None => {}
+                            .Some(av) => {
+                                ox.push(av)
+                                match b {
+                                    .None => oy.push(0.0),
+                                    .Some(bv) => oy.push(bv),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ox.len() > 0 {
+                cfg.extruder_offset_x = ox
+                cfg.extruder_offset_y = oy
+            }
+        }
+    }
+    // Point lists: printable_area, bed_exclude_area, wrapping_exclude_area, extruder_printable_area.
+    match p_cfg_str_vec(c, "printable_area") {
+        .None => {}
+        .Some(xs) => {
+            let pts: Vec<f64> = []
+            for s in xs {
+                let t = s.trim()
+                match p_find(t, "x") {
+                    .None => {}
+                    .Some(pos) => {
+                        match p_parse_f64(t[0..pos].clone()) {
+                            .None => {}
+                            .Some(av) => {
+                                pts.push(av)
+                                match p_parse_f64(t[pos + 1u64..].clone()) {
+                                    .None => pts.push(0.0),
+                                    .Some(bv) => pts.push(bv),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pts.len() > 0 { cfg.printable_area = pts }
+        }
+    }
+    match p_cfg_str_vec(c, "bed_exclude_area") {
+        .None => {}
+        .Some(xs) => {
+            let pts: Vec<f64> = []
+            for s in xs {
+                let t = s.trim()
+                match p_find(t, "x") {
+                    .None => {}
+                    .Some(pos) => {
+                        match p_parse_f64(t[0..pos].clone()) {
+                            .None => {}
+                            .Some(av) => {
+                                pts.push(av)
+                                match p_parse_f64(t[pos + 1u64..].clone()) {
+                                    .None => pts.push(0.0),
+                                    .Some(bv) => pts.push(bv),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pts.len() > 0 { cfg.bed_exclude_area = pts }
+        }
+    }
+    match p_cfg_str_vec(c, "wrapping_exclude_area") {
+        .None => {}
+        .Some(xs) => {
+            let pts: Vec<f64> = []
+            for s in xs {
+                let t = s.trim()
+                match p_find(t, "x") {
+                    .None => {}
+                    .Some(pos) => {
+                        match p_parse_f64(t[0..pos].clone()) {
+                            .None => {}
+                            .Some(av) => {
+                                pts.push(av)
+                                match p_parse_f64(t[pos + 1u64..].clone()) {
+                                    .None => pts.push(0.0),
+                                    .Some(bv) => pts.push(bv),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pts.len() > 0 { cfg.wrapping_exclude_area = pts }
+        }
+    }
+    p_set_f64(mut cfg.extruder_printable_height, c, "extruder_printable_height")
+    // filament_count from the filament arrays
+    let fc = cfg.filament_diameter.len()
+    if cfg.filament_colour.len() > fc { fc = cfg.filament_colour.len() }
+    if cfg.filament_type.len() > fc { fc = cfg.filament_type.len() }
+    if cfg.filament_density.len() > fc { fc = cfg.filament_density.len() }
+    if cfg.filament_cost.len() > fc { fc = cfg.filament_cost.len() }
+    if cfg.filament_is_support.len() > fc { fc = cfg.filament_is_support.len() }
+    if cfg.filament_map.len() > fc { fc = cfg.filament_map.len() }
+    if fc == 0 { fc = 1 }
+    cfg.filament_count = fc
+    // normalize filament_map to 0-based (config stores 1-based extruder ids)
+    let fm: Vec<i64> = []
+    let fi: u64 = 0
+    while fi < fc {
+        let raw = p_i64_at(cfg.filament_map, fi)
+        let mapped = if raw >= 1 { raw - 1 } else { 0 }
+        fm.push(mapped)
+        fi = fi + 1
+    }
+    cfg.filament_map = fm
+    cfg
+}
+
+// ---------------------------------------------------------------------------------------------------
+// G-code config block -> config JSON (same shape as the preset JSON).
+// ---------------------------------------------------------------------------------------------------
+pub fn proc_config_block_json(gcode: str) -> str {
+    let out = "{"
+    let n = gcode.len()
+    let start: u64 = 0
+    let in_block = false
+    let first = true
+    while start < n {
+        let pos = start
+        while pos < n && std.text.byte(gcode, pos) != 10u8 { pos = pos + 1 }
+        let mut_end = pos
+        let end = mut_end
+        if end > start && std.text.byte(gcode, end - 1u64) == 13u8 { end = end - 1u64 }
+        let line = gcode[start..end].clone()
+        if std.text.starts_with(line, "; CONFIG_BLOCK_START") {
+            in_block = true
+        } else if std.text.starts_with(line, "; CONFIG_BLOCK_END") {
+            in_block = false
+        } else if in_block && std.text.starts_with(line, "; ") {
+            let body = line[2..].clone()
+            match p_find(body, " = ") {
+                .None => {}
+                .Some(eq) => {
+                    let key = body[0..eq].clone()
+                    let val = body[eq + 3u64..].clone()
+                    if key.len() > 0 {
+                        if !first { std.text.push(mut out, ",") }
+                        first = false
+                        std.text.push(mut out, "\"")
+                        std.text.push(mut out, p_json_escape(key))
+                        std.text.push(mut out, "\":\"")
+                        std.text.push(mut out, p_json_escape(val))
+                        std.text.push(mut out, "\"")
+                    }
+                }
+            }
+        }
+        if pos < n { start = pos + 1u64 } else { start = n }
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+pub fn proc_detect_producer(gcode: str) -> u32 {
+    // 0 unknown, 1 OrcaSlicer/Slic3r/SuperSlicer, 2 Cura, 3 Simplify3D, 4 CraftWare, 5 ideaMaker, 6 KissSlicer
+    let n = gcode.len()
+    let start: u64 = 0
+    let scanned: u64 = 0
+    while start < n && scanned < 200000u64 {
+        let pos = start
+        while pos < n && std.text.byte(gcode, pos) != 10u8 { pos = pos + 1 }
+        let line = gcode[start..pos].clone()
+        scanned = scanned + line.len() + 1u64
+        if std.text.starts_with(line, ";") {
+            let body = line[1..].trim()
+            if std.text.contains(body, "generated by OrcaSlicer") || std.text.contains(body, "generated by BambuStudio") ||
+                std.text.contains(body, "generated by SuperSlicer") || std.text.contains(body, "generated by Slic3r") ||
+                std.text.contains(body, "generated by PrusaSlicer") || std.text.contains(body, "SLIC3R_APP_NAME") {
+                return 1u32
+            }
+            if std.text.starts_with(body, "FLAVOR:") || std.text.starts_with(body, "TYPE:") || std.text.starts_with(body, "LAYER:") {
+                return 2u32
+            }
+            if std.text.starts_with(body, " feature ") || std.text.starts_with(body, " skirt") || std.text.starts_with(body, " outer perimeter") ||
+                std.text.starts_with(body, " inner perimeter") || std.text.starts_with(body, " infill") || std.text.starts_with(body, " solid layer") ||
+                std.text.starts_with(body, " bridge") || std.text.starts_with(body, " support") {
+                return 3u32
+            }
+        }
+        if pos < n { start = pos + 1u64 } else { start = n }
+    }
+    0u32
+}
+
+pub fn proc_config_from_gcode(gcode: str) -> ProcConfig {
+    let json = proc_config_block_json(gcode)
+    let cfg = proc_config_from_json(json)
+    // The producer's printer_model decides the Bambu machine flag (GCodeProcessor::process_file).
+    if std.text.starts_with(cfg.printer_model, "Bambu Lab") {
+        cfg.is_bbl = true
+    }
+    cfg
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Processor state
+// ---------------------------------------------------------------------------------------------------
+pub struct ProcLine {
+    has_x: bool = false
+    has_y: bool = false
+    has_z: bool = false
+    has_e: bool = false
+    has_f: bool = false
+    has_i: bool = false
+    has_j: bool = false
+    has_r: bool = false
+    has_p: bool = false
+    has_unknown: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    e: f64 = 0.0
+    f: f64 = 0.0
+    i: f64 = 0.0
+    j: f64 = 0.0
+    r: f64 = 0.0
+    p: f64 = 0.0
+}
+
+pub struct ProcWarning {
+    pub level: i32 = 0
+    pub msg: str = ""
+    pub error_code: str = ""
+    pub params: Vec<str> = []
+}
+
+pub struct ProcCustomGCode {
+    pub print_z: f64 = 0.0
+    pub kind: i32 = 0
+    pub extruder: u32 = 0
+    pub color: str = ""
+    pub extra: str = ""
+}
+
+pub struct ProcObjectMass {
+    pub name: str = ""
+    pub instance: i32 = -1
+    pub volume: f64 = 0.0
+    pub mass: f64 = 0.0
+    pub moment_x: f64 = 0.0
+    pub moment_y: f64 = 0.0
+    pub moment_z: f64 = 0.0
+    pub second_x: f64 = 0.0
+    pub second_y: f64 = 0.0
+    pub second_z: f64 = 0.0
+    pub cross_x: f64 = 0.0
+    pub cross_y: f64 = 0.0
+    pub cross_z: f64 = 0.0
+    pub support_volume: f64 = 0.0
+    pub support_mass: f64 = 0.0
+}
+
+pub struct Processor {
+    cfg: ProcConfig
+    flavor: GCodeFlavor
+    is_bbl: bool
+    timer: LayerTimer
+    x_offset: f64
+    y_offset: f64
+    z_offset: f64
+    first_layer_height: f64
+    // filament arrays (per filament)
+    diameter: Vec<f64>
+    density: Vec<f64>
+    cost: Vec<f64>
+    filament_type: Vec<str>
+    filament_colour: Vec<str>
+    filament_is_support: Vec<bool>
+    filament_vitrification_temperature: Vec<f64>
+    required_nozzle_HRC: Vec<f64>
+    filament_nozzle_temp: Vec<f64>
+    filament_nozzle_temp_first_layer: Vec<f64>
+    extruder_offset_x: Vec<f64>
+    extruder_offset_y: Vec<f64>
+    extruder_colors: Vec<u8>
+    extruder_temps: Vec<f64>
+    filament_id: Vec<i64>
+    last_filament_id: Vec<i64>
+    extruder_id: i64
+    selected_tool: i64
+    filaments_count: u64
+    filament_map: Vec<i64>
+    // positions
+    start_pos: Vec<f64>
+    end_pos: Vec<f64>
+    origin: Vec<f64>
+    global_rel: bool
+    e_rel: bool
+    units_inches: bool
+    feedrate: f64
+    // machine limits
+    acc_ext: f64
+    acc_ret: f64
+    acc_trav: f64
+    acc_x: f64
+    acc_y: f64
+    acc_z: f64
+    acc_e: f64
+    spd_x: f64
+    spd_y: f64
+    spd_z: f64
+    spd_e: f64
+    jerk_x: f64
+    jerk_y: f64
+    jerk_z: f64
+    jerk_e: f64
+    jd: f64
+    min_ext: f64
+    min_trav: f64
+    max_acc: f64
+    max_ret: f64
+    max_trav: f64
+    acceleration: f64
+    retract_acceleration: f64
+    travel_acceleration: f64
+    extrude_factor: f64
+    // move state
+    wiping: bool
+    flushing: bool
+    virtual_flushing: bool
+    wipe_tower: bool
+    role: u32
+    processing_start_custom: bool
+    g1_line_id: u64
+    layer_id: u64
+    line_id: u64
+    last_line_id: u64
+    object_label_id: i64
+    print_z: f64
+    overhang_percentage: f64
+    overhang_z_distance: f64
+    forced_width: f64
+    forced_height: f64
+    width: f64
+    height: f64
+    mm3_per_mm: f64
+    travel_dist: f64
+    fan_speed: f64
+    pressure_advance: f64
+    extruded_last_z: f64
+    highest_bed_temp: i64
+    cp_color_current: u8
+    cp_color_counter: u64
+    last_default_color_id: u64
+    // used filaments
+    model_cache: f64
+    support_cache: f64
+    wipe_cache: f64
+    total_cache: f64
+    role_cache: f64
+    model_volume: f64
+    support_volume: f64
+    wipe_volume: f64
+    total_volume: f64
+    flush_volume: f64
+    model_vol_per_filament: Vec<f64>
+    support_vol_per_filament: Vec<f64>
+    wipe_vol_per_filament: Vec<f64>
+    total_vol_per_filament: Vec<f64>
+    flush_per_filament: Vec<f64>
+    remaining_volume: Vec<f64>
+    role_first: Vec<f64>
+    role_second: Vec<f64>
+    role_used: Vec<bool>
+    // travel stats
+    total_travel_moves: u64
+    total_travel_distance: f64
+    // seams detector
+    seams_active: bool
+    seams_has_first: bool
+    seams_first_x: f64
+    seams_first_y: f64
+    seams_first_z: f64
+    detect_layer_based_on_tag: bool
+    outer_overhang_pending: bool
+    outer_overhang_candidate: bool
+    last_pos_x: f64
+    last_pos_y: f64
+    last_pos_z: f64
+    // filament change stats
+    total_filament_changes: u64
+    total_extruder_changes: u64
+    total_filament_load_time: f64
+    total_filament_unload_time: f64
+    total_tool_change_time: f64
+    load_time_per_filament: Vec<f64>
+    unload_time_per_filament: Vec<f64>
+    // flags
+    in_config_block: bool
+    skip_end_delays: bool
+    measure_g29: bool
+    g29_added: bool
+    spiral_vase_mode: bool
+    label_object_enabled: bool
+    support_traditional_timelapse: bool
+    long_retraction_when_cut: bool
+    timelapse_warning_code: i32
+    toolpath_outside: bool
+    machine_frame_transform_active: bool
+    belt_tilt_angle: f64
+    belt_z_origin: f64
+    has_overhang_metadata: bool
+    // output
+    moves: std.bytes.Bytes
+    move_count: u64
+    custom_gcodes: Vec<ProcCustomGCode>
+    warnings: Vec<ProcWarning>
+    object_masses: Vec<ProcObjectMass>
+    object_ids: Vec<i64>
+    object_names: Vec<str>
+    object_instances: Vec<i64>
+    label_ids: Vec<i64>
+    label_names: Vec<str>
+    label_instances: Vec<i64>
+    gcode_check_error_code: u32
+    // config render values
+    render_filament_colour: Vec<str>
+    render_filament_is_support: Vec<bool>
+    render_filament_type: Vec<str>
+    render_filament_map: Vec<i64>
+    render_high_precision: bool
+    render_belt_printer: bool
+    render_belt_slice_rotation: str
+    render_belt_slice_rotation_angle: f64
+    render_gcode_remap_x: str
+    render_gcode_remap_y: str
+    render_gcode_remap_z: str
+    render_belt_frame_tilt_decouple: bool
+    render_belt_frame_tilt_angle: f64
+    render_printable_area: Vec<f64>
+    render_printable_height: f64
+    // multi-extruder check inputs (from the shim)
+    check_error_code: u32
+    // import-only flag
+    import_only: bool
+}
+
+pub fn Processor.new(move cfg: ProcConfig, x_offset: f64, y_offset: f64) -> Processor {
+    let flavor = cfg.flavor
+    let is_bbl = cfg.is_bbl
+    let fc = cfg.filament_count
+    let mut_timer = LayerTimer.new(gcode_config_from_proc(cfg))
+    mut_timer.enable_preview_recording()
+    let dia: Vec<f64> = []
+    let den: Vec<f64> = []
+    let cst: Vec<f64> = []
+    let fty: Vec<str> = []
+    let fcol: Vec<str> = []
+    let fis: Vec<bool> = []
+    let fvt: Vec<f64> = []
+    let frh: Vec<f64> = []
+    let fnt: Vec<f64> = []
+    let fntf: Vec<f64> = []
+    let eox: Vec<f64> = []
+    let eoy: Vec<f64> = []
+    let ecol: Vec<u8> = []
+    let etmp: Vec<f64> = []
+    let fid: Vec<i64> = []
+    let lfid: Vec<i64> = []
+    let fmap: Vec<i64> = []
+    let lt: Vec<f64> = []
+    let ut: Vec<f64> = []
+    let i: u64 = 0
+    while i < fc {
+        dia.push(p_vec_at(cfg.filament_diameter, i))
+        den.push(p_vec_at(cfg.filament_density, i))
+        cst.push(p_vec_at(cfg.filament_cost, i))
+        fty.push(p_str_at(cfg.filament_type, i))
+        fcol.push(p_str_at(cfg.filament_colour, i))
+        fis.push(p_bool_at(cfg.filament_is_support, i))
+        fvt.push(p_vec_at(cfg.filament_vitrification_temperature, i))
+        frh.push(p_vec_at(cfg.required_nozzle_HRC, i))
+        fnt.push(p_vec_at(cfg.nozzle_temperature, i))
+        fntf.push(p_vec_at(cfg.nozzle_temperature_initial_layer, i))
+        let raw_map = p_i64_at(cfg.filament_map, i)
+        let mapped = if raw_map >= 1 { raw_map - 1 } else { raw_map }
+        let midx = if mapped >= 0 { mapped.to_u64() } else { 0u64 }
+        eox.push(p_vec_at(cfg.extruder_offset_x, midx))
+        eoy.push(p_vec_at(cfg.extruder_offset_y, midx))
+        ecol.push(i.to_u8())
+        etmp.push(0.0)
+        fid.push(-1)
+        lfid.push(-1)
+        fmap.push(mapped)
+        lt.push(0.0)
+        ut.push(0.0)
+        i = i + 1
+    }
+    let acc_ext = p_vec_at(cfg.machine_max_acceleration_extruding, 0)
+    let acc_ret = p_vec_at(cfg.machine_max_acceleration_retracting, 0)
+    let acc_trav_raw = if flavor is .MarlinLegacy || flavor is .Klipper {
+        acc_ext
+    } else {
+        p_vec_at(cfg.machine_max_acceleration_travel, 0)
+    }
+    let max_acc = acc_ext
+    let max_ret = acc_ret
+    let max_trav = if !flavor.supports_separate_travel_acceleration() { 0.0 } else { acc_trav_raw }
+    let flush_pf: Vec<f64> = []
+    let rem_vol: Vec<f64> = []
+    let model_pf: Vec<f64> = []
+    let support_pf: Vec<f64> = []
+    let wipe_pf: Vec<f64> = []
+    let total_pf: Vec<f64> = []
+    let fvi: u64 = 0
+    while fvi < fc {
+        flush_pf.push(0.0)
+        model_pf.push(0.0)
+        support_pf.push(0.0)
+        wipe_pf.push(0.0)
+        total_pf.push(0.0)
+        let nv = p_vec_at(cfg.nozzle_volume, fvi)
+        rem_vol.push(if nv > 0.0 { nv } else { 0.0 })
+        fvi = fvi + 1
+    }
+    let role_first: Vec<f64> = []
+    let role_second: Vec<f64> = []
+    let role_used: Vec<bool> = []
+    let ri: u64 = 0
+    while ri < PROC_ROLE_COUNT {
+        role_first.push(0.0)
+        role_second.push(0.0)
+        role_used.push(false)
+        ri = ri + 1
+    }
+    let mut_pa = 0.0
+    let mut_fan = 0.0
+    Processor {
+        cfg: cfg.clone()
+        flavor: flavor
+        is_bbl: is_bbl
+        timer: mut_timer
+        x_offset: x_offset
+        y_offset: y_offset
+        z_offset: cfg.z_offset
+        first_layer_height: std.f64.abs(cfg.initial_layer_print_height)
+        diameter: dia
+        density: den
+        cost: cst
+        filament_type: fty
+        filament_colour: fcol
+        filament_is_support: fis
+        filament_vitrification_temperature: fvt
+        required_nozzle_HRC: frh
+        filament_nozzle_temp: fnt
+        filament_nozzle_temp_first_layer: fntf
+        extruder_offset_x: eox
+        extruder_offset_y: eoy
+        extruder_colors: ecol
+        extruder_temps: etmp
+        filament_id: fid
+        last_filament_id: lfid
+        extruder_id: -1
+        selected_tool: -1
+        filaments_count: fc
+        filament_map: fmap
+        start_pos: [0.0, 0.0, 0.0, 0.0]
+        end_pos: [0.0, 0.0, 0.0, 0.0]
+        origin: [0.0, 0.0, 0.0, 0.0]
+        global_rel: false
+        e_rel: false
+        units_inches: false
+        feedrate: 0.0
+        acc_ext: acc_ext
+        acc_ret: acc_ret
+        acc_trav: acc_trav_raw
+        acc_x: p_vec_at(cfg.machine_max_acceleration_x, 0)
+        acc_y: p_vec_at(cfg.machine_max_acceleration_y, 0)
+        acc_z: p_vec_at(cfg.machine_max_acceleration_z, 0)
+        acc_e: p_vec_at(cfg.machine_max_acceleration_e, 0)
+        spd_x: p_vec_at(cfg.machine_max_speed_x, 0)
+        spd_y: p_vec_at(cfg.machine_max_speed_y, 0)
+        spd_z: p_vec_at(cfg.machine_max_speed_z, 0)
+        spd_e: p_vec_at(cfg.machine_max_speed_e, 0)
+        jerk_x: p_vec_at(cfg.machine_max_jerk_x, 0)
+        jerk_y: p_vec_at(cfg.machine_max_jerk_y, 0)
+        jerk_z: p_vec_at(cfg.machine_max_jerk_z, 0)
+        jerk_e: p_vec_at(cfg.machine_max_jerk_e, 0)
+        jd: p_vec_at(cfg.machine_max_junction_deviation, 0)
+        min_ext: p_vec_at(cfg.machine_min_extruding_rate, 0)
+        min_trav: p_vec_at(cfg.machine_min_travel_rate, 0)
+        max_acc: max_acc
+        max_ret: max_ret
+        max_trav: max_trav
+        acceleration: if max_acc > 0.0 { max_acc } else { PROC_DEFAULT_ACCELERATION }
+        retract_acceleration: if max_ret > 0.0 { max_ret } else { PROC_DEFAULT_RETRACT_ACCELERATION }
+        travel_acceleration: if max_trav > 0.0 { max_trav } else { PROC_DEFAULT_TRAVEL_ACCELERATION }
+        extrude_factor: 1.0
+        wiping: false
+        flushing: false
+        virtual_flushing: false
+        wipe_tower: false
+        role: PR_NONE
+        processing_start_custom: false
+        g1_line_id: 0
+        layer_id: 0
+        line_id: 0
+        last_line_id: 0
+        object_label_id: -1
+        print_z: 0.0
+        overhang_percentage: 0.0
+        overhang_z_distance: 0.0
+        forced_width: 0.0
+        forced_height: 0.0
+        width: 0.0
+        height: 0.0
+        mm3_per_mm: 0.0
+        travel_dist: 0.0
+        fan_speed: mut_fan
+        pressure_advance: mut_pa
+        extruded_last_z: 0.0
+        highest_bed_temp: 0
+        cp_color_current: 0u8
+        cp_color_counter: 0
+        last_default_color_id: 0
+        model_cache: 0.0
+        support_cache: 0.0
+        wipe_cache: 0.0
+        total_cache: 0.0
+        role_cache: 0.0
+        model_volume: 0.0
+        support_volume: 0.0
+        wipe_volume: 0.0
+        total_volume: 0.0
+        flush_volume: 0.0
+        model_vol_per_filament: model_pf
+        support_vol_per_filament: support_pf
+        wipe_vol_per_filament: wipe_pf
+        total_vol_per_filament: total_pf
+        flush_per_filament: flush_pf
+        remaining_volume: rem_vol
+        role_first: role_first
+        role_second: role_second
+        role_used: role_used
+        total_travel_moves: 0
+        total_travel_distance: 0.0
+        seams_active: false
+        seams_has_first: false
+        seams_first_x: 0.0
+        seams_first_y: 0.0
+        seams_first_z: 0.0
+        detect_layer_based_on_tag: cfg.spiral_mode || cfg.has_scarf_joint_seam
+        outer_overhang_pending: false
+        outer_overhang_candidate: false
+        last_pos_x: 0.0
+        last_pos_y: 0.0
+        last_pos_z: 0.0
+        total_filament_changes: 0
+        total_extruder_changes: 0
+        total_filament_load_time: 0.0
+        total_filament_unload_time: 0.0
+        total_tool_change_time: 0.0
+        load_time_per_filament: lt
+        unload_time_per_filament: ut
+        in_config_block: false
+        skip_end_delays: false
+        measure_g29: false
+        g29_added: false
+        spiral_vase_mode: cfg.spiral_mode
+        label_object_enabled: true
+        support_traditional_timelapse: true
+        long_retraction_when_cut: false
+        timelapse_warning_code: 0
+        toolpath_outside: false
+        machine_frame_transform_active: false
+        belt_tilt_angle: 0.0
+        belt_z_origin: 0.0
+        has_overhang_metadata: false
+        moves: std.bytes.Bytes.with_capacity(65536)
+        move_count: 0
+        custom_gcodes: []
+        warnings: []
+        object_masses: []
+        object_ids: []
+        object_names: []
+        object_instances: []
+        label_ids: []
+        label_names: []
+        label_instances: []
+        gcode_check_error_code: 0u32
+        render_filament_colour: cfg.filament_colour.clone()
+        render_filament_is_support: cfg.filament_is_support.clone()
+        render_filament_type: cfg.filament_type.clone()
+        render_filament_map: cfg.filament_map.clone()
+        render_high_precision: cfg.high_precision_gcode
+        render_belt_printer: cfg.belt_printer
+        render_belt_slice_rotation: cfg.belt_slice_rotation.clone()
+        render_belt_slice_rotation_angle: cfg.belt_slice_rotation_angle
+        render_gcode_remap_x: cfg.gcode_remap_x.clone()
+        render_gcode_remap_y: cfg.gcode_remap_y.clone()
+        render_gcode_remap_z: cfg.gcode_remap_z.clone()
+        render_belt_frame_tilt_decouple: cfg.belt_frame_tilt_decouple
+        render_belt_frame_tilt_angle: cfg.belt_frame_tilt_angle
+        render_printable_area: cfg.printable_area.clone()
+        render_printable_height: cfg.printable_height
+        check_error_code: 0u32
+        import_only: false
+    }
+}
+
+fn gcode_config_from_proc(cfg: ProcConfig) -> GCodeConfig {
+    let gc = GCodeConfig {}
+    gc.gcode_flavor = cfg.flavor
+    gc.is_bbl_machine = cfg.is_bbl
+    gc.z_offset = cfg.z_offset
+    gc.initial_layer_print_height = cfg.initial_layer_print_height
+    gc.filament_diameter = cfg.filament_diameter.clone()
+    gc.filament_density = cfg.filament_density.clone()
+    gc.filament_cost = cfg.filament_cost.clone()
+    gc.filament_type = cfg.filament_type.clone()
+    gc.filament_colour = cfg.filament_colour.clone()
+    gc.filament_is_support = cfg.filament_is_support.clone()
+    gc.nozzle_temperature = cfg.nozzle_temperature.clone()
+    gc.nozzle_temperature_initial_layer = cfg.nozzle_temperature_initial_layer.clone()
+    let fm: Vec<u32> = []
+    let fi: u64 = 0
+    while fi < cfg.filament_map.len() {
+        let v = cfg.filament_map[fi]
+        fm.push(if v >= 0 { (v + 1).to_u32() } else { 1u32 })
+        fi = fi + 1
+    }
+    if fm.len() == 0 { fm.push(1u32) }
+    gc.filament_map = fm
+    gc.physical_extruder_map = []
+    for x in cfg.physical_extruder_map { gc.physical_extruder_map.push(if x >= 0 { x.to_u32() } else { 0u32 }) }
+    gc.single_extruder_multi_material = cfg.single_extruder_multi_material
+    gc.manual_filament_change = false
+    gc.is_imex = cfg.is_imex
+    gc.printable_area = cfg.printable_area.clone()
+    gc.printable_height = cfg.printable_height
+    gc.extruder_offset_x = cfg.extruder_offset_x.clone()
+    gc.extruder_offset_y = cfg.extruder_offset_y.clone()
+    gc.machine_max_acceleration_extruding = cfg.machine_max_acceleration_extruding.clone()
+    gc.machine_max_acceleration_retracting = cfg.machine_max_acceleration_retracting.clone()
+    gc.machine_max_acceleration_travel = cfg.machine_max_acceleration_travel.clone()
+    gc.machine_max_acceleration_x = cfg.machine_max_acceleration_x.clone()
+    gc.machine_max_acceleration_y = cfg.machine_max_acceleration_y.clone()
+    gc.machine_max_acceleration_z = cfg.machine_max_acceleration_z.clone()
+    gc.machine_max_acceleration_e = cfg.machine_max_acceleration_e.clone()
+    gc.machine_max_speed_x = cfg.machine_max_speed_x.clone()
+    gc.machine_max_speed_y = cfg.machine_max_speed_y.clone()
+    gc.machine_max_speed_z = cfg.machine_max_speed_z.clone()
+    gc.machine_max_speed_e = cfg.machine_max_speed_e.clone()
+    gc.machine_max_jerk_x = cfg.machine_max_jerk_x.clone()
+    gc.machine_max_jerk_y = cfg.machine_max_jerk_y.clone()
+    gc.machine_max_jerk_z = cfg.machine_max_jerk_z.clone()
+    gc.machine_max_jerk_e = cfg.machine_max_jerk_e.clone()
+    gc.machine_max_junction_deviation = cfg.machine_max_junction_deviation.clone()
+    gc.machine_min_extruding_rate = cfg.machine_min_extruding_rate.clone()
+    gc.machine_min_travel_rate = cfg.machine_min_travel_rate.clone()
+    gc.machine_load_filament_time = cfg.machine_load_filament_time
+    gc.machine_unload_filament_time = cfg.machine_unload_filament_time
+    gc.machine_tool_change_time = cfg.machine_tool_change_time
+    gc.retraction_length = cfg.retraction_length.clone()
+    gc.retraction_speed = cfg.retraction_speed.clone()
+    gc.deretraction_speed = cfg.deretraction_speed.clone()
+    gc.retract_restart_extra = cfg.retract_restart_extra.clone()
+    gc.use_firmware_retraction = cfg.use_firmware_retraction
+    gc.enable_prime_tower = cfg.enable_prime_tower
+    gc.spiral_mode = cfg.spiral_mode
+    gc.nozzle_diameter = cfg.nozzle_diameter.clone()
+    gc
+}
+
+fn Processor.get_filament_id(p: Processor) -> i64 {
+    if p.extruder_id >= 0 {
+        let eid = p.extruder_id.to_u64()
+        if eid < p.filament_id.len() {
+            let f = p.filament_id[eid]
+            if f >= 0 { return f }
+        }
+    }
+    0
+}
+
+fn Processor.get_extruder_id(p: Processor) -> i64 {
+    if p.extruder_id >= 0 { return p.extruder_id }
+    0
+}
+
+fn Processor.get_last_filament_id(p: Processor) -> i64 {
+    if p.extruder_id >= 0 {
+        let eid = p.extruder_id.to_u64()
+        if eid < p.last_filament_id.len() {
+            let f = p.last_filament_id[eid]
+            if f >= 0 { return f }
+        }
+    }
+    p.get_filament_id()
+}
+
+fn Processor.filament_diameter_at(p: Processor, fid: i64) -> f64 {
+    if fid >= 0 {
+        let idx = fid.to_u64()
+        if idx < p.diameter.len() { return p.diameter[idx] }
+    }
+    if p.diameter.len() > 0 { return p.diameter[p.diameter.len() - 1u64] }
+    1.75
+}
+
+fn Processor.filament_density_at(p: Processor, fid: i64) -> f64 {
+    if fid >= 0 {
+        let idx = fid.to_u64()
+        if idx < p.density.len() { return p.density[idx] }
+    }
+    PROC_DEFAULT_FILAMENT_DENSITY
+}
+
+fn Processor.filament_cost_at(p: Processor, fid: i64) -> f64 {
+    if fid >= 0 {
+        let idx = fid.to_u64()
+        if idx < p.cost.len() { return p.cost[idx] }
+    }
+    PROC_DEFAULT_FILAMENT_COST
+}
+
+fn Processor.flush_role_cache(mut p: Processor) {
+    if p.role_cache != 0.0 {
+        let d = p.filament_diameter_at(p.get_filament_id())
+        let s = PI * (0.5 * d) * (0.5 * d)
+        let first = p.role_cache / s * 0.001
+        let second = p.role_cache * p.filament_density_at(p.get_filament_id()) * 0.001
+        let r = p.role.to_u64()
+        if r < PROC_ROLE_COUNT {
+            p.role_first[r] = p.role_first[r] + first
+            p.role_second[r] = p.role_second[r] + second
+            p.role_used[r] = true
+        }
+        p.role_cache = 0.0
+    }
+}
+
+fn Processor.flush_model_cache(mut p: Processor) {
+    if p.model_cache != 0.0 {
+        p.model_volume = p.model_volume + p.model_cache
+        let fid = p.get_filament_id()
+        if fid >= 0 && fid.to_u64() < p.model_vol_per_filament.len() {
+            p.model_vol_per_filament[fid.to_u64()] = p.model_vol_per_filament[fid.to_u64()] + p.model_cache
+        }
+        p.model_cache = 0.0
+    }
+}
+
+fn Processor.flush_support_cache(mut p: Processor) {
+    if p.support_cache != 0.0 {
+        p.support_volume = p.support_volume + p.support_cache
+        let fid = p.get_filament_id()
+        if fid >= 0 && fid.to_u64() < p.support_vol_per_filament.len() {
+            p.support_vol_per_filament[fid.to_u64()] = p.support_vol_per_filament[fid.to_u64()] + p.support_cache
+        }
+        p.support_cache = 0.0
+    }
+}
+
+fn Processor.flush_wipe_cache(mut p: Processor) {
+    if p.wipe_cache != 0.0 {
+        p.wipe_volume = p.wipe_volume + p.wipe_cache
+        let fid = p.get_filament_id()
+        if fid >= 0 && fid.to_u64() < p.wipe_vol_per_filament.len() {
+            p.wipe_vol_per_filament[fid.to_u64()] = p.wipe_vol_per_filament[fid.to_u64()] + p.wipe_cache
+        }
+        p.wipe_cache = 0.0
+    }
+}
+
+fn Processor.flush_total_cache(mut p: Processor) {
+    if p.total_cache != 0.0 {
+        p.total_volume = p.total_volume + p.total_cache
+        let fid = p.get_filament_id()
+        if fid >= 0 && fid.to_u64() < p.total_vol_per_filament.len() {
+            p.total_vol_per_filament[fid.to_u64()] = p.total_vol_per_filament[fid.to_u64()] + p.total_cache
+        }
+        p.total_cache = 0.0
+    }
+}
+
+fn Processor.flush_all_caches(mut p: Processor) {
+    p.flush_model_cache()
+    p.flush_support_cache()
+    p.flush_wipe_cache()
+    p.flush_total_cache()
+    p.flush_role_cache()
+}
+
+fn Processor.set_role(mut p: Processor, role: u32) {
+    p.flush_role_cache()
+    p.role = role
+}
+
+fn Processor.set_nozzle_temp(mut p: Processor, raw: str, value: f64) {
+    let (tv, ht) = p_word_value(raw, 84u8)
+    let fid = p.get_filament_id()
+    if p.is_bbl || p.cfg.is_imex || !ht || tv.to_i64() == (if p.selected_tool >= 0 { p.selected_tool } else { fid }) {
+        if fid >= 0 && fid.to_u64() < p.extruder_temps.len() {
+            p.extruder_temps[fid.to_u64()] = value
+        }
+        return
+    }
+    if tv >= 0.0 && tv.to_u64() < p.extruder_temps.len() {
+        p.extruder_temps[tv.to_u64()] = value
+    }
+}
+
+fn Processor.set_acceleration(mut p: Processor, value: f64) {
+    p.acceleration = if p.max_acc == 0.0 { value } else { std.f64.min(value, p.max_acc) }
+}
+
+fn Processor.set_retract_acceleration(mut p: Processor, value: f64) {
+    p.retract_acceleration = if p.max_ret == 0.0 { value } else { std.f64.min(value, p.max_ret) }
+}
+
+fn Processor.set_travel_acceleration(mut p: Processor, value: f64) {
+    p.travel_acceleration = if p.max_trav == 0.0 { value } else { std.f64.min(value, p.max_trav) }
+}
+
+fn Processor.get_axis_max_feedrate(p: Processor, axis: u64) -> f64 {
+    if axis == 0 { return p.spd_x }
+    if axis == 1 { return p.spd_y }
+    if axis == 2 { return p.spd_z }
+    if axis == 3 { return p.spd_e }
+    0.0
+}
+
+fn Processor.get_axis_max_acceleration(p: Processor, axis: u64) -> f64 {
+    if axis == 0 { return p.acc_x }
+    if axis == 1 { return p.acc_y }
+    if axis == 2 { return p.acc_z }
+    if axis == 3 { return p.acc_e }
+    0.0
+}
+
+fn Processor.get_axis_max_jerk_with_jd(p: Processor, axis: u64, acceleration: f64) -> f64 {
+    if p.jd <= 0.0 { return 0.0 }
+    let axis_max_acc = p.get_axis_max_acceleration(axis)
+    let effective_acc = acceleration
+    if effective_acc <= 0.0 { effective_acc = p.acceleration }
+    if axis_max_acc > 0.0 {
+        if effective_acc > 0.0 { effective_acc = std.f64.min(effective_acc, axis_max_acc) } else { effective_acc = axis_max_acc }
+    }
+    if effective_acc <= 0.0 { return 0.0 }
+    std.f64.sqrt(p.jd * effective_acc * 2.5)
+}
+
+fn Processor.get_axis_max_jerk(p: Processor, axis: u64) -> f64 {
+    if p.flavor is .MarlinFirmware && p.jd > 0.0 {
+        return p.get_axis_max_jerk_with_jd(axis, p.acceleration)
+    }
+    if axis == 0 { return p.jerk_x }
+    if axis == 1 { return p.jerk_y }
+    if axis == 2 { return p.jerk_z }
+    if axis == 3 { return p.jerk_e }
+    0.0
+}
+
+fn Processor.store_move_vertex(mut p: Processor, mtype: u32, internal_only: bool, owr: f64) {
+    let dx = std.f64.abs(p.end_pos[0] - p.start_pos[0])
+    let dy = std.f64.abs(p.end_pos[1] - p.start_pos[1])
+    let dz = std.f64.abs(p.end_pos[2] - p.start_pos[2])
+    let de = std.f64.abs(p.end_pos[3] - p.start_pos[3])
+    let has_x = dx > 0.0
+    let has_y = dy > 0.0
+    let has_z = dz > 0.0
+    let has_e = de > 0.0
+    let move_acceleration = if mtype == PM_TRAVEL {
+        p.travel_acceleration
+    } else if mtype == PM_RETRACT || mtype == PM_UNRETRACT {
+        p.retract_acceleration
+    } else {
+        p.acceleration
+    }
+    let use_jd_jerk = p.flavor is .MarlinFirmware && p.jd > 0.0
+    let jerk_x = if use_jd_jerk { p.get_axis_max_jerk_with_jd(0, move_acceleration) } else { p.get_axis_max_jerk(0) }
+    let jerk_y = if use_jd_jerk { p.get_axis_max_jerk_with_jd(1, move_acceleration) } else { p.get_axis_max_jerk(1) }
+    let jerk_z = if use_jd_jerk { p.get_axis_max_jerk_with_jd(2, move_acceleration) } else { p.get_axis_max_jerk(2) }
+    let jerk_e = if use_jd_jerk { p.get_axis_max_jerk_with_jd(3, move_acceleration) } else { p.get_axis_max_jerk(3) }
+    let move_jerk = if has_e && !has_x && !has_y && !has_z {
+        jerk_e
+    } else if has_z && !has_x && !has_y {
+        jerk_z
+    } else if has_x && has_y {
+        std.f64.min(jerk_x, jerk_y)
+    } else if has_x {
+        jerk_x
+    } else if has_y {
+        jerk_y
+    } else if has_z {
+        jerk_z
+    } else {
+        std.f64.min(jerk_x, jerk_y)
+    }
+    p.last_line_id = if mtype == PM_COLOR_CHANGE || mtype == PM_PAUSE_PRINT || mtype == PM_CUSTOM_GCODE {
+        p.line_id + 1
+    } else if mtype == PM_SEAM {
+        p.last_line_id
+    } else {
+        p.line_id
+    }
+    if mtype == PM_TRAVEL {
+        p.total_travel_moves = p.total_travel_moves + 1
+        p.total_travel_distance = p.total_travel_distance + p.travel_dist
+    }
+    let store_z = if p.processing_start_custom && p.belt_tilt_angle == 0.0 { p.first_layer_height } else { p.end_pos[2] - p.z_offset }
+    let fid = p.get_filament_id()
+    let ext_off_x = if fid >= 0 && fid.to_u64() < p.extruder_offset_x.len() { p.extruder_offset_x[fid.to_u64()] } else { 0.0 }
+    let ext_off_y = if fid >= 0 && fid.to_u64() < p.extruder_offset_y.len() { p.extruder_offset_y[fid.to_u64()] } else { 0.0 }
+    let pos_x = (p.end_pos[0] + p.x_offset + ext_off_x).to_f32()
+    let pos_y = (p.end_pos[1] + p.y_offset + ext_off_y).to_f32()
+    let pos_z = store_z.to_f32()
+    p.last_pos_x = pos_x.to_f64()
+    p.last_pos_y = pos_y.to_f64()
+    p.last_pos_z = pos_z.to_f64()
+    let overhang_pct = if p_role_measures_overhang(p.role) { p.overhang_percentage } else { -1.0 }
+    let layer_id_out = if p.layer_id < 1 { 0u32 } else { (p.layer_id - 1).to_u32() }
+    let temp = if fid >= 0 && fid.to_u64() < p.extruder_temps.len() { p.extruder_temps[fid.to_u64()] } else { 0.0 }
+    let extruder_id_out: u8 = if fid >= 0 { fid.to_u8() } else { 0u8 }
+    p.moves.push_u32_le(pos_x.to_bits())
+    p.moves.push_u32_le(pos_y.to_bits())
+    p.moves.push_u32_le(pos_z.to_bits())
+    p.moves.push_u32_le((p.end_pos[3] - p.start_pos[3]).to_f32().to_bits())
+    p.moves.push_u32_le(p.feedrate.to_f32().to_bits())
+    p.moves.push_u32_le(0u32)
+    p.moves.push_u32_le(p.width.to_f32().to_bits())
+    p.moves.push_u32_le(p.height.to_f32().to_bits())
+    p.moves.push_u32_le(p.mm3_per_mm.to_f32().to_bits())
+    p.moves.push_u32_le(p.travel_dist.to_f32().to_bits())
+    p.moves.push_u32_le(p.fan_speed.to_f32().to_bits())
+    p.moves.push_u32_le(temp.to_f32().to_bits())
+    p.moves.push_u32_le(p.pressure_advance.to_f32().to_bits())
+    p.moves.push_u32_le(move_acceleration.to_f32().to_bits())
+    p.moves.push_u32_le(move_jerk.to_f32().to_bits())
+    p.moves.push_u32_le(0u32)
+    p.moves.push_u32_le(0u32)
+    p.moves.push_u32_le(p.print_z.to_f32().to_bits())
+    p.moves.push_u32_le(overhang_pct.to_f32().to_bits())
+    p.moves.push_u32_le(owr.to_f32().to_bits())
+    p.moves.push_u32_le(p.last_line_id.to_u32())
+    p.moves.push_u32_le(layer_id_out)
+    p.moves.push_u32_le(p.object_label_id.to_i32().to_u32())
+    p.moves.push_byte(mtype.to_u8())
+    p.moves.push_byte(p.role.to_u8())
+    p.moves.push_byte(extruder_id_out)
+    p.moves.push_byte(p.cp_color_current)
+    p.moves.push_byte(if internal_only { 1u8 } else { 0u8 })
+    p.moves.push_byte(0u8)
+    p.moves.push_byte(0u8)
+    p.moves.push_byte(0u8)
+    p.move_count = p.move_count + 1
+}
+
+fn Processor.accumulate_object_mass(mut p: Processor, volume: f64, is_support: bool) {
+    if p.object_label_id < 0 { return }
+    let oid = p.object_label_id
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < p.object_masses.len() {
+        if p.object_ids[i] == oid {
+            idx = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if idx < 0 {
+        let m = ProcObjectMass {}
+        m.name = p.object_name_for(oid)
+        m.instance = p.object_instance_for(oid)
+        p.object_masses.push(m)
+        p.object_ids.push(oid)
+        p.object_names.push("")
+        p.object_instances.push(-1)
+        idx = (p.object_masses.len() - 1u64).to_i64()
+    }
+    let ui = idx.to_u64()
+    let fid = p.get_filament_id()
+    let density = p.filament_density_at(fid)
+    let mass = volume * density * 0.001
+    let x = p.last_pos_x
+    let y = p.last_pos_y
+    let z = p.last_pos_z
+    let m = p.object_masses[ui]
+    if is_support {
+        m.support_volume = m.support_volume + volume
+        m.support_mass = m.support_mass + mass
+    } else {
+        m.volume = m.volume + volume
+        m.mass = m.mass + mass
+        m.moment_x = m.moment_x + mass * x
+        m.moment_y = m.moment_y + mass * y
+        m.moment_z = m.moment_z + mass * z
+        m.second_x = m.second_x + mass * x * x
+        m.second_y = m.second_y + mass * y * y
+        m.second_z = m.second_z + mass * z * z
+        m.cross_x = m.cross_x + mass * x * y
+        m.cross_y = m.cross_y + mass * x * z
+        m.cross_z = m.cross_z + mass * y * z
+    }
+    p.object_masses[ui] = m
+}
+
+fn Processor.object_name_for(p: Processor, oid: i64) -> str {
+    let i: u64 = 0
+    while i < p.label_ids.len() {
+        if p.label_ids[i] == oid { return p.label_names[i].clone() }
+        i = i + 1
+    }
+    ""
+}
+
+fn Processor.object_instance_for(p: Processor, oid: i64) -> i32 {
+    let i: u64 = 0
+    while i < p.label_ids.len() {
+        if p.label_ids[i] == oid { return p.label_instances[i].to_i32() }
+        i = i + 1
+    }
+    -1
+}
+
+fn Processor.register_object_label(mut p: Processor, oid: i64, name: str, instance: i64) {
+    let i: u64 = 0
+    while i < p.label_ids.len() {
+        if p.label_ids[i] == oid {
+            if p.label_names[i].len() == 0 && name.len() > 0 { p.label_names[i] = name.clone() }
+            if p.label_instances[i] < 0 && instance >= 0 { p.label_instances[i] = instance }
+            return
+        }
+        i = i + 1
+    }
+    p.label_ids.push(oid)
+    p.label_names.push(name.clone())
+    p.label_instances.push(instance)
+}
+
+fn Processor.process_G1(mut p: Processor, line: ProcLine, origin_g1: bool) {
+    let radius = 0.5 * p.filament_diameter_at(p.get_filament_id())
+    let area = PI * radius * radius
+    p.g1_line_id = p.g1_line_id + 1
+    let scale = if p.units_inches { PROC_INCHES_TO_MM } else { 1.0 }
+    if line.has_x {
+        let ret = line.x * scale
+        p.end_pos[0] = if p.global_rel { p.start_pos[0] + ret } else { p.origin[0] + ret }
+    } else {
+        p.end_pos[0] = p.start_pos[0]
+    }
+    if line.has_y {
+        let ret = line.y * scale
+        p.end_pos[1] = if p.global_rel { p.start_pos[1] + ret } else { p.origin[1] + ret }
+    } else {
+        p.end_pos[1] = p.start_pos[1]
+    }
+    if line.has_z {
+        let ret = line.z * scale
+        p.end_pos[2] = if p.global_rel { p.start_pos[2] + ret } else { p.origin[2] + ret }
+    } else {
+        p.end_pos[2] = p.start_pos[2]
+    }
+    if line.has_e {
+        let is_rel = p.global_rel || p.e_rel
+        let ret = line.e * scale
+        p.end_pos[3] = if is_rel { p.start_pos[3] + ret } else { p.origin[3] + ret }
+    } else {
+        p.end_pos[3] = p.start_pos[3]
+    }
+    if line.has_f {
+        p.feedrate = p_f32(p_f32(line.f) * PROC_MMMIN_TO_MMSEC)
+    }
+    p.process_G1_after_positions(origin_g1, area)
+}
+
+fn Processor.process_G1_after_positions(mut p: Processor, origin_g1: bool, area: f64) {
+    let dx = p.end_pos[0] - p.start_pos[0]
+    let dy = p.end_pos[1] - p.start_pos[1]
+    let dz = p.end_pos[2] - p.start_pos[2]
+    let de = p.end_pos[3] - p.start_pos[3]
+    let max_abs_delta = std.f64.max(std.f64.max(std.f64.abs(dx), std.f64.abs(dy)), std.f64.max(std.f64.abs(dz), std.f64.abs(de)))
+    if max_abs_delta == 0.0 { return }
+    let mtype: u32 = if p.wiping {
+        PM_WIPE
+    } else if de < 0.0 {
+        if dx != 0.0 || dy != 0.0 || dz != 0.0 { PM_TRAVEL } else { PM_RETRACT }
+    } else if de > 0.0 {
+        if dx == 0.0 && dy == 0.0 {
+            if dz != 0.0 { PM_TRAVEL } else { PM_UNRETRACT }
+        } else {
+            PM_EXTRUDE
+        }
+    } else if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+        PM_TRAVEL
+    } else {
+        PM_NOOP
+    }
+    let delta_xyz = p_f32(std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+    p.travel_dist = delta_xyz
+    let volume = area * de
+    let accounted = if mtype == PM_EXTRUDE { volume } else { 0.0 }
+    if accounted > 0.0 {
+        if p_role_is_support(p.role) {
+            p.support_cache = p.support_cache + accounted
+            p.role_cache = p.role_cache + accounted
+            p.total_cache = p.total_cache + accounted
+        } else if p.role == PR_WIPE_TOWER {
+            p.wipe_cache = p.wipe_cache + accounted
+            p.role_cache = p.role_cache + accounted
+            p.total_cache = p.total_cache + accounted
+        } else {
+            p.model_cache = p.model_cache + accounted
+            p.role_cache = p.role_cache + accounted
+            p.total_cache = p.total_cache + accounted
+        }
+    }
+    let overhang_width_ratio = 0.0
+    if mtype == PM_EXTRUDE {
+        p.mm3_per_mm = p_f32(volume / delta_xyz)
+        if p.forced_height > 0.0 {
+            p.height = p.forced_height
+        } else if origin_g1 {
+            if p.end_pos[2] > p.extruded_last_z + PROC_EPS {
+                p.height = p_f32(p.end_pos[2] - p.extruded_last_z)
+            }
+        }
+        if p.height == 0.0 { p.height = PROC_DEFAULT_TOOLPATH_HEIGHT }
+        if p.end_pos[2] == 0.0 { p.end_pos[2] = p.height }
+        if origin_g1 { p.extruded_last_z = p_f32(p.end_pos[2]) }
+        let fid = p.get_filament_id()
+        let dia = p.filament_diameter_at(fid)
+        let r = 0.5 * dia
+        if p.forced_width > 0.0 {
+            p.width = p.forced_width
+        } else if p.role == PR_EXTERNAL_PERIMETER {
+            let c = p_f32(PI * (1.05 * r) * (1.05 * r))
+            p.width = p_f32(p_f32(de * c / (delta_xyz * p.height)))
+        } else if p.role == PR_BRIDGE_INFILL || p.role == PR_INTERNAL_BRIDGE_INFILL || p.role == PR_NONE {
+            p.width = p_f32(p_f32(dia * std.f64.sqrt(de / delta_xyz)))
+        } else {
+            let c = p_f32(PI * r * r)
+            let k = p_f32(1.0 - 0.25 * PI)
+            p.width = p_f32(p_f32(de * c / (delta_xyz * p.height) + p_f32(k * p.height)))
+        }
+        if p.width == 0.0 { p.width = PROC_DEFAULT_TOOLPATH_WIDTH }
+        if p_role_measures_overhang(p.role) {
+            let denom = if p.overhang_z_distance > 0.0 { p.overhang_z_distance } else { p.height }
+            overhang_width_ratio = p.width / denom
+        }
+        let cap = std.f64.max(2.0, 4.0 * p.height)
+        p.width = std.f64.min(p.width, cap)
+    } else if mtype == PM_UNRETRACT && p.flushing {
+        let fid = p.get_filament_id()
+        let last_fid = p.get_last_filament_id()
+        let vol = area * de
+        if fid >= 0 && fid.to_u64() < p.remaining_volume.len() {
+            let ui = fid.to_u64()
+            if p.remaining_volume[ui] > vol {
+                if last_fid >= 0 && last_fid.to_u64() < p.flush_per_filament.len() {
+                    p.flush_per_filament[last_fid.to_u64()] = p.flush_per_filament[last_fid.to_u64()] + vol
+                }
+                p.remaining_volume[ui] = p.remaining_volume[ui] - vol
+            } else {
+                let rem = p.remaining_volume[ui]
+                if last_fid >= 0 && last_fid.to_u64() < p.flush_per_filament.len() {
+                    p.flush_per_filament[last_fid.to_u64()] = p.flush_per_filament[last_fid.to_u64()] + rem
+                }
+                if fid.to_u64() < p.flush_per_filament.len() {
+                    p.flush_per_filament[ui] = p.flush_per_filament[ui] + (vol - rem)
+                }
+                p.remaining_volume[ui] = 0.0
+            }
+            p.flush_volume = p.flush_volume + vol
+        }
+    }
+    let external_for_seam = p.role == PR_EXTERNAL_PERIMETER || (p.role == PR_OVERHANG_PERIMETER && p.outer_overhang_candidate)
+    if p.seams_active {
+        if mtype == PM_EXTRUDE && external_for_seam {
+            let new_x = p.last_pos_x
+            let new_y = p.last_pos_y
+            let new_z = p.last_pos_z
+            if !p.seams_has_first {
+                p.seams_has_first = true
+                p.seams_first_x = new_x
+                p.seams_first_y = new_y
+                p.seams_first_z = new_z
+            } else if p.detect_layer_based_on_tag {
+                if new_z > p.seams_first_z {
+                    p.seams_first_x = new_x
+                    p.seams_first_y = new_y
+                    p.seams_first_z = new_z
+                }
+            }
+        } else if (mtype != PM_EXTRUDE || (p.role != PR_EXTERNAL_PERIMETER && p.role != PR_OVERHANG_PERIMETER)) && p.seams_has_first {
+            let new_x = p.last_pos_x
+            let new_y = p.last_pos_y
+            let new_z = p.last_pos_z
+            let ddx = new_x - p.seams_first_x
+            let ddy = new_y - p.seams_first_y
+            let ddz = new_z - p.seams_first_z
+            if ddx * ddx + ddy * ddy + ddz * ddz < 0.0625 {
+                let curr_x = p.end_pos[0]
+                let curr_y = p.end_pos[1]
+                let curr_z = p.end_pos[2]
+                p.end_pos[0] = p_f32(0.5 * (new_x + p.seams_first_x))
+                p.end_pos[1] = p_f32(0.5 * (new_y + p.seams_first_y))
+                p.end_pos[2] = p_f32(0.5 * (new_z + p.seams_first_z) + p.z_offset)
+                p.store_move_vertex(PM_SEAM, false, 0.0)
+                p.end_pos[0] = p_f32(curr_x)
+                p.end_pos[1] = p_f32(curr_y)
+                p.end_pos[2] = p_f32(curr_z)
+            }
+            p.seams_active = false
+            p.outer_overhang_candidate = false
+        }
+    } else if mtype == PM_EXTRUDE && external_for_seam {
+        p.seams_active = true
+        p.seams_has_first = true
+        p.seams_first_x = p.last_pos_x
+        p.seams_first_y = p.last_pos_y
+        p.seams_first_z = p.last_pos_z
+    }
+    p.store_move_vertex(mtype, false, overhang_width_ratio)
+    if mtype == PM_EXTRUDE && accounted > 0.0 {
+        p.accumulate_object_mass(accounted, p_role_is_support(p.role))
+    }
+    if p.outer_overhang_pending {
+        p.outer_overhang_pending = false
+        p.outer_overhang_candidate = p.role == PR_OVERHANG_PERIMETER
+    }
+}
+
+fn p_arc_discretization_steps(radius: f64, angle: f64, deviation: f64) -> u64 {
+    let d = radius - deviation
+    if d < 1e-9 {
+        if angle < PI { return 1 }
+        if radius * (1.0 + std.f64.cos(PI - 0.5 * angle)) < deviation { return 1 }
+        return 2
+    }
+    let denom = 2.0 * std.f64.acos(d / radius)
+    if denom <= 0.0 { return 1 }
+    let n = std.f64.ceil(angle / denom)
+    if n < 1.0 { return 1 }
+    n.to_u64()
+}
+
+fn Processor.process_G1_arc_segment(mut p: Processor, tx: f64, ty: f64, tz: f64, te: f64, has_z: bool, has_feed: bool, feed_mmmin: f64, has_e: bool, area: f64) {
+    let radius = 0.5 * p.filament_diameter_at(p.get_filament_id())
+    p.g1_line_id = p.g1_line_id + 1
+    let scale = if p.units_inches { PROC_INCHES_TO_MM } else { 1.0 }
+    let prev_x = p.start_pos[0]
+    let prev_y = p.start_pos[1]
+    let prev_z = p.start_pos[2]
+    let prev_e = p.start_pos[3]
+    if p.global_rel {
+        p.end_pos[0] = prev_x + tx * scale
+        p.end_pos[1] = prev_y + ty * scale
+        p.end_pos[2] = if has_z { prev_z + tz * scale } else { prev_z }
+        p.end_pos[3] = if has_e { prev_e + te * scale } else { prev_e }
+    } else {
+        p.end_pos[0] = p.origin[0] + tx * scale
+        p.end_pos[1] = p.origin[1] + ty * scale
+        p.end_pos[2] = if has_z { p.origin[2] + tz * scale } else { prev_z }
+        if has_e {
+            if p.e_rel {
+                p.end_pos[3] = prev_e + te * scale
+            } else {
+                p.end_pos[3] = p.origin[3] + te * scale
+            }
+        } else {
+            p.end_pos[3] = prev_e
+        }
+    }
+    if has_feed {
+        p.feedrate = p_f32(p_f32(feed_mmmin) * PROC_MMMIN_TO_MMSEC)
+    }
+    p.process_G1_after_positions(false, area)
+}
+
+fn Processor.process_G2_G3(mut p: Processor, line: ProcLine, clockwise: bool) {
+    let has_r = line.has_r
+    let has_i = line.has_i
+    let has_j = line.has_j
+    if !has_r && !has_i && !has_j { return }
+    let fid = p.get_filament_id()
+    let dia = p.filament_diameter_at(fid)
+    let radius = 0.5 * dia
+    let area = PI * radius * radius
+    let scale = if p.units_inches { PROC_INCHES_TO_MM } else { 1.0 }
+    // end position (absolute extraction)
+    let end_pos = p.start_pos.clone()
+    if line.has_x {
+        let ret = line.x * scale
+        end_pos[0] = if p.global_rel { p.start_pos[0] + ret } else { p.origin[0] + ret }
+    }
+    if line.has_y {
+        let ret = line.y * scale
+        end_pos[1] = if p.global_rel { p.start_pos[1] + ret } else { p.origin[1] + ret }
+    }
+    if line.has_z {
+        let ret = line.z * scale
+        end_pos[2] = if p.global_rel { p.start_pos[2] + ret } else { p.origin[2] + ret }
+    }
+    if line.has_e {
+        let is_rel = p.global_rel || p.e_rel
+        let ret = line.e * scale
+        end_pos[3] = if is_rel { p.start_pos[3] + ret } else { p.origin[3] + ret }
+    }
+    let rel_cx: f64 = 0.0
+    let rel_cy: f64 = 0.0
+    if has_r {
+        let r = line.r
+        if r == 0.0 { return }
+        let sx = p.start_pos[0]
+        let sy = p.start_pos[1]
+        let ex = end_pos[0]
+        let ey = end_pos[1]
+        let vx = ex - sx
+        let vy = ey - sy
+        let q2 = vx * vx + vy * vy
+        if q2 <= 0.0 { return }
+        let t2 = r * r / q2 - 0.25
+        let t = if t2 > 0.0 { std.f64.sqrt(t2) } else { 0.0 }
+        let mx = 0.5 * (sx + ex)
+        let my = 0.5 * (sy + ey)
+        let vpx = -vy * t
+        let vpy = vx * t
+        let ccw = !clockwise
+        let cx = if (r > 0.0) == ccw { mx + vpx } else { mx - vpx }
+        let cy = if (r > 0.0) == ccw { my + vpy } else { my - vpy }
+        rel_cx = cx - sx
+        rel_cy = cy - sy
+    } else {
+        if has_i { rel_cx = line.i }
+        if has_j { rel_cy = line.j }
+    }
+    if p.units_inches {
+        rel_cx = rel_cx * PROC_INCHES_TO_MM
+        rel_cy = rel_cy * PROC_INCHES_TO_MM
+    }
+    let sx = p.start_pos[0]
+    let sy = p.start_pos[1]
+    let sz = p.start_pos[2]
+    let cx = sx + rel_cx
+    let cy = sy + rel_cy
+    let ex = end_pos[0]
+    let ey = end_pos[1]
+    let ez = end_pos[2]
+    let rsx = sx - cx
+    let rsy = sy - cy
+    let rex = ex - cx
+    let rey = ey - cy
+    let start_radius = std.f64.sqrt(rsx * rsx + rsy * rsy)
+    let dx = ex - sx
+    let dy = ey - sy
+    let dz = ez - sz
+    let angle = 0.0
+    let angle = angle
+    if std.f64.abs(dx) < 1e-9 && std.f64.abs(dy) < 1e-9 {
+        angle = 2.0 * PI
+    } else {
+        angle = std.f64.atan2(rsx * rey - rsy * rex, rsx * rex + rsy * rey)
+        if angle < 0.0 { angle = angle + 2.0 * PI }
+        if clockwise { angle = angle - 2.0 * PI }
+    }
+    let travel_length = std.f64.sqrt((angle * start_radius) * (angle * start_radius) + dz * dz)
+    if travel_length < 0.001 { return }
+    let has_feed = line.has_f
+    let feed_mmmin = line.f
+    let has_e = line.has_e
+    let extrusion = end_pos[3] - p.start_pos[3]
+    let prev_target = p.start_pos.clone()
+    let prev = prev_target
+    let prev = prev
+    if p.flavor is .MarlinFirmware {
+        let max_arc_deviation = 0.02
+        let min_arc_segments_per_sec = 50.0
+        let min_arc_segment_mm = 0.1
+        let max_arc_segment_mm = 2.0
+        let feedrate_mm_s = if has_feed { feed_mmmin * PROC_MMMIN_TO_MMSEC } else { p.feedrate }
+        let radius_mm = std.f64.sqrt(rel_cx * rel_cx + rel_cy * rel_cy)
+        let seg_candidate = std.f64.min(std.f64.sqrt(8.0 * radius_mm * max_arc_deviation), feedrate_mm_s * (1.0 / min_arc_segments_per_sec))
+        let segment_mm = std.f64.clamp(seg_candidate, min_arc_segment_mm, max_arc_segment_mm)
+        let flat_mm = radius_mm * std.f64.abs(angle)
+        let segments = (flat_mm / segment_mm + 0.8).to_u64()
+        let segments = if segments < 1 { 1u64 } else { segments }
+        if segments > 1 {
+            let inv_segments = 1.0 / segments.to_f64()
+            let theta_per_segment = angle * inv_segments
+            let cos_t = std.f64.cos(theta_per_segment)
+            let sin_t = std.f64.sin(theta_per_segment)
+            let z_per_segment = dz * inv_segments
+            let extruder_per_segment = if has_e { extrusion * inv_segments } else { 0.0 }
+            let n_arc_correction: u64 = 25
+            let recalc = n_arc_correction
+            let recalc = recalc
+            let rx = -rel_cx
+            let rx = rx
+            let ry = -rel_cy
+            let ry = ry
+            let ax = 0.0
+            let ax = ax
+            let ay = 0.0
+            let ay = ay
+            let az = sz
+            let az = az
+            let ae = p.start_pos[3]
+            let ae = ae
+            let i: u64 = 1
+            while i < segments {
+                if recalc > 0 {
+                    recalc = recalc - 1
+                    let r_new_y = rx * sin_t + ry * cos_t
+                    rx = rx * cos_t - ry * sin_t
+                    ry = r_new_y
+                } else {
+                    recalc = n_arc_correction
+                    let ti = i.to_f64() * theta_per_segment
+                    let cos_ti = std.f64.cos(ti)
+                    let sin_ti = std.f64.sin(ti)
+                    rx = -rel_cx * cos_ti + rel_cy * sin_ti
+                    ry = -rel_cx * sin_ti - rel_cy * cos_ti
+                }
+                ax = cx + rx
+                ay = cy + ry
+                az = az + z_per_segment
+                ae = ae + extruder_per_segment
+                // adjust_target: relative global subtracts prev; absolute global + relative E subtracts prev E
+                let tx = ax
+                let ty = ay
+                let tz = az
+                let te = ae
+                if p.global_rel {
+                    tx = ax - prev[0]
+                    ty = ay - prev[1]
+                    tz = az - prev[2]
+                    te = ae - prev[3]
+                } else if p.e_rel {
+                    te = ae - prev[3]
+                }
+                p.start_pos = p.end_pos.clone()
+                p.process_G1_arc_segment(tx, ty, tz, te, z_per_segment != 0.0, i == 1 && has_feed, feed_mmmin, has_e, area)
+                prev[0] = ax
+                prev[1] = ay
+                prev[2] = az
+                prev[3] = ae
+                i = i + 1
+            }
+        }
+        let tx = ex
+        let ty = ey
+        let tz = ez
+        let te = end_pos[3]
+        if p.global_rel {
+            tx = ex - prev[0]
+            ty = ey - prev[1]
+            tz = ez - prev[2]
+            te = end_pos[3] - prev[3]
+        } else if p.e_rel {
+            te = end_pos[3] - prev[3]
+        }
+        p.start_pos = p.end_pos.clone()
+        p.process_G1_arc_segment(tx, ty, tz, te, dz != 0.0, segments == 1 && has_feed, feed_mmmin, has_e, area)
+    } else {
+        let segments = p_arc_discretization_steps(start_radius, std.f64.abs(angle), 0.0125)
+        let inv_segment = 1.0 / segments.to_f64()
+        let theta_per_segment = angle * inv_segment
+        let z_per_segment = dz * inv_segment
+        let extruder_per_segment = if has_e { extrusion * inv_segment } else { 0.0 }
+        let sq_theta = theta_per_segment * theta_per_segment
+        let cos_t = 1.0 - 0.5 * sq_theta
+        let sin_t = theta_per_segment - sq_theta * theta_per_segment / 6.0
+        let rx = rsx
+        let rx = rx
+        let ry = rsy
+        let ry = ry
+        let az = sz
+        let az = az
+        let ae = p.start_pos[3]
+        let ae = ae
+        let n_arc_correction: u64 = 25
+        let count = n_arc_correction
+        let count = count
+        let i: u64 = 1
+        while i < segments {
+            if count == 0 {
+                let cos_ti = std.f64.cos(i.to_f64() * theta_per_segment)
+                let sin_ti = std.f64.sin(i.to_f64() * theta_per_segment)
+                rx = -rel_cx * cos_ti + rel_cy * sin_ti
+                ry = -rel_cx * sin_ti - rel_cy * cos_ti
+                count = n_arc_correction
+            } else {
+                count = count - 1
+                let r_axisi = rx * sin_t + ry * cos_t
+                rx = rx * cos_t - ry * sin_t
+                ry = r_axisi
+            }
+            let ax = cx + rx
+            let ay = cy + ry
+            az = az + z_per_segment
+            ae = ae + extruder_per_segment
+            let tx = ax
+            let ty = ay
+            let tz = az
+            let te = ae
+            if p.global_rel {
+                tx = ax - prev[0]
+                ty = ay - prev[1]
+                tz = az - prev[2]
+                te = ae - prev[3]
+            } else if p.e_rel {
+                te = ae - prev[3]
+            }
+            p.start_pos = p.end_pos.clone()
+            p.process_G1_arc_segment(tx, ty, tz, te, z_per_segment != 0.0, i == 1 && has_feed, feed_mmmin, has_e, area)
+            prev[0] = ax
+            prev[1] = ay
+            prev[2] = az
+            prev[3] = ae
+            i = i + 1
+        }
+        let tx = ex
+        let ty = ey
+        let tz = ez
+        let te = end_pos[3]
+        if p.global_rel {
+            tx = ex - prev[0]
+            ty = ey - prev[1]
+            tz = ez - prev[2]
+            te = end_pos[3] - prev[3]
+        } else if p.e_rel {
+            te = end_pos[3] - prev[3]
+        }
+        p.start_pos = p.end_pos.clone()
+        p.process_G1_arc_segment(tx, ty, tz, te, dz != 0.0, segments == 1 && has_feed, feed_mmmin, has_e, area)
+    }
+}
+
+fn Processor.process_G92(mut p: Processor, line: ProcLine) {
+    let scale = if p.units_inches { PROC_INCHES_TO_MM } else { 1.0 }
+    let any_found = false
+    if line.has_x {
+        p.origin[0] = p.end_pos[0] - line.x * scale
+        any_found = true
+    }
+    if line.has_y {
+        p.origin[1] = p.end_pos[1] - line.y * scale
+        any_found = true
+    }
+    if line.has_z {
+        p.origin[2] = p.end_pos[2] - line.z * scale
+        any_found = true
+        if p.belt_tilt_angle != 0.0 { p.belt_z_origin = p.origin[2] }
+    }
+    if line.has_e {
+        p.end_pos[3] = line.e * scale
+        any_found = true
+    }
+    if !any_found && !line.has_unknown {
+        p.origin[0] = p.end_pos[0]
+        p.origin[1] = p.end_pos[1]
+        p.origin[2] = p.end_pos[2]
+        p.origin[3] = p.end_pos[3]
+    }
+}
+
+fn p_g28_homed_axes(raw: str) -> Vec<bool> {
+    let hx = false
+    let hy = false
+    let hz = false
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if b == 88u8 && (i == 0 || p_is_word_end_byte(std.text.byte(raw, i - 1u64))) { hx = true }
+        if b == 89u8 && (i == 0 || p_is_word_end_byte(std.text.byte(raw, i - 1u64))) { hy = true }
+        if b == 90u8 && (i == 0 || p_is_word_end_byte(std.text.byte(raw, i - 1u64))) { hz = true }
+        i = i + 1
+    }
+    [hx, hy, hz]
+}
+
+fn Processor.process_G28(mut p: Processor, raw: str) {
+    let homed = p_g28_homed_axes(raw)
+    let found = homed[0] || homed[1] || homed[2]
+    let hx = if found { homed[0] } else { true }
+    let hy = if found { homed[1] } else { true }
+    let hz = if found { homed[2] } else { true }
+    let line = ProcLine {}
+    if hx { line.has_x = true; line.x = 0.0 }
+    if hy { line.has_y = true; line.y = 0.0 }
+    if hz { line.has_z = true; line.z = 0.0 }
+    p.process_G1(line, true)
+}
+
+fn Processor.process_filament_change(mut p: Processor, id: u64) {
+    let prev_extruder_id = p.extruder_id
+    let prev_filament_id = if prev_extruder_id >= 0 { p.filament_id[prev_extruder_id.to_u64()] } else { -1 }
+    let next_extruder_id: i64 = if id < p.filament_map.len() { p.filament_map[id] } else { 0 }
+    let next_filament_id = id.to_i64()
+    if prev_filament_id == next_filament_id { return }
+    if prev_extruder_id >= 0 && prev_extruder_id.to_u64() < p.last_filament_id.len() {
+        p.last_filament_id[prev_extruder_id.to_u64()] = prev_filament_id
+    }
+    let extra_time = 0.0
+    let filament_changes_delta: u64 = 0
+    let extruder_changes_delta: u64 = 0
+    let load_delta = 0.0
+    let unload_delta = 0.0
+    let tool_delta = 0.0
+    let load_time = p.cfg.machine_load_filament_time
+    let unload_time = p.cfg.machine_unload_filament_time
+    let tool_time = p.cfg.machine_tool_change_time
+    if prev_extruder_id == next_extruder_id {
+        // same extruder: unload + load
+        p.flush_all_caches()
+        p.filament_id[next_extruder_id.to_u64()] = next_filament_id
+        filament_changes_delta = 1
+        extra_time = extra_time + unload_time
+        unload_delta = unload_delta + unload_time
+        extra_time = extra_time + load_time
+        load_delta = load_delta + load_time
+    } else {
+        if prev_extruder_id == -1 {
+            p.extruder_id = next_extruder_id
+            p.filament_id[next_extruder_id.to_u64()] = next_filament_id
+            extra_time = extra_time + load_time
+            load_delta = load_delta + load_time
+        } else {
+            p.flush_all_caches()
+            p.extruder_id = next_extruder_id
+            let last = p.last_filament_id[next_extruder_id.to_u64()]
+            if last == -1 {
+                p.filament_id[next_extruder_id.to_u64()] = next_filament_id
+                extra_time = extra_time + load_time
+                load_delta = load_delta + load_time
+            } else if last != next_filament_id {
+                p.filament_id[next_extruder_id.to_u64()] = next_filament_id
+                filament_changes_delta = 1
+                extra_time = extra_time + unload_time
+                unload_delta = unload_delta + unload_time
+                extra_time = extra_time + load_time
+                load_delta = load_delta + load_time
+            }
+            extruder_changes_delta = 1
+            extra_time = extra_time + tool_time
+            tool_delta = tool_delta + tool_time
+        }
+    }
+    if filament_changes_delta > 0 || extruder_changes_delta > 0 || load_delta > 0.0 || unload_delta > 0.0 || tool_delta > 0.0 {
+        p.total_filament_changes = p.total_filament_changes + filament_changes_delta
+        p.total_extruder_changes = p.total_extruder_changes + extruder_changes_delta
+        p.total_filament_load_time = p.total_filament_load_time + load_delta
+        p.total_filament_unload_time = p.total_filament_unload_time + unload_delta
+        if load_delta > 0.0 && next_filament_id >= 0 && next_filament_id.to_u64() < p.load_time_per_filament.len() {
+            p.load_time_per_filament[next_filament_id.to_u64()] = p.load_time_per_filament[next_filament_id.to_u64()] + load_delta
+        }
+        if unload_delta > 0.0 && prev_filament_id >= 0 && prev_filament_id.to_u64() < p.unload_time_per_filament.len() {
+            p.unload_time_per_filament[prev_filament_id.to_u64()] = p.unload_time_per_filament[prev_filament_id.to_u64()] + unload_delta
+        }
+        p.total_tool_change_time = p.total_tool_change_time + tool_delta
+    }
+    if next_filament_id >= 0 && next_filament_id.to_u64() < p.extruder_colors.len() {
+        p.cp_color_current = p.extruder_colors[next_filament_id.to_u64()]
+    }
+    p.store_move_vertex(PM_TOOL_CHANGE, false, 0.0)
+    if next_extruder_id >= 0 && next_extruder_id.to_u64() < p.remaining_volume.len() {
+        let nv = p_vec_at(p.cfg.nozzle_volume, next_extruder_id.to_u64())
+        p.remaining_volume[next_extruder_id.to_u64()] = if nv > 0.0 { nv } else { 0.0 }
+    }
+}
+
+fn Processor.process_T(mut p: Processor, cmd: str) {
+    if cmd.len() <= 1 { return }
+    let digits = cmd[1..].clone()
+    let parsed = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } => return, _ => return }
+    let eid = parsed
+    if eid > 254 {
+        if p.flavor is .MarlinLegacy || p.flavor is .MarlinFirmware {
+            if eid == 1000 || eid == 1100 || eid == 255 || eid == 1001 || eid == 65279 || eid == 65535 { return }
+        }
+        return
+    }
+    p.selected_tool = eid.to_i64()
+    if eid >= p.filaments_count { return }
+    p.process_filament_change(eid)
+}
+
+fn Processor.tag_role(p: Processor) -> str {
+    if p.is_bbl { " FEATURE: " } else { "TYPE:" }
+}
+
+fn Processor.tag_wipe_start(p: Processor) -> str {
+    if p.is_bbl { " WIPE_START" } else { "WIPE_START" }
+}
+
+fn Processor.tag_wipe_end(p: Processor) -> str {
+    if p.is_bbl { " WIPE_END" } else { "WIPE_END" }
+}
+
+fn Processor.tag_height(p: Processor) -> str {
+    if p.is_bbl { " LAYER_HEIGHT: " } else { "HEIGHT:" }
+}
+
+fn Processor.tag_width(p: Processor) -> str {
+    if p.is_bbl { " LINE_WIDTH: " } else { "WIDTH:" }
+}
+
+fn Processor.tag_layer_change(p: Processor) -> str {
+    if p.is_bbl { " CHANGE_LAYER" } else { "LAYER_CHANGE" }
+}
+
+fn Processor.tag_color_change(p: Processor) -> str {
+    if p.is_bbl { " COLOR_CHANGE" } else { "COLOR_CHANGE" }
+}
+
+fn Processor.tag_pause_print(p: Processor) -> str {
+    if p.is_bbl { " PAUSE_PRINTING" } else { "PAUSE_PRINT" }
+}
+
+fn Processor.tag_custom_code(p: Processor) -> str {
+    if p.is_bbl { " CUSTOM_GCODE" } else { "CUSTOM_GCODE" }
+}
+
+fn Processor.tag_overhang(p: Processor) -> str {
+    if p.is_bbl { " OVERHANG: " } else { "OVERHANG:" }
+}
+
+fn Processor.tag_overhang_z(p: Processor) -> str {
+    if p.is_bbl { " OVERHANG_Z_DISTANCE: " } else { "OVERHANG_Z_DISTANCE:" }
+}
+
+fn p_parse_object_label_id(comment: str) -> i64 {
+    // "; printing object <name> id:<n> copy <m>" or "; start printing object, unique label id: <n>"
+    match p_rfind(comment, "id:") {
+        .None => -1,
+        .Some(pos) => {
+            let (v, _, ok) = p_parse_number_at(comment, pos + 3u64)
+            if ok { v.to_i64() } else { -1 }
+        }
+    }
+}
+
+fn p_parse_object_name(comment: str) -> str {
+    // " printing object <name> id:<n> copy <m>"
+    let prefix = " printing object "
+    if !std.text.starts_with(comment, prefix) { return "" }
+    let rest = comment[prefix.len()..].clone()
+    match p_find(rest, " id:") {
+        .None => rest.trim().clone(),
+        .Some(pos) => rest[0..pos].trim().clone(),
+    }
+}
+
+fn p_parse_object_copy(comment: str) -> i64 {
+    match p_find(comment, " copy ") {
+        .None => -1,
+        .Some(pos) => {
+            let (v, _, ok) = p_parse_number_at(comment, pos + 6u64)
+            if ok { v.to_i64() } else { -1 }
+        }
+    }
+}
+
+fn p_parse_z_height(comment: str) -> f64 {
+    match p_find(comment, ":") {
+        .None => 0.0,
+        .Some(pos) => {
+            let (v, _, ok) = p_parse_number_at(comment, pos + 1u64)
+            if ok { v } else { 0.0 }
+        }
+    }
+}
+
+fn Processor.process_tags(mut p: Processor, comment: str) {
+    if std.text.starts_with(comment, p.tag_role()) {
+        let role = p_role_from_name(comment[p.tag_role().len()..].clone())
+        p.set_role(role)
+        if !p_role_measures_overhang(role) { p.overhang_percentage = 0.0 }
+        if role == PR_EXTERNAL_PERIMETER && !p.seams_active {
+            p.seams_active = true
+            p.seams_has_first = false
+        }
+        p.processing_start_custom = role == PR_CUSTOM && p.g1_line_id == 0
+        return
+    }
+    if std.text.starts_with(comment, " start printing object") || std.text.starts_with(comment, " printing object") {
+        let oid = p_parse_object_label_id(comment)
+        p.object_label_id = oid
+        let name = p_parse_object_name(comment)
+        let copy = p_parse_object_copy(comment)
+        if oid >= 0 { p.register_object_label(oid, name, copy) }
+        return
+    }
+    if std.text.starts_with(comment, " stop printing object") {
+        p.object_label_id = -1
+        return
+    }
+    if std.text.starts_with(comment, " Z_HEIGHT:") {
+        p.print_z = p_parse_z_height(comment)
+        return
+    }
+    if p.cfg.belt_printer && std.text.starts_with(comment, "Z:") {
+        p.print_z = p_parse_z_height(comment)
+        return
+    }
+    if std.text.starts_with(comment, " CONFIG_BLOCK_START") {
+        p.in_config_block = true
+        return
+    }
+    if std.text.starts_with(comment, " CONFIG_BLOCK_END") {
+        p.in_config_block = false
+        return
+    }
+    if !p.in_config_block && std.text.starts_with(comment, " belt_slice_rotation_angle = ") {
+        let (v, _, ok) = p_parse_number_at(comment, 29u64)
+        if ok { p.belt_tilt_angle = std.f64.abs(v) }
+        return
+    }
+    if std.text.starts_with(comment, p.tag_wipe_start()) {
+        p.wiping = true
+        return
+    }
+    if std.text.starts_with(comment, p.tag_wipe_end()) {
+        p.wiping = false
+        return
+    }
+    if std.text.starts_with(comment, " WIPE_TOWER_START") {
+        p.wipe_tower = true
+        return
+    }
+    if std.text.starts_with(comment, " WIPE_TOWER_END") {
+        p.wipe_tower = false
+        p.flush_wipe_cache()
+        return
+    }
+    if std.text.starts_with(comment, " SKIPPABLE_START") {
+        return
+    }
+    if std.text.starts_with(comment, " SKIPPABLE_END") {
+        return
+    }
+    if std.text.starts_with(comment, " SKIPTYPE: ") {
+        return
+    }
+    if std.text.starts_with(comment, " FLUSH_START") {
+        p.flushing = true
+        return
+    }
+    if std.text.starts_with(comment, " FLUSH_END") {
+        p.flushing = false
+        return
+    }
+    if std.text.starts_with(comment, " VFLUSH_START") {
+        p.virtual_flushing = true
+        p.flushing = true
+        return
+    }
+    if std.text.starts_with(comment, " VFLUSH_END") {
+        p.virtual_flushing = false
+        p.flushing = false
+        return
+    }
+    if comment == " MACHINE_END_GCODE_START" {
+        p.skip_end_delays = true
+        return
+    }
+    if std.text.starts_with(comment, " EXTERNAL_PURGE") {
+        // find first number with a decimal point
+        let n = comment.len()
+        let i: u64 = 0
+        while i < n {
+            let b = std.text.byte(comment, i)
+            if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+                let (v, end, ok) = p_parse_number_at(comment, i)
+                if ok && end > i {
+                    let fid = p.get_filament_id()
+                    let dia = p.filament_diameter_at(fid)
+                    let area = PI * (0.5 * dia) * (0.5 * dia)
+                    let vol = area * v
+                    if fid >= 0 && fid.to_u64() < p.flush_per_filament.len() {
+                        p.flush_per_filament[fid.to_u64()] = p.flush_per_filament[fid.to_u64()] + vol
+                    }
+                    p.flush_volume = p.flush_volume + vol
+                    break
+                }
+            }
+            i = i + 1
+        }
+        return
+    }
+    if std.text.starts_with(comment, p.tag_height()) {
+        let (v, _, ok) = p_parse_number_at(comment, p.tag_height().len())
+        if ok { p.forced_height = p_f32(v) }
+        return
+    }
+    if std.text.starts_with(comment, p.tag_width()) {
+        let (v, _, ok) = p_parse_number_at(comment, p.tag_width().len())
+        if ok { p.forced_width = p_f32(v) }
+        return
+    }
+    if std.text.starts_with(comment, p.tag_overhang_z()) {
+        let (v, _, ok) = p_parse_number_at(comment, p.tag_overhang_z().len())
+        if ok && std.f64.is_finite(v) && v >= 0.0 {
+            p.overhang_z_distance = p_f32(v)
+        } else {
+            p.overhang_z_distance = 0.0
+        }
+        return
+    }
+    if std.text.starts_with(comment, p.tag_overhang()) {
+        let (v, _, ok) = p_parse_number_at(comment, p.tag_overhang().len())
+        if ok && std.f64.is_finite(v) {
+            p.overhang_percentage = std.f64.clamp(v, 0.0, PROC_MAX_OVERHANG_PERCENTAGE)
+            p.has_overhang_metadata = true
+        } else {
+            p.overhang_percentage = 0.0
+        }
+        return
+    }
+    if std.text.starts_with(comment, " OVERHANG_ARC: ") || std.text.starts_with(comment, " OVERHANG_LINE: ") ||
+        std.text.starts_with(comment, "OVERHANG_ARC:") || std.text.starts_with(comment, "OVERHANG_LINE:") ||
+        std.text.starts_with(comment, " OVERHANG_ARC_APPLY") || std.text.starts_with(comment, " OVERHANG_LINE_APPLY") ||
+        std.text.starts_with(comment, "OVERHANG_ARC_APPLY") || std.text.starts_with(comment, "OVERHANG_LINE_APPLY") {
+        return
+    }
+    if std.text.starts_with(comment, p.tag_color_change()) {
+        let fid = p.get_filament_id()
+        let color = p_color_change_color(comment)
+        let mut_fid: u8 = 0u8
+        let change_fid = mut_fid
+        // parse ",T<n>" token
+        match p_find(comment, "T") {
+            .None => {}
+            .Some(pos) => {
+                if pos > 0 && std.text.byte(comment, pos - 1u64) == 44u8 {
+                    let (v, _, ok) = p_parse_number_at(comment, pos + 1u64)
+                    if ok && v >= 0.0 && v <= 255.0 { change_fid = v.to_u8() }
+                }
+            }
+        }
+        if change_fid.to_u64() < p.extruder_colors.len() {
+            p.extruder_colors[change_fid.to_u64()] = (p.extruder_colors.len().to_u8()) + p.cp_color_counter.to_u8()
+        }
+        p.cp_color_counter = p.cp_color_counter + 1
+        if p.cp_color_counter == 255 { p.cp_color_counter = 0 }
+        if fid == change_fid.to_i64() {
+            p.cp_color_current = p.extruder_colors[change_fid.to_u64()]
+            p.store_move_vertex(PM_COLOR_CHANGE, false, 0.0)
+            let item = ProcCustomGCode {}
+            item.print_z = p.end_pos[2]
+            item.kind = CG_COLOR_CHANGE
+            item.extruder = change_fid.to_u32() + 1u32
+            item.color = color
+            p.custom_gcodes.push(item)
+            p.flush_role_cache()
+        }
+        return
+    }
+    if comment == p.tag_pause_print() {
+        p.store_move_vertex(PM_PAUSE_PRINT, false, 0.0)
+        let item = ProcCustomGCode {}
+        item.print_z = p.end_pos[2]
+        item.kind = CG_PAUSE_PRINT
+        item.extruder = p.get_filament_id().to_u32() + 1u32
+        p.custom_gcodes.push(item)
+        return
+    }
+    if comment == p.tag_custom_code() {
+        p.store_move_vertex(PM_CUSTOM_GCODE, false, 0.0)
+        let item = ProcCustomGCode {}
+        item.print_z = p.end_pos[2]
+        item.kind = CG_CUSTOM
+        item.extruder = p.get_filament_id().to_u32() + 1u32
+        p.custom_gcodes.push(item)
+        return
+    }
+    if comment == " OUTER_OVERHANG_WALL" {
+        p.outer_overhang_pending = true
+        return
+    }
+    if comment == p.tag_layer_change() {
+        p.layer_id = p.layer_id + 1
+        return
+    }
+}
+
+fn p_color_change_color(comment: str) -> str {
+    // "COLOR_CHANGE,T0,#FF0000" or " COLOR_CHANGE,T0,#FF0000"
+    let n = comment.len()
+    let i: u64 = 0
+    let commas: u64 = 0
+    let start: u64 = 0
+    while i <= n {
+        if i == n || std.text.byte(comment, i) == 44u8 {
+            commas = commas + 1
+            if commas == 3 {
+                let tok = comment[start..i].trim().clone()
+                if tok.len() == 7 && std.text.byte(tok, 0) == 35u8 { return tok }
+                return ""
+            }
+            start = i + 1u64
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn p_ascii_ieq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn p_ascii_istarts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    p_ascii_ieq(s[0..prefix.len()].clone(), prefix)
+}
+
+fn p_find_key_value(raw: str, key: str) -> Option<str> {
+    // Klipper "KEY=value" parameter (case-insensitive key), cut at the first ';'.
+    let n = raw.len()
+    let end = match p_find(raw, ";") {
+        .None => n,
+        .Some(pos) => pos,
+    }
+    let i: u64 = 0
+    while i + key.len() <= end {
+        let at_start = i == 0 || p_is_word_end_byte(std.text.byte(raw, i - 1u64))
+        if at_start && p_ascii_ieq(raw[i..(i + key.len())].clone(), key) {
+            let mut_j = i + key.len()
+            let j = mut_j
+            while j < end && (std.text.byte(raw, j) == 32u8 || std.text.byte(raw, j) == 9u8) { j = j + 1 }
+            if j < end && std.text.byte(raw, j) == 61u8 {
+                let vs = j + 1u64
+                let mut_ve = vs
+                let ve = mut_ve
+                while ve < end && !p_is_word_end_byte(std.text.byte(raw, ve)) { ve = ve + 1 }
+                return .Some(raw[vs..ve].clone())
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn Processor.process_command(mut p: Processor, raw: str, cmd: str, line: ProcLine) {
+    if p.flavor is .Klipper {
+        if p_ascii_ieq(cmd, "SET_VELOCITY_LIMIT") {
+            match p_find_key_value(raw, "ACCEL") {
+                .None => {}
+                .Some(v) => {
+                    match p_parse_f64(v) {
+                        .None => {}
+                        .Some(x) => if x > 0.0 { p.acceleration = x; p.travel_acceleration = x },
+                    }
+                }
+            }
+            match p_find_key_value(raw, "VELOCITY") {
+                .None => {}
+                .Some(v) => {
+                    match p_parse_f64(v) {
+                        .None => {}
+                        .Some(x) => if x > 0.0 { p.spd_x = x; p.spd_y = x },
+                    }
+                }
+            }
+            match p_find_key_value(raw, "SQUARE_CORNER_VELOCITY") {
+                .None => {}
+                .Some(v) => {
+                    match p_parse_f64(v) {
+                        .None => {}
+                        .Some(x) => if x >= 0.0 { p.jerk_x = x; p.jerk_y = x },
+                    }
+                }
+            }
+            return
+        }
+        if p_ascii_ieq(cmd, "SET_PRESSURE_ADVANCE") {
+            match p_find_key_value(raw, "ADVANCE") {
+                .None => {}
+                .Some(v) => {
+                    match p_parse_f64(v) {
+                        .None => {}
+                        .Some(x) => p.pressure_advance = std.f64.max(0.0, x),
+                    }
+                }
+            }
+            return
+        }
+        if p_ascii_ieq(cmd, "SAVE_GCODE_STATE") || p_ascii_ieq(cmd, "RESTORE_GCODE_STATE") {
+            return
+        }
+    }
+    if cmd.len() == 0 { return }
+    let c0 = std.text.byte(cmd, 0)
+    if c0 == 84u8 || c0 == 116u8 {
+        p.process_T(cmd)
+        return
+    }
+    if cmd == "G0" || cmd == "G1" {
+        p.process_G1(line, true)
+    } else if cmd == "G2" {
+        p.process_G2_G3(line, true)
+    } else if cmd == "G3" {
+        p.process_G2_G3(line, false)
+    } else if cmd == "G4" {
+        // the timer adds the dwell
+    } else if cmd == "G10" {
+        if p.flavor is .RepRapFirmware && (p_has_word(raw, 80u8) || p_has_word(raw, 82u8) || p_has_word(raw, 83u8) || p_has_word(raw, 76u8) || line.has_x || line.has_y || line.has_z) {
+            let (sv, hs) = p_word_value(raw, 83u8)
+            if hs {
+                let (tv, ht) = p_word_value(raw, 80u8)
+                let fid = if ht { tv.to_i64() } else { p.get_filament_id() }
+                if fid >= 0 && fid.to_u64() < p.extruder_temps.len() {
+                    p.extruder_temps[fid.to_u64()] = std.f64.max(sv, 0.0)
+                }
+            }
+            return
+        }
+        let fid = p.get_filament_id()
+        let idx = if fid >= 0 { fid.to_u64() } else { 0u64 }
+        let g10 = ProcLine {}
+        g10.has_e = true
+        g10.e = -p_vec_at(p.cfg.retraction_length, idx)
+        g10.has_f = true
+        g10.f = p_vec_at(p.cfg.retraction_speed, idx) * 60.0
+        let feedrate = p.feedrate
+        p.g1_line_id = p.g1_line_id - 1
+        p.process_G1(g10, true)
+        p.feedrate = feedrate
+    } else if cmd == "G11" {
+        let fid = p.get_filament_id()
+        let idx = if fid >= 0 { fid.to_u64() } else { 0u64 }
+        let g11 = ProcLine {}
+        g11.has_e = true
+        g11.e = p_vec_at(p.cfg.retraction_length, idx) + p_vec_at(p.cfg.retract_restart_extra, idx)
+        g11.has_f = true
+        g11.f = p_vec_at(p.cfg.deretraction_speed, idx) * 60.0
+        let feedrate = p.feedrate
+        p.g1_line_id = p.g1_line_id - 1
+        p.process_G1(g11, true)
+        p.feedrate = feedrate
+    } else if cmd == "G20" {
+        p.units_inches = true
+    } else if cmd == "G21" {
+        p.units_inches = false
+    } else if cmd == "G22" {
+        p.store_move_vertex(PM_RETRACT, false, 0.0)
+    } else if cmd == "G23" {
+        p.store_move_vertex(PM_UNRETRACT, false, 0.0)
+    } else if cmd == "G28" {
+        p.process_G28(raw)
+    } else if cmd == "G29" {
+        // the timer adds the bed-leveling delay
+    } else if cmd == "G90" {
+        p.global_rel = false
+    } else if cmd == "G91" {
+        p.global_rel = true
+    } else if cmd == "G92" {
+        p.process_G92(line)
+    } else if cmd == "M1" {
+        // sleep/conditional stop: no time
+    } else if cmd == "M82" {
+        p.e_rel = false
+    } else if cmd == "M83" {
+        p.e_rel = true
+    } else if cmd == "M104" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hs { p.set_nozzle_temp(raw, sv) }
+    } else if cmd == "VM104" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hs { p.set_nozzle_temp(raw, sv) }
+    } else if cmd == "M106" {
+        let has_p = p_has_word(raw, 80u8)
+        if !has_p || line.p == 1.0 {
+            let (sv, hs) = p_word_value(raw, 83u8)
+            if hs {
+                p.fan_speed = p_f32(p_f32(100.0 / 255.0) * sv)
+            } else {
+                p.fan_speed = 100.0
+            }
+        }
+    } else if cmd == "M107" {
+        p.fan_speed = 0.0
+    } else if cmd == "M108" {
+        if p.flavor is .Sailfish {
+            match p_find(raw, "T") {
+                .None => {}
+                .Some(pos) => p.process_T(raw[pos..].clone()),
+            }
+        }
+    } else if cmd == "M109" {
+        let (rv, hr) = p_word_value(raw, 82u8)
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hr { p.set_nozzle_temp(raw, rv) } else if hs { p.set_nozzle_temp(raw, sv) }
+    } else if cmd == "VM109" {
+        let (rv, hr) = p_word_value(raw, 82u8)
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hr { p.set_nozzle_temp(raw, rv) } else if hs { p.set_nozzle_temp(raw, sv) }
+    } else if cmd == "M132" {
+        if line.has_x { p.origin[0] = 0.0 }
+        if line.has_y { p.origin[1] = 0.0 }
+        if line.has_z { p.origin[2] = 0.0 }
+        if line.has_e { p.origin[3] = 0.0 }
+    } else if cmd == "M135" {
+        if p.flavor is .MakerWare {
+            match p_find(raw, "T") {
+                .None => {}
+                .Some(pos) => p.process_T(raw[pos..].clone()),
+            }
+        }
+    } else if cmd == "M140" || cmd == "M190" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hs {
+            let t = sv.to_i64()
+            if t > p.highest_bed_temp { p.highest_bed_temp = t }
+        }
+    } else if cmd == "M191" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hs && sv > 40.0 { p.timer.simulate_st_synchronize(720.0, TIMER_MOVE_NOOP) }
+    } else if cmd == "M201" {
+        let factor = if p.flavor is .RepRapSprinter || p.flavor is .RepRapFirmware { 1.0 } else if p.units_inches { PROC_INCHES_TO_MM } else { 1.0 }
+        if line.has_x { p.acc_x = p_f32(line.x * factor) }
+        if line.has_y { p.acc_y = p_f32(line.y * factor) }
+        if line.has_z { p.acc_z = p_f32(line.z * factor) }
+        if line.has_e { p.acc_e = p_f32(line.e * factor) }
+    } else if cmd == "M203" {
+        if !(p.flavor is .Repetier) {
+            let factor = if p.flavor is .MarlinLegacy || p.flavor is .MarlinFirmware || p.flavor is .Smoothie || p.flavor is .Klipper { 1.0 } else { PROC_MMMIN_TO_MMSEC }
+            if line.has_x { p.spd_x = p_f32(line.x * factor) }
+            if line.has_y { p.spd_y = p_f32(line.y * factor) }
+            if line.has_z { p.spd_z = p_f32(line.z * factor) }
+            if line.has_e { p.spd_e = p_f32(line.e * factor) }
+        }
+    } else if cmd == "M204" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        let (tv, ht) = p_word_value(raw, 84u8)
+        let (pv, hp) = p_word_value(raw, 80u8)
+        let (rv, hr) = p_word_value(raw, 82u8)
+        if p.flavor is .Klipper {
+            if hs {
+                if sv > 0.0 { p.acceleration = sv; p.travel_acceleration = sv }
+            } else if hp && ht {
+                let v = std.f64.min(pv, tv)
+                if v > 0.0 { p.acceleration = v; p.travel_acceleration = v }
+            }
+            return
+        }
+        if hs {
+            p.set_acceleration(sv)
+            p.set_travel_acceleration(sv)
+            if ht { p.set_retract_acceleration(tv) }
+        } else {
+            if hp { p.set_acceleration(pv) }
+            if hr { p.set_retract_acceleration(rv) }
+            if ht { p.set_travel_acceleration(tv) }
+        }
+    } else if cmd == "M205" {
+        if line.has_x {
+            p.jerk_x = line.x
+            p.jerk_y = line.x
+        }
+        if line.has_y { p.jerk_y = line.y }
+        if line.has_z { p.jerk_z = line.z }
+        if line.has_e { p.jerk_e = line.e }
+        let (sv, hs) = p_word_value(raw, 83u8)
+        if hs { p.min_ext = sv }
+        let (tv, ht) = p_word_value(raw, 84u8)
+        if ht { p.min_trav = tv }
+        let (jv, hj) = p_word_value(raw, 74u8)
+        if hj { p.jd = jv }
+    } else if cmd == "M221" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        let (tv, ht) = p_word_value(raw, 84u8)
+        if hs && !ht {
+            p.extrude_factor = p_f32(p_f32(sv) * 0.01)
+        }
+    } else if cmd == "M400" {
+        // the timer adds the dwell (M400 S/P)
+    } else if cmd == "M401" {
+        // Repetier only: ignored
+    } else if cmd == "M402" {
+        // Repetier only: ignored
+    } else if cmd == "M566" {
+        if line.has_x { p.jerk_x = p_f32(line.x * PROC_MMMIN_TO_MMSEC) }
+        if line.has_y { p.jerk_y = p_f32(line.y * PROC_MMMIN_TO_MMSEC) }
+        if line.has_z { p.jerk_z = p_f32(line.z * PROC_MMMIN_TO_MMSEC) }
+        if line.has_e { p.jerk_e = p_f32(line.e * PROC_MMMIN_TO_MMSEC) }
+    } else if cmd == "M702" {
+        if p_has_word(raw, 67u8) {
+            let fid = p.get_filament_id()
+            let unload_time = p.cfg.machine_unload_filament_time
+            if fid >= 0 && fid.to_u64() < p.unload_time_per_filament.len() {
+                p.unload_time_per_filament[fid.to_u64()] = p.unload_time_per_filament[fid.to_u64()] + unload_time
+            }
+            p.timer.simulate_st_synchronize(unload_time, TIMER_MOVE_NOOP)
+        }
+    } else if cmd == "M1020" {
+        // "M1020 T<n>" or "M1020 <n>"
+        let (v, _, ok) = p_parse_number_at(raw, 5u64)
+        if ok {
+            let eid = v.to_i64()
+            if eid >= 0 && eid <= 254 && eid.to_u64() < p.filaments_count {
+                p.process_filament_change(eid.to_u64())
+            }
+        }
+    } else if cmd == "M900" {
+        let (kv, hk) = p_word_value(raw, 75u8)
+        let v = if hk { kv } else { p.pressure_advance }
+        p.pressure_advance = std.f64.max(0.0, v)
+    } else if cmd == "M572" {
+        let (sv, hs) = p_word_value(raw, 83u8)
+        let v = if hs { sv } else { p.pressure_advance }
+        p.pressure_advance = std.f64.max(0.0, v)
+    } else if cmd == "SYNC" {
+        let (tv, ht) = p_word_value(raw, 84u8)
+        if ht { p.timer.simulate_st_synchronize(tv, TIMER_MOVE_NOOP) }
+    } else if cmd == "VG1" {
+        p.process_VG1(line)
+    } else if cmd == "M622" {
+        let (jv, hj) = p_word_value(raw, 74u8)
+        if hj {
+            if std.f64.round(jv).to_i64() == 1 && !p.measure_g29 {
+                p.measure_g29 = true
+            }
+        }
+    } else if cmd == "M623" {
+        if p.measure_g29 { p.measure_g29 = false }
+    } else if cmd == "M6211" {
+        // Elegoo specific; ignored
+    }
+}
+
+fn Processor.process_VG1(mut p: Processor, line: ProcLine) {
+    // Bambu virtual G1: a move that is not stored as a vertex but contributes time.
+    let fid = p.get_filament_id()
+    let dia = p.filament_diameter_at(fid)
+    let area = PI * (0.5 * dia) * (0.5 * dia)
+    let scale = if p.units_inches { PROC_INCHES_TO_MM } else { 1.0 }
+    let end_pos = p.start_pos.clone()
+    if line.has_x {
+        let ret = line.x * scale
+        end_pos[0] = if p.global_rel { p.start_pos[0] + ret } else { p.origin[0] + ret }
+    }
+    if line.has_y {
+        let ret = line.y * scale
+        end_pos[1] = if p.global_rel { p.start_pos[1] + ret } else { p.origin[1] + ret }
+    }
+    if line.has_z {
+        let ret = line.z * scale
+        end_pos[2] = if p.global_rel { p.start_pos[2] + ret } else { p.origin[2] + ret }
+    }
+    if line.has_e {
+        let is_rel = p.global_rel || p.e_rel
+        let ret = line.e * scale
+        end_pos[3] = if is_rel { p.start_pos[3] + ret } else { p.origin[3] + ret }
+    }
+    let dx = end_pos[0] - p.start_pos[0]
+    let dy = end_pos[1] - p.start_pos[1]
+    let dz = end_pos[2] - p.start_pos[2]
+    let de = end_pos[3] - p.start_pos[3]
+    let max_abs = std.f64.max(std.f64.max(std.f64.abs(dx), std.f64.abs(dy)), std.f64.max(std.f64.abs(dz), std.f64.abs(de)))
+    if max_abs == 0.0 { return }
+    let mtype: u32 = if p.wiping {
+        PM_WIPE
+    } else if de < 0.0 {
+        if dx != 0.0 || dy != 0.0 || dz != 0.0 { PM_TRAVEL } else { PM_RETRACT }
+    } else if de > 0.0 {
+        if dx == 0.0 && dy == 0.0 {
+            if dz != 0.0 { PM_TRAVEL } else { PM_UNRETRACT }
+        } else {
+            PM_EXTRUDE
+        }
+    } else if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+        PM_TRAVEL
+    } else {
+        PM_NOOP
+    }
+    if mtype == PM_UNRETRACT && p.virtual_flushing {
+        let vol = area * de
+        let last_fid = p.get_last_filament_id()
+        if fid >= 0 && fid.to_u64() < p.remaining_volume.len() {
+            let ui = fid.to_u64()
+            if p.remaining_volume[ui] > vol {
+                if last_fid >= 0 && last_fid.to_u64() < p.flush_per_filament.len() {
+                    p.flush_per_filament[last_fid.to_u64()] = p.flush_per_filament[last_fid.to_u64()] + vol
+                }
+                p.remaining_volume[ui] = p.remaining_volume[ui] - vol
+            } else {
+                let rem = p.remaining_volume[ui]
+                if last_fid >= 0 && last_fid.to_u64() < p.flush_per_filament.len() {
+                    p.flush_per_filament[last_fid.to_u64()] = p.flush_per_filament[last_fid.to_u64()] + rem
+                }
+                if ui < p.flush_per_filament.len() {
+                    p.flush_per_filament[ui] = p.flush_per_filament[ui] + (vol - rem)
+                }
+                p.remaining_volume[ui] = 0.0
+            }
+            p.flush_volume = p.flush_volume + vol
+        }
+    }
+    p.end_pos = end_pos
+    p.travel_dist = p_f32(std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+    // VG1 has no move vertex of its own: the timer's block id stays on the next stored move.
+    p.timer.process_G1_axes(line.has_x, line.x, line.has_y, line.y, line.has_z, line.z, line.has_e, line.e, line.has_f, line.f)
+}
+
+fn Processor.process_line(mut p: Processor, raw: str) {
+    p.line_id = p.line_id + 1
+    p.start_pos = p.end_pos.clone()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if !p_is_ws_byte(b) { break }
+        i = i + 1
+    }
+    let cs = i
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if p_is_word_end_byte(b) { break }
+        i = i + 1
+    }
+    let cmd = raw[cs..i].clone()
+    let line = ProcLine {}
+    let j = i
+    while j < n {
+        let b = std.text.byte(raw, j)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if p_is_ws_byte(b) {
+            j = j + 1
+            continue
+        }
+        let ch = b
+        let (v, end, ok) = p_parse_number_at(raw, j + 1u64)
+        if ok && (end >= n || p_is_word_end_byte(std.text.byte(raw, end))) {
+            let vf = p_f32(v)
+            if ch == 88u8 {
+                line.has_x = true
+                line.x = vf
+            } else if ch == 89u8 {
+                line.has_y = true
+                line.y = vf
+            } else if ch == 90u8 {
+                line.has_z = true
+                line.z = vf
+            } else if ch == 70u8 {
+                line.has_f = true
+                line.f = vf
+            } else if ch == 73u8 {
+                line.has_i = true
+                line.i = vf
+            } else if ch == 74u8 {
+                line.has_j = true
+                line.j = vf
+            } else if ch == 69u8 {
+                line.has_e = true
+                line.e = vf
+            } else if ch == 80u8 {
+                line.has_p = true
+                line.p = vf
+            } else if ch == 82u8 {
+                line.has_r = true
+                line.r = vf
+            } else if ch >= 65u8 && ch <= 90u8 {
+                line.has_unknown = true
+            }
+            j = end
+            continue
+        }
+        if ch == 82u8 { line.has_r = true }
+        if ch >= 65u8 && ch <= 90u8 { line.has_unknown = true }
+        while j < n {
+            let wb = std.text.byte(raw, j)
+            if p_is_word_end_byte(wb) { break }
+            j = j + 1
+        }
+    }
+    if cmd.len() > 1 {
+        p.process_command(raw, cmd, line)
+    } else {
+        let k: u64 = 0
+        while k < n {
+            let b = std.text.byte(raw, k)
+            if !p_is_ws_byte(b) { break }
+            k = k + 1
+        }
+        if k < n && std.text.byte(raw, k) == 59u8 && n - k > 2 {
+            let comment = raw[k + 1u64..n].clone()
+            if comment.len() > 0 && (std.text.byte(comment, 0) == 86u8 || std.text.byte(comment, 0) == 118u8) {
+                // ";VG1 ..." virtual command
+                let cn = comment.len()
+                let ci: u64 = 0
+                while ci < cn && !p_is_word_end_byte(std.text.byte(comment, ci)) { ci = ci + 1 }
+                let vcmd = comment[0..ci].clone()
+                let vline = ProcLine {}
+                let vj = ci
+                while vj < cn {
+                    let b = std.text.byte(comment, vj)
+                    if b == 13u8 || b == 10u8 { break }
+                    if p_is_ws_byte(b) { vj = vj + 1; continue }
+                    let ch = b
+                    let (v, end, ok) = p_parse_number_at(comment, vj + 1u64)
+                    if ok && (end >= cn || p_is_word_end_byte(std.text.byte(comment, end))) {
+                        let vf = p_f32(v)
+                        if ch == 88u8 { vline.has_x = true; vline.x = vf }
+                        else if ch == 89u8 { vline.has_y = true; vline.y = vf }
+                        else if ch == 90u8 { vline.has_z = true; vline.z = vf }
+                        else if ch == 70u8 { vline.has_f = true; vline.f = vf }
+                        else if ch == 69u8 { vline.has_e = true; vline.e = vf }
+                        vj = end
+                        continue
+                    }
+                    while vj < cn {
+                        let wb = std.text.byte(comment, vj)
+                        if p_is_word_end_byte(wb) { break }
+                        vj = vj + 1
+                    }
+                }
+                p.process_command(comment, vcmd, vline)
+            } else {
+                p.process_tags(comment)
+            }
+        }
+    }
+}
+
+fn p_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+fn Processor.finalize(mut p: Processor) {
+    p.timer.finalize()
+    p.flush_all_caches()
+    p.update_warnings()
+}
+
+fn Processor.update_warnings(mut p: Processor) {
+    // Bed temperature vitrification check
+    let used: Vec<u64> = []
+    let fi: u64 = 0
+    while fi < p.filaments_count {
+        let used_f = p.flush_per_filament.len() > fi && p.flush_per_filament[fi] > 0.0
+        let _ = used_f
+        fi = fi + 1
+    }
+    // used filaments: any filament with volume in any cache or role
+    let total_used: Vec<u64> = []
+    let ti: u64 = 0
+    while ti < p.filaments_count {
+        let has = p.total_volume > 0.0 && p.filaments_count == 1
+        if has { total_used.push(ti) }
+        ti = ti + 1
+    }
+    if p.highest_bed_temp != 0 {
+        let params: Vec<str> = []
+        let i: u64 = 0
+        while i < p.filaments_count {
+            let vt = p_vec_at(p.filament_vitrification_temperature, i)
+            if vt != 0.0 && p.highest_bed_temp.to_f64() >= vt {
+                let s = ""
+                std.text.push_u64(mut s, i)
+                params.push(s)
+            }
+            i = i + 1
+        }
+        if params.len() > 0 {
+            let w = ProcWarning {}
+            w.level = 3
+            w.msg = "BED_TEMP_TOO_HIGH_THAN_FILAMENT"
+            w.error_code = "1000C001"
+            w.params = params
+            p.warnings.push(w)
+        }
+    }
+    // Nozzle HRC check
+    let hrc_params: Vec<str> = []
+    let hi: u64 = 0
+    while hi < p.filaments_count {
+        let filament_hrc = p_vec_at(p.required_nozzle_HRC, hi).to_i64()
+        let ext_id = p_i64_at(p.filament_map, hi)
+        let nozzle_hrc = p.cfg.nozzle_hrc
+        let extruder_hrc = if nozzle_hrc > 0 { nozzle_hrc } else { p_nozzle_hrc_by_type(p_str_at(p.cfg.nozzle_type, if ext_id >= 0 { ext_id.to_u64() } else { 0u64 })) }
+        if extruder_hrc != 0 && extruder_hrc < filament_hrc {
+            let s = ""
+            std.text.push_u64(mut s, hi)
+            hrc_params.push(s)
+        }
+        hi = hi + 1
+    }
+    if hrc_params.len() > 0 {
+        let w = ProcWarning {}
+        w.level = 3
+        w.msg = "NOZZLE_HRC_CHECKER"
+        w.error_code = "1000C002"
+        w.params = hrc_params
+        p.warnings.push(w)
+    }
+    if !p.support_traditional_timelapse {
+        let w = ProcWarning {}
+        w.level = 2
+        w.msg = "NOT_SUPPORT_TRADITIONAL_TIMELAPSE"
+        w.error_code = "10018003"
+        p.warnings.push(w)
+        let w2 = ProcWarning {}
+        w2.level = 3
+        w2.msg = "NOT_SUPPORT_TRADITIONAL_TIMELAPSE"
+        w2.error_code = "1000C003"
+        p.warnings.push(w2)
+    }
+    if p.timelapse_warning_code != 0 {
+        if (p.timelapse_warning_code & 1) != 0 {
+            let w = ProcWarning {}
+            w.level = 1
+            w.msg = "NOT_GENERATE_TIMELAPSE"
+            w.error_code = "10014001"
+            p.warnings.push(w)
+        }
+        if ((p.timelapse_warning_code >> 1) & 1) != 0 {
+            let w = ProcWarning {}
+            w.level = 1
+            w.msg = "NOT_GENERATE_TIMELAPSE"
+            w.error_code = "10014002"
+            p.warnings.push(w)
+        }
+        if ((p.timelapse_warning_code >> 2) & 1) != 0 {
+            let w = ProcWarning {}
+            w.level = 2
+            w.msg = "SMOOTH_TIMELAPSE_WITHOUT_PRIME_TOWER"
+            w.error_code = "10018004"
+            p.warnings.push(w)
+        }
+    }
+}
+
+fn p_nozzle_hrc_by_type(nt: str) -> i64 {
+    let t = nt.trim()
+    if t == "hardened_steel" { return 55 }
+    if t == "stainless_steel" { return 45 }
+    if t == "tungsten_carbide" { return 65 }
+    if t == "brass" { return 0 }
+    if t == "e3d" { return 55 }
+    0
+}
+
+pub fn Processor.build_result_blob(p: Processor) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4096u64 + p.move_count * PROC_MOVE_BYTES)
+    let role_count: u32 = 0
+    let ri: u64 = 0
+    while ri < PROC_ROLE_COUNT {
+        if p.role_used[ri] { role_count = role_count + 1 }
+        ri = ri + 1
+    }
+    let flags: u32 = (if p.has_overhang_metadata { 1u32 } else { 0u32 }) |
+        (if p.spiral_vase_mode { 2u32 } else { 0u32 }) |
+        (if p.label_object_enabled { 4u32 } else { 0u32 }) |
+        (if p.support_traditional_timelapse { 8u32 } else { 0u32 }) |
+        (if p.long_retraction_when_cut { 16u32 } else { 0u32 }) |
+        (if p.toolpath_outside { 32u32 } else { 0u32 }) |
+        (if p.machine_frame_transform_active { 64u32 } else { 0u32 }) |
+        (if p.cfg.ooze_prevention && p.cfg.preheat_time > 0.0 && (!p.cfg.single_extruder_multi_material && p.filaments_count > 1) { 128u32 } else { 0u32 })
+    b.push_u32_le(PROC_STATS_MAGIC)
+    b.push_u32_le(PROC_STATS_VERSION)
+    b.push_u32_le(p.move_count.to_u32())
+    b.push_u32_le(p.filaments_count.to_u32())
+    b.push_u32_le(role_count)
+    b.push_u32_le(p.custom_gcodes.len().to_u32())
+    b.push_u32_le(p.warnings.len().to_u32())
+    b.push_u32_le(p.object_masses.len().to_u32())
+    b.push_u32_le(flags)
+    b.push_u32_le(p.timelapse_warning_code.to_u32())
+    b.push_u32_le(p.cfg.nozzle_hrc.to_i32().to_u32())
+    b.push_u32_le(p.cfg.curr_bed_type)
+    b.push_u32_le(p.gcode_check_error_code)
+    b.push_u64_le(p.timer.time.to_bits())
+    b.push_u64_le(p.timer.prepare_time.to_bits())
+    b.push_u64_le(p.timer.first_layer_time.to_bits())
+    b.push_u64_le(p.total_travel_distance.to_bits())
+    b.push_u64_le(p.total_travel_moves)
+    b.push_u64_le(p.z_offset.to_bits())
+    b.push_u64_le(p.first_layer_height.to_bits())
+    b.push_u64_le(p.cfg.printable_height.to_bits())
+    b.push_u64_le(p.belt_tilt_angle.to_bits())
+    b.push_u64_le(p.belt_z_origin.to_bits())
+    b.push_u64_le(p.total_filament_changes)
+    b.push_u64_le(p.total_extruder_changes)
+    b.push_u64_le(p.total_filament_load_time.to_bits())
+    b.push_u64_le(p.total_filament_unload_time.to_bits())
+    b.push_u64_le(p.total_tool_change_time.to_bits())
+    b.push_u64_le(0.0f64.to_bits())  // total_seam_gap_distance
+    b.push_u64_le(0.0f64.to_bits())  // total_seam_scarf_distance
+    b.push_u64_le(p.timer.first_layer_time.to_bits()) // initial_layer_time
+    b.push_u32_le(p.render_filament_colour.len().to_u32())
+    b.push_u32_le((p.render_printable_area.len() / 2u64).to_u32())
+    b.push_u32_le(if p.render_belt_printer { 1u32 } else { 0u32 })
+    b.push_u32_le(if p.render_high_precision { 1u32 } else { 0u32 })
+    b.push_u64_le(p.render_belt_slice_rotation_angle.to_bits())
+    b.push_u64_le(p.render_belt_frame_tilt_angle.to_bits())
+    b.push_u32_le(if p.render_belt_frame_tilt_decouple { 1u32 } else { 0u32 })
+    b.push_u32_le(0u32)
+    p_push_str(mut b, p.render_belt_slice_rotation)
+    p_push_str(mut b, p.render_gcode_remap_x)
+    p_push_str(mut b, p.render_gcode_remap_y)
+    p_push_str(mut b, p.render_gcode_remap_z)
+    b.push_u64_le(p.render_printable_height.to_bits())
+    // per filament
+    let i: u64 = 0
+    while i < p.filaments_count {
+        b.push_u64_le(p_vec_at(p.diameter, i).to_bits())
+        b.push_u64_le(p_vec_at(p.density, i).to_bits())
+        b.push_u64_le(p_vec_at(p.cost, i).to_bits())
+        b.push_u64_le(p_vec_at(p.filament_vitrification_temperature, i).to_bits())
+        b.push_u64_le(p_vec_at(p.required_nozzle_HRC, i).to_bits())
+        b.push_u64_le(p_vec_at(p.filament_nozzle_temp, i).to_bits())
+        b.push_u64_le(p_vec_at(p.filament_nozzle_temp_first_layer, i).to_bits())
+        let total_v = if i < p.total_vol_per_filament.len() { p.total_vol_per_filament[i] } else { 0.0 }
+        let model_v = if i < p.model_vol_per_filament.len() { p.model_vol_per_filament[i] } else { 0.0 }
+        let support_v = if i < p.support_vol_per_filament.len() { p.support_vol_per_filament[i] } else { 0.0 }
+        let wipe_v = if i < p.wipe_vol_per_filament.len() { p.wipe_vol_per_filament[i] } else { 0.0 }
+        let flush_v = if i < p.flush_per_filament.len() { p.flush_per_filament[i] } else { 0.0 }
+        let load_t = if i < p.load_time_per_filament.len() { p.load_time_per_filament[i] } else { 0.0 }
+        let unload_t = if i < p.unload_time_per_filament.len() { p.unload_time_per_filament[i] } else { 0.0 }
+        b.push_u64_le(total_v.to_bits())
+        b.push_u64_le(model_v.to_bits())
+        b.push_u64_le(support_v.to_bits())
+        b.push_u64_le(wipe_v.to_bits())
+        b.push_u64_le(flush_v.to_bits())
+        b.push_u64_le(load_t.to_bits())
+        b.push_u64_le(unload_t.to_bits())
+        b.push_u64_le(p_i64_at(p.filament_map, i).to_u64())
+        b.push_u32_le(if i < p.extruder_colors.len() { p.extruder_colors[i].to_u32() } else { i.to_u32() })
+        b.push_u32_le(p_nozzle_type_from_name(p_str_at(p.cfg.nozzle_type, i)))
+        b.push_u32_le(p_extruder_type_from_name(p_str_at(p.cfg.extruder_type, i)))
+        b.push_u32_le(if p_bool_at(p.filament_is_support, i) { 1u32 } else { 0u32 })
+        p_push_str(mut b, p_str_at(p.filament_type, i))
+        p_push_str(mut b, p_str_at(p.filament_colour, i))
+        i = i + 1
+    }
+    // roles
+    let rj: u64 = 0
+    while rj < PROC_ROLE_COUNT {
+        if p.role_used[rj] {
+            b.push_u32_le(rj.to_u32())
+            b.push_u64_le(p.role_first[rj].to_bits())
+            b.push_u64_le(p.role_second[rj].to_bits())
+        }
+        rj = rj + 1
+    }
+    // custom gcodes
+    let ci: u64 = 0
+    while ci < p.custom_gcodes.len() {
+        let c = p.custom_gcodes[ci]
+        b.push_u64_le(c.print_z.to_bits())
+        b.push_u32_le(c.kind.to_u32())
+        b.push_u32_le(c.extruder)
+        p_push_str(mut b, c.color)
+        p_push_str(mut b, c.extra)
+        ci = ci + 1
+    }
+    // warnings
+    let wi: u64 = 0
+    while wi < p.warnings.len() {
+        let w = p.warnings[wi]
+        b.push_u32_le(w.level.to_u32())
+        p_push_str(mut b, w.msg)
+        p_push_str(mut b, w.error_code)
+        b.push_u32_le(w.params.len().to_u32())
+        for s in w.params { p_push_str(mut b, s) }
+        wi = wi + 1
+    }
+    // objects
+    let oi: u64 = 0
+    while oi < p.object_masses.len() {
+        let m = p.object_masses[oi]
+        p_push_str(mut b, m.name)
+        b.push_u32_le(m.instance.to_u32())
+        b.push_u64_le(m.volume.to_bits())
+        b.push_u64_le(m.mass.to_bits())
+        b.push_u64_le(m.moment_x.to_bits())
+        b.push_u64_le(m.moment_y.to_bits())
+        b.push_u64_le(m.moment_z.to_bits())
+        b.push_u64_le(m.second_x.to_bits())
+        b.push_u64_le(m.second_y.to_bits())
+        b.push_u64_le(m.second_z.to_bits())
+        b.push_u64_le(m.cross_x.to_bits())
+        b.push_u64_le(m.cross_y.to_bits())
+        b.push_u64_le(m.cross_z.to_bits())
+        b.push_u64_le(m.support_volume.to_bits())
+        b.push_u64_le(m.support_mass.to_bits())
+        oi = oi + 1
+    }
+    // render strings
+    let rfi: u64 = 0
+    while rfi < p.render_filament_colour.len() {
+        p_push_str(mut b, p.render_filament_colour[rfi])
+        rfi = rfi + 1
+    }
+    let rpi: u64 = 0
+    while rpi < p.render_printable_area.len() {
+        b.push_u64_le(p.render_printable_area[rpi].to_bits())
+        rpi = rpi + 1
+    }
+    // moves with time[normal] patched from the timer block times
+    let mv = p.moves.view_of()
+    let mlen = p.moves.len()
+    let mi: u64 = 0
+    while mi < mlen {
+        b.push_byte(mv[mi])
+        mi = mi + 1
+    }
+    let move_idx: u64 = 0
+    while move_idx < p.move_count {
+        let tbits: u32 = if move_idx < p.timer.block_times.len() { p.timer.block_times[move_idx].to_bits() } else { 0u32 }
+        let off = b.len() - p.move_count * PROC_MOVE_BYTES + move_idx * PROC_MOVE_BYTES + 60u64
+        b.put_u32_le(off, tbits)
+        move_idx = move_idx + 1
+    }
+    // actual_feedrate from the timer's cruise feedrate (the viewer's actual speed view)
+    let moves_base = b.len() - p.move_count * PROC_MOVE_BYTES
+    let pi: u64 = 0
+    while pi < p.timer.processed.len() {
+        let pb = p.timer.processed[pi]
+        let mid = pb.move_id.to_u64()
+        if mid < p.move_count {
+            let fbits = pb.cruise_feedrate.to_f32().to_bits()
+            b.put_u32_le(moves_base + mid * PROC_MOVE_BYTES + 20u64, fbits)
+            if mid + 1u64 < p.move_count && b.byte(moves_base + (mid + 1u64) * PROC_MOVE_BYTES + 92u64) == PM_SEAM.to_u8() {
+                b.put_u32_le(moves_base + (mid + 1u64) * PROC_MOVE_BYTES + 20u64, fbits)
+            }
+        }
+        pi = pi + 1
+    }
+    b
+}
+
+pub fn Processor.process_gcode(mut p: Processor, gcode: str) {
+    let n = gcode.len()
+    let start: u64 = 0
+    while start < n {
+        let pos = start
+        while pos < n && std.text.byte(gcode, pos) != 10u8 { pos = pos + 1 }
+        let mut_end = pos
+        let end = mut_end
+        if end > start && std.text.byte(gcode, end - 1u64) == 13u8 { end = end - 1u64 }
+        let raw = gcode[start..end].clone()
+        let base_next = p.move_count.to_u32()
+        p.timer.next_move_id = base_next
+        p.timer.process_line(raw)
+        p.process_line(raw)
+        if pos < n { start = pos + 1u64 } else { start = n }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Reserved tags (GCodeProcessor::contains_reserved_tags)
+// ---------------------------------------------------------------------------------------------------
+fn p_reserved_tags(is_bbl: bool) -> Vec<str> {
+    if is_bbl {
+        [" FEATURE: ", " WIPE_START", " WIPE_END", " LAYER_HEIGHT: ", " LINE_WIDTH: ", " CHANGE_LAYER", " COLOR_CHANGE", " PAUSE_PRINTING",
+         " CUSTOM_GCODE", "_GP_FIRST_LINE_M73_PLACEHOLDER", "_GP_LAST_LINE_M73_PLACEHOLDER", "_GP_ESTIMATED_PRINTING_TIME_PLACEHOLDER",
+         "_GP_TOTAL_LAYER_NUMBER_PLACEHOLDER", " MANUAL_TOOL_CHANGE ", "_DURING_PRINT_EXHAUST_FAN", " WIPE_TOWER_START", " WIPE_TOWER_END",
+         " PA_CHANGE:", "@PRINT_TIME_TOTAL_SEC@", "@PRINT_TIME_DAY@", "@PRINT_TIME_HOUR@", "@PRINT_TIME_MINUTE@", "@PRINT_TIME_SEC@",
+         "@USED_FILAMENT_LENGTH@", "@NORMAL_PRINT_TIME@", "@SILENT_PRINT_TIME@", "@TOTAL_WEIGHT@", "@TOTAL_COST@", "@TOTAL_WIPE_TOWER_COST@",
+         "@TOTAL_WIPE_TOWER_FILAMENT@", " OUTER_OVERHANG_WALL", " OVERHANG: ", " OVERHANG_Z_DISTANCE: ", " OVERHANG_ARC: ", " OVERHANG_ARC_APPLY",
+         " OVERHANG_LINE: ", " OVERHANG_LINE_APPLY"]
+    } else {
+        ["TYPE:", "WIPE_START", "WIPE_END", "HEIGHT:", "WIDTH:", "LAYER_CHANGE", "COLOR_CHANGE", "PAUSE_PRINT", "CUSTOM_GCODE",
+         "_GP_FIRST_LINE_M73_PLACEHOLDER", "_GP_LAST_LINE_M73_PLACEHOLDER", "_GP_ESTIMATED_PRINTING_TIME_PLACEHOLDER",
+         "_GP_TOTAL_LAYER_NUMBER_PLACEHOLDER", " MANUAL_TOOL_CHANGE ", "_DURING_PRINT_EXHAUST_FAN", " WIPE_TOWER_START", " WIPE_TOWER_END",
+         " PA_CHANGE:", "@PRINT_TIME_TOTAL_SEC@", "@PRINT_TIME_DAY@", "@PRINT_TIME_HOUR@", "@PRINT_TIME_MINUTE@", "@PRINT_TIME_SEC@",
+         "@USED_FILAMENT_LENGTH@", "@NORMAL_PRINT_TIME@", "@SILENT_PRINT_TIME@", "@TOTAL_WEIGHT@", "@TOTAL_COST@", "@TOTAL_WIPE_TOWER_COST@",
+         "@TOTAL_WIPE_TOWER_FILAMENT@", " OUTER_OVERHANG_WALL", "OVERHANG:", "OVERHANG_Z_DISTANCE:", "OVERHANG_ARC:", "OVERHANG_ARC_APPLY",
+         "OVERHANG_LINE:", "OVERHANG_LINE_APPLY"]
+    }
+}
+
+pub fn proc_contains_reserved_tags(gcode: str, max_count: u64, is_bbl: bool) -> Vec<str> {
+    let found: Vec<str> = []
+    let limit = if max_count < 1 { 1u64 } else { max_count }
+    let tags = p_reserved_tags(is_bbl)
+    let n = gcode.len()
+    let start: u64 = 0
+    while start < n && found.len() < limit {
+        let pos = start
+        while pos < n && std.text.byte(gcode, pos) != 10u8 { pos = pos + 1 }
+        let mut_end = pos
+        let end = mut_end
+        if end > start && std.text.byte(gcode, end - 1u64) == 13u8 { end = end - 1u64 }
+        let mut_k = start
+        let k = mut_k
+        while k < end && (std.text.byte(gcode, k) == 32u8 || std.text.byte(gcode, k) == 9u8) { k = k + 1 }
+        if end - k > 2 && std.text.byte(gcode, k) == 59u8 {
+            let comment = gcode[k + 1u64..end].clone()
+            for t in tags {
+                if std.text.starts_with(comment, t) {
+                    found.push(comment.clone())
+                    break
+                }
+            }
+        }
+        if pos < n { start = pos + 1u64 } else { start = n }
+    }
+    found
+}
+
+pub fn proc_default_config_foreign() -> ProcConfig {
+    // GCodeProcessor::reset() defaults for a G-code file without an OrcaSlicer config block.
+    let cfg = ProcConfig {}
+    cfg.flavor = .RepRapSprinter
+    cfg.filament_count = 16
+    let dia: Vec<f64> = []
+    let den: Vec<f64> = []
+    let cst: Vec<f64> = []
+    let col: Vec<str> = []
+    let typ: Vec<str> = []
+    let sup: Vec<bool> = []
+    let fmap: Vec<i64> = []
+    let i: u64 = 0
+    while i < 16 {
+        dia.push(1.75)
+        den.push(1.245)
+        cst.push(29.99)
+        col.push("#F2754E")
+        typ.push("PLA")
+        sup.push(false)
+        fmap.push(0)
+        i = i + 1
+    }
+    cfg.filament_diameter = dia
+    cfg.filament_density = den
+    cfg.filament_cost = cst
+    cfg.filament_colour = col
+    cfg.filament_type = typ
+    cfg.filament_is_support = sup
+    cfg.filament_map = fmap
+    cfg
+}

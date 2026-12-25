@@ -1,0 +1,51 @@
+/// G-code writer seam (port of libslic3r/GCode + GCodeWriter): flavor handling,
+/// retraction, fan, temperature and post-processing. Wave 2 owner fills in the
+/// full emitter; `probe_gcode` is the spine roundtrip probe.
+namespace orca.gcode
+
+/// Write a tiny deterministic G-code probe into `out` and return the total
+/// number of bytes the probe needs. If `out` is smaller, the prefix is written
+/// and the caller can retry with a larger buffer (scratch-buffer ABI pattern).
+pub fn probe_gcode(layers: u32, mut out: [u8]) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_str("; borcaslicer spine probe\n")
+    b.push_str("; generator: orca.gcode (Blood)\n")
+    b.push_str("; layers: ")
+    b.push_u64(layers.to_u64())
+    b.push_str("\nG90\nM82\nG28\n")
+    for i in 0..layers.to_u64() {
+        let z_milli = (i + 1) * 250
+        b.push_str("G1 Z")
+        b.push_u64(z_milli)
+        b.push_str(" F1200\n")
+        b.push_str("G1 X10 Y10 E1\n")
+    }
+    b.push_str("; end probe\n")
+    let src = b.view_of()
+    let n = src.len()
+    let cap = out.len()
+    let k = if n < cap { n } else { cap }
+    for i in 0..k {
+        out[i] = src[i]
+    }
+    n
+}
+
+test "probe gcode writes prefix and reports full length" {
+    let small: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+    let need = probe_gcode(2, mut small)
+    assert need > 16
+    assert small.len() == 16
+    assert small[0] == ';'
+}
+
+test "probe gcode fits a 512 byte buffer" {
+    let b = std.bytes.Bytes.zeroed(512)
+    let buf = b.slice_mut(0, 512)
+    let need = probe_gcode(3, mut buf)
+    assert need > 0 && need < 512
+    let s = b.to_str_range(0, need) ?? ""
+    assert s.contains("layers: 3")
+    assert s.contains("G28")
+    assert s.contains("G1 Z750 F1200")
+}

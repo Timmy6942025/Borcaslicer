@@ -1,0 +1,133 @@
+/// End-to-end tests for overhang detection and support generation against the
+/// golden oracle models (overhang_step_40x40x10.stl, sphere30.stl).
+namespace orca.support
+
+const MODEL_DIR: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models/"
+
+fn load_layers(name: str, count: u64) -> Vec<Vec<Vec<orca.core.Point>>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tris = load_stl("${MODEL_DIR}${name}")?
+    slice_layers(tris, 0.2, 0.2, count)
+}
+
+test "overhang_step snug and grid volumes" {
+    provide { std.sys.SystemFs } {
+        let layers = load_layers("overhang_step_40x40x10.stl", 50)?
+        let p_snug = SupportParams.creality(.Snug, .NormalAuto)
+        let r_snug = generate_normal(layers.clone(), p_snug)
+        let p_grid = SupportParams.creality(.Grid, .NormalAuto)
+        let r_grid = generate_normal(layers.clone(), p_grid)
+        // Golden manifest: snug 708.70 mm3, grid 861.86 mm3.
+        assert r_snug.volume_mm3 > 650.0 && r_snug.volume_mm3 < 760.0
+        assert r_grid.volume_mm3 > 780.0 && r_grid.volume_mm3 < 920.0
+    }
+}
+
+
+
+
+test "sphere30 snug and grid volumes" {
+    provide { std.sys.SystemFs } {
+        let layers = load_layers("sphere30.stl", 50)?
+        let p_snug = SupportParams.creality(.Snug, .NormalAuto)
+        let r_snug = generate_normal(layers.clone(), p_snug)
+        let p_grid = SupportParams.creality(.Grid, .NormalAuto)
+        let r_grid = generate_normal(layers.clone(), p_grid)
+        // Golden manifest: snug 104.32 mm3, grid 168.35 mm3.
+        assert r_snug.volume_mm3 > 80.0 && r_snug.volume_mm3 < 130.0
+        assert r_grid.volume_mm3 > 130.0 && r_grid.volume_mm3 < 210.0
+    }
+}
+
+test "overhang detection on the real overhang_step model" {
+    provide { std.sys.SystemFs } {
+        let layers = load_layers("overhang_step_40x40x10.stl", 50)?
+        let p = SupportParams.creality(.Snug, .NormalAuto)
+        let ov = detect_overhangs_all(layers.clone(), p)
+        // Only layer 20 (print_z 4.2, bottom_z 4.0) has an overhang: x60..80, y20..60.
+        let count: u64 = 0
+        for i in 0..ov.len() {
+            if ov[i].len() > 0 {
+                count += 1
+                let (x0, y0, x1, y1) = polys_bbox(ov[i].clone())
+                assert i == 20
+                assert std.f64.abs(x0 - 60.0) < 1e-3
+                assert std.f64.abs(x1 - 80.0) < 1e-3
+                assert std.f64.abs(y0 - 20.0) < 1e-3
+                assert std.f64.abs(y1 - 60.0) < 1e-3
+            }
+        }
+        assert count == 1
+    }
+}
+
+test "grid rasterizer snaps support islands to grid cells" {
+    let support: Vec<Vec<orca.core.Point>> = []
+    support.push(make_rect(60.0, 20.0, 80.0, 60.0))
+    let trimming: Vec<Vec<orca.core.Point>> = []
+    trimming.push(make_rect(20.0, 20.0, 60.0, 60.0))
+    let out = grid_extract(support, trimming, 0.1685445, true, pt(50.0, 40.0))
+    assert out.len() > 0
+    let (x0, y0, x1, y1) = polys_bbox(out)
+    // Grid resolution 2.837079: snapped island is an integer number of cells.
+    assert x1 - x0 > 20.0 && x1 - x0 < 26.0
+    assert y1 - y0 > 40.0 && y1 - y0 < 48.0
+}
+
+test "rectilinear fill length matches golden base layer" {
+    let base: Vec<Vec<orca.core.Point>> = []
+    base.push(make_rect(60.35, 20.0, 80.0, 60.0))
+    let refpt = pt(50.0, 40.0)
+    let l = sheath_fill_length(base.clone(), 0.33708, 0.1188, 0.0, refpt, 0.38, 0.31473)
+    // Golden overhang_step__snug base layer length: 394.94 mm.
+    assert std.f64.abs(l - 394.94) < 0.5
+}
+
+test "interface fill length matches golden interface layer" {
+    let poly: Vec<Vec<orca.core.Point>> = []
+    poly.push(make_rect(60.35, 20.0, 80.0, 60.0))
+    let refpt = pt(50.0, 40.0)
+    let l = fill_length(poly, 0.33708, 0.402686, PI * 0.5, refpt, 1)
+    // Golden overhang_step__snug interface layer length: 1011.45 mm.
+    assert std.f64.abs(l - 1011.45) < 2.0
+}
+
+test "fill_length keeps separate polygons independent" {
+    let one: Vec<Vec<orca.core.Point>> = []
+    one.push(make_circle(10.0, 10.0, 0.675, 16u64))
+    let l1 = fill_length(one, 0.33708, 1.0, 0.0, pt(20.0, 10.0), 0)
+    let two: Vec<Vec<orca.core.Point>> = []
+    two.push(make_circle(10.0, 10.0, 0.675, 16u64))
+    two.push(make_circle(30.0, 10.0, 0.675, 16u64))
+    let l2 = fill_length(two, 0.33708, 1.0, 0.0, pt(20.0, 10.0), 0)
+    // Connections must stay within each polygon; no cross-polygon links.
+    assert std.f64.abs(l2 - 2.0 * l1) < 1.0e-6
+}
+
+test "sphere30 tree reported volume matches golden" {
+    provide { std.sys.SystemFs } {
+        let layers = load_layers("sphere30.stl", 150)?
+        let p = SupportParams.creality(.TreeOrganic, .TreeAuto)
+        let r = generate_tree(layers, p)
+        // Golden manifest: sphere30__tree support 137.762 mm3 (9 layers).
+        assert r.layers.len() == 9u64
+        assert r.volume_mm3 > 133.63 && r.volume_mm3 < 141.89
+        // Reported fill length must match the emitted paths (~143 mm/layer base,
+        // ~783 mm first layer), not the old cross-polygon overcount (~322 mm).
+        assert r.base_length_mm > 1100.0 && r.base_length_mm < 1200.0
+        assert r.first_layer_length_mm > 760.0 && r.first_layer_length_mm < 810.0
+    }
+}
+
+test "overhang_step tree reported volume matches golden" {
+    provide { std.sys.SystemFs } {
+        let layers = load_layers("overhang_step_40x40x10.stl", 50)?
+        let p = SupportParams.creality(.TreeOrganic, .TreeAuto)
+        let r = generate_tree(layers, p)
+        // Golden manifest: overhang_step__tree support 928.55 mm3 (19 layers).
+        assert r.layers.len() == 19u64
+        assert r.volume_mm3 > 910.0 && r.volume_mm3 < 947.1
+        assert r.interface_length_mm > 1900.0 && r.interface_length_mm < 1980.0
+        assert r.base_length_mm > 9000.0 && r.base_length_mm < 9600.0
+        assert r.first_layer_length_mm > 2650.0 && r.first_layer_length_mm < 2750.0
+    }
+}

@@ -1,0 +1,1326 @@
+/// Typed config values, profile-string parsing, C-style escaping, and legacy migrations.
+namespace orca.config
+
+@derive(Eq)
+pub enum ConfigError {
+    BadJson
+    UnknownOption(str)
+    BadValue { key: str, detail: str }
+    NotFound(str)
+    Cycle(str)
+    Placeholder(str)
+}
+
+/// The 19 ConfigOption types of OrcaSlicer's PrintConfigDef.
+@derive(Copy, Eq)
+pub enum OptionType {
+    Float
+    Int
+    Bool
+    String
+    Percent
+    FloatOrPercent
+    Point
+    Point3
+    Enum
+    Floats
+    Ints
+    Bools
+    Strings
+    Percents
+    FloatsOrPercents
+    Points
+    PointsGroups
+    IntsGroups
+    Enums
+}
+
+pub fn OptionType.from_name(name: str) -> Option<OptionType> {
+    if name == "coFloat" { return .Some(.Float) }
+    if name == "coInt" { return .Some(.Int) }
+    if name == "coBool" { return .Some(.Bool) }
+    if name == "coString" { return .Some(.String) }
+    if name == "coPercent" { return .Some(.Percent) }
+    if name == "coFloatOrPercent" { return .Some(.FloatOrPercent) }
+    if name == "coPoint" { return .Some(.Point) }
+    if name == "coPoint3" { return .Some(.Point3) }
+    if name == "coEnum" { return .Some(.Enum) }
+    if name == "coFloats" { return .Some(.Floats) }
+    if name == "coInts" { return .Some(.Ints) }
+    if name == "coBools" { return .Some(.Bools) }
+    if name == "coStrings" { return .Some(.Strings) }
+    if name == "coPercents" { return .Some(.Percents) }
+    if name == "coFloatsOrPercents" { return .Some(.FloatsOrPercents) }
+    if name == "coPoints" { return .Some(.Points) }
+    if name == "coPointsGroups" { return .Some(.PointsGroups) }
+    if name == "coIntsGroups" { return .Some(.IntsGroups) }
+    if name == "coEnums" { return .Some(.Enums) }
+    .None
+}
+
+pub fn OptionType.name(t: OptionType) -> str {
+    match t {
+        .Float => "coFloat",
+        .Int => "coInt",
+        .Bool => "coBool",
+        .String => "coString",
+        .Percent => "coPercent",
+        .FloatOrPercent => "coFloatOrPercent",
+        .Point => "coPoint",
+        .Point3 => "coPoint3",
+        .Enum => "coEnum",
+        .Floats => "coFloats",
+        .Ints => "coInts",
+        .Bools => "coBools",
+        .Strings => "coStrings",
+        .Percents => "coPercents",
+        .FloatsOrPercents => "coFloatsOrPercents",
+        .Points => "coPoints",
+        .PointsGroups => "coPointsGroups",
+        .IntsGroups => "coIntsGroups",
+        .Enums => "coEnums",
+    }
+}
+
+pub fn OptionType.is_vector(t: OptionType) -> bool {
+    match t {
+        .Floats | .Ints | .Bools | .Strings | .Percents | .FloatsOrPercents | .Points | .PointsGroups | .IntsGroups | .Enums => true,
+        _ => false,
+    }
+}
+
+pub fn OptionType.elem_type(t: OptionType) -> OptionType {
+    match t {
+        .Floats => .Float,
+        .Ints => .Int,
+        .Bools => .Bool,
+        .Strings => .String,
+        .Percents => .Percent,
+        .FloatsOrPercents => .FloatOrPercent,
+        .Points => .Point,
+        .PointsGroups => .PointsGroups,
+        .IntsGroups => .IntsGroups,
+        .Enums => .Enum,
+        _ => t,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FloatOrPercent {
+    pub value: f64
+    pub percent: bool
+}
+
+@derive(Copy, Eq)
+pub struct Point3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// A typed option value, mirroring the ConfigOption* classes of libslic3r.
+@derive(Eq)
+pub enum Value {
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Percent(f64)
+    String(str)
+    FloatOrPercent(FloatOrPercent)
+    Point(orca.core.Point)
+    Point3(Point3)
+    Enum(str)
+    Bools(Vec<Option<bool>>)
+    Ints(Vec<Option<i64>>)
+    Floats(Vec<Option<f64>>)
+    Percents(Vec<Option<f64>>)
+    Strings(Vec<str>)
+    FloatOrPercents(Vec<Option<FloatOrPercent>>)
+    Points(Vec<orca.core.Point>)
+    PointsGroups(Vec<str>)
+    IntsGroups(Vec<str>)
+    Enums(Vec<Option<str>>)
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x),
+        .Percent(x) => .Some(x),
+        .Int(x) => .Some(x.to_f64()),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(x) => .Some(x),
+        .Float(x) => .Some(x.to_i64()),
+        .Percent(x) => .Some(x.to_i64()),
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Int(x) => .Some(x != 0),
+        .Float(x) => .Some(x != 0.0),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        .Enum(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Bool(_) => "coBool",
+        .Int(_) => "coInt",
+        .Float(_) => "coFloat",
+        .Percent(_) => "coPercent",
+        .String(_) => "coString",
+        .FloatOrPercent(_) => "coFloatOrPercent",
+        .Point(_) => "coPoint",
+        .Point3(_) => "coPoint3",
+        .Enum(_) => "coEnum",
+        .Bools(_) => "coBools",
+        .Ints(_) => "coInts",
+        .Floats(_) => "coFloats",
+        .Percents(_) => "coPercents",
+        .Strings(_) => "coStrings",
+        .FloatOrPercents(_) => "coFloatsOrPercents",
+        .Points(_) => "coPoints",
+        .PointsGroups(_) => "coPointsGroups",
+        .IntsGroups(_) => "coIntsGroups",
+        .Enums(_) => "coEnums",
+    }
+}
+
+/// True when every element of a nullable vector is nil (C++ ConfigOption::is_nil).
+pub fn Value.is_nil(v: Value) -> bool {
+    match v {
+        .Bools(xs) => {
+            for x in xs {
+                if x is .Some(_) { return false }
+            }
+            true
+        }
+        .Ints(xs) => {
+            for x in xs {
+                if x is .Some(_) { return false }
+            }
+            true
+        }
+        .Floats(xs) => {
+            for x in xs {
+                if x is .Some(_) { return false }
+            }
+            true
+        }
+        .Percents(xs) => {
+            for x in xs {
+                if x is .Some(_) { return false }
+            }
+            true
+        }
+        .FloatOrPercents(xs) => {
+            for x in xs {
+                if x is .Some(_) { return false }
+            }
+            true
+        }
+        .Enums(xs) => {
+            for x in xs {
+                if x is .Some(_) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A raw profile JSON value: a string or an array of strings (the only shapes the
+/// profile bundle and 3MF project_settings.config contain).
+@derive(Eq)
+pub enum RawValue {
+    Str(str)
+    List(Vec<str>)
+}
+
+pub fn RawValue.contains_percent(r: RawValue) -> bool {
+    match r {
+        .Str(s) => s.contains("%"),
+        .List(xs) => {
+            for x in xs {
+                if x.contains("%") { return true }
+            }
+            false
+        }
+    }
+}
+
+pub fn RawValue.is_empty(r: RawValue) -> bool {
+    match r {
+        .Str(s) => s.is_empty(),
+        .List(xs) => xs.is_empty(),
+    }
+}
+
+pub fn RawValue.joined(r: RawValue, sep: str) -> str {
+    match r {
+        .Str(s) => s.clone(),
+        .List(xs) => std.text.join(xs, sep),
+    }
+}
+
+pub fn RawValue.first(r: RawValue) -> Option<str> {
+    match r {
+        .Str(s) => .Some(s.clone()),
+        .List(xs) => if xs.is_empty() { .None } else { .Some(xs[0].clone()) },
+    }
+}
+
+/// C-style unescape matching libslic3r's unescape_string_cstyle: \r, \n, \t and
+/// any other escaped character loses its backslash.
+pub fn c_unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out: str = ""
+    let n: u64 = s.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        if s.byte(i) == '\\' && i + 1 < n {
+            if i > start { out.push(s[start..i].clone()) }
+            let e: u8 = s.byte(i + 1)
+            if e == 'r' {
+                out.push("\r")
+                i += 2
+            } else if e == 'n' {
+                out.push("\n")
+                i += 2
+            } else if e == 't' {
+                out.push("\t")
+                i += 2
+            } else {
+                let j: u64 = i + 1
+                let b0: u8 = s.byte(j)
+                let clen: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else if b0 >= 0xC0 { 2 } else { 1 }
+                let end: u64 = if j + clen > n { n } else { j + clen }
+                out.push(s[j..end].clone())
+                i = end
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n { out.push(s[start..n].clone()) }
+    out
+}
+
+/// C-style escape matching escape_string_cstyle: \r, \n, backslash and double quote.
+pub fn c_escape(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '\r' || c == '\n' || c == '\\' || c == '"' {
+            if i > start { out.push(s[start..i].clone()) }
+            if c == '\r' { out.push("\\r") }
+            else if c == '\n' { out.push("\\n") }
+            else if c == '\\' { out.push("\\\\") }
+            else { out.push("\\\"") }
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n { out.push(s[start..n].clone()) }
+    out
+}
+
+/// Split a ';'-separated C-style string list (unescape_strings_cstyle).
+pub fn split_cstyle_strings(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    if n == 0 { return out }
+    let i: u64 = 0
+    loop {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        if i >= n { break }
+        let buf: str = ""
+        if s.byte(i) == '"' {
+            i += 1
+            while i < n && s.byte(i) != '"' {
+                let c: u8 = s.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 1
+                    let e: u8 = s.byte(i)
+                    if e == 'r' { buf.push("\r") }
+                    else if e == 'n' { buf.push("\n") }
+                    else if e == 't' { buf.push("\t") }
+                    else {
+                        let b0: u8 = s.byte(i)
+                        let clen: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else if b0 >= 0xC0 { 2 } else { 1 }
+                        let end: u64 = if i + clen > n { n } else { i + clen }
+                        buf.push(s[i..end].clone())
+                        i = end
+                        continue
+                    }
+                    i += 1
+                } else {
+                    let b0: u8 = s.byte(i)
+                    let clen: u64 = if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else if b0 >= 0xC0 { 2 } else { 1 }
+                    let end: u64 = if i + clen > n { n } else { i + clen }
+                    buf.push(s[i..end].clone())
+                    i = end
+                }
+            }
+            if i < n { i += 1 }
+            out.push(buf)
+            while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+            if i >= n { break }
+            if s.byte(i) != ';' { break }
+            i += 1
+            if i >= n {
+                out.push("")
+                break
+            }
+        } else {
+            let start: u64 = i
+            while i < n && s.byte(i) != ';' { i += 1 }
+            out.push(s[start..i].clone())
+            if i >= n { break }
+            i += 1
+            if i >= n {
+                out.push("")
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_bool_token(t: str) -> Option<bool> {
+    let s = t.trim()
+    if s == "1" || s == "true" || s == "True" || s == "TRUE" || s == "yes" || s == "on" { return .Some(true) }
+    if s == "0" || s == "false" || s == "False" || s == "FALSE" || s == "no" || s == "off" { return .Some(false) }
+    .None
+}
+
+/// Prefix of a scalar token up to the first comma or whitespace (istringstream >> value).
+pub fn num_prefix(t: str) -> str {
+    let s = t.trim()
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == ',' || c == ' ' || c == '\t' { break }
+        i += 1
+    }
+    s[0..i].trim().clone()
+}
+
+pub fn parse_f64_token(t: str) -> Option<f64> {
+    let s = num_prefix(t)
+    if s.is_empty() { return .None }
+    let body: view str = if s.ends_with("%") { s[0..s.len() - 1] } else { s }
+    let b = body.trim()
+    if b.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_f64(b)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_i64_token(t: str) -> Option<i64> {
+    let s = num_prefix(t)
+    if s.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => match parse_f64_token(s) {
+            .Some(f) => .Some(f.to_i64()),
+            .None => .None,
+        },
+        std.Overflow {} => .None,
+    }
+}
+
+/// First comma-separated token of a scalar profile string.
+pub fn first_token(s: str) -> str {
+    let comma = s.find(",") ?? s.len()
+    s[0..comma].trim()
+}
+
+pub fn parse_point_str(s: str) -> Option<orca.core.Point> {
+    let t = s.trim()
+    let n: u64 = t.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = t.byte(i)
+        if c == ',' || c == 'x' || c == 'X' {
+            let left = t[0..i].trim()
+            let right = t[i + 1..n].trim()
+            let .Some(x) = parse_f64_token(left) else { return .None }
+            let .Some(y) = parse_f64_token(right) else { return .None }
+            return .Some(orca.core.Point.new(x, y))
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_point3_str(s: str) -> Option<Point3> {
+    let t = s.trim()
+    let parts = t.split("x")
+    if parts.len() != 3 { return .None }
+    let .Some(x) = parse_f64_token(parts[0]) else { return .None }
+    let .Some(y) = parse_f64_token(parts[1]) else { return .None }
+    let .Some(z) = parse_f64_token(parts[2]) else { return .None }
+    .Some(Point3 { x: x, y: y, z: z })
+}
+
+/// Parse a profile JSON value into a typed Value following ConfigBase::load_from_json
+/// and the ConfigOption::deserialize implementations.
+pub fn parse_value(opt: OptionDef, raw: RawValue) -> Value fails { ConfigError } {
+    let t = opt.type
+    if t.is_vector() {
+        return parse_vector_value(opt, raw)?
+    }
+    let s = raw.joined(",")
+    parse_scalar_value(opt.key, t, s, opt.nullable)?
+}
+
+pub fn parse_scalar_value(key: str, t: OptionType, s: str, nullable: bool) -> Value fails { ConfigError } {
+    match t {
+        .Bool => {
+            let tok = first_token(s)
+            match parse_bool_token(tok) {
+                .Some(b) => .Bool(b),
+                .None => fail ConfigError.BadValue { key: key.clone(), detail: "bool" },
+            }
+        }
+        .Int => {
+            let tok = first_token(s)
+            match parse_i64_token(tok) {
+                .Some(n) => .Int(n),
+                .None => fail ConfigError.BadValue { key: key.clone(), detail: "int" },
+            }
+        }
+        .Float => {
+            let tok = first_token(s)
+            match parse_f64_token(tok) {
+                .Some(x) => .Float(x),
+                .None => fail ConfigError.BadValue { key: key.clone(), detail: "float" },
+            }
+        }
+        .Percent => {
+            let tok = first_token(s)
+            match parse_f64_token(tok) {
+                .Some(x) => .Percent(x),
+                .None => fail ConfigError.BadValue { key: key.clone(), detail: "percent" },
+            }
+        }
+        .FloatOrPercent => {
+            let tok = first_token(s)
+            match parse_f64_token(tok) {
+                .Some(x) => .FloatOrPercent(FloatOrPercent { value: x, percent: tok.contains("%") }),
+                .None => fail ConfigError.BadValue { key: key.clone(), detail: "float_or_percent" },
+            }
+        }
+        .String => .String(c_unescape(s)),
+        .Enum => .Enum(s.clone()),
+        .Point => match parse_point_str(s) {
+            .Some(p) => .Point(p),
+            .None => fail ConfigError.BadValue { key: key.clone(), detail: "point" },
+        },
+        .Point3 => match parse_point3_str(s) {
+            .Some(p) => .Point3(p),
+            .None => fail ConfigError.BadValue { key: key.clone(), detail: "point3" },
+        },
+        _ => {
+            let _ = nullable
+            fail ConfigError.BadValue { key: key.clone(), detail: "not_scalar" }
+        }
+    }
+}
+
+/// Owner-sized rack options keep an empty JSON list empty instead of deserializing
+/// to {0} (Config.cpp is_owner_sized_rack_option).
+priv fn keeps_empty_vector(key: str) -> bool {
+    key == "extruder_nozzle_diameter" || key == "extruder_nozzle_slot" || key == "ams_nozzle_idx" || key == "filament_diameter_map"
+}
+
+pub fn parse_vector_value(opt: OptionDef, raw: RawValue) -> Value fails { ConfigError } {
+    let t = opt.type
+    let nullable = opt.nullable
+    let key = opt.key
+    if t == .Strings {
+        let elems: Vec<str> = match raw {
+            .Str(s) => split_cstyle_strings(s),
+            .List(xs) => {
+                let out: Vec<str> = []
+                for x in xs { out.push(c_unescape(x)) }
+                out
+            }
+        }
+        return .Strings(elems)
+    }
+    if t == .PointsGroups || t == .IntsGroups {
+        let elems: Vec<str> = match raw {
+            .Str(s) => {
+                let out: Vec<str> = []
+                if !s.is_empty() {
+                    for part in s.split("#") { out.push(part.trim()) }
+                }
+                out
+            }
+            .List(xs) => {
+                let out: Vec<str> = []
+                for x in xs { out.push(x.clone()) }
+                out
+            }
+        }
+        if t == .PointsGroups { return .PointsGroups(elems) }
+        return .IntsGroups(elems)
+    }
+    let elems: Vec<str> = match raw {
+        .Str(s) => {
+            let out: Vec<str> = []
+            if !s.is_empty() {
+                for part in s.split(",") { out.push(part.trim()) }
+            }
+            out
+        }
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(x.clone()) }
+            out
+        }
+    }
+    match t {
+        .Floats => {
+            let out: Vec<Option<f64>> = []
+            if elems.is_empty() {
+                if !keeps_empty_vector(key) { out.push(.Some(0.0)) }
+                return .Floats(out)
+            }
+            for e in elems {
+                if nullable && e == "nil" {
+                    out.push(.None)
+                } else {
+                    match parse_f64_token(e) {
+                        .Some(x) => out.push(.Some(x)),
+                        .None => fail ConfigError.BadValue { key: key.clone(), detail: "floats" },
+                    }
+                }
+            }
+            .Floats(out)
+        }
+        .Percents => {
+            let out: Vec<Option<f64>> = []
+            if elems.is_empty() {
+                if !keeps_empty_vector(key) { out.push(.Some(0.0)) }
+                return .Percents(out)
+            }
+            for e in elems {
+                if nullable && e == "nil" {
+                    out.push(.None)
+                } else {
+                    match parse_f64_token(e) {
+                        .Some(x) => out.push(.Some(x)),
+                        .None => fail ConfigError.BadValue { key: key.clone(), detail: "percents" },
+                    }
+                }
+            }
+            .Percents(out)
+        }
+        .Ints => {
+            let out: Vec<Option<i64>> = []
+            for e in elems {
+                if nullable && e == "nil" {
+                    out.push(.None)
+                } else {
+                    match parse_i64_token(e) {
+                        .Some(x) => out.push(.Some(x)),
+                        .None => fail ConfigError.BadValue { key: key.clone(), detail: "ints" },
+                    }
+                }
+            }
+            .Ints(out)
+        }
+        .Bools => {
+            let out: Vec<Option<bool>> = []
+            for e in elems {
+                if nullable && e == "nil" {
+                    out.push(.None)
+                } else {
+                    match parse_bool_token(e) {
+                        .Some(x) => out.push(.Some(x)),
+                        .None => fail ConfigError.BadValue { key: key.clone(), detail: "bools" },
+                    }
+                }
+            }
+            .Bools(out)
+        }
+        .Enums => {
+            let out: Vec<Option<str>> = []
+            for e in elems {
+                if nullable && e == "nil" {
+                    out.push(.None)
+                } else {
+                    out.push(.Some(e.clone()))
+                }
+            }
+            .Enums(out)
+        }
+        .FloatsOrPercents => {
+            let out: Vec<Option<FloatOrPercent>> = []
+            for e in elems {
+                if nullable && e == "nil" {
+                    out.push(.None)
+                } else {
+                    match parse_f64_token(e) {
+                        .Some(x) => out.push(.Some(FloatOrPercent { value: x, percent: e.contains("%") })),
+                        .None => fail ConfigError.BadValue { key: key.clone(), detail: "floats_or_percents" },
+                    }
+                }
+            }
+            .FloatOrPercents(out)
+        }
+        .Points => {
+            let out: Vec<orca.core.Point> = []
+            for e in elems {
+                match parse_point_str(e) {
+                    .Some(p) => out.push(p),
+                    .None => fail ConfigError.BadValue { key: key.clone(), detail: "points" },
+                }
+            }
+            .Points(out)
+        }
+        _ => fail ConfigError.BadValue { key: key.clone(), detail: "not_vector" },
+    }
+}
+
+pub fn approx_eq(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-4
+}
+
+pub fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => approx_eq(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn opt_i64_eq(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn opt_bool_eq(a: Option<bool>, b: Option<bool>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn opt_fop_eq(a: Option<FloatOrPercent>, b: Option<FloatOrPercent>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.percent == y.percent && approx_eq(x.value, y.value),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn point_eq(a: orca.core.Point, b: orca.core.Point) -> bool {
+    approx_eq(a.x, b.x) && approx_eq(a.y, b.y)
+}
+
+/// Compare two typed values with libslic3r's is_approx tolerance (1e-4).
+pub fn values_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => approx_eq(x, y),
+        (.Percent(x), .Percent(y)) => approx_eq(x, y),
+        (.String(x), .String(y)) => x == y,
+        (.Enum(x), .Enum(y)) => x == y,
+        (.FloatOrPercent(x), .FloatOrPercent(y)) => x.percent == y.percent && approx_eq(x.value, y.value),
+        (.Point(x), .Point(y)) => point_eq(x, y),
+        (.Point3(x), .Point3(y)) => approx_eq(x.x, y.x) && approx_eq(x.y, y.y) && approx_eq(x.z, y.z),
+        (.Bools(xs), .Bools(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !opt_bool_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Ints(xs), .Ints(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !opt_i64_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Floats(xs), .Floats(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !opt_f64_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Percents(xs), .Percents(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !opt_f64_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Strings(xs), .Strings(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        }
+        (.FloatOrPercents(xs), .FloatOrPercents(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !opt_fop_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Points(xs), .Points(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !point_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.PointsGroups(xs), .PointsGroups(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        }
+        (.IntsGroups(xs), .IntsGroups(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        }
+        (.Enums(xs), .Enums(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !opt_str_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Serialize a typed value back to its profile string form (ConfigOption::serialize).
+pub fn value_to_string(v: Value) -> str {
+    match v {
+        .Bool(b) => if b { "1" } else { "0" },
+        .Int(x) => std.text.show(x),
+        .Float(x) => std.text.show(x),
+        .Percent(x) => {
+            let s = std.text.show(x)
+            s.push("%")
+            s
+        }
+        .String(s) => s.clone(),
+        .Enum(s) => s.clone(),
+        .FloatOrPercent(f) => {
+            let s = std.text.show(f.value)
+            if f.percent { s.push("%") }
+            s
+        }
+        .Point(p) => {
+            let s = std.text.show(p.x)
+            s.push("x")
+            s.push(std.text.show(p.y))
+            s
+        }
+        .Point3(p) => {
+            let s = std.text.show(p.x)
+            s.push("x")
+            s.push(std.text.show(p.y))
+            s.push("x")
+            s.push(std.text.show(p.z))
+            s
+        }
+        .Bools(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                match xs[i] {
+                    .Some(b) => out.push(if b { "1" } else { "0" }),
+                    .None => out.push("nil"),
+                }
+            }
+            out
+        }
+        .Ints(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                match xs[i] {
+                    .Some(x) => out.push(std.text.show(x)),
+                    .None => out.push("nil"),
+                }
+            }
+            out
+        }
+        .Floats(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                match xs[i] {
+                    .Some(x) => out.push(std.text.show(x)),
+                    .None => out.push("nil"),
+                }
+            }
+            out
+        }
+        .Percents(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                match xs[i] {
+                    .Some(x) => {
+                        out.push(std.text.show(x))
+                        out.push("%")
+                    }
+                    .None => out.push("nil"),
+                }
+            }
+            out
+        }
+        .Strings(xs) => std.text.join(xs, ";"),
+        .FloatOrPercents(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                match xs[i] {
+                    .Some(f) => {
+                        out.push(std.text.show(f.value))
+                        if f.percent { out.push("%") }
+                    }
+                    .None => out.push("nil"),
+                }
+            }
+            out
+        }
+        .Points(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.text.show(xs[i].x))
+                out.push("x")
+                out.push(std.text.show(xs[i].y))
+            }
+            out
+        }
+        .PointsGroups(xs) => std.text.join(xs, "#"),
+        .IntsGroups(xs) => std.text.join(xs, "#"),
+        .Enums(xs) => {
+            let out: str = ""
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                match xs[i] {
+                    .Some(x) => out.push(x),
+                    .None => out.push("nil"),
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Serialize a typed value to the profile JSON value shape (string or array of strings).
+pub fn value_to_raw(v: Value) -> RawValue {
+    match v {
+        .Strings(xs) => .List(xs.clone()),
+        .Bools(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Some(b) => out.push(if b { "1" } else { "0" }),
+                    .None => out.push("nil"),
+                }
+            }
+            .List(out)
+        }
+        .Ints(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Some(n) => out.push(std.text.show(n)),
+                    .None => out.push("nil"),
+                }
+            }
+            .List(out)
+        }
+        .Floats(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Some(n) => out.push(std.text.show(n)),
+                    .None => out.push("nil"),
+                }
+            }
+            .List(out)
+        }
+        .Percents(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Some(n) => {
+                        let s = std.text.show(n)
+                        s.push("%")
+                        out.push(s)
+                    }
+                    .None => out.push("nil"),
+                }
+            }
+            .List(out)
+        }
+        .FloatOrPercents(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Some(f) => {
+                        let s = std.text.show(f.value)
+                        if f.percent { s.push("%") }
+                        out.push(s)
+                    }
+                    .None => out.push("nil"),
+                }
+            }
+            .List(out)
+        }
+        .Points(xs) => {
+            let out: Vec<str> = []
+            for p in xs {
+                let s = std.text.show(p.x)
+                s.push("x")
+                s.push(std.text.show(p.y))
+                out.push(s)
+            }
+            .List(out)
+        }
+        .PointsGroups(xs) => .List(xs.clone()),
+        .IntsGroups(xs) => .List(xs.clone()),
+        .Enums(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Some(s) => out.push(s.clone()),
+                    .None => out.push("nil"),
+                }
+            }
+            .List(out)
+        }
+        _ => .Str(value_to_string(v)),
+    }
+}
+
+pub fn raw_map_str(raw: RawValue, old: str, new: str) -> RawValue {
+    match raw {
+        .Str(s) => if s == old { .Str(new.clone()) } else { .Str(s.clone()) },
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                if x == old { out.push(new.clone()) } else { out.push(x.clone()) }
+            }
+            .List(out)
+        }
+    }
+}
+
+pub fn raw_replace_all(raw: RawValue, old: str, new: str) -> RawValue {
+    match raw {
+        .Str(s) => .Str(s.replace(old, new)),
+        .List(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(x.replace(old, new)) }
+            .List(out)
+        }
+    }
+}
+
+pub fn raw_starts_with(raw: RawValue, prefix: str) -> bool {
+    match raw {
+        .Str(s) => s.starts_with(prefix),
+        .List(xs) => {
+            for x in xs {
+                if x.starts_with(prefix) { return true }
+            }
+            false
+        }
+    }
+}
+
+pub fn raw_eq(raw: RawValue, want: str) -> bool {
+    match raw {
+        .Str(s) => s == want,
+        .List(xs) => xs.len() == 1 && xs[0] == want,
+    }
+}
+
+/// Outcome of PrintConfigDef::handle_legacy on one key/value pair.
+pub enum LegacyOutcome {
+    Keep { key: str, value: RawValue }
+    Drop
+}
+
+/// Port of PrintConfigDef::handle_legacy: key renames, value migrations, dropped
+/// percent-valued keys, ignored keys and unknown keys.
+pub fn apply_legacy(schema: Schema, key: str, raw: RawValue) -> LegacyOutcome {
+    let k = key.clone()
+    let v = raw.clone()
+    // Value-only migrations and special renames from handle_legacy.
+    if k == "curr_bed_type" {
+        v = raw_map_str(v, "SuperTack Plate", "Supertack Plate")
+    } else if k == "timelapse_type" {
+        v = raw_map_str(v, "2", "0")
+    } else if k == "support_type" {
+        v = raw_map_str(v, "normal", "normal(manual)")
+        v = raw_map_str(v, "tree", "tree(manual)")
+        v = raw_map_str(v, "hybrid(auto)", "tree(auto)")
+    } else if k == "support_base_pattern" {
+        v = raw_map_str(v, "none", "hollow")
+    } else if k == "tree_support_wall_count" {
+        v = raw_map_str(v, "-1", "0")
+    } else if k == "overhang_fan_threshold" {
+        v = raw_map_str(v, "5%", "10%")
+    } else if k == "top_surface_pattern" || k == "bottom_surface_pattern" || k == "internal_solid_infill_pattern" {
+        v = raw_map_str(v, "globalmonotonicline", "monotonicline")
+    } else if k == "nozzle_volume_type" || k == "default_nozzle_volume_type" || k == "printer_extruder_variant" || k == "print_extruder_variant" || k == "filament_extruder_variant" || k == "extruder_variant_list" {
+        v = raw_replace_all(v, "Normal", "Standard")
+        v = raw_replace_all(v, "Big Traffic", "High Flow")
+    } else if k == "extruder_type" {
+        v = raw_replace_all(v, "DirectDrive", "Direct Drive")
+    } else if k == "enable_power_loss_recovery" {
+        v = raw_map_str(v, "1", "enable")
+        v = raw_map_str(v, "true", "enable")
+        v = raw_map_str(v, "True", "enable")
+        v = raw_map_str(v, "TRUE", "enable")
+        v = raw_map_str(v, "0", "disable")
+        v = raw_map_str(v, "false", "disable")
+        v = raw_map_str(v, "False", "disable")
+        v = raw_map_str(v, "FALSE", "disable")
+    } else if k == "enable_arc_fitting" {
+        v = raw_map_str(v, "1", "enabled")
+        v = raw_map_str(v, "true", "enabled")
+        v = raw_map_str(v, "True", "enabled")
+        v = raw_map_str(v, "TRUE", "enabled")
+        v = raw_map_str(v, "0", "disabled")
+        v = raw_map_str(v, "false", "disabled")
+        v = raw_map_str(v, "False", "disabled")
+        v = raw_map_str(v, "FALSE", "disabled")
+    } else if k == "ensure_vertical_shell_thickness" {
+        v = raw_map_str(v, "1", "ensure_all")
+        v = raw_map_str(v, "0", "ensure_moderate")
+    } else if k == "draft_shield" {
+        v = raw_map_str(v, "limited", "disabled")
+    } else if k == "sparse_infill_pattern" || k == "top_surface_pattern" || k == "bottom_surface_pattern" || k == "internal_solid_infill_pattern" || k == "ironing_pattern" || k == "support_ironing_pattern" {
+        v = raw_map_str(v, "zig-zag", "rectilinear")
+    } else if k == "filament_map_mode" {
+        v = raw_map_str(v, "Auto", "Auto For Flush")
+    } else if k == "filament_type" {
+        v = raw_map_str(v, "ASA-Aero", "ASA-AERO")
+    } else if k == "ironing_angle" {
+        if raw_starts_with(v, "-") { v = .Str("0") }
+    }
+    // Schema value migrations (exact token replacement on the listed keys).
+    for m in schema.legacy.value_migrations {
+        let hit: bool = false
+        for mk in m.keys {
+            if mk == k { hit = true }
+        }
+        if hit {
+            v = raw_map_str(v, m.when_value.clone(), m.new_value.clone())
+        }
+    }
+    // Key renames with value adjustments.
+    let mut_key = k.clone()
+    if k == "infill_extruder" || k == "sparse_infill_filament" {
+        mut_key = "sparse_infill_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "solid_infill_extruder" || k == "solid_infill_filament" {
+        mut_key = "internal_solid_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "top_solid_infill_filament" {
+        mut_key = "top_surface_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "bottom_solid_infill_filament" {
+        mut_key = "bottom_surface_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "perimeter_extruder" || k == "wall_filament" || k == "wall_filament_id" {
+        mut_key = "outer_wall_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "inner_wall_filament" {
+        mut_key = "inner_wall_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "outer_wall_filament" {
+        mut_key = "outer_wall_filament_id"
+        v = raw_map_str(v, "1", "0")
+    } else if k == "wall_infill_order" {
+        mut_key = "wall_sequence"
+        if raw_eq(v, "inner wall/outer wall/infill") || raw_eq(v, "infill/inner wall/outer wall") {
+            v = raw_map_str(v, "inner wall/outer wall/infill", "inner wall/outer wall")
+            v = raw_map_str(v, "infill/inner wall/outer wall", "inner wall/outer wall")
+        } else if raw_eq(v, "outer wall/inner wall/infill") || raw_eq(v, "infill/outer wall/inner wall") {
+            v = raw_map_str(v, "outer wall/inner wall/infill", "outer wall/inner wall")
+            v = raw_map_str(v, "infill/outer wall/inner wall", "outer wall/inner wall")
+        } else if raw_eq(v, "inner-outer-inner wall/infill") {
+            v = raw_map_str(v, "inner-outer-inner wall/infill", "inner-outer-inner wall")
+        }
+    } else if k == "rotate_solid_infill_direction" {
+        mut_key = "solid_infill_rotate_template"
+        v = raw_map_str(v, "1", "0,90")
+        v = raw_map_str(v, "0", "0")
+    } else if k == "top_one_wall_type" {
+        if !raw_eq(v, "none") {
+            mut_key = "only_one_wall_top"
+            v = .Str("1")
+        }
+    } else if k == "prime_tower_rib_wall" {
+        if raw_eq(v, "1") {
+            mut_key = "wipe_tower_wall_type"
+            v = .Str("rib")
+        } else {
+            return .Drop
+        }
+    } else if k == "is_ixex" {
+        mut_key = "is_imex"
+    } else if k.starts_with("ixex_") {
+        let rest: view str = k[5..k.len()]
+        if rest == "carriage_width_x" {
+            mut_key = "imex_nozzle_clearance_x"
+        } else if rest == "carriage_width_y" {
+            mut_key = "imex_nozzle_clearance_y"
+        } else {
+            let nk: str = "imex_"
+            nk.push(rest)
+            mut_key = nk
+        }
+    } else if k == "extruder_clearance_max_radius" {
+        mut_key = "extruder_clearance_radius"
+    } else if k == "machine_switch_extruder_time" {
+        mut_key = "machine_tool_change_time"
+    } else if k == "prime_tower_extra_rib_length" {
+        mut_key = "wipe_tower_extra_rib_length"
+    } else if k == "prime_tower_rib_width" {
+        mut_key = "wipe_tower_rib_width"
+    } else if k == "prime_tower_fillet_wall" {
+        mut_key = "wipe_tower_fillet_wall"
+    }
+    // Generic key renames from the schema (covers the remaining handle_legacy aliases).
+    if mut_key == k {
+        if schema.legacy.key_renames.get_view(k) is .Some(entry) {
+            if entry.dropped {
+                if v.contains_percent() { return .Drop }
+            } else if entry.new is .Some(nk) {
+                mut_key = nk.clone()
+            }
+        }
+    }
+    // Dropped percent keys (old profiles expressed these as percentages).
+    if schema.legacy.dropped_percent_keys.contains(mut_key) && v.contains_percent() {
+        return .Drop
+    }
+    if schema.legacy.ignored_keys.contains(mut_key) {
+        return .Drop
+    }
+    if !schema.options.contains(mut_key) {
+        return .Drop
+    }
+    .Keep { key: mut_key.clone(), value: v.clone() }
+}
+
+test "c_unescape handles newlines tabs and quotes" {
+    assert c_unescape("a\\nb") == "a\nb"
+    assert c_unescape("a\\tb") == "a\tb"
+    assert c_unescape("a\\\"b") == "a\"b"
+    assert c_unescape("a\\\\b") == "a\\b"
+    assert c_unescape("plain") == "plain"
+}
+
+test "c_escape round trips" {
+    assert c_escape("a\nb") == "a\\nb"
+    assert c_escape("a\"b") == "a\\\"b"
+    assert c_unescape(c_escape("line1\nline2\t\"q\"\\")) == "line1\nline2\t\"q\"\\"
+}
+
+test "split cstyle strings handles quotes and semicolons" {
+    let xs = split_cstyle_strings("\"a b\";c;\"d\\ne\"")
+    assert xs.len() == 3
+    assert xs[0] == "a b"
+    assert xs[1] == "c"
+    assert xs[2] == "d\ne"
+    let empty = split_cstyle_strings("")
+    assert empty.len() == 0
+    let one = split_cstyle_strings("\"\"")
+    assert one.len() == 1
+    assert one[0] == ""
+}
+
+test "scalar token parsers" {
+    assert parse_bool_token("1") == .Some(true)
+    assert parse_bool_token("0") == .Some(false)
+    assert parse_bool_token("true") == .Some(true)
+    assert parse_bool_token("maybe") == .None
+    assert parse_f64_token(" 150% ") == .Some(150.0)
+    assert parse_f64_token("-99999") == .Some(-99999.0)
+    assert parse_f64_token("V") == .None
+    assert parse_i64_token("25") == .Some(25)
+    assert parse_i64_token("25,30") == .Some(25)
+    let p = parse_point_str("10x20")
+    assert p is .Some(pt) && pt.x == 10.0 && pt.y == 20.0
+    let p2 = parse_point_str("10,20")
+    assert p2 is .Some(pt) && pt.x == 10.0 && pt.y == 20.0
+    let p3 = parse_point3_str("1x2x3")
+    assert p3 is .Some(q) && q.x == 1.0 && q.y == 2.0 && q.z == 3.0
+}
+
+test "value equality uses is_approx tolerance" {
+    assert values_equal(.Float(0.2), .Float(0.20001))
+    assert !values_equal(.Float(0.2), .Float(0.3))
+    assert values_equal(.Floats([.Some(1.0), .None]), .Floats([.Some(1.0), .None]))
+    assert !values_equal(.Floats([.Some(1.0)]), .Floats([.Some(1.0), .None]))
+    assert values_equal(.FloatOrPercent(FloatOrPercent { value: 50.0, percent: true }), .FloatOrPercent(FloatOrPercent { value: 50.0, percent: true }))
+    assert !values_equal(.FloatOrPercent(FloatOrPercent { value: 50.0, percent: true }), .FloatOrPercent(FloatOrPercent { value: 50.0, percent: false }))
+}

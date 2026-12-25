@@ -1,0 +1,240 @@
+/// Arachne variable-width wall generator seam (port of libslic3r/Arachne).
+/// Wave 2 owner replaces the stub with skeletal trapezoidation, beading
+/// strategies and WallToolPaths; the public entry stays `generate_walls`.
+namespace orca.arachne
+
+@derive(Copy, Eq)
+pub struct WallParams {
+    min_width: f64 = 0.2
+    max_width: f64 = 0.8
+    perimeter_width: f64 = 0.84
+}
+
+/// Number of beads Arachne would emit across `perimeter_width` given bead bounds.
+pub fn bead_count(perimeter_width: f64, min_width: f64, max_width: f64) -> u32 {
+    if perimeter_width <= 0.0 || min_width <= 0.0 || max_width < min_width { return 0 }
+    let raw = perimeter_width / max_width
+    let whole = raw.to_u64()
+    let n = if whole.to_f64() < raw { whole + 1 } else { whole }
+    let cap = (perimeter_width / min_width).to_u64()
+    if n < 1 { 1 } else if n > cap { cap.to_u32() } else { n.to_u32() }
+}
+
+pub fn strategy_name() -> str {
+    "arachne"
+}
+
+/// Public Arachne configuration in millimetres / degrees (matches OrcaSlicer's
+/// WallToolPathsParams + bead widths + layer height).
+pub struct ArachneConfig {
+    pub bead_width_0: f64 = 0.41708
+    pub bead_width_x: f64 = 0.41708
+    pub inset_count: i64 = 2
+    pub wall_0_inset: f64 = 0.0
+    pub layer_height: f64 = 0.2
+    pub min_bead_width: f64 = 0.34
+    pub min_feature_size: f64 = 0.1
+    pub min_length_factor: f64 = 0.5
+    pub wall_transition_length: f64 = 0.4
+    pub wall_transition_angle: f64 = 10.0
+    pub wall_transition_filter_deviation: f64 = 0.1
+    pub wall_distribution_count: i64 = 1
+    pub is_top_or_bottom_layer: bool = false
+    pub keep_last_printed_line: bool = false
+    pub wall_maximum_resolution: f64 = 0.5
+    pub wall_maximum_deviation: f64 = 0.025
+}
+
+pub fn default_arachne_config() -> ArachneConfig {
+    ArachneConfig {
+        bead_width_0: 0.41708
+        bead_width_x: 0.41708
+        inset_count: 2
+        wall_0_inset: 0.0
+        layer_height: 0.2
+        min_bead_width: 0.34
+        min_feature_size: 0.1
+        min_length_factor: 0.5
+        wall_transition_length: 0.4
+        wall_transition_angle: 10.0
+        wall_transition_filter_deviation: 0.1
+        wall_distribution_count: 1
+        is_top_or_bottom_layer: false
+        keep_last_printed_line: false
+        wall_maximum_resolution: 0.5
+        wall_maximum_deviation: 0.025
+    }
+}
+
+pub struct ArachnePoint {
+    pub x: f64
+    pub y: f64
+}
+
+pub struct ArachneJunction {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub perimeter_index: u32
+}
+
+pub struct ArachneWall {
+    pub inset_idx: u32
+    pub is_odd: bool
+    pub is_closed: bool
+    pub junctions: Vec<ArachneJunction>
+}
+
+pub struct ArachneResult {
+    pub walls: Vec<ArachneWall>
+    pub inner_contour: Vec<Vec<ArachnePoint>>
+}
+
+pub struct ArachneScaledResult {
+    pub toolpaths: Vec<Vec<ExtrusionLine>>
+    pub inner_contour: Vec<Vec<IPoint>>
+}
+
+fn arachne_config_to_params(config: ArachneConfig) -> WallToolPathsParams {
+    WallToolPathsParams {
+        min_bead_width: scaled_mm(config.min_bead_width)
+        min_feature_size: scaled_mm(config.min_feature_size)
+        min_length_factor: config.min_length_factor
+        wall_transition_length: scaled_mm(config.wall_transition_length)
+        wall_transition_angle: config.wall_transition_angle
+        wall_transition_filter_deviation: scaled_mm(config.wall_transition_filter_deviation)
+        wall_distribution_count: config.wall_distribution_count
+        is_top_or_bottom_layer: config.is_top_or_bottom_layer
+        keep_last_printed_line: config.keep_last_printed_line
+        wall_maximum_resolution: scaled_mm(config.wall_maximum_resolution)
+        wall_maximum_deviation: scaled_mm(config.wall_maximum_deviation)
+    }
+}
+
+/// Generate variable-width walls from a scaled (1e-6 mm) outline.
+pub fn generate_walls_scaled(outline: Vec<Vec<IPoint>>, config: ArachneConfig) -> ArachneScaledResult {
+    let params = arachne_config_to_params(config.clone())
+    let w = WallToolPaths.new(outline, scaled_mm(config.bead_width_0), scaled_mm(config.bead_width_x), config.inset_count, scaled_mm(config.wall_0_inset), config.layer_height, params)
+    let tps = WallToolPaths.generate(mut w)
+    ArachneScaledResult { toolpaths: tps, inner_contour: w.inner_contour.clone() }
+}
+
+/// Public entry: generate variable-width walls for an outline given in
+/// millimetres. Rings may be given in any winding; outer rings and holes are
+/// detected by containment. Returns wall toolpaths (per inset) and the inner
+/// contour (the 0-width marker boundary, unioned with the even-odd rule).
+pub fn generate_walls(outline_mm: Vec<Vec<ArachnePoint>>, config: ArachneConfig) -> ArachneResult {
+    let outline: Vec<Vec<IPoint>> = Vec.new()
+    for ri in 0..outline_mm.len() {
+        let ring = outline_mm[ri]
+        let pts: Vec<IPoint> = Vec.new()
+        for pi in 0..ring.len() {
+            pts.push(IPoint.new((ring[pi].x * 1_000_000.0).round().to_i64(), (ring[pi].y * 1_000_000.0).round().to_i64()))
+        }
+        outline.push(pts)
+    }
+    let scaled = generate_walls_scaled(outline, config)
+    let walls: Vec<ArachneWall> = Vec.new()
+    for ii in 0..scaled.toolpaths.len() {
+        let lines = scaled.toolpaths[ii]
+        for li in 0..lines.len() {
+            let l = lines[li]
+            let js: Vec<ArachneJunction> = Vec.new()
+            for ji in 0..l.junctions.len() {
+                let j = l.junctions[ji]
+                js.push(ArachneJunction { x: j.p.x.to_f64() / 1_000_000.0, y: j.p.y.to_f64() / 1_000_000.0, width: j.w.to_f64() / 1_000_000.0, perimeter_index: j.perimeter_index })
+            }
+            walls.push(ArachneWall { inset_idx: l.inset_idx, is_odd: l.is_odd, is_closed: l.is_closed, junctions: js })
+        }
+    }
+    let contour: Vec<Vec<ArachnePoint>> = Vec.new()
+    for ri in 0..scaled.inner_contour.len() {
+        let ring = scaled.inner_contour[ri]
+        let pts: Vec<ArachnePoint> = Vec.new()
+        for pi in 0..ring.len() {
+            pts.push(ArachnePoint { x: ring[pi].x.to_f64() / 1_000_000.0, y: ring[pi].y.to_f64() / 1_000_000.0 })
+        }
+        contour.push(pts)
+    }
+    ArachneResult { walls: walls, inner_contour: contour }
+}
+
+test "bead count respects min and max width" {
+    assert bead_count(0.8, 0.2, 0.4) == 2
+    assert bead_count(0.84, 0.2, 0.8) == 2
+    assert bead_count(0.0, 0.2, 0.8) == 0
+    assert strategy_name() == "arachne"
+}
+
+test "generate walls square 10mm" {
+    let ring: Vec<ArachnePoint> = [ArachnePoint { x: 0.0, y: 0.0 }, ArachnePoint { x: 10.0, y: 0.0 }, ArachnePoint { x: 10.0, y: 10.0 }, ArachnePoint { x: 0.0, y: 10.0 }]
+    let outline: Vec<Vec<ArachnePoint>> = Vec.new()
+    outline.push(ring)
+    let config = default_arachne_config()
+    let res = generate_walls(outline, config)
+    assert res.walls.len() == 2
+    assert res.walls[0].inset_idx == 0
+    assert res.walls[1].inset_idx == 1
+    assert res.walls[0].is_closed
+    assert res.walls[1].is_closed
+    assert res.walls[0].junctions.len() == 5
+    assert res.walls[1].junctions.len() == 5
+    // Outer wall loop sits at ~0.20854mm inset (bead_width_0 / 2).
+    let j0 = res.walls[0].junctions[0]
+    assert j0.x > 9.7 && j0.x < 9.9
+    assert j0.y > 0.1 && j0.y < 0.3
+    assert j0.width > 0.4 && j0.width < 0.43
+    assert res.inner_contour.len() == 1
+    assert res.inner_contour[0].len() >= 4
+}
+
+test "generate walls 16-gon ring with CW hole completes" {
+    let outer: Vec<ArachnePoint> = Vec.new()
+    let hole: Vec<ArachnePoint> = Vec.new()
+    for i in 0..16u64 {
+        let a = i.to_f64() * 2.0 * 3.141592653589793238 / 16.0
+        outer.push(ArachnePoint { x: 35.0 + 5.0 * std.f64.cos(a), y: 35.0 + 5.0 * std.f64.sin(a) })
+        hole.push(ArachnePoint { x: 35.0 + 4.5 * std.f64.cos(-a), y: 35.0 + 4.5 * std.f64.sin(-a) })
+    }
+    let outline: Vec<Vec<ArachnePoint>> = Vec.new()
+    outline.push(outer)
+    outline.push(hole)
+    let config = ArachneConfig { bead_width_0: 0.37708, bead_width_x: 0.37708, inset_count: 1i64, min_bead_width: 0.34, min_feature_size: 0.1, wall_transition_length: 0.4, wall_transition_filter_deviation: 0.1 }
+    let res = generate_walls(outline, config)
+    assert res.walls.len() >= 1
+    assert res.walls.len() <= 20
+    assert res.walls[0].junctions.len() >= 3
+    for wi in 0..res.walls.len() {
+        let w = res.walls[wi]
+        assert w.junctions.len() >= 2 && w.junctions.len() <= 30
+        for ji in 0..w.junctions.len() {
+            let width = w.junctions[ji].width
+            assert width > 0.2 && width < 0.7
+        }
+    }
+}
+
+test "generate walls 64-gon thin ring widths bounded" {
+    let outer: Vec<ArachnePoint> = Vec.new()
+    let hole: Vec<ArachnePoint> = Vec.new()
+    for i in 0..64u64 {
+        let a = i.to_f64() * 2.0 * 3.141592653589793238 / 64.0
+        outer.push(ArachnePoint { x: 35.0 + 15.0 * std.f64.cos(a), y: 35.0 + 15.0 * std.f64.sin(a) })
+        hole.push(ArachnePoint { x: 35.0 + 14.5 * std.f64.cos(-a), y: 35.0 + 14.5 * std.f64.sin(-a) })
+    }
+    let outline: Vec<Vec<ArachnePoint>> = Vec.new()
+    outline.push(outer)
+    outline.push(hole)
+    let config = ArachneConfig { bead_width_0: 0.37708, bead_width_x: 0.37708, inset_count: 1i64, min_bead_width: 0.34, min_feature_size: 0.1, wall_transition_length: 0.4, wall_transition_filter_deviation: 0.1 }
+    let res = generate_walls(outline, config)
+    assert res.walls.len() >= 1
+    assert res.walls.len() <= 20
+    for wi in 0..res.walls.len() {
+        let w = res.walls[wi]
+        assert w.junctions.len() >= 2 && w.junctions.len() <= 30
+        for ji in 0..w.junctions.len() {
+            let width = w.junctions[ji].width
+            assert width > 0.2 && width < 0.7
+        }
+    }
+}

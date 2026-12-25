@@ -1,0 +1,102 @@
+/// Core scalar geometry and shared types for the OrcaSlicer → Blood port.
+/// Wave 2: keep Point/BBox/Progress stable; add scratch/arena helpers here only
+/// if they are shared by more than one seam.
+namespace orca.core
+
+@derive(Copy, Eq)
+pub struct Point {
+    x: f64
+    y: f64
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x: x, y: y }
+}
+
+pub fn Point.add(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Point.sub(a: Point, b: Point) -> Point {
+    Point { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Point.scale(a: Point, k: f64) -> Point {
+    Point { x: a.x * k, y: a.y * k }
+}
+
+pub fn Point.dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Point.cross(a: Point, b: Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn Point.dist2(a: Point, b: Point) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+@derive(Copy, Eq)
+pub struct BBox {
+    min: Point
+    max: Point
+}
+
+pub fn BBox.empty() -> BBox {
+    BBox { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 0.0, y: 0.0 } }
+}
+
+pub fn BBox.width(b: BBox) -> f64 {
+    b.max.x - b.min.x
+}
+
+pub fn BBox.height(b: BBox) -> f64 {
+    b.max.y - b.min.y
+}
+
+/// Slicing phase reported through the wasm progress ABI (see orca.bridge).
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle
+    LoadModel
+    Slice
+    Walls
+    Infill
+    Support
+    Gcode
+    Done
+    Cancelled
+    Failed
+}
+
+/// Progress snapshot shared by the native CLI and the wasm worker bridge.
+@derive(Copy, Eq)
+pub struct Progress {
+    phase: Phase
+    layer: u32
+    layers: u32
+}
+
+pub fn Progress.start(layers: u32) -> Progress {
+    Progress { phase: .Slice, layer: 0, layers: layers }
+}
+
+test "point vector algebra" {
+    let a = Point.new(1.0, 2.0)
+    let b = Point.new(4.0, 6.0)
+    assert a.add(b).x == 5.0
+    assert b.sub(a).y == 4.0
+    assert a.dot(b) == 16.0
+    assert a.cross(b) == -2.0
+    assert a.dist2(b) == 25.0
+    assert a.scale(2.0).x == 2.0
+}
+
+test "bbox dimensions" {
+    let b = BBox { min: Point.new(1.0, 2.0), max: Point.new(4.0, 6.0) }
+    assert b.width() == 3.0
+    assert b.height() == 4.0
+}

@@ -1,0 +1,1484 @@
+/// Polygon clipping seam (orca.geom): boolean operations (union, intersection,
+/// difference, xor), fill rules, open polyline clipping, and ExPolygon assembly.
+///
+/// The engine builds a planar arrangement of all input edges (splitting at
+/// intersections and collinear overlaps), traces faces, propagates winding
+/// numbers across edges, classifies each face with the fill rule and clip type,
+/// and chains the boundary half-edges into oriented loops (contours CCW, holes
+/// CW). This matches Clipper2's NonZero/EvenOdd semantics on the scaled integer
+/// grid, including self-intersecting inputs, touching edges and holes.
+namespace orca.geom
+
+@derive(Copy, Eq)
+pub enum ClipType {
+    Intersection
+    Union
+    Difference
+    Xor
+}
+
+@derive(Copy, Eq)
+pub enum FillType {
+    EvenOdd
+    NonZero
+    Positive
+    Negative
+}
+
+@derive(Copy, Eq)
+pub enum JoinType {
+    Square
+    Round
+    Miter
+    Bevel
+}
+
+@derive(Copy, Eq)
+pub enum EndType {
+    ClosedPolygon
+    ClosedLine
+    OpenButt
+    OpenSquare
+    OpenRound
+}
+
+@derive(Copy, Eq)
+pub enum ApplySafetyOffset {
+    No
+    Yes
+}
+
+const SENTINEL: u64 = 18446744073709551615
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeKey {
+    u: IPoint
+    v: IPoint
+}
+
+@derive(Copy, Eq)
+priv struct Edge {
+    u: IPoint
+    v: IPoint
+    w_subj: i32
+    w_clip: i32
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Cross product of two vectors, exact in i64 for coordinates within +-1e9.
+priv fn cross_vec(ax: i64, ay: i64, bx: i64, by: i64) -> i32 {
+    let m = ax.abs()
+    if ay.abs() > m { m = ay.abs() }
+    if bx.abs() > m { m = bx.abs() }
+    if by.abs() > m { m = by.abs() }
+    if m <= 1_000_000_000 {
+        let d = ax * by - ay * bx
+        if d > 0 { return 1 }
+        if d < 0 { return -1 }
+        return 0
+    }
+    let d = ax.to_f64() * by.to_f64() - ay.to_f64() * bx.to_f64()
+    if d > 0.0 { 1 } else if d < 0.0 { -1 } else { 0 }
+}
+
+priv fn add_weighted_edge(mut map: Map<EdgeKey, u64>, mut edges: Vec<Edge>, a: IPoint, b: IPoint, w_subj: i32, w_clip: i32) {
+    if a.x == b.x && a.y == b.y { return }
+    let u = a
+    let v = b
+    let sign: i32 = 1
+    if b.lex_less(a) {
+        u = b
+        v = a
+        sign = -1
+    }
+    let key = EdgeKey { u: u, v: v }
+    let ws = w_subj * sign
+    let wc = w_clip * sign
+    if map.lookup(key) is .Some(idx) {
+        edges[idx].w_subj += ws
+        edges[idx].w_clip += wc
+    } else {
+        let idx = edges.len()
+        edges.push(Edge { u: u, v: v, w_subj: ws, w_clip: wc })
+        map.insert(key, idx)
+    }
+}
+
+priv fn point_strictly_on_segment(p: IPoint, a: IPoint, b: IPoint) -> bool {
+    if p == a || p == b { return false }
+    if orient_i(a, b, p) != 0 { return false }
+    p.x >= min_i64(a.x, b.x) && p.x <= max_i64(a.x, b.x) && p.y >= min_i64(a.y, b.y) && p.y <= max_i64(a.y, b.y)
+}
+
+priv fn check_pair(edges: Vec<Edge>, mut splits: Vec<Vec<IPoint>>, i: u64, j: u64) {
+    let e1 = edges[i]
+    let e2 = edges[j]
+    let a = e1.u
+    let b = e1.v
+    let c = e2.u
+    let d = e2.v
+    let o1 = orient_i(a, b, c)
+    let o2 = orient_i(a, b, d)
+    let o3 = orient_i(c, d, a)
+    let o4 = orient_i(c, d, b)
+    if o1 == 0 && o2 == 0 && o3 == 0 && o4 == 0 {
+        if point_strictly_on_segment(c, a, b) { splits[i].push(c) }
+        if point_strictly_on_segment(d, a, b) { splits[i].push(d) }
+        if point_strictly_on_segment(a, c, d) { splits[j].push(a) }
+        if point_strictly_on_segment(b, c, d) { splits[j].push(b) }
+        return
+    }
+    if o1 * o2 <= 0 && o3 * o4 <= 0 {
+        if line_intersection_i(a, b, c, d) is .Some(p) {
+            let min_x = max_i64(min_i64(a.x, b.x), min_i64(c.x, d.x))
+            let max_x = min_i64(max_i64(a.x, b.x), max_i64(c.x, d.x))
+            let min_y = max_i64(min_i64(a.y, b.y), min_i64(c.y, d.y))
+            let max_y = min_i64(max_i64(a.y, b.y), max_i64(c.y, d.y))
+            let q = IPoint.new(clamp_i64(p.x, min_x, max_x), clamp_i64(p.y, min_y, max_y))
+            if q != a && q != b { splits[i].push(q) }
+            if q != c && q != d { splits[j].push(q) }
+        }
+    }
+}
+
+priv fn find_splits(edges: Vec<Edge>) -> Vec<Vec<IPoint>> {
+    let n = edges.len()
+    let splits = Vec.with_capacity<Vec<IPoint>>(n)
+    for i in 0..n {
+        splits.push(Vec.new<IPoint>())
+    }
+    if n < 2 { return splits }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let ea = edges[a]
+        let eb = edges[b]
+        if ea.u.x < eb.u.x { .Less }
+        else if ea.u.x > eb.u.x { .Greater }
+        else if ea.u.y < eb.u.y { .Less }
+        else if ea.u.y > eb.u.y { .Greater }
+        else if a < b { .Less }
+        else if a > b { .Greater }
+        else { .Equal }
+    }
+    let active = Vec.with_capacity<u64>(n)
+    for oi in 0..n {
+        let idx = order[oi]
+        let cur = edges[idx]
+        let cur_min_x = cur.u.x
+        let cur_min_y = min_i64(cur.u.y, cur.v.y)
+        let cur_max_y = max_i64(cur.u.y, cur.v.y)
+        let w: u64 = 0
+        for k in 0..active.len() {
+            let a = active[k]
+            if edges[a].v.x >= cur_min_x {
+                active[w] = a
+                w += 1
+            }
+        }
+        active.truncate(w)
+        for k in 0..active.len() {
+            let a = active[k]
+            let ea = edges[a]
+            let a_min_y = min_i64(ea.u.y, ea.v.y)
+            let a_max_y = max_i64(ea.u.y, ea.v.y)
+            if cur_min_y <= a_max_y && cur_max_y >= a_min_y {
+                check_pair(edges, mut splits, idx, a)
+            }
+        }
+        active.push(idx)
+    }
+    splits
+}
+
+priv fn apply_splits(edges: Vec<Edge>, splits: Vec<Vec<IPoint>>) -> Vec<Edge> {
+    let new_map = Map.new<EdgeKey, u64>()
+    let new_edges = Vec.new<Edge>()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let sp = splits[i]
+        if sp.len() == 0 {
+            add_weighted_edge(mut new_map, mut new_edges, e.u, e.v, e.w_subj, e.w_clip)
+        } else {
+            sp.sort_by { a, b =>
+                if a.x < b.x { .Less }
+                else if a.x > b.x { .Greater }
+                else if a.y < b.y { .Less }
+                else if a.y > b.y { .Greater }
+                else { .Equal }
+            }
+            let prev = e.u
+            for p in sp {
+                if p == prev { continue }
+                if e.u.lex_less(p) && p.lex_less(e.v) {
+                    add_weighted_edge(mut new_map, mut new_edges, prev, p, e.w_subj, e.w_clip)
+                    prev = p
+                }
+            }
+            add_weighted_edge(mut new_map, mut new_edges, prev, e.v, e.w_subj, e.w_clip)
+        }
+    }
+    new_edges
+}
+
+priv fn get_or_add_vertex(mut verts: Vec<IPoint>, mut vert_map: Map<IPoint, u64>, mut vert_edges: Vec<Vec<u64>>, p: IPoint) -> u64 {
+    if vert_map.lookup(p) is .Some(id) { return id }
+    let id = verts.len()
+    verts.push(p)
+    vert_map.insert(p, id)
+    vert_edges.push(Vec.new<u64>())
+    id
+}
+
+priv fn angle_order(verts: Vec<IPoint>, he_to: Vec<u64>, v: u64, ha: u64, hb: u64) -> std.Ordering {
+    let o = verts[v]
+    let a = verts[he_to[ha]]
+    let b = verts[he_to[hb]]
+    let ax = a.x - o.x
+    let ay = a.y - o.y
+    let bx = b.x - o.x
+    let by = b.y - o.y
+    let pa: i32 = if ay > 0 || (ay == 0 && ax > 0) { 0 } else { 1 }
+    let pb: i32 = if by > 0 || (by == 0 && bx > 0) { 0 } else { 1 }
+    if pa != pb {
+        return if pa < pb { .Less } else { .Greater }
+    }
+    let cr = cross_vec(ax, ay, bx, by)
+    if cr > 0 { return .Less }
+    if cr < 0 { return .Greater }
+    let la = ax * ax + ay * ay
+    let lb = bx * bx + by * by
+    if la < lb { return .Less }
+    if la > lb { return .Greater }
+    if ha < hb { .Less } else if ha > hb { .Greater } else { .Equal }
+}
+
+priv fn find_root(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r {
+        parent[r] = parent[parent[r]]
+        r = parent[r]
+    }
+    r
+}
+
+priv fn union_roots(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = find_root(mut parent, a)
+    let rb = find_root(mut parent, b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+priv fn fill_inside(w: i32, fill: FillType) -> bool {
+    match fill {
+        .EvenOdd => w % 2 != 0
+        .NonZero => w != 0
+        .Positive => w > 0
+        .Negative => w < 0
+    }
+}
+
+priv fn result_inside(ws: i32, wc: i32, fill: FillType, ct: ClipType) -> bool {
+    let s = fill_inside(ws, fill)
+    let c = fill_inside(wc, fill)
+    match ct {
+        .Intersection => s && c
+        .Union => s || c
+        .Difference => s && !c
+        .Xor => s != c
+    }
+}
+
+/// Remove duplicate and collinear vertices, matching Clipper2's CleanCollinear
+/// with PreserveCollinear(false).
+pub fn clean_collinear(pts: Vec<IPoint>) -> Vec<IPoint> {
+    let out = Vec.with_capacity<IPoint>(pts.len())
+    for p in pts {
+        while out.len() >= 2 && orient_i(out[out.len() - 2], out[out.len() - 1], p) == 0 {
+            let _ = out.pop() ?? IPoint.new(0, 0)
+        }
+        out.push(p)
+    }
+    let changed = true
+    while changed && out.len() >= 3 {
+        changed = false
+        let n = out.len()
+        if orient_i(out[n - 2], out[n - 1], out[0]) == 0 {
+            let _ = out.pop() ?? IPoint.new(0, 0)
+            changed = true
+        } else if orient_i(out[n - 1], out[0], out[1]) == 0 {
+            let _ = out.remove(0) ?? IPoint.new(0, 0)
+            changed = true
+        }
+    }
+    out
+}
+
+/// Core boolean operation on scaled integer paths. Returns oriented loops:
+/// outer contours CCW (positive area), holes CW (negative area).
+pub fn clip_paths_scaled(clip_type: ClipType, subject: Vec<IPolygon>, clip: Vec<IPolygon>, fill: FillType) -> Vec<IPolygon> {
+    let map = Map.new<EdgeKey, u64>()
+    let edges = Vec.new<Edge>()
+    for poly in subject {
+        let n = poly.points.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let a = poly.points[i]
+            let b = poly.points[(i + 1) % n]
+            add_weighted_edge(mut map, mut edges, a, b, 1, 0)
+        }
+    }
+    for poly in clip {
+        let n = poly.points.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let a = poly.points[i]
+            let b = poly.points[(i + 1) % n]
+            add_weighted_edge(mut map, mut edges, a, b, 0, 1)
+        }
+    }
+    if edges.len() == 0 { return Vec.new<IPolygon>() }
+
+    let iter: u64 = 0
+    while iter < 4 {
+        let splits = find_splits(edges)
+        let any = false
+        for s in splits {
+            if s.len() > 0 {
+                any = true
+                break
+            }
+        }
+        if !any { break }
+        edges = apply_splits(edges, splits)
+        iter += 1
+    }
+
+    let verts = Vec.new<IPoint>()
+    let vert_map = Map.new<IPoint, u64>()
+    let vert_edges = Vec.new<Vec<u64>>()
+    let he_from = Vec.new<u64>()
+    let he_to = Vec.new<u64>()
+    let he_dsubj = Vec.new<i32>()
+    let he_dclip = Vec.new<i32>()
+    for e in edges {
+        let u = get_or_add_vertex(mut verts, mut vert_map, mut vert_edges, e.u)
+        let v = get_or_add_vertex(mut verts, mut vert_map, mut vert_edges, e.v)
+        let h = he_from.len()
+        he_from.push(u)
+        he_to.push(v)
+        he_dsubj.push(e.w_subj)
+        he_dclip.push(e.w_clip)
+        he_from.push(v)
+        he_to.push(u)
+        he_dsubj.push(-e.w_subj)
+        he_dclip.push(-e.w_clip)
+        vert_edges[u].push(h)
+        vert_edges[v].push(h + 1)
+    }
+    let he_count = he_from.len()
+    for v in 0..verts.len() {
+        vert_edges[v].sort_by { ha, hb => angle_order(verts, he_to, v, ha, hb) }
+    }
+    let he_pos = Vec.filled<u64>(he_count, 0)
+    for v in 0..verts.len() {
+        let list = vert_edges[v]
+        for i in 0..list.len() {
+            he_pos[list[i]] = i
+        }
+    }
+    let he_next = Vec.filled<u64>(he_count, 0)
+    for h in 0..he_count {
+        let v = he_to[h]
+        let twin = h ^ 1
+        let pos = he_pos[twin]
+        let list = vert_edges[v]
+        let k = list.len()
+        he_next[h] = list[(pos + k - 1) % k]
+    }
+
+    let he_face = Vec.filled<u64>(he_count, SENTINEL)
+    let face_area2 = Vec.new<f64>()
+    let face_start = Vec.new<u64>()
+    let face_pts = Vec.new<Vec<IPoint>>()
+    for h in 0..he_count {
+        if he_face[h] != SENTINEL { continue }
+        let fid = face_area2.len()
+        let cur = h
+        let area2 = 0.0
+        let pts = Vec.new<IPoint>()
+        let done = false
+        while !done {
+            he_face[cur] = fid
+            let a = verts[he_from[cur]]
+            let b = verts[he_to[cur]]
+            area2 += a.x.to_f64() * b.y.to_f64() - a.y.to_f64() * b.x.to_f64()
+            pts.push(a)
+            cur = he_next[cur]
+            if cur == h { done = true }
+        }
+        face_area2.push(area2)
+        face_start.push(h)
+        face_pts.push(pts)
+    }
+    let face_count = face_area2.len()
+
+    let parent = Vec.with_capacity<u64>(verts.len())
+    for i in 0..verts.len() {
+        parent.push(i)
+    }
+    for e in edges {
+        let u = vert_map.get(e.u) ?? 0
+        let v = vert_map.get(e.v) ?? 0
+        union_roots(mut parent, u, v)
+    }
+    let comp_map = Map.new<u64, u64>()
+    let comp_of_vert = Vec.filled<u64>(verts.len(), 0)
+    let comp_count: u64 = 0
+    for v in 0..verts.len() {
+        let r = find_root(mut parent, v)
+        if comp_map.lookup(r) is .Some(c) {
+            comp_of_vert[v] = c
+        } else {
+            let c = comp_count
+            comp_count += 1
+            comp_map.insert(r, c)
+            comp_of_vert[v] = c
+        }
+    }
+    let face_comp = Vec.filled<u64>(face_count, 0)
+    for f in 0..face_count {
+        face_comp[f] = comp_of_vert[he_from[face_start[f]]]
+    }
+    let comp_outer = Vec.filled<u64>(comp_count, SENTINEL)
+    for f in 0..face_count {
+        let c = face_comp[f]
+        if comp_outer[c] == SENTINEL || face_area2[f] < face_area2[comp_outer[c]] {
+            comp_outer[c] = f
+        }
+    }
+    let comp_size = Vec.filled<f64>(comp_count, 0.0)
+    for c in 0..comp_count {
+        let o = comp_outer[c]
+        if o != SENTINEL && face_area2[o] < 0.0 {
+            comp_size[c] = -face_area2[o]
+        }
+    }
+
+    let comp_parent = Vec.filled<u64>(comp_count, SENTINEL)
+    let comp_parent_face = Vec.filled<u64>(comp_count, SENTINEL)
+    for c in 0..comp_count {
+        if comp_size[c] <= 0.0 { continue }
+        let outer = comp_outer[c]
+        let test_pt = verts[he_from[face_start[outer]]]
+        let c_pts = face_pts[outer]
+        let c_min_x = c_pts[0].x
+        let c_max_x = c_pts[0].x
+        let c_min_y = c_pts[0].y
+        let c_max_y = c_pts[0].y
+        for p in c_pts {
+            if p.x < c_min_x { c_min_x = p.x }
+            if p.x > c_max_x { c_max_x = p.x }
+            if p.y < c_min_y { c_min_y = p.y }
+            if p.y > c_max_y { c_max_y = p.y }
+        }
+        let best_parent = SENTINEL
+        let best_size = 0.0
+        for p in 0..comp_count {
+            if comp_size[p] <= comp_size[c] { continue }
+            if comp_parent[p] == c { continue }
+            let p_outer = comp_outer[p]
+            let p_pts = face_pts[p_outer]
+            let p_min_x = p_pts[0].x
+            let p_max_x = p_pts[0].x
+            let p_min_y = p_pts[0].y
+            let p_max_y = p_pts[0].y
+            for q in p_pts {
+                if q.x < p_min_x { p_min_x = q.x }
+                if q.x > p_max_x { p_max_x = q.x }
+                if q.y < p_min_y { p_min_y = q.y }
+                if q.y > p_max_y { p_max_y = q.y }
+            }
+            if p_min_x > c_min_x || p_max_x < c_max_x || p_min_y > c_min_y || p_max_y < c_max_y { continue }
+            if winding_number_i(test_pt, p_pts) != 0 {
+                if best_parent == SENTINEL || comp_size[p] < best_size {
+                    best_parent = p
+                    best_size = comp_size[p]
+                }
+            }
+        }
+        if best_parent != SENTINEL {
+            comp_parent[c] = best_parent
+            for f in 0..face_count {
+                if face_comp[f] == best_parent && face_area2[f] > 0.0 {
+                    if winding_number_i(test_pt, face_pts[f]) != 0 {
+                        comp_parent_face[c] = f
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let comp_order = Vec.with_capacity<u64>(comp_count)
+    for c in 0..comp_count {
+        comp_order.push(c)
+    }
+    comp_order.sort_by { a, b =>
+        if comp_size[a] > comp_size[b] { .Less }
+        else if comp_size[a] < comp_size[b] { .Greater }
+        else if a < b { .Less }
+        else if a > b { .Greater }
+        else { .Equal }
+    }
+    let w_subj = Vec.filled<i32>(face_count, 0)
+    let w_clip = Vec.filled<i32>(face_count, 0)
+    let visited = Vec.filled<bool>(face_count, false)
+    for oi in 0..comp_count {
+        let c = comp_order[oi]
+        if comp_size[c] <= 0.0 { continue }
+        let outer = comp_outer[c]
+        if comp_parent[c] != SENTINEL && comp_parent_face[c] != SENTINEL {
+            let pf = comp_parent_face[c]
+            w_subj[outer] = w_subj[pf]
+            w_clip[outer] = w_clip[pf]
+        } else {
+            w_subj[outer] = 0
+            w_clip[outer] = 0
+        }
+        visited[outer] = true
+        let queue = Vec.new<u64>()
+        queue.push(outer)
+        let qi: u64 = 0
+        while qi < queue.len() {
+            let f = queue[qi]
+            qi += 1
+            let h0 = face_start[f]
+            let cur = h0
+            let done = false
+            while !done {
+                let twin = cur ^ 1
+                let tf = he_face[twin]
+                if !visited[tf] {
+                    visited[tf] = true
+                    w_subj[tf] = w_subj[f] + he_dsubj[twin]
+                    w_clip[tf] = w_clip[f] + he_dclip[twin]
+                    queue.push(tf)
+                }
+                cur = he_next[cur]
+                if cur == h0 { done = true }
+            }
+        }
+    }
+
+    let left_in = Vec.filled<bool>(he_count, false)
+    for h in 0..he_count {
+        let f = he_face[h]
+        left_in[h] = result_inside(w_subj[f], w_clip[f], fill, clip_type)
+    }
+    let boundary = Vec.filled<bool>(he_count, false)
+    for h in 0..he_count {
+        boundary[h] = left_in[h] && !left_in[h ^ 1]
+    }
+    let visited_he = Vec.filled<bool>(he_count, false)
+    let loops = Vec.new<IPolygon>()
+    for h in 0..he_count {
+        if !boundary[h] || visited_he[h] { continue }
+        let pts = Vec.new<IPoint>()
+        let cur = h
+        let done = false
+        while !done {
+            visited_he[cur] = true
+            pts.push(verts[he_from[cur]])
+            let v = he_to[cur]
+            let twin = cur ^ 1
+            let pos = he_pos[twin]
+            let list = vert_edges[v]
+            let k = list.len()
+            let next = SENTINEL
+            let step: u64 = 1
+            while step <= k {
+                let idx = (pos + k - step) % k
+                let cand = list[idx]
+                if boundary[cand] {
+                    next = cand
+                    break
+                }
+                step += 1
+            }
+            if next == SENTINEL {
+                done = true
+            } else {
+                cur = next
+                if cur == h { done = true }
+            }
+        }
+        if pts.len() >= 3 {
+            let cleaned = clean_collinear(pts)
+            if cleaned.len() >= 3 {
+                loops.push(IPolygon.new(cleaned))
+            }
+        }
+    }
+    loops.sort_by { a, b =>
+        let aa = ipolygon_area(a).abs()
+        let ab = ipolygon_area(b).abs()
+        if aa > ab { .Less }
+        else if aa < ab { .Greater }
+        else if a.points.len() > 0 && b.points.len() > 0 {
+            if a.points[0].x < b.points[0].x { .Less }
+            else if a.points[0].x > b.points[0].x { .Greater }
+            else if a.points[0].y < b.points[0].y { .Less }
+            else if a.points[0].y > b.points[0].y { .Greater }
+            else { .Equal }
+        } else { .Equal }
+    }
+    loops
+}
+
+/// Assemble oriented loops into ExPolygons: CCW loops become contours, CW loops
+/// become holes attached to the smallest enclosing contour.
+pub fn assemble_expolygons(move loops: Vec<IPolygon>) -> Vec<IExPolygon> {
+    let contours = Vec.new<IPolygon>()
+    let holes = Vec.new<IPolygon>()
+    for l in move loops {
+        let a = ipolygon_area(l)
+        if a > 0.0 {
+            contours.push(l)
+        } else if a < 0.0 {
+            holes.push(l)
+        }
+    }
+    contours.sort_by { a, b =>
+        let aa = ipolygon_area(a)
+        let ab = ipolygon_area(b)
+        if aa > ab { .Less } else if aa < ab { .Greater } else { .Equal }
+    }
+    let exps = Vec.with_capacity<IExPolygon>(contours.len())
+    for c in move contours {
+        exps.push(IExPolygon { contour: c, holes: Vec.new<IPolygon>() })
+    }
+    for h in move holes {
+        if h.points.len() == 0 { continue }
+        let test_pt = h.points[0]
+        let best: u64 = SENTINEL
+        let best_area = 0.0
+        for i in 0..exps.len() {
+            let c = exps[i].contour.clone()
+            let ca = ipolygon_area(c)
+            if winding_number_i(test_pt, c.points) != 0 {
+                if best == SENTINEL || ca < best_area {
+                    best = i
+                    best_area = ca
+                }
+            }
+        }
+        if best != SENTINEL {
+            exps[best].holes.push(h)
+        }
+    }
+    for e in mut exps {
+        e.holes.sort_by { a, b =>
+            let aa = ipolygon_area(a).abs()
+            let ab = ipolygon_area(b).abs()
+            if aa > ab { .Less } else if aa < ab { .Greater } else { .Equal }
+        }
+    }
+    exps
+}
+
+pub fn clip_expolygons_scaled(clip_type: ClipType, subject: Vec<IPolygon>, clip: Vec<IPolygon>, fill: FillType) -> Vec<IExPolygon> {
+    assemble_expolygons(clip_paths_scaled(clip_type, subject, clip, fill))
+}
+
+// ---------------------------------------------------------------------------
+// Scaled boolean operation wrappers.
+// ---------------------------------------------------------------------------
+
+pub fn union_scaled(subject: Vec<IPolygon>) -> Vec<IPolygon> {
+    clip_paths_scaled(.Union, subject, Vec.new<IPolygon>(), .NonZero)
+}
+
+pub fn union_fill_scaled(subject: Vec<IPolygon>, fill: FillType) -> Vec<IPolygon> {
+    clip_paths_scaled(.Union, subject, Vec.new<IPolygon>(), fill)
+}
+
+pub fn union_ex_scaled(subject: Vec<IPolygon>, fill: FillType = .NonZero) -> Vec<IExPolygon> {
+    clip_expolygons_scaled(.Union, subject, Vec.new<IPolygon>(), fill)
+}
+
+pub fn union_two_scaled(move subject: Vec<IPolygon>, move subject2: Vec<IPolygon>) -> Vec<IPolygon> {
+    let all = Vec.with_capacity<IPolygon>(subject.len() + subject2.len())
+    for p in move subject { all.push(p) }
+    for p in move subject2 { all.push(p) }
+    union_scaled(all)
+}
+
+pub fn diff_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>, safety: ApplySafetyOffset = .No) -> Vec<IPolygon> {
+    if safety == .Yes {
+        let c = offset_scaled(clip, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+        clip_paths_scaled(.Difference, subject, c, .NonZero)
+    } else {
+        clip_paths_scaled(.Difference, subject, clip, .NonZero)
+    }
+}
+
+pub fn diff_ex_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>, safety: ApplySafetyOffset = .No) -> Vec<IExPolygon> {
+    if safety == .Yes {
+        let c = offset_scaled(clip, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+        clip_expolygons_scaled(.Difference, subject, c, .NonZero)
+    } else {
+        clip_expolygons_scaled(.Difference, subject, clip, .NonZero)
+    }
+}
+
+pub fn intersection_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>, safety: ApplySafetyOffset = .No) -> Vec<IPolygon> {
+    if safety == .Yes {
+        let c = offset_scaled(clip, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+        clip_paths_scaled(.Intersection, subject, c, .NonZero)
+    } else {
+        clip_paths_scaled(.Intersection, subject, clip, .NonZero)
+    }
+}
+
+pub fn intersection_fill_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>, fill: FillType) -> Vec<IPolygon> {
+    clip_paths_scaled(.Intersection, subject, clip, fill)
+}
+
+pub fn intersection_ex_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>, safety: ApplySafetyOffset = .No) -> Vec<IExPolygon> {
+    if safety == .Yes {
+        let c = offset_scaled(clip, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+        clip_expolygons_scaled(.Intersection, subject, c, .NonZero)
+    } else {
+        clip_expolygons_scaled(.Intersection, subject, clip, .NonZero)
+    }
+}
+
+pub fn xor_ex_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>, safety: ApplySafetyOffset = .No) -> Vec<IExPolygon> {
+    if safety == .Yes {
+        let c = offset_scaled(clip, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+        clip_expolygons_scaled(.Xor, subject, c, .NonZero)
+    } else {
+        clip_expolygons_scaled(.Xor, subject, clip, .NonZero)
+    }
+}
+
+pub fn simplify_polygons_scaled(subject: Vec<IPolygon>) -> Vec<IPolygon> {
+    union_scaled(subject)
+}
+
+pub fn simplify_polygons_ex_scaled(subject: Vec<IPolygon>) -> Vec<IExPolygon> {
+    union_ex_scaled(subject, .NonZero)
+}
+
+pub fn union_safety_offset_scaled(subject: Vec<IPolygon>) -> Vec<IPolygon> {
+    offset_scaled(subject, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+}
+
+pub fn union_safety_offset_ex_scaled(subject: Vec<IPolygon>) -> Vec<IExPolygon> {
+    offset_ex_scaled(subject, CLIPPER_SAFETY_OFFSET, .Miter, DEFAULT_MITER_LIMIT)
+}
+
+/// Chain loops outside-in: each loop followed by the loops nested inside it,
+/// depth first, with holes reversed to CCW (ClipperUtils::union_pt_chained_outside_in).
+pub fn union_pt_chained_outside_in_scaled(subject: Vec<IPolygon>) -> Vec<IPolygon> {
+    let loops = clip_paths_scaled(.Union, subject, Vec.new<IPolygon>(), .EvenOdd)
+    let n = loops.len()
+    if n == 0 { return Vec.new<IPolygon>() }
+    let areas = Vec.with_capacity<f64>(n)
+    for l in loops { areas.push(ipolygon_area(l).abs()) }
+    let parent = Vec.filled<u64>(n, SENTINEL)
+    for i in 0..n {
+        if loops[i].points.len() == 0 { continue }
+        let pt = loops[i].points[0]
+        let best = SENTINEL
+        let best_area = 0.0
+        for j in 0..n {
+            if i == j { continue }
+            if areas[j] <= areas[i] { continue }
+            if winding_number_i(pt, loops[j].points) != 0 {
+                if best == SENTINEL || areas[j] < best_area {
+                    best = j
+                    best_area = areas[j]
+                }
+            }
+        }
+        parent[i] = best
+    }
+    let children = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0..n { children.push(Vec.new<u64>()) }
+    let roots = Vec.new<u64>()
+    for i in 0..n {
+        if parent[i] == SENTINEL {
+            roots.push(i)
+        } else {
+            children[parent[i]].push(i)
+        }
+    }
+    let out = Vec.new<IPolygon>()
+    let stack = Vec.new<u64>()
+    for i in 0..roots.len() {
+        stack.push(roots[roots.len() - 1 - i])
+    }
+    while stack.len() > 0 {
+        let idx = stack[stack.len() - 1]
+        let _ = stack.pop() ?? 0
+        let l = loops[idx].clone()
+        if ipolygon_area(l) < 0.0 {
+            ipolygon_reverse(mut l)
+        }
+        out.push(l)
+        let ch = children[idx]
+        for k in 0..ch.len() {
+            stack.push(ch[ch.len() - 1 - k])
+        }
+    }
+    out
+}
+
+pub fn top_level_islands_scaled(subject: Vec<IPolygon>) -> Vec<IPolygon> {
+    let loops = clip_paths_scaled(.Union, subject, Vec.new<IPolygon>(), .EvenOdd)
+    let out = Vec.new<IPolygon>()
+    for i in 0..loops.len() {
+        let l = loops[i].clone()
+        if ipolygon_area(l) <= 0.0 { continue }
+        let pt = l.points[0]
+        let nested = false
+        for j in 0..loops.len() {
+            if i == j { continue }
+            if winding_number_i(pt, loops[j].points) != 0 {
+                nested = true
+                break
+            }
+        }
+        if !nested {
+            out.push(l)
+        }
+    }
+    out
+}
+
+pub fn top_level_expolygons_split_scaled(move expolygons: Vec<IExPolygon>) -> (Vec<IExPolygon>, Vec<IExPolygon>) {
+    let paths = Vec.new<IPolygon>()
+    for e in move expolygons {
+        let IExPolygon { contour, holes } = e
+        paths.push(contour)
+        for h in move holes {
+            paths.push(h)
+        }
+    }
+    let loops = clip_paths_scaled(.Union, paths, Vec.new<IPolygon>(), .EvenOdd)
+    let exps = assemble_expolygons(loops)
+    let top = Vec.new<IExPolygon>()
+    let nested = Vec.new<IExPolygon>()
+    for i in 0..exps.len() {
+        let e = exps[i].clone()
+        let pt = e.contour.points[0]
+        let is_nested = false
+        for j in 0..exps.len() {
+            if i == j { continue }
+            if winding_number_i(pt, exps[j].contour.points) != 0 {
+                is_nested = true
+                break
+            }
+        }
+        if is_nested {
+            nested.push(e)
+        } else {
+            top.push(e)
+        }
+    }
+    (top, nested)
+}
+
+pub fn top_level_expolygons_scaled(expolygons: Vec<IExPolygon>) -> Vec<IExPolygon> {
+    let (top, _nested) = top_level_expolygons_split_scaled(expolygons.clone())
+    top
+}
+
+// ---------------------------------------------------------------------------
+// Open polyline clipping.
+// ---------------------------------------------------------------------------
+
+priv fn bbox_overlap_i(a: IPoint, b: IPoint, c: IPoint, d: IPoint) -> bool {
+    min_i64(a.x, b.x) <= max_i64(c.x, d.x) && max_i64(a.x, b.x) >= min_i64(c.x, d.x) &&
+        min_i64(a.y, b.y) <= max_i64(c.y, d.y) && max_i64(a.y, b.y) >= min_i64(c.y, d.y)
+}
+
+/// Clip open subject polylines against closed clip polygons.
+/// Intersection keeps the parts inside the clip region; Union, Difference and
+/// Xor keep the parts outside (Clipper2's IsContributingOpen semantics).
+pub fn clip_open_paths_scaled(clip_type: ClipType, subject: Vec<Vec<IPoint>>, clip: Vec<IPolygon>, fill: FillType) -> Vec<Vec<IPoint>> {
+    let clip2 = Vec.with_capacity<Vec<IPoint>>(clip.len())
+    for cp in clip {
+        if cp.points.len() < 3 { continue }
+        let p2 = Vec.with_capacity<IPoint>(cp.points.len())
+        for pt in cp.points {
+            p2.push(IPoint.new(pt.x * 2, pt.y * 2))
+        }
+        clip2.push(p2)
+    }
+    let result = Vec.new<Vec<IPoint>>()
+    for pl in subject {
+        let n = pl.len()
+        if n < 2 { continue }
+        let current = Vec.new<IPoint>()
+        for si in 0..(n - 1) {
+            let a = pl[si]
+            let b = pl[si + 1]
+            if a == b { continue }
+            let splits = Vec.new<IPoint>()
+            for cp in clip {
+                let m = cp.points.len()
+                if m < 3 { continue }
+                for ei in 0..m {
+                    let c = cp.points[ei]
+                    let d = cp.points[(ei + 1) % m]
+                    if !bbox_overlap_i(a, b, c, d) { continue }
+                    let o1 = orient_i(a, b, c)
+                    let o2 = orient_i(a, b, d)
+                    let o3 = orient_i(c, d, a)
+                    let o4 = orient_i(c, d, b)
+                    if o1 == 0 && o2 == 0 && o3 == 0 && o4 == 0 {
+                        if point_strictly_on_segment(c, a, b) { splits.push(c) }
+                        if point_strictly_on_segment(d, a, b) { splits.push(d) }
+                    } else if o1 * o2 <= 0 && o3 * o4 <= 0 {
+                        if line_intersection_i(a, b, c, d) is .Some(p) {
+                            if p != a && p != b {
+                                splits.push(p)
+                            }
+                        }
+                    }
+                }
+            }
+            splits.sort_by { p, q =>
+                let tp = ((p.x - a.x).to_f64() * (b.x - a.x).to_f64() + (p.y - a.y).to_f64() * (b.y - a.y).to_f64())
+                let tq = ((q.x - a.x).to_f64() * (b.x - a.x).to_f64() + (q.y - a.y).to_f64() * (b.y - a.y).to_f64())
+                if tp < tq { .Less } else if tp > tq { .Greater } else { .Equal }
+            }
+            let prev = a
+            for p in splits {
+                if p == prev { continue }
+                if p == b { continue }
+                let keep = open_subsegment_keep(clip_type, fill, clip2, prev, p)
+                if keep {
+                    if current.len() == 0 { current.push(prev) }
+                    current.push(p)
+                } else {
+                    if current.len() >= 2 { result.push(current) }
+                    current = Vec.new<IPoint>()
+                }
+                prev = p
+            }
+            let keep = open_subsegment_keep(clip_type, fill, clip2, prev, b)
+            if keep {
+                if current.len() == 0 { current.push(prev) }
+                current.push(b)
+            } else {
+                if current.len() >= 2 { result.push(current) }
+                current = Vec.new<IPoint>()
+            }
+        }
+        if current.len() >= 2 {
+            result.push(current)
+        }
+    }
+    result
+}
+
+priv fn open_subsegment_keep(clip_type: ClipType, fill: FillType, clip2: Vec<Vec<IPoint>>, p: IPoint, q: IPoint) -> bool {
+    let m2 = IPoint.new(p.x + q.x, p.y + q.y)
+    let w = 0
+    let on_boundary = false
+    for cp in clip2 {
+        let pip = point_in_polygon_i(m2, cp)
+        if pip == -1 {
+            on_boundary = true
+            break
+        }
+        w += winding_number_i(m2, cp)
+    }
+    if on_boundary {
+        clip_type == .Intersection
+    } else {
+        let inside = fill_inside(w, fill)
+        if clip_type == .Intersection { inside } else { !inside }
+    }
+}
+
+pub fn diff_pl_scaled(subject: Vec<Vec<IPoint>>, clip: Vec<IPolygon>) -> Vec<Vec<IPoint>> {
+    clip_open_paths_scaled(.Difference, subject, clip, .NonZero)
+}
+
+pub fn intersection_pl_scaled(subject: Vec<Vec<IPoint>>, clip: Vec<IPolygon>) -> Vec<Vec<IPoint>> {
+    clip_open_paths_scaled(.Intersection, subject, clip, .NonZero)
+}
+
+/// Recombine consecutive fragments whose endpoints coincide (ClipperUtils::_clipper_pl_recombine).
+pub fn recombine_polylines(move pls: Vec<Vec<IPoint>>) -> Vec<Vec<IPoint>> {
+    let i: u64 = 0
+    while i < pls.len() {
+        let j = i + 1
+        while j < pls.len() {
+            let a = pls[i].clone()
+            let b = pls[j].clone()
+            if a.len() == 0 || b.len() == 0 {
+                j += 1
+                continue
+            }
+            let a_front = a[0]
+            let a_back = a[a.len() - 1]
+            let b_front = b[0]
+            let b_back = b[b.len() - 1]
+            let merged = Vec.new<IPoint>()
+            let did = false
+            if a_back == b_front {
+                for p in a { merged.push(p) }
+                for k in 1..b.len() { merged.push(b[k]) }
+                did = true
+            } else if a_front == b_back {
+                for k in 0..(b.len() - 1) { merged.push(b[k]) }
+                for p in a { merged.push(p) }
+                did = true
+            } else if a_front == b_front {
+                for k in 1..b.len() { merged.push(b[b.len() - 1 - k]) }
+                for p in a { merged.push(p) }
+                did = true
+            } else if a_back == b_back {
+                for p in a { merged.push(p) }
+                for k in 1..b.len() { merged.push(b[b.len() - 1 - k]) }
+                did = true
+            }
+            if did {
+                pls[i] = merged
+                let _ = pls.remove(j) ?? Vec.new<IPoint>()
+            } else {
+                j += 1
+            }
+        }
+        i += 1
+    }
+    pls
+}
+
+/// Clip closed subject polygons treated as open paths (duplicate first point).
+pub fn intersection_pl_polygons_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>) -> Vec<Vec<IPoint>> {
+    let open = Vec.with_capacity<Vec<IPoint>>(subject.len())
+    for p in subject {
+        if p.points.len() < 2 { continue }
+        let pl = Vec.with_capacity<IPoint>(p.points.len() + 1)
+        for pt in p.points { pl.push(pt) }
+        pl.push(p.points[0])
+        open.push(pl)
+    }
+    let clipped = clip_open_paths_scaled(.Intersection, open, clip, .NonZero)
+    recombine_polylines(clipped)
+}
+
+pub fn diff_pl_polygons_scaled(subject: Vec<IPolygon>, clip: Vec<IPolygon>) -> Vec<Vec<IPoint>> {
+    let open = Vec.with_capacity<Vec<IPoint>>(subject.len())
+    for p in subject {
+        if p.points.len() < 2 { continue }
+        let pl = Vec.with_capacity<IPoint>(p.points.len() + 1)
+        for pt in p.points { pl.push(pt) }
+        pl.push(p.points[0])
+        open.push(pl)
+    }
+    let clipped = clip_open_paths_scaled(.Difference, open, clip, .NonZero)
+    recombine_polylines(clipped)
+}
+
+// ---------------------------------------------------------------------------
+// mm (f64) wrappers matching OrcaSlicer's ClipperUtils API.
+// ---------------------------------------------------------------------------
+
+pub fn union_(move polygons: Vec<Polygon>) -> Vec<Polygon> {
+    from_scaled_polygons(union_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn union_ex(polygons: Vec<Polygon>) -> Vec<ExPolygon> {
+    from_scaled_expolygons(union_ex_scaled(to_scaled_polygons(polygons), .NonZero))
+}
+
+pub fn union_ex_fill(polygons: Vec<Polygon>, fill: FillType) -> Vec<ExPolygon> {
+    from_scaled_expolygons(union_ex_scaled(to_scaled_polygons(polygons), fill))
+}
+
+pub fn union_two(subject: Vec<Polygon>, subject2: Vec<Polygon>) -> Vec<Polygon> {
+    from_scaled_polygons(union_two_scaled(to_scaled_polygons(subject), to_scaled_polygons(subject2)))
+}
+
+pub fn diff(subject: Vec<Polygon>, clip: Vec<Polygon>, safety: ApplySafetyOffset = .No) -> Vec<Polygon> {
+    from_scaled_polygons(diff_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip), safety))
+}
+
+pub fn diff_ex(subject: Vec<Polygon>, clip: Vec<Polygon>, safety: ApplySafetyOffset = .No) -> Vec<ExPolygon> {
+    from_scaled_expolygons(diff_ex_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip), safety))
+}
+
+pub fn diff_polygon(subject: Polygon, clip: Polygon, safety: ApplySafetyOffset = .No) -> Vec<Polygon> {
+    diff([subject.clone()], [clip.clone()], safety)
+}
+
+pub fn diff_ex_polygon(subject: Polygon, clip: Polygon, safety: ApplySafetyOffset = .No) -> Vec<ExPolygon> {
+    diff_ex([subject.clone()], [clip.clone()], safety)
+}
+
+pub fn intersection(subject: Vec<Polygon>, clip: Vec<Polygon>, safety: ApplySafetyOffset = .No) -> Vec<Polygon> {
+    from_scaled_polygons(intersection_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip), safety))
+}
+
+pub fn intersection_ex(subject: Vec<Polygon>, clip: Vec<Polygon>, safety: ApplySafetyOffset = .No) -> Vec<ExPolygon> {
+    from_scaled_expolygons(intersection_ex_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip), safety))
+}
+
+pub fn intersection_polygon(subject: Polygon, clip: Polygon, safety: ApplySafetyOffset = .No) -> Vec<Polygon> {
+    intersection([subject.clone()], [clip.clone()], safety)
+}
+
+pub fn xor_ex(subject: Vec<Polygon>, clip: Vec<Polygon>, safety: ApplySafetyOffset = .No) -> Vec<ExPolygon> {
+    from_scaled_expolygons(xor_ex_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip), safety))
+}
+
+pub fn simplify_polygons(move polygons: Vec<Polygon>) -> Vec<Polygon> {
+    from_scaled_polygons(simplify_polygons_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn simplify_polygons_ex(polygons: Vec<Polygon>) -> Vec<ExPolygon> {
+    from_scaled_expolygons(simplify_polygons_ex_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn union_safety_offset(polygons: Vec<Polygon>) -> Vec<Polygon> {
+    from_scaled_polygons(union_safety_offset_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn union_safety_offset_ex(polygons: Vec<Polygon>) -> Vec<ExPolygon> {
+    from_scaled_expolygons(union_safety_offset_ex_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn union_pt_chained_outside_in(polygons: Vec<Polygon>) -> Vec<Polygon> {
+    from_scaled_polygons(union_pt_chained_outside_in_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn top_level_islands(polygons: Vec<Polygon>) -> Vec<Polygon> {
+    from_scaled_polygons(top_level_islands_scaled(to_scaled_polygons(polygons)))
+}
+
+pub fn top_level_expolygons(expolygons: Vec<ExPolygon>) -> Vec<ExPolygon> {
+    from_scaled_expolygons(top_level_expolygons_scaled(to_scaled_expolygons(expolygons)))
+}
+
+pub fn top_level_expolygons_split(expolygons: Vec<ExPolygon>) -> (Vec<ExPolygon>, Vec<ExPolygon>) {
+    let (top, nested) = top_level_expolygons_split_scaled(to_scaled_expolygons(expolygons))
+    (from_scaled_expolygons(top), from_scaled_expolygons(nested))
+}
+
+pub fn diff_pl(subject: Polyline, clip: Vec<Polygon>) -> Vec<Polyline> {
+    let subj = Vec.with_capacity<Vec<IPoint>>(1)
+    subj.push(to_scaled_polyline(subject))
+    let out = Vec.new<Polyline>()
+    for pl in diff_pl_scaled(subj, to_scaled_polygons(clip)) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+pub fn diff_pl_polylines(subject: Vec<Polyline>, clip: Vec<Polygon>) -> Vec<Polyline> {
+    let subj = Vec.with_capacity<Vec<IPoint>>(subject.len())
+    for pl in subject {
+        subj.push(to_scaled_polyline(pl))
+    }
+    let out = Vec.new<Polyline>()
+    for pl in diff_pl_scaled(subj, to_scaled_polygons(clip)) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+pub fn diff_pl_expolygon(subject: Polyline, clip: ExPolygon) -> Vec<Polyline> {
+    let paths = Vec.with_capacity<IPolygon>(1 + clip.holes.len())
+    paths.push(to_scaled_polygon(clip.contour))
+    for h in clip.holes {
+        paths.push(to_scaled_polygon(h))
+    }
+    let subj = Vec.with_capacity<Vec<IPoint>>(1)
+    subj.push(to_scaled_polyline(subject))
+    let out = Vec.new<Polyline>()
+    for pl in diff_pl_scaled(subj, paths) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+pub fn intersection_pl(subject: Vec<Polyline>, clip: Vec<Polygon>) -> Vec<Polyline> {
+    let subj = Vec.with_capacity<Vec<IPoint>>(subject.len())
+    for pl in subject {
+        subj.push(to_scaled_polyline(pl))
+    }
+    let out = Vec.new<Polyline>()
+    for pl in intersection_pl_scaled(subj, to_scaled_polygons(clip)) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+pub fn intersection_pl_expolygon(subject: Polyline, clip: ExPolygon) -> Vec<Polyline> {
+    let paths = Vec.with_capacity<IPolygon>(1 + clip.holes.len())
+    paths.push(to_scaled_polygon(clip.contour))
+    for h in clip.holes {
+        paths.push(to_scaled_polygon(h))
+    }
+    let subj = Vec.with_capacity<Vec<IPoint>>(1)
+    subj.push(to_scaled_polyline(subject))
+    let out = Vec.new<Polyline>()
+    for pl in intersection_pl_scaled(subj, paths) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+pub fn intersection_pl_polygons(subject: Vec<Polygon>, clip: Vec<Polygon>) -> Vec<Polyline> {
+    let out = Vec.new<Polyline>()
+    for pl in intersection_pl_polygons_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip)) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+pub fn diff_pl_polygons(subject: Vec<Polygon>, clip: Vec<Polygon>) -> Vec<Polyline> {
+    let out = Vec.new<Polyline>()
+    for pl in diff_pl_polygons_scaled(to_scaled_polygons(subject), to_scaled_polygons(clip)) {
+        out.push(from_scaled_polyline(pl))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn sq_mm(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
+    Polygon.new([
+        orca.core.Point.new(x0, y0),
+        orca.core.Point.new(x1, y0),
+        orca.core.Point.new(x1, y1),
+        orca.core.Point.new(x0, y1),
+    ])
+}
+
+priv fn sq_i(x0: i64, y0: i64, x1: i64, y1: i64) -> IPolygon {
+    IPolygon.new([
+        IPoint.new(x0, y0),
+        IPoint.new(x1, y0),
+        IPoint.new(x1, y1),
+        IPoint.new(x0, y1),
+    ])
+}
+
+test "union of overlapping squares" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(5.0, 5.0, 15.0, 15.0)
+    let out = union_([a, b])
+    assert out.len() == 1
+    assert (polygons_area(out) - 175.0).abs() < 1.0e-6
+    assert out[0].points.len() == 8
+}
+
+test "intersection of overlapping squares" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(5.0, 5.0, 15.0, 15.0)
+    let out = intersection([a], [b])
+    assert out.len() == 1
+    assert (polygons_area(out) - 25.0).abs() < 1.0e-6
+    assert out[0].points.len() == 4
+}
+
+test "difference of overlapping squares" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(5.0, 5.0, 15.0, 15.0)
+    let out = diff([a], [b])
+    assert out.len() == 1
+    assert (polygons_area(out) - 75.0).abs() < 1.0e-6
+    assert out[0].points.len() == 6
+}
+
+test "xor of overlapping squares" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(5.0, 5.0, 15.0, 15.0)
+    let out = xor_ex([a], [b])
+    assert out.len() == 2
+    let total = 0.0
+    for e in out { total += e.area() }
+    assert (total - 150.0).abs() < 1.0e-6
+}
+
+test "union with hole keeps contour and hole orientation" {
+    let outer = sq_mm(0.0, 0.0, 20.0, 20.0)
+    let hole = Polygon.new([
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(5.0, 15.0),
+        orca.core.Point.new(15.0, 15.0),
+        orca.core.Point.new(15.0, 5.0),
+    ])
+    let out = union_([outer.clone(), hole.clone()])
+    assert out.len() == 2
+    let ex = union_ex([outer, hole])
+    assert ex.len() == 1
+    assert ex[0].holes.len() == 1
+    assert (ex[0].area() - 300.0).abs() < 1.0e-6
+    assert ex[0].is_valid()
+}
+
+test "difference cuts a hole" {
+    let outer = sq_mm(0.0, 0.0, 20.0, 20.0)
+    let hole = sq_mm(5.0, 5.0, 15.0, 15.0)
+    let ex = diff_ex([outer], [hole])
+    assert ex.len() == 1
+    assert ex[0].holes.len() == 1
+    assert (ex[0].area() - 300.0).abs() < 1.0e-6
+}
+
+test "touching squares merge and drop collinear vertices" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(10.0, 0.0, 20.0, 10.0)
+    let out = union_([a.clone(), b.clone()])
+    assert out.len() == 1
+    assert out[0].points.len() == 4
+    assert (polygons_area(out) - 200.0).abs() < 1.0e-6
+    let inter = intersection([a], [b])
+    assert inter.len() == 0
+}
+
+test "disjoint squares stay separate" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(20.0, 0.0, 30.0, 10.0)
+    let out = union_([a, b])
+    assert out.len() == 2
+    assert (polygons_area(out) - 200.0).abs() < 1.0e-6
+}
+
+test "self intersecting bowtie union" {
+    let bow = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let out = union_([bow])
+    assert out.len() == 2
+    assert (polygons_area(out) - 50.0).abs() < 1.0e-6
+}
+
+test "even odd fill rule" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(2.0, 2.0, 8.0, 8.0)
+    let nz = union_ex_fill([a.clone(), b.clone()], .NonZero)
+    let eo = union_ex_fill([a, b], .EvenOdd)
+    assert nz.len() == 1 && nz[0].holes.len() == 0
+    assert (nz[0].area() - 100.0).abs() < 1.0e-6
+    assert eo.len() == 1 && eo[0].holes.len() == 1
+    assert (eo[0].area() - 64.0).abs() < 1.0e-6
+}
+
+test "open polyline intersection and difference" {
+    let sq = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let line = Polyline.new([orca.core.Point.new(-5.0, 5.0), orca.core.Point.new(15.0, 5.0)])
+    let inter = intersection_pl([line], [sq.clone()])
+    assert inter.len() == 1
+    assert inter[0].points.len() == 2
+    assert (inter[0].points[0].x - 0.0).abs() < 1.0e-6
+    assert (inter[0].points[1].x - 10.0).abs() < 1.0e-6
+    let line2 = Polyline.new([orca.core.Point.new(-5.0, 5.0), orca.core.Point.new(15.0, 5.0)])
+    let d = diff_pl(line2, [sq.clone()])
+    assert d.len() == 2
+    assert (d[0].points[0].x + 5.0).abs() < 1.0e-6
+    assert (d[0].points[1].x - 0.0).abs() < 1.0e-6
+    assert (d[1].points[0].x - 10.0).abs() < 1.0e-6
+    assert (d[1].points[1].x - 15.0).abs() < 1.0e-6
+}
+
+test "open polyline on boundary" {
+    let sq = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let line = Polyline.new([orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 0.0)])
+    let inter = intersection_pl([line], [sq.clone()])
+    assert inter.len() == 1
+    let line2 = Polyline.new([orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 0.0)])
+    let d = diff_pl(line2, [sq.clone()])
+    assert d.len() == 0
+}
+
+test "scaled boolean ops match clipper areas" {
+    let a = sq_i(0, 0, 10_000_000, 10_000_000)
+    let b = sq_i(5_000_000, 5_000_000, 15_000_000, 15_000_000)
+    let u = union_scaled([a.clone(), b.clone()])
+    assert u.len() == 1
+    assert ipolygon_area(u[0]) == 175_000_000_000_000.0
+    let d = diff_scaled([a.clone()], [b.clone()])
+    assert ipolygon_area(d[0]) == 75_000_000_000_000.0
+    let i = intersection_scaled([a], [b])
+    assert ipolygon_area(i[0]) == 25_000_000_000_000.0
+}
+
+test "simplify polygons merges overlapping" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(5.0, 0.0, 15.0, 10.0)
+    let out = simplify_polygons([a, b])
+    assert out.len() == 1
+    assert (polygons_area(out) - 150.0).abs() < 1.0e-6
+}
+
+test "union pt chained outside in reverses holes" {
+    let outer = sq_mm(0.0, 0.0, 20.0, 20.0)
+    let hole = Polygon.new([
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(5.0, 15.0),
+        orca.core.Point.new(15.0, 15.0),
+        orca.core.Point.new(15.0, 5.0),
+    ])
+    let out = union_pt_chained_outside_in([outer, hole])
+    assert out.len() == 2
+    for p in out {
+        assert p.is_counter_clockwise()
+    }
+}
+
+test "top level islands drops nested" {
+    let outer = sq_mm(0.0, 0.0, 20.0, 20.0)
+    let hole = Polygon.new([
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(5.0, 15.0),
+        orca.core.Point.new(15.0, 15.0),
+        orca.core.Point.new(15.0, 5.0),
+    ])
+    let island = sq_mm(8.0, 8.0, 12.0, 12.0)
+    let out = top_level_islands([outer, hole, island])
+    assert out.len() == 1
+    assert (out[0].area() - 400.0).abs() < 1.0e-6
+}
+
+test "intersection of closed polygons as open paths" {
+    let a = sq_mm(0.0, 0.0, 10.0, 10.0)
+    let b = sq_mm(5.0, 5.0, 15.0, 15.0)
+    let out = intersection_pl_polygons([a], [b])
+    assert out.len() == 1
+    let pl = out[0]
+    assert pl.points.len() == 3
+    assert (pl.points[0].x - 10.0).abs() < 1.0e-9
+    assert (pl.points[0].y - 5.0).abs() < 1.0e-9
+    assert (pl.points[2].x - 5.0).abs() < 1.0e-9
+    assert (pl.points[2].y - 10.0).abs() < 1.0e-9
+}

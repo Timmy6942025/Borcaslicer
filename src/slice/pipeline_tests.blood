@@ -1,0 +1,374 @@
+/// Print::process pipeline tests against the golden oracle feature volumes,
+/// plus skirt/brim and wipe tower geometry basics.
+namespace orca.slice
+
+const PIPE_MODEL_DIR: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models"
+
+priv fn pcount(surfaces: [Surface], t: SurfaceType) -> u64 {
+    let n = 0u64
+    for i in 0..surfaces.len() {
+        if surfaces[i].surface_type == t { n += 1u64 }
+    }
+    n
+}
+
+test "pipeline cube20 standard matches golden walls and surfaces" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$PIPE_MODEL_DIR/cube20.stl")?)
+        let cfg = default_print_config()
+        let res = run_print(mesh, cfg)
+        assert res.stats.layer_count == 100u64
+        assert res.layers.len() == 100
+        // Layer 0: 2 walls (inner + outer).
+        assert res.layers[0].perimeters.entities.len() == 2
+        // Fill surface types: 0 Bottom, 1-3 InternalSolid, 4-95 Internal, 96-98 InternalSolid, 99 Top.
+        assert pcount(res.layers[0].fill_surfaces, .Bottom) == 1
+        for i in 1..4u64 { assert pcount(res.layers[i].fill_surfaces, .InternalSolid) == 1 }
+        for i in 4..96u64 { assert pcount(res.layers[i].fill_surfaces, .Internal) == 1 }
+        for i in 96..99u64 { assert pcount(res.layers[i].fill_surfaces, .InternalSolid) == 1 }
+        assert pcount(res.layers[99].fill_surfaces, .Top) == 1
+        // Golden feature volumes (mm3, already scaled by filament flow ratio 0.95).
+        let inner = res.stats.inner_wall_volume * 0.95
+        let outer = res.stats.outer_wall_volume * 0.95
+        dbg(inner); dbg(outer)
+        assert (inner - 578.658).abs() / 578.658 < 0.01
+        assert (outer - 561.419).abs() / 561.419 < 0.01
+        assert res.stats.gap_fill_volume == 0.0
+        // Top fill surface (layer 99, 0.45/0.42 walls): 18.499^2 = 342.2 mm2.
+        // Bottom fill surface (layer 0, 0.46 first-layer walls): 18.411^2 = 339.0 mm2.
+        assert (res.stats.fill_area_top - 342.2).abs() < 1.0
+        assert (res.stats.fill_area_bottom - 339.0).abs() < 1.0
+    }
+}
+
+test "pipeline cylinder30 standard matches golden walls" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$PIPE_MODEL_DIR/cylinder30.stl")?)
+        let res = run_print(mesh, default_print_config())
+        assert res.stats.layer_count == 150u64
+        let inner = res.stats.inner_wall_volume * 0.95
+        let outer = res.stats.outer_wall_volume * 0.95
+        dbg(inner); dbg(outer)
+        assert (inner - 1045.691).abs() / 1045.691 < 0.01
+        assert (outer - 998.477).abs() / 998.477 < 0.01
+    }
+}
+
+test "pipeline sphere30 standard matches golden walls" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$PIPE_MODEL_DIR/sphere30.stl")?)
+        let res = run_print(mesh, default_print_config())
+        assert res.stats.layer_count == 150u64
+        let inner = res.stats.inner_wall_volume * 0.95
+        let outer = res.stats.outer_wall_volume * 0.95
+        let overhang = res.stats.overhang_wall_volume * 0.95
+        dbg(inner); dbg(outer); dbg(overhang)
+        assert (inner - 807.801).abs() / 807.801 < 0.02
+        assert (outer - 765.3).abs() / 765.3 < 0.02
+        assert (overhang - 15.647).abs() / 15.647 < 0.05
+        // Layer 1 has a bridge surface and a solid core.
+        assert pcount(res.layers[1].fill_surfaces, .BottomBridge) == 1
+        assert pcount(res.layers[1].fill_surfaces, .InternalSolid) == 1
+        // Layer 3 has no bridge (clipped away by the fill boundary).
+        assert pcount(res.layers[3].fill_surfaces, .BottomBridge) == 0
+        assert pcount(res.layers[3].fill_surfaces, .InternalSolid) == 1
+    }
+}
+
+test "pipeline tower60 standard matches golden walls" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$PIPE_MODEL_DIR/tower60.stl")?)
+        let res = run_print(mesh, default_print_config())
+        assert res.stats.layer_count == 300u64
+        let inner = res.stats.inner_wall_volume * 0.95
+        let outer = res.stats.outer_wall_volume * 0.95
+        dbg(inner); dbg(outer)
+        assert (inner - 807.52).abs() / 807.52 < 0.01
+        assert (outer - 823.058).abs() / 823.058 < 0.01
+    }
+}
+
+test "skirt loops and brim basics" {
+    let sb = SkirtBrimConfig {
+        skirt_loops: 2u64,
+        skirt_distance: 2.0,
+        skirt_height: 2u64,
+        skirt_type: .Combined,
+        skirt_start_angle: -135.0,
+        min_skirt_length: 0.0,
+        brim_type: .OuterOnly,
+        brim_width: 5.0,
+        brim_object_gap: 0.1,
+        brim_flow_ratio: 1.0,
+        initial_layer_line_width: 0.46,
+        line_width: 0.46,
+        nozzle_diameter: 0.4,
+        first_layer_height: 0.2,
+        layer_height: 0.2,
+        resolution: 0.012,
+    }
+    let flow = skirt_flow(sb)
+    assert (flow.width - 0.46).abs() < 1.0e-9
+    assert (flow.spacing - 0.4170796327).abs() < 1.0e-6
+    // 20x20 square hull: skirt loops at distance 2 + spacing/2 and 2 + 1.5*spacing.
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(20.0, 20.0),
+        orca.core.Point.new(40.0, 20.0),
+        orca.core.Point.new(40.0, 40.0),
+        orca.core.Point.new(20.0, 40.0),
+    ]
+    let hull = convex_hull(pts)
+    assert hull.len() == 4u64
+    let loops = make_skirt_loops(hull, sb)
+    assert loops.len() == 2u64
+    let bb0 = ring_bbox(loops[0])
+    let d0 = 2.0 + 0.5 * flow.spacing
+    assert (bb0.min.x - (20.0 - d0)).abs() < 0.01
+    assert (bb0.max.x - (40.0 + d0)).abs() < 0.01
+    let bb1 = ring_bbox(loops[1])
+    let d1 = 2.0 + 1.5 * flow.spacing
+    assert (bb1.min.x - (20.0 - d1)).abs() < 0.01
+    assert skirt_on_layer(sb, 0u64, false)
+    assert skirt_on_layer(sb, 1u64, false)
+    assert !skirt_on_layer(sb, 2u64, false)
+    // Brim: outer brim width 5 rounded to even lines: floor(5/0.41708/2)*2*0.41708 = 4.1708.
+    let spacing = flow.spacing
+    let bw = brim_width_rounded(5.0, spacing)
+    assert (bw - 4.1708).abs() < 0.01
+    let sq: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon {
+            contour: orca.geom.Polygon { points: pts.clone() },
+            holes: [],
+        },
+    ]
+    let brim = make_brim(sq, sb)
+    assert brim.puts_outer_walls_first
+    assert brim.area.len() == 1
+    let abb = expoly_bbox(brim.area[0])
+    // Outer brim boundary at 20 - (0.1 + bw) .. 40 + (0.1 + bw).
+    assert (abb.min.x - (20.0 - 0.1 - bw)).abs() < 0.02
+    assert (abb.max.x - (40.0 + 0.1 + bw)).abs() < 0.02
+    // Concentric loops: about bw / spacing = 11 loops.
+    assert brim.loops.len() >= 9u64 && brim.loops.len() <= 12u64
+    // No brim config: empty.
+    let sb_none = SkirtBrimConfig {
+        skirt_loops: 0u64,
+        skirt_distance: 2.0,
+        skirt_height: 2u64,
+        skirt_type: .Combined,
+        skirt_start_angle: -135.0,
+        min_skirt_length: 0.0,
+        brim_type: .NoBrim,
+        brim_width: 5.0,
+        brim_object_gap: 0.1,
+        brim_flow_ratio: 1.0,
+        initial_layer_line_width: 0.46,
+        line_width: 0.46,
+        nozzle_diameter: 0.4,
+        first_layer_height: 0.2,
+        layer_height: 0.2,
+        resolution: 0.012,
+    }
+    let none = make_brim(sq, sb_none)
+    assert none.area.len() == 0u64
+    assert none.loops.len() == 0u64
+    assert !none.puts_outer_walls_first
+}
+
+test "auto brim width and loops match OrcaSlicer rule" {
+    let spacing = 0.5 - 0.2 * (1.0 - 3.141592653589793238 / 4.0)
+    let sb = SkirtBrimConfig {
+        skirt_loops: 0u64,
+        skirt_distance: 2.0,
+        skirt_height: 2u64,
+        skirt_type: .Combined,
+        skirt_start_angle: -135.0,
+        min_skirt_length: 0.0,
+        brim_type: .AutoBrim,
+        brim_width: 5.0,
+        brim_object_gap: 0.1,
+        brim_flow_ratio: 1.0,
+        initial_layer_line_width: 0.5,
+        line_width: 0.42,
+        nozzle_diameter: 0.4,
+        first_layer_height: 0.2,
+        layer_height: 0.2,
+        resolution: 0.012,
+        model_height: 60.0,
+        filament_adhesion: 1.0,
+        thermal_length: 200.0,
+        max_speed: 300.0,
+    }
+    // 10x10x60 tower: raw 6.75 -> 14 lines (6.399 mm).
+    let sq_pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(20.0, 20.0),
+        orca.core.Point.new(30.0, 20.0),
+        orca.core.Point.new(30.0, 30.0),
+        orca.core.Point.new(20.0, 30.0),
+    ]
+    let sq: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon { contour: orca.geom.Polygon { points: sq_pts.clone() }, holes: [] },
+    ]
+    let raw = auto_brim_width(sq.clone(), sb)
+    assert (raw - 6.75).abs() < 1.0e-6
+    let bw = brim_width_rounded(raw, spacing)
+    assert (bw - 6.3991).abs() < 0.001
+    let brim = make_brim(sq.clone(), sb)
+    assert !brim.puts_outer_walls_first
+    assert brim.area.len() == 1u64
+    let abb = expoly_bbox(brim.area[0])
+    assert (abb.min.x - (20.0 - 0.1 - bw)).abs() < 0.02
+    assert (abb.max.x - (30.0 + 0.1 + bw)).abs() < 0.02
+    assert brim.loops.len() == 14u64
+    // 20x20x20 cube: raw 0.754 < 5 -> no brim.
+    let cube_pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(20.0, 20.0),
+        orca.core.Point.new(40.0, 20.0),
+        orca.core.Point.new(40.0, 40.0),
+        orca.core.Point.new(20.0, 40.0),
+    ]
+    let cube: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon { contour: orca.geom.Polygon { points: cube_pts.clone() }, holes: [] },
+    ]
+    let sb_cube = sb.clone()
+    sb_cube.model_height = 20.0
+    assert auto_brim_width(cube.clone(), sb_cube) == 0.0
+    let cube_brim = make_brim(cube, sb_cube)
+    assert cube_brim.area.len() == 0u64
+    assert cube_brim.loops.len() == 0u64
+    // Sphere30 first-layer circle r=1.6697, height 30: raw 7.084 -> bbox-limited to 6 lines (2.7425).
+    let circ_pts: Vec<orca.core.Point> = []
+    for i in 0..64u64 {
+        let a = 2.0 * 3.141592653589793238 * i.to_f64() / 64.0
+        circ_pts.push(orca.core.Point.new(35.0 + 1.6697 * a.cos(), 35.0 + 1.6697 * a.sin()))
+    }
+    let circ: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon { contour: orca.geom.Polygon { points: circ_pts.clone() }, holes: [] },
+    ]
+    let sb_sph = sb.clone()
+    sb_sph.model_height = 30.0
+    let raw_sph = auto_brim_width(circ.clone(), sb_sph)
+    assert (raw_sph - 7.0839).abs() < 0.01
+    let sph_brim = make_brim(circ, sb_sph)
+    assert sph_brim.area.len() == 1u64
+    let sbb = expoly_bbox(sph_brim.area[0])
+    let expected_outer = 1.6697 + 0.1 + 2.7425
+    assert (sbb.max.x - (35.0 + expected_outer)).abs() < 0.02
+    assert sph_brim.loops.len() == 6u64
+    // Zero model height disables auto brim.
+    let sb_zero = sb.clone()
+    sb_zero.model_height = 0.0
+    assert auto_brim_width(sq, sb_zero) == 0.0
+}
+
+test "auto brim excludes tree support footprint" {
+    let sb = SkirtBrimConfig {
+        skirt_loops: 0u64,
+        skirt_distance: 2.0,
+        skirt_height: 2u64,
+        skirt_type: .Combined,
+        skirt_start_angle: -135.0,
+        min_skirt_length: 0.0,
+        brim_type: .AutoBrim,
+        brim_width: 5.0,
+        brim_object_gap: 0.1,
+        brim_flow_ratio: 1.0,
+        initial_layer_line_width: 0.5,
+        line_width: 0.42,
+        nozzle_diameter: 0.4,
+        first_layer_height: 0.2,
+        layer_height: 0.2,
+        resolution: 0.012,
+        model_height: 30.0,
+        filament_adhesion: 1.0,
+        thermal_length: 200.0,
+        max_speed: 300.0,
+    }
+    let circ_pts: Vec<orca.core.Point> = []
+    for i in 0..64u64 {
+        let a = 2.0 * 3.141592653589793238 * i.to_f64() / 64.0
+        circ_pts.push(orca.core.Point.new(35.0 + 1.6697 * a.cos(), 35.0 + 1.6697 * a.sin()))
+    }
+    let circ: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon { contour: orca.geom.Polygon { points: circ_pts.clone() }, holes: [] },
+    ]
+    let base = make_brim(circ, sb)
+    assert base.loops.len() == 6u64
+    // Tree-support first-layer footprint covering the brim ring (with a hole
+    // around the object, like the sphere30 tree base) removes the brim.
+    let sup_pts: Vec<orca.core.Point> = []
+    for i in 0..64u64 {
+        let a = 2.0 * 3.141592653589793238 * i.to_f64() / 64.0
+        sup_pts.push(orca.core.Point.new(35.0 + 11.4 * a.cos(), 35.0 + 11.4 * a.sin()))
+    }
+    let hole_pts: Vec<orca.core.Point> = []
+    for i in 0..64u64 {
+        let a = -2.0 * 3.141592653589793238 * i.to_f64() / 64.0
+        hole_pts.push(orca.core.Point.new(35.0 + 1.0 * a.cos(), 35.0 + 1.0 * a.sin()))
+    }
+    let sup: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon {
+            contour: orca.geom.Polygon { points: sup_pts.clone() },
+            holes: [orca.geom.Polygon { points: hole_pts.clone() }],
+        },
+    ]
+    let excluded = make_brim_with_support(circ, sb, sup)
+    assert excluded.area.len() == 0u64
+    assert excluded.loops.len() == 0u64
+    // A support footprint away from the brim leaves it unchanged.
+    let far_pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(100.0, 100.0),
+        orca.core.Point.new(110.0, 100.0),
+        orca.core.Point.new(110.0, 110.0),
+        orca.core.Point.new(100.0, 110.0),
+    ]
+    let far: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon { contour: orca.geom.Polygon { points: far_pts.clone() }, holes: [] },
+    ]
+    let kept = make_brim_with_support(circ, sb, far)
+    assert kept.loops.len() == 6u64
+}
+
+test "wipe tower geometry basics" {
+    let cfg = default_print_config()
+    let wt = cfg.wipe_tower
+    let pw = wipe_tower_perimeter_width(wt.nozzle_diameter, wt.prime_tower_line_width)
+    assert (pw - 0.5).abs() < 1.0e-9
+    // volume_to_length: 45 mm3 at 0.5 width, 0.2 height.
+    let len = wipe_tower_volume_to_length(45.0, pw, 0.2)
+    let spacing = 0.5 - 0.2 * (1.0 - 3.141592653589793238 / 4.0)
+    assert (len - 45.0 / (0.2 * spacing)).abs() < 1.0e-6
+    assert (wipe_tower_length_to_volume(len, pw, 0.2) - 45.0).abs() < 1.0e-6
+    // limit depth by height: piecewise linear.
+    assert (wipe_tower_limit_depth_by_height(5.0) - 5.0).abs() < 1.0e-9
+    assert (wipe_tower_limit_depth_by_height(100.0) - 20.0).abs() < 1.0e-9
+    assert (wipe_tower_limit_depth_by_height(250.0) - 40.0).abs() < 1.0e-9
+    assert (wipe_tower_limit_depth_by_height(350.0) - 60.0).abs() < 1.0e-9
+    assert (wipe_tower_limit_depth_by_height(175.0) - 30.0).abs() < 1.0e-9
+    // Plan a 20-layer tower with a purge on layer 0 and layer 10.
+    let heights: Vec<f64> = []
+    let vols: Vec<f64> = []
+    for i in 0..20u64 {
+        heights.push(0.2)
+        vols.push(if i == 0u64 || i == 10u64 { 45.0 } else { 0.0 })
+    }
+    let geom = plan_wipe_tower(wt, heights, vols)
+    assert geom.layers.len() == 20u64
+    assert (geom.width - 60.0).abs() < 1.0e-9
+    // Tower height 4mm < 5mm -> min depth 5mm; max toolchange depth ~1.0mm -> extra spacing ~5x.
+    assert geom.depth > 5.0
+    // Downward propagation: layer 9 gets layer 10's depth.
+    assert (geom.layers[9].depth - geom.layers[10].depth).abs() < 1.0e-9
+    // Footprint: 60 x depth rectangle at (15, 220) with no rotation.
+    let fp = wipe_tower_footprint(geom)
+    assert fp.len() == 4u64
+    assert (fp[0].x - 15.0).abs() < 1.0e-9 && (fp[0].y - 220.0).abs() < 1.0e-9
+    assert (fp[1].x - 75.0).abs() < 1.0e-9 && (fp[1].y - 220.0).abs() < 1.0e-9
+    assert (fp[2].x - 75.0).abs() < 1.0e-9 && (fp[2].y - (220.0 + geom.depth)).abs() < 1.0e-9
+    let brim = wipe_tower_brim(geom)
+    assert brim.len() > 4u64
+    let bb = ring_bbox(brim)
+    assert (bb.min.x - (15.0 - 3.0)).abs() < 0.02
+    assert (bb.max.x - (75.0 + 3.0)).abs() < 0.02
+}
+

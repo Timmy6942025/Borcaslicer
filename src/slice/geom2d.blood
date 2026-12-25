@@ -1,0 +1,1205 @@
+/// Local minimal 2D geometry kernel for the slice seam: ring/expolygon helpers,
+/// polygon boolean operations (union / difference / intersection), Clipper2-style
+/// miter offsetting, Douglas-Peucker simplification and a medial-axis
+/// approximation for gap fill.
+///
+/// CONSOLIDATION NOTE: orca.geom (BORC-8) owns the Clipper2 port. Until
+/// orca.geom.clip exposes union/diff/intersection/offset, this file provides a
+/// self-contained implementation in mm (f64) coordinates. Callers in orca.slice
+/// go through these functions only, so swapping to orca.geom.clip later is a
+/// local change.
+namespace orca.slice
+
+priv const PI: f64 = 3.141592653589793238
+priv const CLIPPER_SAFETY_OFFSET: f64 = 1.0e-5
+priv const DEFAULT_MITER_LIMIT: f64 = 3.0
+priv const OFFSET_SHORTEST_EDGE_FACTOR: f64 = 0.005
+priv const QUANT: f64 = 1.0e6
+priv const BOOL_EPS: f64 = 1.0e-9
+priv const SIDE_EPS: f64 = 1.0e-6
+priv const COLLINEAR_TOL: f64 = 2.0e-6
+priv const MERGE_CELLS: i64 = 1
+
+@derive(Copy, Eq)
+pub enum ClipOp {
+    Union
+    Intersection
+    Difference
+}
+
+@derive(Copy, Eq)
+pub enum FillRule {
+    EvenOdd
+    NonZero
+    Positive
+}
+
+// ---------------------------------------------------------------------------
+// Ring / ExPolygon helpers
+// ---------------------------------------------------------------------------
+
+/// Twice the signed area of a ring (shoelace); positive for CCW.
+pub fn ring_signed_area2(pts: [orca.core.Point]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        acc += a.x * b.y - b.x * a.y
+    }
+    acc
+}
+
+/// Signed area of a ring; positive for CCW, negative for CW.
+pub fn ring_signed_area(pts: [orca.core.Point]) -> f64 {
+    ring_signed_area2(pts) * 0.5
+}
+
+pub fn ring_area(pts: [orca.core.Point]) -> f64 {
+    ring_signed_area(pts).abs()
+}
+
+pub fn ring_reverse(mut pts: Vec<orca.core.Point>) {
+    let n = pts.len()
+    if n < 2 { return }
+    let half = n / 2
+    for i in 0..half {
+        let j = n - 1 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+    }
+}
+
+pub fn ring_bbox(pts: [orca.core.Point]) -> orca.core.BBox {
+    if pts.len() == 0 { return orca.core.BBox.empty() }
+    let min_x = pts[0].x
+    let min_y = pts[0].y
+    let max_x = pts[0].x
+    let max_y = pts[0].y
+    for p in pts {
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+    }
+    orca.core.BBox { min: orca.core.Point.new(min_x, min_y), max: orca.core.Point.new(max_x, max_y) }
+}
+
+pub fn ring_length(pts: [orca.core.Point]) -> f64 {
+    let n = pts.len()
+    if n < 2 { return 0.0 }
+    let acc = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        acc += a.dist2(b).sqrt()
+    }
+    acc
+}
+
+pub fn polyline_length(pts: [orca.core.Point]) -> f64 {
+    let n = pts.len()
+    if n < 2 { return 0.0 }
+    let acc = 0.0
+    for i in 0..(n - 1) {
+        acc += pts[i].dist2(pts[i + 1]).sqrt()
+    }
+    acc
+}
+
+/// Even-odd point-in-ring test (ray casting to +X).
+pub fn point_in_ring(p: orca.core.Point, ring: [orca.core.Point]) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[j]
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_cross = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x_cross {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Winding number of a point around a ring (positive for CCW).
+pub fn ring_winding(p: orca.core.Point, ring: [orca.core.Point]) -> i64 {
+    let n = ring.len()
+    if n < 3 { return 0 }
+    let w: i64 = 0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        if a.y <= p.y {
+            if b.y > p.y {
+                if (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y) > 0.0 {
+                    w += 1
+                }
+            }
+        } else {
+            if b.y <= p.y {
+                if (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y) < 0.0 {
+                    w -= 1
+                }
+            }
+        }
+    }
+    w
+}
+
+pub fn expoly_area(e: orca.geom.ExPolygon) -> f64 {
+    let a = ring_signed_area(e.contour.points)
+    for h in e.holes {
+        a += ring_signed_area(h.points)
+    }
+    a
+}
+
+pub fn expoly_bbox(e: orca.geom.ExPolygon) -> orca.core.BBox {
+    ring_bbox(e.contour.points)
+}
+
+pub fn expoly_contains(e: orca.geom.ExPolygon, p: orca.core.Point) -> bool {
+    if !point_in_ring(p, e.contour.points) { return false }
+    for h in e.holes {
+        if point_in_ring(p, h.points) { return false }
+    }
+    true
+}
+
+pub fn expoly_reverse(mut e: orca.geom.ExPolygon) {
+    ring_reverse(mut e.contour.points)
+    for h in mut e.holes {
+        ring_reverse(mut h.points)
+    }
+}
+
+pub fn expoly_from_polygon(p: orca.geom.Polygon) -> orca.geom.ExPolygon {
+    orca.geom.ExPolygon { contour: p.clone(), holes: [] }
+}
+
+pub fn expoly_to_polygons(es: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.Polygon> {
+    let out: Vec<orca.geom.Polygon> = []
+    for e in es {
+        out.push(orca.geom.Polygon { points: e.contour.points.clone() })
+        for h in e.holes {
+            out.push(orca.geom.Polygon { points: h.points.clone() })
+        }
+    }
+    out
+}
+
+/// Group rings into ExPolygons by nesting: positive rings are contours, negative
+/// rings are holes assigned to the smallest containing contour.
+pub fn rings_to_expolygons(rings: Vec<Vec<orca.core.Point>>) -> Vec<orca.geom.ExPolygon> {
+    let contours: Vec<Vec<orca.core.Point>> = []
+    let holes: Vec<Vec<orca.core.Point>> = []
+    for i in 0..rings.len() {
+        let r = rings[i].clone()
+        let a = ring_signed_area(r)
+        if a > 1.0e-12 {
+            contours.push(r)
+        } else if a < -1.0e-12 {
+            holes.push(r)
+        }
+    }
+    let out: Vec<orca.geom.ExPolygon> = []
+    for c in move contours {
+        out.push(orca.geom.ExPolygon { contour: orca.geom.Polygon { points: c }, holes: [] })
+    }
+    for h in move holes {
+        let hp = h[0]
+        let best: i64 = -1
+        let best_area = 0.0
+        for i in 0..out.len() {
+            let c = out[i].contour.points
+            let a = ring_signed_area(c)
+            if (best < 0 || a < best_area) && point_in_ring(hp, c) {
+                best = i.to_i64()
+                best_area = a
+            }
+        }
+        if best >= 0 {
+            out[best.to_u64()].holes.push(orca.geom.Polygon { points: h })
+        }
+    }
+    out
+}
+
+pub fn polygons_to_expolygons(ps: Vec<orca.geom.Polygon>) -> Vec<orca.geom.ExPolygon> {
+    let rings: Vec<Vec<orca.core.Point>> = []
+    for p in ps {
+        rings.push(p.points.clone())
+    }
+    rings_to_expolygons(rings)
+}
+
+// ---------------------------------------------------------------------------
+// Douglas-Peucker simplification
+// ---------------------------------------------------------------------------
+
+priv fn dp_segment(pts: [orca.core.Point], first: u64, last: u64, tol: f64, mut keep: [bool]) {
+    if last <= first + 1 { return }
+    let a = pts[first]
+    let b = pts[last]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    let max_d = -1.0
+    let max_i = first
+    for i in (first + 1)..last {
+        let p = pts[i]
+        let d = if len2 <= 0.0 {
+            p.dist2(a).sqrt()
+        } else {
+            let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2
+            let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+            let qx = a.x + tc * dx
+            let qy = a.y + tc * dy
+            let ex = p.x - qx
+            let ey = p.y - qy
+            (ex * ex + ey * ey).sqrt()
+        }
+        if d > max_d {
+            max_d = d
+            max_i = i
+        }
+    }
+    if max_d > tol {
+        keep[max_i] = true
+        dp_segment(pts, first, max_i, tol, mut keep)
+        dp_segment(pts, max_i, last, tol, mut keep)
+    }
+}
+
+/// Douglas-Peucker on an open polyline.
+pub fn simplify_polyline(pts: [orca.core.Point], tol: f64) -> Vec<orca.core.Point> {
+    let n = pts.len()
+    if n < 3 || tol <= 0.0 {
+        let out: Vec<orca.core.Point> = []
+        for p in pts { out.push(p) }
+        return out
+    }
+    let keep: Vec<bool> = []
+    for _ in 0..n { keep.push(false) }
+    keep[0] = true
+    keep[n - 1] = true
+    dp_segment(pts, 0, n - 1, tol, mut keep)
+    let out: Vec<orca.core.Point> = []
+    for i in 0..n {
+        if keep[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+/// Douglas-Peucker on a closed ring, matching libslic3r Polygon::simplify:
+/// duplicate the first point at the end, run DP on the open polyline, drop the
+/// duplicate. The start point is always kept.
+pub fn simplify_ring(pts: [orca.core.Point], tol: f64) -> Vec<orca.core.Point> {
+    let n = pts.len()
+    if n < 4 || tol <= 0.0 {
+        let out: Vec<orca.core.Point> = []
+        for p in pts { out.push(p) }
+        return out
+    }
+    let closed: Vec<orca.core.Point> = []
+    for i in 0..n { closed.push(pts[i]) }
+    closed.push(pts[0])
+    let s = simplify_polyline(closed, tol)
+    let out: Vec<orca.core.Point> = []
+    for i in 0..(s.len() - 1) { out.push(s[i]) }
+    out
+}
+
+/// ExPolygon::simplify: Douglas-Peucker each ring then union (NonZero), which
+/// also removes collinear vertices like Clipper2's simplify_polygons.
+pub fn expoly_simplify(e: orca.geom.ExPolygon, tol: f64) -> Vec<orca.geom.ExPolygon> {
+    let ps: Vec<orca.geom.Polygon> = []
+    let c = simplify_ring(e.contour.points, tol)
+    if c.len() >= 3 {
+        ps.push(orca.geom.Polygon { points: c })
+    }
+    for h in e.holes {
+        let s = simplify_ring(h.points, tol)
+        if s.len() >= 3 {
+            ps.push(orca.geom.Polygon { points: s })
+        }
+    }
+    union_polygons(ps, .NonZero)
+}
+
+// ---------------------------------------------------------------------------
+// Boolean operations via planar arrangement
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Seg {
+    a: orca.core.Point
+    b: orca.core.Point
+    src: u8
+    min_x: f64
+    max_x: f64
+    min_y: f64
+    max_y: f64
+}
+
+@derive(Copy)
+priv struct SubSeg {
+    a: orca.core.Point
+    b: orca.core.Point
+    ka: u64
+    kb: u64
+    lo: u64
+    hi: u64
+}
+
+priv fn quant_i(v: f64) -> i64 {
+    (v * QUANT).round().to_i64()
+}
+
+pub fn point_key(p: orca.core.Point) -> u64 {
+    let ix = quant_i(p.x).to_u64() & 0xffffffff
+    let iy = quant_i(p.y).to_u64() & 0xffffffff
+    (ix << 32) | iy
+}
+
+priv fn quant_point(p: orca.core.Point) -> orca.core.Point {
+    orca.core.Point.new(quant_i(p.x).to_f64() / QUANT, quant_i(p.y).to_f64() / QUANT)
+}
+
+priv fn fill_inside(w: i64, rule: FillRule) -> bool {
+    match rule {
+        .EvenOdd => (w & 1) != 0,
+        .NonZero => w != 0,
+        .Positive => w > 0,
+    }
+}
+
+priv fn rings_winding(p: orca.core.Point, rings: [Vec<orca.core.Point>]) -> i64 {
+    let w = 0
+    for r in rings {
+        w += ring_winding(p, r)
+    }
+    w
+}
+
+priv fn result_inside(p: orca.core.Point, subject: [Vec<orca.core.Point>], clip: [Vec<orca.core.Point>], op: ClipOp, rule: FillRule) -> bool {
+    let s = fill_inside(rings_winding(p, subject), rule)
+    match op {
+        .Union => {
+            if s { return true }
+            fill_inside(rings_winding(p, clip), rule)
+        }
+        .Intersection => {
+            if !s { return false }
+            fill_inside(rings_winding(p, clip), rule)
+        }
+        .Difference => {
+            if !s { return false }
+            !fill_inside(rings_winding(p, clip), rule)
+        }
+    }
+}
+
+priv fn add_ring_segs(rings: [Vec<orca.core.Point>], src: u8, mut segs: Vec<Seg>) {
+    for r in rings {
+        let n = r.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let a = r[i]
+            let b = r[(i + 1) % n]
+            if a.dist2(b) <= 1.0e-18 { continue }
+            segs.push(Seg {
+                a: a,
+                b: b,
+                src: src,
+                min_x: if a.x < b.x { a.x } else { b.x },
+                max_x: if a.x > b.x { a.x } else { b.x },
+                min_y: if a.y < b.y { a.y } else { b.y },
+                max_y: if a.y > b.y { a.y } else { b.y },
+            })
+        }
+    }
+}
+
+priv fn add_split(mut ts: Vec<f64>, t: f64) {
+    if t > 1.0e-9 && t < 1.0 - 1.0e-9 {
+        ts.push(t)
+    }
+}
+
+priv fn split_pair(si: Seg, sj: Seg, mut ti: Vec<f64>, mut tj: Vec<f64>) {
+    let d1x = si.b.x - si.a.x
+    let d1y = si.b.y - si.a.y
+    let d2x = sj.b.x - sj.a.x
+    let d2y = sj.b.y - sj.a.y
+    let l1 = (d1x * d1x + d1y * d1y).sqrt()
+    let l2 = (d2x * d2x + d2y * d2y).sqrt()
+    if l1 <= 0.0 || l2 <= 0.0 { return }
+    let denom = d1x * d2y - d1y * d2x
+    let rx = sj.a.x - si.a.x
+    let ry = sj.a.y - si.a.y
+    // Quantized inputs make exactly collinear edges deviate by up to ~1e-6 mm,
+    // so detect collinearity by endpoint distance to the line, not by denom.
+    let dist_a = (rx * d1y - ry * d1x).abs() / l1
+    let dist_b = ((sj.b.x - si.a.x) * d1y - (sj.b.y - si.a.y) * d1x).abs() / l1
+    if dist_a <= COLLINEAR_TOL && dist_b <= COLLINEAR_TOL {
+        let inv1 = 1.0 / (l1 * l1)
+        let ta = (rx * d1x + ry * d1y) * inv1
+        let tb = ((sj.b.x - si.a.x) * d1x + (sj.b.y - si.a.y) * d1y) * inv1
+        add_split(mut ti, ta)
+        add_split(mut ti, tb)
+        let inv2 = 1.0 / (l2 * l2)
+        let ua = (-rx * d2x - ry * d2y) * inv2
+        let ub = ((si.b.x - sj.a.x) * d2x + (si.b.y - sj.a.y) * d2y) * inv2
+        add_split(mut tj, ua)
+        add_split(mut tj, ub)
+        return
+    }
+    if denom.abs() > 1.0e-12 * l1 * l2 {
+        let t = (rx * d2y - ry * d2x) / denom
+        let u = (rx * d1y - ry * d1x) / denom
+        if t >= -1.0e-9 && t <= 1.0 + 1.0e-9 && u >= -1.0e-9 && u <= 1.0 + 1.0e-9 {
+            add_split(mut ti, t)
+            add_split(mut tj, u)
+        }
+    }
+}
+
+priv fn lerp_pt(a: orca.core.Point, b: orca.core.Point, t: f64) -> orca.core.Point {
+    orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+pub fn clip_rings_kept(subject: Vec<Vec<orca.core.Point>>, clip: Vec<Vec<orca.core.Point>>, op: ClipOp, rule: FillRule) -> Vec<(orca.core.Point, orca.core.Point)> {
+    let segs: Vec<Seg> = []
+    add_ring_segs(subject, 0, mut segs)
+    add_ring_segs(clip, 1, mut segs)
+    let ns = segs.len()
+    if ns == 0 { return [] }
+
+    // Split parameters per segment.
+    let splits: Vec<Vec<f64>> = []
+    for _ in 0..ns {
+        let ts: Vec<f64> = [0.0, 1.0]
+        splits.push(ts)
+    }
+    // Sweep by min_x to limit pair tests.
+    let order: Vec<u64> = []
+    for i in 0..ns { order.push(i) }
+    order.sort_by { x, y => segs[x].min_x.cmp(segs[y].min_x) }
+    for oi in 0..ns {
+        let i = order[oi]
+        let si = segs[i]
+        let oj = oi + 1
+        while oj < ns {
+            let j = order[oj]
+            let sj = segs[j]
+            if sj.min_x > si.max_x + 1.0e-7 { break }
+            if sj.max_y >= si.min_y - 1.0e-7 && sj.min_y <= si.max_y + 1.0e-7 {
+                let ti = splits[i].clone()
+                let tj = splits[j].clone()
+                split_pair(si, sj, mut ti, mut tj)
+                splits[i] = ti
+                splits[j] = tj
+            }
+            oj += 1
+        }
+    }
+
+    // Build quantized sub-segments.
+    let raw: Vec<SubSeg> = []
+    for i in 0..ns {
+        let s = segs[i]
+        let ts = splits[i]
+        ts.sort_by { a, b => a.cmp(b) }
+        for k in 0..(ts.len() - 1) {
+            if ts[k + 1] - ts[k] <= 1.0e-9 { continue }
+            let a = quant_point(lerp_pt(s.a, s.b, ts[k]))
+            let b = quant_point(lerp_pt(s.a, s.b, ts[k + 1]))
+            if a.x == b.x && a.y == b.y { continue }
+            let ka = point_key(a)
+            let kb = point_key(b)
+            let lo = if ka < kb { ka } else { kb }
+            let hi = if ka < kb { kb } else { ka }
+            raw.push(SubSeg { a: a, b: b, ka: ka, kb: kb, lo: lo, hi: hi })
+        }
+    }
+    // Snap endpoints that quantized to adjacent grid points (a collinear clip
+    // vertex projected onto a subject edge can round one grid step away) so
+    // rings close reliably.
+    let ekeys: Vec<u64> = []
+    let epts: Vec<orca.core.Point> = []
+    for s in raw {
+        ekeys.push(s.ka)
+        epts.push(s.a)
+        ekeys.push(s.kb)
+        epts.push(s.b)
+    }
+    let uord: Vec<u64> = []
+    for i in 0..ekeys.len() { uord.push(i) }
+    uord.sort_by { x, y => ekeys[x].cmp(ekeys[y]) }
+    let ukeys: Vec<u64> = []
+    let upts: Vec<orca.core.Point> = []
+    for oi in 0..uord.len() {
+        let idx = uord[oi]
+        if ukeys.len() > 0 && ukeys[ukeys.len() - 1] == ekeys[idx] { continue }
+        ukeys.push(ekeys[idx])
+        upts.push(epts[idx])
+    }
+    let urep: Vec<u64> = []
+    let reps: Vec<orca.core.Point> = []
+    for i in 0..ukeys.len() {
+        let p = upts[i]
+        let ix = quant_i(p.x)
+        let iy = quant_i(p.y)
+        let found: i64 = -1
+        for dx in 0..(2 * MERGE_CELLS + 1) {
+            for dy in 0..(2 * MERGE_CELLS + 1) {
+                let ox = dx - MERGE_CELLS
+                let oy = dy - MERGE_CELLS
+                if ox == 0 && oy == 0 { continue }
+                let nk = (((ix + ox).to_u64() & 0xffffffff) << 32) | ((iy + oy).to_u64() & 0xffffffff)
+                let j = lower_bound_keys(ukeys, nk)
+                if j < i && ukeys[j] == nk {
+                    let r = urep[j]
+                    if found < 0 || r < found.to_u64() { found = r.to_i64() }
+                }
+            }
+        }
+        if found >= 0 {
+            urep.push(found.to_u64())
+        } else {
+            reps.push(p)
+            urep.push(reps.len() - 1)
+        }
+    }
+    let subs: Vec<SubSeg> = []
+    for s in raw {
+        let ia = lower_bound_keys(ukeys, s.ka)
+        let ib = lower_bound_keys(ukeys, s.kb)
+        let a = reps[urep[ia]]
+        let b = reps[urep[ib]]
+        let ka = point_key(a)
+        let kb = point_key(b)
+        if ka == kb { continue }
+        let lo = if ka < kb { ka } else { kb }
+        let hi = if ka < kb { kb } else { ka }
+        subs.push(SubSeg { a: a, b: b, ka: ka, kb: kb, lo: lo, hi: hi })
+    }
+    subs.sort_by { x, y =>
+        let c = x.lo.cmp(y.lo)
+        if c is .Equal { x.hi.cmp(y.hi) } else { c }
+    }
+    let uniq: Vec<SubSeg> = []
+    for s in subs {
+        if uniq.len() > 0 {
+            let last = uniq[uniq.len() - 1]
+            if last.lo == s.lo && last.hi == s.hi { continue }
+        }
+        uniq.push(s)
+    }
+
+    // Classify each sub-segment by the result-inside status on its left/right.
+    let kept: Vec<SubSeg> = []
+    for s in uniq {
+        let dx = s.b.x - s.a.x
+        let dy = s.b.y - s.a.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len <= 0.0 { continue }
+        let mx = (s.a.x + s.b.x) * 0.5
+        let my = (s.a.y + s.b.y) * 0.5
+        // Keep the side probe inside the segment's own scale so tiny offset
+        // spikes (1e-6 mm) are classified correctly. When both sides agree at
+        // the default probe distance (a near-coincident edge within ~1e-6 mm),
+        // retry closer to the segment to resolve the true side.
+        let mut_in_l = false
+        let mut_in_r = false
+        let mut_decided = false
+        for level in 0..3u64 {
+            let cap = if level == 0u64 { SIDE_EPS } else if level == 1u64 { 1.0e-7 } else { 1.0e-8 }
+            let eps = if len * 0.25 < cap { len * 0.25 } else { cap }
+            let nx = -dy / len * eps
+            let ny = dx / len * eps
+            let pl = orca.core.Point.new(mx + nx, my + ny)
+            let pr = orca.core.Point.new(mx - nx, my - ny)
+            let il = result_inside(pl, subject, clip, op, rule)
+            let ir = result_inside(pr, subject, clip, op, rule)
+            if il != ir {
+                mut_in_l = il
+                mut_in_r = ir
+                mut_decided = true
+                break
+            }
+            if level == 2u64 {
+                mut_in_l = il
+                mut_in_r = ir
+            }
+        }
+        if mut_in_l && !mut_in_r {
+            kept.push(s)
+        } else if mut_in_r && !mut_in_l {
+            kept.push(SubSeg { a: s.b, b: s.a, ka: s.kb, kb: s.ka, lo: s.lo, hi: s.hi })
+        }
+    }
+    let out: Vec<(orca.core.Point, orca.core.Point)> = []
+    for s in kept { out.push((s.a, s.b)) }
+    out
+}
+
+/// Core boolean: subject rings and clip rings (each ring closed, orientation
+/// meaningful for NonZero/Positive fill) -> oriented result rings.
+pub fn clip_rings(subject: Vec<Vec<orca.core.Point>>, clip: Vec<Vec<orca.core.Point>>, op: ClipOp, rule: FillRule) -> Vec<Vec<orca.core.Point>> {
+    let kept_pairs = clip_rings_kept(subject, clip, op, rule)
+    if kept_pairs.len() == 0 { return [] }
+    let kept: Vec<SubSeg> = []
+    for kp in kept_pairs {
+        let ka = point_key(kp.0)
+        let kb = point_key(kp.1)
+        let lo = if ka < kb { ka } else { kb }
+        let hi = if ka < kb { kb } else { ka }
+        kept.push(SubSeg { a: kp.0, b: kp.1, ka: ka, kb: kb, lo: lo, hi: hi })
+    }
+    // Adjacency: sort kept indices by start key for binary search.
+    let nk = kept.len()
+    let adj: Vec<u64> = []
+    for i in 0..nk { adj.push(i) }
+    adj.sort_by { x, y =>
+        let c = kept[x].ka.cmp(kept[y].ka)
+        if c is .Equal { x.cmp(y) } else { c }
+    }
+    let used: Vec<bool> = []
+    for _ in 0..nk { used.push(false) }
+
+    let rings: Vec<Vec<orca.core.Point>> = []
+    for seed in 0..nk {
+        if used[seed] { continue }
+        let start_key = kept[seed].ka
+        let pts: Vec<orca.core.Point> = []
+        pts.push(kept[seed].a)
+        used[seed] = true
+        let cur = seed
+        let closed = false
+        loop {
+            let cs = kept[cur]
+            if cs.kb == start_key {
+                closed = true
+                break
+            }
+            pts.push(cs.b)
+            // find unused outgoing from cs.kb
+            let lo = lower_bound_adj(adj, kept, cs.kb)
+            let next: i64 = -1
+            let best_angle = -10.0
+            let in_dx = cs.b.x - cs.a.x
+            let in_dy = cs.b.y - cs.a.y
+            let q = lo
+            while q < nk {
+                let idx = adj[q]
+                if kept[idx].ka != cs.kb { break }
+                if !used[idx] {
+                    let ns = kept[idx]
+                    let out_dx = ns.b.x - ns.a.x
+                    let out_dy = ns.b.y - ns.a.y
+                    let ang = (in_dx * out_dy - in_dy * out_dx).atan2(in_dx * out_dx + in_dy * out_dy)
+                    if ang > best_angle {
+                        best_angle = ang
+                        next = idx.to_i64()
+                    }
+                }
+                q += 1
+            }
+            if next < 0 { break }
+            let ni = next.to_u64()
+            used[ni] = true
+            cur = ni
+        }
+        if closed && pts.len() >= 3 && ring_signed_area(pts).abs() > 1.0e-12 {
+            let cleaned = clean_collinear_ring(pts)
+            if cleaned.len() >= 3 && ring_signed_area(cleaned).abs() > 1.0e-12 {
+                rings.push(cleaned)
+            }
+        }
+    }
+    rings
+}
+
+/// Remove collinear vertices (Clipper2 CleanCollinear with PreserveCollinear=false).
+priv fn clean_collinear_ring(pts: Vec<orca.core.Point>) -> Vec<orca.core.Point> {
+    let cur = pts.clone()
+    let changed = true
+    while changed && cur.len() >= 3 {
+        changed = false
+        let n = cur.len()
+        let out: Vec<orca.core.Point> = []
+        for i in 0..n {
+            let a = cur[(i + n - 1) % n]
+            let b = cur[i]
+            let c = cur[(i + 1) % n]
+            let ax = (a.x * 1.0e6).round().to_i64()
+            let ay = (a.y * 1.0e6).round().to_i64()
+            let bx = (b.x * 1.0e6).round().to_i64()
+            let by = (b.y * 1.0e6).round().to_i64()
+            let cx = (c.x * 1.0e6).round().to_i64()
+            let cy = (c.y * 1.0e6).round().to_i64()
+            let cross = (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+            let same = (ax == bx && ay == by) || (bx == cx && by == cy)
+            if same || cross == 0 {
+                changed = true
+            } else {
+                out.push(b)
+            }
+        }
+        cur = out
+    }
+    cur
+}
+
+priv fn lower_bound_keys(keys: [u64], key: u64) -> u64 {
+    let lo = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn lower_bound_adj(adj: [u64], kept: [SubSeg], key: u64) -> u64 {
+    let lo = 0
+    let hi = adj.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if kept[adj[mid]].ka < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn expolys_to_rings(es: [orca.geom.ExPolygon]) -> Vec<Vec<orca.core.Point>> {
+    let rings: Vec<Vec<orca.core.Point>> = []
+    for e in es {
+        if e.contour.points.len() >= 3 {
+            rings.push(e.contour.points.clone())
+        }
+        for h in e.holes {
+            if h.points.len() >= 3 {
+                rings.push(h.points.clone())
+            }
+        }
+    }
+    rings
+}
+
+pub fn union_ex(es: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if es.len() == 0 { return [] }
+    let rings = expolys_to_rings(es)
+    let out = clip_rings(rings, [], .Union, .NonZero)
+    rings_to_expolygons(out)
+}
+
+pub fn diff_ex(subject: Vec<orca.geom.ExPolygon>, clip: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if subject.len() == 0 { return [] }
+    if clip.len() == 0 { return union_ex(subject) }
+    let sr = expolys_to_rings(subject.clone())
+    let cr = expolys_to_rings(clip.clone())
+    let out = clip_rings(sr, cr, .Difference, .NonZero)
+    let res = rings_to_expolygons(out)
+    if res.len() == 0 && clip.len() > 1 {
+        let mut_sa = 0.0
+        for e in subject.clone() { mut_sa += expoly_area(e) }
+        let mut_ca = 0.0
+        for e in clip.clone() { mut_ca += expoly_area(e) }
+        if mut_ca < mut_sa * 0.5 {
+            // A near-coincident clip fragment can break ring closure for the
+            // whole boolean; subtract each clip polygon on its own instead.
+            let mut_acc = subject.clone()
+            let mut_any = false
+            for c in clip.clone() {
+                let ar = expolys_to_rings(mut_acc.clone())
+                let cr1 = expolys_to_rings([c.clone()])
+                let d = rings_to_expolygons(clip_rings(ar, cr1, .Difference, .NonZero))
+                if d.len() > 0 {
+                    mut_acc = d
+                    mut_any = true
+                }
+            }
+            if mut_any { return mut_acc }
+        }
+    }
+    res
+}
+
+pub fn intersection_ex(a: Vec<orca.geom.ExPolygon>, b: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if a.len() == 0 || b.len() == 0 { return [] }
+    let ar = expolys_to_rings(a)
+    let br = expolys_to_rings(b)
+    let out = clip_rings(ar, br, .Intersection, .NonZero)
+    rings_to_expolygons(out)
+}
+
+/// Union of polygons (rings) with a fill rule, returning ExPolygons.
+pub fn union_polygons(ps: Vec<orca.geom.Polygon>, rule: FillRule) -> Vec<orca.geom.ExPolygon> {
+    let rings: Vec<Vec<orca.core.Point>> = []
+    for p in ps {
+        if p.points.len() >= 3 { rings.push(p.points.clone()) }
+    }
+    let out = clip_rings(rings, [], .Union, rule)
+    rings_to_expolygons(out)
+}
+
+// ---------------------------------------------------------------------------
+// Offset (Clipper2 miter join port)
+// ---------------------------------------------------------------------------
+
+priv fn same_point(a: orca.core.Point, b: orca.core.Point, shortest2: f64) -> bool {
+    if shortest2 > 0.0 {
+        a.dist2(b) < shortest2
+    } else {
+        a.x == b.x && a.y == b.y
+    }
+}
+
+priv fn dedupe_offset_ring(pts: [orca.core.Point], shortest: f64) -> Vec<orca.core.Point> {
+    let n = pts.len()
+    let dst: Vec<orca.core.Point> = []
+    if n < 3 { return dst }
+    let shortest2 = shortest * shortest
+    let high = n - 1
+    while high > 0 && same_point(pts[high], pts[0], shortest2) {
+        high -= 1
+    }
+    dst.push(pts[0])
+    let last: u64 = 0
+    for i in 1..(high + 1) {
+        if !same_point(pts[i], pts[last], shortest2) {
+            dst.push(pts[i])
+            last = i
+        }
+    }
+    if dst.len() < 3 {
+        dst.clear()
+    }
+    dst
+}
+
+priv fn perpendic(p: orca.core.Point, nx: f64, ny: f64, delta: f64) -> orca.core.Point {
+    orca.core.Point.new(p.x + nx * delta, p.y + ny * delta)
+}
+
+priv fn line_intersect_pt(p1: orca.core.Point, p2: orca.core.Point, p3: orca.core.Point, p4: orca.core.Point) -> orca.core.Point {
+    let dx1 = p2.x - p1.x
+    let dy1 = p2.y - p1.y
+    let dx2 = p4.x - p3.x
+    let dy2 = p4.y - p3.y
+    let denom = dx1 * dy2 - dy1 * dx2
+    if denom.abs() < 1.0e-18 {
+        return orca.core.Point.new((p1.x + p2.x + p3.x + p4.x) * 0.25, (p1.y + p2.y + p3.y + p4.y) * 0.25)
+    }
+    let t = ((p3.x - p1.x) * dy2 - (p3.y - p1.y) * dx2) / denom
+    orca.core.Point.new(p1.x + t * dx1, p1.y + t * dy1)
+}
+
+priv fn offset_ring(pts: [orca.core.Point], delta: f64, mut out: Vec<Vec<orca.core.Point>>) {
+    let n = pts.len()
+    if n < 3 { return }
+    // normals: right normal of each edge (outward for CCW)
+    let nx: Vec<f64> = []
+    let ny: Vec<f64> = []
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len <= 0.0 {
+            nx.push(0.0)
+            ny.push(0.0)
+        } else {
+            nx.push(dy / len)
+            ny.push(-dx / len)
+        }
+    }
+    let temp_lim = if DEFAULT_MITER_LIMIT <= 1.0 { 2.0 } else { 2.0 / (DEFAULT_MITER_LIMIT * DEFAULT_MITER_LIMIT) }
+    let raw: Vec<orca.core.Point> = []
+    for j in 0..n {
+        let k = if j == 0 { n - 1 } else { j - 1 }
+        let pj = pts[j]
+        let pk = pts[k]
+        let nkx = nx[k]
+        let nky = ny[k]
+        let njx = nx[j]
+        let njy = ny[j]
+        let sin_a = (nkx * njy - nky * njx)
+        let cos_a = nkx * njx + nky * njy
+        let concave = if cos_a > -0.999 {
+            sin_a * delta < 0.0
+        } else {
+            let pnext = pts[(j + 1) % n]
+            let turn = (pj.x - pk.x) * (pnext.y - pj.y) - (pj.y - pk.y) * (pnext.x - pj.x)
+            turn * delta < 0.0
+        }
+        // Orca Clipper2 IsShortConcaveJoin: when the two offset edges cross within
+        // half of either adjacent edge, join at the crossing (miter) instead of
+        // emitting the 3-point loop, which dense nearly-collinear rings need.
+        let next_j = (j + 1u64) % n
+        let cross_x = if cos_a > -0.999 { (delta * sin_a).abs() / (1.0 + cos_a) } else { 1.0e30 }
+        let short_concave = cos_a > -0.999 && 4.0 * cross_x * cross_x <= pk.dist2(pj) && 4.0 * cross_x * cross_x <= pj.dist2(pts[next_j])
+        if concave && short_concave {
+            let q = delta / (cos_a + 1.0)
+            raw.push(orca.core.Point.new(pj.x + (nkx + njx) * q, pj.y + (nky + njy) * q))
+        } else if concave {
+            let q1 = perpendic(pj, nkx, nky, delta)
+            raw.push(q1)
+            raw.push(pj)
+            let q2 = perpendic(pj, njx, njy, delta)
+            raw.push(q2)
+        } else if cos_a > 0.999 {
+            let q = delta / (cos_a + 1.0)
+            raw.push(orca.core.Point.new(pj.x + (nkx + njx) * q, pj.y + (nky + njy) * q))
+        } else if cos_a > temp_lim - 1.0 {
+            let q = delta / (cos_a + 1.0)
+            raw.push(orca.core.Point.new(pj.x + (nkx + njx) * q, pj.y + (nky + njy) * q))
+        } else {
+            // DoSquare
+            let v1x = -nky
+            let v1y = nkx
+            let v2x = njy
+            let v2y = -njx
+            let vx0 = v1x + v2x
+            let vy0 = v1y + v2y
+            let vh = (vx0 * vx0 + vy0 * vy0).sqrt()
+            let vx = if vh > 1.0e-12 { vx0 / vh } else { 0.0 }
+            let vy = if vh > 1.0e-12 { vy0 / vh } else { 0.0 }
+            let abs_delta = delta.abs()
+            let qx = pj.x + vx * abs_delta
+            let qy = pj.y + vy * abs_delta
+            let pt1 = orca.core.Point.new(qx + vy * delta, qy - vx * delta)
+            let pt2 = orca.core.Point.new(qx - vy * delta, qy + vx * delta)
+            let pt3 = perpendic(pk, nkx, nky, delta)
+            let pt4 = perpendic(pj, nkx, nky, delta)
+            let ip = line_intersect_pt(pt1, pt2, pt3, pt4)
+            raw.push(ip)
+            raw.push(orca.core.Point.new(2.0 * qx - ip.x, 2.0 * qy - ip.y))
+        }
+    }
+    if raw.len() >= 3 {
+        out.push(raw)
+    }
+}
+
+pub fn offset_ex(es: Vec<orca.geom.ExPolygon>, delta: f64) -> Vec<orca.geom.ExPolygon> {
+    if es.len() == 0 { return [] }
+    if delta.abs() < 1.0e-9 { return union_ex(es) }
+    let shortest = (delta * OFFSET_SHORTEST_EDGE_FACTOR).abs()
+    let raw: Vec<Vec<orca.core.Point>> = []
+    for e in es {
+        // normalize: contour CCW, holes CW
+        let contour_pts = e.contour.points.clone()
+        if ring_signed_area(contour_pts) < 0.0 {
+            ring_reverse(mut contour_pts)
+        }
+        let dc = dedupe_offset_ring(contour_pts, shortest)
+        if dc.len() >= 3 {
+            offset_ring(dc, delta, mut raw)
+        }
+        for h in e.holes {
+            let hp = h.points.clone()
+            if ring_signed_area(hp) > 0.0 {
+                ring_reverse(mut hp)
+            }
+            let dh = dedupe_offset_ring(hp, shortest)
+            if dh.len() >= 3 {
+                offset_ring(dh, delta, mut raw)
+            }
+        }
+    }
+    if raw.len() == 0 { return [] }
+    let out = clip_rings(raw, [], .Union, .Positive)
+    rings_to_expolygons(out)
+}
+
+pub fn offset2_ex(es: Vec<orca.geom.ExPolygon>, delta1: f64, delta2: f64) -> Vec<orca.geom.ExPolygon> {
+    let first = offset_ex(es, delta1)
+    offset_ex(first, delta2)
+}
+
+pub fn opening_ex(es: Vec<orca.geom.ExPolygon>, delta: f64) -> Vec<orca.geom.ExPolygon> {
+    let first = offset_ex(es, -delta)
+    offset_ex(first, delta)
+}
+
+pub fn closing_ex(es: Vec<orca.geom.ExPolygon>, delta1: f64, delta2: f64) -> Vec<orca.geom.ExPolygon> {
+    let first = offset_ex(es, delta1)
+    offset_ex(first, -delta2)
+}
+
+pub fn union_safety_offset_ex(es: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    offset_ex(es, CLIPPER_SAFETY_OFFSET)
+}
+
+// ---------------------------------------------------------------------------
+// Medial axis approximation (gap fill / thin walls)
+// ---------------------------------------------------------------------------
+
+pub struct ThickPolyline {
+    pub points: Vec<orca.core.Point>
+    pub widths: Vec<f64>
+}
+
+/// Approximate medial axis of a narrow expolygon: slice along the principal
+/// axis and take the midpoint + width of the longest chord per slice.
+/// Marked for consolidation with the real Voronoi MedialAxis (Geometry/MedialAxis.cpp).
+pub fn medial_axis_approx(e: orca.geom.ExPolygon, min_width: f64, max_width: f64) -> Vec<ThickPolyline> {
+    let bb = expoly_bbox(e)
+    let w = bb.max.x - bb.min.x
+    let h = bb.max.y - bb.min.y
+    if w <= 0.0 || h <= 0.0 { return [] }
+    let along_x = w >= h
+    let length = if along_x { w } else { h }
+    let step = 0.05
+    let nsteps = (length / step).ceil().to_u64()
+    if nsteps < 2 { return [] }
+    let rings: Vec<Vec<orca.core.Point>> = []
+    rings.push(e.contour.points.clone())
+    for hole in e.holes {
+        rings.push(hole.points.clone())
+    }
+    // collect (position, midpoint, width) samples
+    let samples: Vec<(f64, f64, f64)> = []
+    for i in 0..(nsteps + 1) {
+        let s = if along_x { bb.min.x + i.to_f64() * step } else { bb.min.y + i.to_f64() * step }
+        // intersect line with all rings
+        let hits: Vec<f64> = []
+        for r in rings {
+            let rn = r.len()
+            for k in 0..rn {
+                let a = r[k]
+                let b = r[(k + 1) % rn]
+                if along_x {
+                    if (a.x > s) != (b.x > s) {
+                        let t = (s - a.x) / (b.x - a.x)
+                        hits.push(a.y + t * (b.y - a.y))
+                    }
+                } else {
+                    if (a.y > s) != (b.y > s) {
+                        let t = (s - a.y) / (b.y - a.y)
+                        hits.push(a.x + t * (b.x - a.x))
+                    }
+                }
+            }
+        }
+        if hits.len() < 2 { continue }
+        hits.sort_by { a, b => a.cmp(b) }
+        // find longest chord whose midpoint is inside the expolygon
+        let best_w = 0.0
+        let best_mid = 0.0
+        let k: u64 = 0
+        while k + 1 < hits.len() {
+            let cw = hits[k + 1] - hits[k]
+            let mid = (hits[k] + hits[k + 1]) * 0.5
+            let p = if along_x { orca.core.Point.new(s, mid) } else { orca.core.Point.new(mid, s) }
+            if cw > best_w && expoly_contains(e, p) {
+                best_w = cw
+                best_mid = mid
+            }
+            k += 2
+        }
+        if best_w > 0.0 {
+            samples.push((s, best_mid, best_w))
+        }
+    }
+    // chain consecutive samples with width in [min_width, max_width]
+    let out: Vec<ThickPolyline> = []
+    let cur_pts: Vec<orca.core.Point> = []
+    let cur_w: Vec<f64> = []
+    let last_s = -1.0e30
+    for smp in samples {
+        let (s, mid, cw) = smp
+        let ok = cw >= min_width && cw <= max_width
+        let contiguous = s - last_s <= step * 2.5
+        if ok && (cur_pts.len() == 0 || contiguous) {
+            let p = if along_x { orca.core.Point.new(s, mid) } else { orca.core.Point.new(mid, s) }
+            cur_pts.push(p)
+            cur_w.push(cw)
+        } else {
+            if cur_pts.len() >= 2 {
+                out.push(ThickPolyline { points: cur_pts.clone(), widths: thick_widths_from_points(cur_w) })
+            }
+            cur_pts.clear()
+            cur_w.clear()
+            if ok {
+                let p = if along_x { orca.core.Point.new(s, mid) } else { orca.core.Point.new(mid, s) }
+                cur_pts.push(p)
+                cur_w.push(cw)
+            }
+        }
+        last_s = s
+    }
+    if cur_pts.len() >= 2 {
+        out.push(ThickPolyline { points: cur_pts, widths: thick_widths_from_points(cur_w) })
+    }
+    out
+}
+
+/// ThickPolyline::width layout: two widths per segment (a_width, b_width).
+priv fn thick_widths_from_points(ws: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if ws.len() < 2u64 { return out }
+    for i in 0..(ws.len() - 1u64) {
+        out.push(ws[i])
+        out.push(ws[i + 1u64])
+    }
+    out
+}
+
+/// Offset an open polyline by delta: capsule approximation built from
+/// segment rectangles and vertex discs, unioned (used for gap fill coverage).
+pub fn offset_polyline_ex(pts: [orca.core.Point], delta: f64) -> Vec<orca.geom.ExPolygon> {
+    let rings: Vec<Vec<orca.core.Point>> = []
+    let n = pts.len()
+    if n == 0u64 || delta <= 0.0 { return [] }
+    let segs = if n == 1u64 { 0u64 } else { n - 1u64 }
+    for i in 0..segs {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len <= 0.0 { continue }
+        let nx = -dy / len * delta
+        let ny = dx / len * delta
+        let ring: Vec<orca.core.Point> = [
+            orca.core.Point.new(a.x + nx, a.y + ny),
+            orca.core.Point.new(b.x + nx, b.y + ny),
+            orca.core.Point.new(b.x - nx, b.y - ny),
+            orca.core.Point.new(a.x - nx, a.y - ny),
+        ]
+        rings.push(ring)
+    }
+    let steps = 16u64
+    for i in 0..n {
+        let c = pts[i]
+        let ring: Vec<orca.core.Point> = []
+        for k in 0..steps {
+            let ang = 2.0 * PI * k.to_f64() / steps.to_f64()
+            ring.push(orca.core.Point.new(c.x + delta * ang.cos(), c.y + delta * ang.sin()))
+        }
+        rings.push(ring)
+    }
+    let out = clip_rings(rings, [], .Union, .NonZero)
+    rings_to_expolygons(out)
+}

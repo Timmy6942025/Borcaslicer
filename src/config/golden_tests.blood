@@ -1,0 +1,184 @@
+/// Golden-preset comparison: resolve the six presets of the two oracle 3MF projects
+/// from raw preset JSON, build the effective config, apply the CLI overrides and
+/// compare every schema key against Metadata/project_settings.config (859 keys).
+namespace orca.config
+
+priv fn golden_wanted() -> Set<str> {
+    let wanted: Set<str> = Set.new()
+    for n in [
+        "Creality Ender-3 V3 SE 0.4 nozzle", "fdm_creality_common", "fdm_machine_common",
+        "0.20mm Standard @Creality Ender3V3SE 0.4", "fdm_process_creality_common", "fdm_process_common",
+        "CR-PLA @Ender-3 V3 SE-all", "fdm_filament_pla", "fdm_filament_common",
+        "Bambu Lab X1 Carbon 0.4 nozzle", "fdm_bbl_3dp_001_common",
+        "Bambu Lab X1 Carbon 0.4 nozzle template machine_start_gcode",
+        "Bambu Lab X1 Carbon 0.4 nozzle template machine_end_gcode",
+        "Bambu Lab X1 Carbon 0.4 nozzle template time_lapse_gcode",
+        "Bambu Lab X1 Carbon 0.4 nozzle template change_filament_gcode",
+        "Bambu Lab X1 Carbon 0.4 nozzle template layer_change_gcode",
+        "0.20mm Standard @BBL X1C", "fdm_process_single_0.20", "fdm_process_single_common",
+        "Bambu PLA Basic @BBL X1C", "Bambu PLA Basic @base", "fdm_filament_template_direct_dual",
+    ] {
+        wanted.insert(n.clone())
+    }
+    wanted
+}
+
+priv fn compare_golden(schema: Schema, cfg: DynamicConfig, golden: Map<str, RawValue>) -> Vec<str> {
+    let diffs: Vec<str> = []
+    golden.for_each { k, raw => {
+        if k != "from" && k != "name" && k != "version" {
+            if schema.options.get_view(k) is .Some(opt) {
+                let gv: Option<Value> = try { .Some(parse_value(opt, raw.clone())?) } catch { _ => .None }
+                match gv {
+                    .Some(gval) => {
+                        match cfg.values.get_view(k) {
+                            .Some(ours) => if !values_equal(ours, gval) { diffs.push(k.clone()) },
+                            .None => diffs.push(k.clone()),
+                        }
+                    }
+                    .None => diffs.push(k.clone()),
+                }
+            } else {
+                diffs.push(k.clone())
+            }
+        }
+    } }
+    diffs.sort()
+    diffs
+}
+
+priv fn compared_key_count(schema: Schema, golden: Map<str, RawValue>) -> u64 {
+    let n: u64 = 0
+    golden.for_each { k, raw => {
+        let _ = raw
+        if k != "from" && k != "name" && k != "version" && schema.options.contains(k) { n = n + 1 }
+    } }
+    n
+}
+
+priv fn first_diff(diffs: Vec<str>) -> str {
+    if diffs.is_empty() { return "ok" }
+    diffs[0].clone()
+}
+
+test "golden creality project settings match all 856 schema keys" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let wanted = golden_wanted()
+        let mstore = PresetStore.from_json_filtered(.Machine, std.sys.Fs.read_text("$base/profiles/presets/machine.json")?, wanted)?
+        let pstore = PresetStore.from_json_filtered(.Process, std.sys.Fs.read_text("$base/profiles/presets/process.json")?, wanted)?
+        let fstore = PresetStore.from_json_filtered(.Filament, std.sys.Fs.read_text("$base/profiles/presets/filament.json")?, wanted)?
+        let m = mstore.resolve(schema, "Creality", "Creality Ender-3 V3 SE 0.4 nozzle")?
+        let p = pstore.resolve(schema, "Creality", "0.20mm Standard @Creality Ender3V3SE 0.4")?
+        let f = fstore.resolve(schema, "Creality", "CR-PLA @Ender-3 V3 SE-all")?
+        let cfg = build_effective_config(schema, m, p, f)
+        let overrides: Map<str, RawValue> = Map.new()
+        overrides.insert("wall_generator", .Str("classic"))
+        overrides.insert("wall_loops", .Str("2"))
+        overrides.insert("sparse_infill_density", .Str("15%"))
+        overrides.insert("sparse_infill_pattern", .Str("grid"))
+        overrides.insert("enable_support", .Str("0"))
+        overrides.insert("gcode_comments", .Str("1"))
+        let _ = cfg.apply_overrides(schema, overrides)
+        let diff_str = process_diff_string(schema, p, overrides)
+        assert diff_str == "gcode_comments;sparse_infill_pattern;wall_generator"
+        let idx = ProfileIndex.from_json(std.sys.Fs.read_text("$base/profiles/index.json")?)?
+        let fe = idx.lookup("filament", "CR-PLA @Ender-3 V3 SE-all")
+        let fid: str = ""
+        if fe is .Some(e) {
+            if e.filament_id is .Some(x) { fid = x.clone() }
+        }
+        assert fid == "OFp4ETDP"
+        let pe = idx.lookup("process", "0.20mm Standard @Creality Ender3V3SE 0.4")
+        let cps: Vec<str> = []
+        if pe is .Some(e) { cps = e.compatible_printers.clone() }
+        assert cps.len() == 1
+        cfg.apply_project_export(schema, ProjectExportInfo {
+            machine_name: "Creality Ender-3 V3 SE 0.4 nozzle",
+            process_name: "0.20mm Standard @Creality Ender3V3SE 0.4",
+            filament_name: "CR-PLA @Ender-3 V3 SE-all",
+            filament_id: fid,
+            process_compatible_printers: cps,
+            different_process_settings: diff_str,
+        })
+        let golden = parse_raw_config_json(std.sys.Fs.read_text("$base/golden/creality_project_settings.json")?)?
+        assert golden.len() == 859
+        assert compared_key_count(schema, golden) == 856
+        let diffs = compare_golden(schema, cfg, golden)
+        assert first_diff(diffs) == "ok"
+        assert cfg.len() == 950
+    }
+}
+
+test "golden bbl project settings match all 856 schema keys" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let wanted = golden_wanted()
+        let mstore = PresetStore.from_json_filtered(.Machine, std.sys.Fs.read_text("$base/profiles/presets/machine.json")?, wanted)?
+        let pstore = PresetStore.from_json_filtered(.Process, std.sys.Fs.read_text("$base/profiles/presets/process.json")?, wanted)?
+        let fstore = PresetStore.from_json_filtered(.Filament, std.sys.Fs.read_text("$base/profiles/presets/filament.json")?, wanted)?
+        let m = mstore.resolve(schema, "BBL", "Bambu Lab X1 Carbon 0.4 nozzle")?
+        let p = pstore.resolve(schema, "BBL", "0.20mm Standard @BBL X1C")?
+        let f = fstore.resolve(schema, "BBL", "Bambu PLA Basic @BBL X1C")?
+        let cfg = build_effective_config(schema, m, p, f)
+        let overrides: Map<str, RawValue> = Map.new()
+        overrides.insert("wall_generator", .Str("classic"))
+        overrides.insert("wall_loops", .Str("2"))
+        overrides.insert("sparse_infill_density", .Str("15%"))
+        overrides.insert("sparse_infill_pattern", .Str("grid"))
+        overrides.insert("enable_support", .Str("0"))
+        let _ = cfg.apply_overrides(schema, overrides)
+        let diff_str = process_diff_string(schema, p, overrides)
+        assert diff_str == ""
+        let idx = ProfileIndex.from_json(std.sys.Fs.read_text("$base/profiles/index.json")?)?
+        let fe = idx.lookup("filament", "Bambu PLA Basic @BBL X1C")
+        let fid: str = ""
+        if fe is .Some(e) {
+            if e.filament_id is .Some(x) { fid = x.clone() }
+        }
+        assert fid == ""
+        let pe = idx.lookup("process", "0.20mm Standard @BBL X1C")
+        let cps: Vec<str> = []
+        if pe is .Some(e) { cps = e.compatible_printers.clone() }
+        assert cps.len() == 4
+        cfg.apply_project_export(schema, ProjectExportInfo {
+            machine_name: "Bambu Lab X1 Carbon 0.4 nozzle",
+            process_name: "0.20mm Standard @BBL X1C",
+            filament_name: "Bambu PLA Basic @BBL X1C",
+            filament_id: fid,
+            process_compatible_printers: cps,
+            different_process_settings: diff_str,
+        })
+        let golden = parse_raw_config_json(std.sys.Fs.read_text("$base/golden/bbl_project_settings.json")?)?
+        assert golden.len() == 859
+        assert compared_key_count(schema, golden) == 856
+        let diffs = compare_golden(schema, cfg, golden)
+        assert first_diff(diffs) == "ok"
+        assert cfg.len() == 950
+        // variant expansion: two extruder variants for the X1C
+        assert cfg.get("outer_wall_speed") is .Some(v) && v is .Floats(xs) && xs.len() == 2
+        assert cfg.get("nozzle_diameter") is .Some(v) && v is .Floats(xs) && xs.len() == 1
+        assert cfg.get("filament_retract_after_wipe") is .Some(v) && v is .Percents(xs) && xs.len() == 2 && xs[0] == .None
+    }
+}
+
+test "effective golden configs validate cleanly" {
+    provide { std.sys.SystemFs } {
+        let base = "/Users/Timothy/.capy/work/orcaslicer-config/out"
+        let schema = Schema.from_json(std.sys.Fs.read_text("$base/config-schema.json")?)?
+        let wanted = golden_wanted()
+        let mstore = PresetStore.from_json_filtered(.Machine, std.sys.Fs.read_text("$base/profiles/presets/machine.json")?, wanted)?
+        let pstore = PresetStore.from_json_filtered(.Process, std.sys.Fs.read_text("$base/profiles/presets/process.json")?, wanted)?
+        let fstore = PresetStore.from_json_filtered(.Filament, std.sys.Fs.read_text("$base/profiles/presets/filament.json")?, wanted)?
+        let m = mstore.resolve(schema, "Creality", "Creality Ender-3 V3 SE 0.4 nozzle")?
+        let p = pstore.resolve(schema, "Creality", "0.20mm Standard @Creality Ender3V3SE 0.4")?
+        let f = fstore.resolve(schema, "Creality", "CR-PLA @Ender-3 V3 SE-all")?
+        let cfg = build_effective_config(schema, m, p, f)
+        let issues = cfg.validate(schema)
+        let first_kind: str = "ok"
+        if !issues.is_empty() { first_kind = issues[0].kind.clone() }
+        assert first_kind == "ok"
+    }
+}

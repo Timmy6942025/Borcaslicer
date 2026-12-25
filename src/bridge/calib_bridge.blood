@@ -1,0 +1,420 @@
+/// Calibration and wipe-tower helper bridge for the C++ GUI proxies
+/// (calib_blood.cpp / wipe_tower_blood.cpp). JSON in, JSON/string out.
+namespace orca.bridge
+
+pub const CALL_FAILED: u32 = 0xFFFFFFFF
+
+fn copy_out(s: str, mut out: [u8]) -> u32 {
+    let n = s.len()
+    let cap = out.len()
+    let copy = if n < cap { n } else { cap }
+    let pb: [u8] = s
+    for i in 0..copy { out[i] = pb[i] }
+    n.to_u32()
+}
+
+fn payload_str(payload: [u8]) -> str {
+    try { std.text.from_utf8_slice(payload)? } catch { std.Malformed { .. } => "" }
+}
+
+fn pj_f64(c: std.json.Cursor, key: str) -> f64 {
+    let v = try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+    v ?? 0.0
+}
+
+fn pj_i64(c: std.json.Cursor, key: str) -> i64 {
+    let v = try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+    v ?? 0
+}
+
+fn pj_bool(c: std.json.Cursor, key: str) -> bool {
+    let v = try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+    v ?? false
+}
+
+fn pj_f64_vec(c: std.json.Cursor, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let v = try { c.get_field(key)? } catch { std.json.Bad { .. } => return out }
+    let .Some(field) = v else { return out }
+    let k = try { field.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) { return out }
+    let cur = field
+    loop {
+        let e = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match e {
+            .None => break,
+            .Some(el) => {
+                let x = try { el.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+fn pj_u32_vec(c: std.json.Cursor, key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in pj_f64_vec(c, key) { out.push(x.to_u32()) }
+    out
+}
+
+fn sub_cursor(root: std.json.Cursor, key: str) -> std.json.Cursor {
+    let v = try { root.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    match v {
+        .Some(cc) => cc,
+        .None => root,
+    }
+}
+
+fn params_from_cursor(c: std.json.Cursor) -> orca.gcode.CalibParams {
+    let raw = try { c.raw()? } catch { std.json.Bad { .. } => [] }
+    let s = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
+    orca.gcode.CalibParams.from_json(s)
+}
+
+fn fmt_f64(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}
+
+fn fmt_i64(v: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, v)
+    s
+}
+
+/// Calibration helper dispatcher. `op` selects the helper; `payload` is a small JSON
+/// object; `config` is the flattened Orca config JSON (or a JSON object of named configs).
+pub fn calib_call(op: u32, payload: [u8], config: [u8], mut out: [u8]) -> u32 needs { Heap, std.Unsafe } {
+    let ps = payload_str(payload)
+    let pb = std.bytes.of_str(ps)
+    let p = std.json.Cursor.new(pb.view_of())
+    let cfg = std.json.Cursor.new(config)
+    if op == 1u32 {
+        let lw = pj_f64(p, "line_width")
+        let lh = pj_f64(p, "layer_height")
+        let ex = pj_i64(p, "extruder_id")
+        let fi = pj_i64(p, "filament_idx")
+        let v = orca.gcode.find_optimal_pa_speed(cfg, lw, lh, ex, fi)
+        return copy_out(fmt_f64(v), mut out)
+    }
+    if op == 2u32 {
+        let v = orca.gcode.has_junction_deviation(cfg)
+        return copy_out(if v { "1" } else { "0" }, mut out)
+    }
+    if op == 3u32 {
+        let mode = pj_i64(p, "mode").to_u32()
+        let bowden = pj_bool(p, "bowden")
+        let params = orca.gcode.calib_default_params(mode, cfg, bowden)
+        return copy_out(params.to_json(), mut out)
+    }
+    if op == 4u32 {
+        let (a, b) = orca.gcode.cornering_end_limits(cfg)
+        let s = "["
+        std.text.push_f64_shortest(mut s, a)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, b)
+        std.text.push(mut s, "]")
+        return copy_out(s, mut out)
+    }
+    if op == 5u32 {
+        let v = orca.gcode.clamp_calib_temp(pj_f64(p, "value"))
+        return copy_out(fmt_f64(v), mut out)
+    }
+    if op == 6u32 {
+        let v = orca.gcode.round_calib_temp(pj_f64(p, "value"))
+        return copy_out(fmt_f64(v), mut out)
+    }
+    if op == 7u32 {
+        let params = params_from_cursor(sub_cursor(p, "params"))
+        let printer = sub_cursor(p, "printer")
+        let e = orca.gcode.check_calib_params(params, printer)
+        return copy_out(fmt_i64(e), mut out)
+    }
+    if op == 8u32 {
+        let params = params_from_cursor(sub_cursor(p, "params"))
+        return copy_out(orca.gcode.belt_temp_tower_asset(params), mut out)
+    }
+    if op == 9u32 {
+        let presets_raw = try { sub_cursor(p, "presets").raw()? } catch { std.json.Bad { .. } => [] }
+        let presets = try { std.text.from_utf8_slice(presets_raw)? } catch { std.Malformed { .. } => "[]" }
+        let printer = sub_cursor(p, "printer")
+        let ex = pj_i64(p, "extruder_id")
+        let hs = orca.gcode.vfa_candidate_layer_heights(presets, printer, ex)
+        let s = "["
+        let i: u64 = 0
+        while i < hs.len() {
+            if i > 0 { std.text.push(mut s, ",") }
+            std.text.push_f64_shortest(mut s, hs[i])
+            i = i + 1
+        }
+        std.text.push(mut s, "]")
+        return copy_out(s, mut out)
+    }
+    if op == 10u32 {
+        let params = params_from_cursor(sub_cursor(p, "params"))
+        let printer = sub_cursor(p, "printer")
+        let print = sub_cursor(p, "print")
+        let filament = sub_cursor(p, "filament")
+        let auto_adjust = pj_bool(p, "auto_adjust")
+        let candidates = pj_f64_vec(p, "candidates")
+        let fit = orca.gcode.fit_vfa_speed(params, printer, print, filament, auto_adjust, candidates)
+        return copy_out(orca.gcode.fit_vfa_speed_to_json(fit), mut out)
+    }
+    if op == 11u32 {
+        let res = orca.gcode.pa_pattern_eval(ps)
+        return copy_out(res, mut out)
+    }
+    if op == 12u32 {
+        let (a, b, c, d) = orca.gcode.pa_line_print_extents(cfg)
+        let s = "["
+        std.text.push_f64_shortest(mut s, a)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, b)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, c)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, d)
+        std.text.push(mut s, "]")
+        return copy_out(s, mut out)
+    }
+    CALL_FAILED
+}
+
+/// Wipe-tower helper dispatcher (see calib_call for the argument convention).
+pub fn wipe_tower_call(op: u32, payload: [u8], config: [u8], mut out: [u8]) -> u32 needs { Heap, std.Unsafe } {
+    let ps = payload_str(payload)
+    let pb = std.bytes.of_str(ps)
+    let p = std.json.Cursor.new(pb.view_of())
+    let cfg = std.json.Cursor.new(config)
+    if op == 1u32 {
+        let tower_type = pj_i64(p, "tower_type").to_u32()
+        let ids = pj_u32_vec(p, "filament_ids")
+        let lh = pj_f64(p, "layer_height")
+        let mh = pj_f64(p, "max_object_height")
+        let cjson = try { std.text.from_utf8_slice(config)? } catch { std.Malformed { .. } => "" }
+        let fp = orca.gcode.estimate_wipe_tower_footprint_json(cjson, tower_type, ids, lh, mh)
+        return copy_out(orca.gcode.wipe_tower_footprint_to_json(fp), mut out)
+    }
+    if op == 2u32 {
+        let tower_type = pj_i64(p, "tower_type").to_u32()
+        let w = pj_f64(p, "width")
+        let d = pj_f64(p, "depth")
+        let h = pj_f64(p, "height")
+        let cjson = try { std.text.from_utf8_slice(config)? } catch { std.Malformed { .. } => "" }
+        let wcfg = orca.gcode.wipe_tower_estimate_config_from_json(cjson, tower_type)
+        let poly = orca.gcode.estimate_wipe_tower_first_layer_outline(wcfg, w, d, h)
+        return copy_out(orca.gcode.polygon_to_json(poly), mut out)
+    }
+    if op == 3u32 {
+        let box = pj_f64_vec(p, "box")
+        let offset = pj_f64(p, "offset")
+        let polys_raw = try { sub_cursor(p, "polygons").raw()? } catch { std.json.Bad { .. } => [] }
+        let polys_s = try { std.text.from_utf8_slice(polys_raw)? } catch { std.Malformed { .. } => "[]" }
+        let polys = orca.gcode.polygons_from_json(polys_s)
+        let mut_bx0 = 0.0
+        let mut_by0 = 0.0
+        let mut_bx1 = 0.0
+        let mut_by1 = 0.0
+        if box.len() >= 4 { mut_bx0 = box[0]; mut_by0 = box[1]; mut_bx1 = box[2]; mut_by1 = box[3] }
+        let (dx, dy) = orca.gcode.move_box_inside_polygon(mut_bx0, mut_by0, mut_bx1, mut_by1, polys, offset)
+        let s = "["
+        std.text.push_f64_shortest(mut s, dx)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, dy)
+        std.text.push(mut s, "]")
+        return copy_out(s, mut out)
+    }
+    if op == 4u32 {
+        let (r, sc) = orca.gcode.get_wipe_tower_cone_base(pj_f64(p, "width"), pj_f64(p, "height"), pj_f64(p, "depth"), pj_f64(p, "angle"))
+        let s = "["
+        std.text.push_f64_shortest(mut s, r)
+        std.text.push(mut s, ",")
+        std.text.push_f64_shortest(mut s, sc)
+        std.text.push(mut s, "]")
+        return copy_out(s, mut out)
+    }
+    if op == 5u32 {
+        let poly = orca.gcode.cone_base_polygon(pj_f64(p, "width"), pj_f64(p, "depth"), pj_f64(p, "height"), pj_f64(p, "angle"))
+        return copy_out(orca.gcode.polygon_to_json(poly), mut out)
+    }
+    if op == 6u32 {
+        let cjson = try { std.text.from_utf8_slice(config)? } catch { std.Malformed { .. } => "" }
+        let wcfg = orca.gcode.wipe_tower_estimate_config_from_json(cjson, 1u32)
+        let wv = orca.gcode.extract_wipe_volumes(wcfg)
+        let s = "["
+        let i: u64 = 0
+        while i < wv.len() {
+            if i > 0 { std.text.push(mut s, ",") }
+            std.text.push(mut s, "[")
+            let j: u64 = 0
+            while j < wv[i].len() {
+                if j > 0 { std.text.push(mut s, ",") }
+                std.text.push_f64_shortest(mut s, wv[i][j])
+                j = j + 1
+            }
+            std.text.push(mut s, "]")
+            i = i + 1
+        }
+        std.text.push(mut s, "]")
+        return copy_out(s, mut out)
+    }
+    if op == 7u32 {
+        let anchor = pj_f64_vec(p, "anchor")
+        let target = pj_f64_vec(p, "target")
+        let fp_raw = try { sub_cursor(p, "footprint").raw()? } catch { std.json.Bad { .. } => [] }
+        let fp_s = try { std.text.from_utf8_slice(fp_raw)? } catch { std.Malformed { .. } => "[]" }
+        let footprint = orca.gcode.polygon_from_json(fp_s)
+        let obs_raw = try { sub_cursor(p, "obstacles").raw()? } catch { std.json.Bad { .. } => [] }
+        let obs_s = try { std.text.from_utf8_slice(obs_raw)? } catch { std.Malformed { .. } => "[]" }
+        let obstacles = orca.gcode.polygons_from_json(obs_s)
+        let mut_ax0 = 0.0
+        let mut_ay0 = 0.0
+        let mut_ax1 = 0.0
+        let mut_ay1 = 0.0
+        if anchor.len() >= 4 { mut_ax0 = anchor[0]; mut_ay0 = anchor[1]; mut_ax1 = anchor[2]; mut_ay1 = anchor[3] }
+        let mut_tx = 0.0
+        let mut_ty = 0.0
+        if target.len() >= 2 { mut_tx = target[0]; mut_ty = target[1] }
+        let res = orca.gcode.nearest_clear_wipe_tower_anchor(mut_ax0, mut_ay0, mut_ax1, mut_ay1, footprint, obstacles, mut_tx, mut_ty)
+        match res {
+            .None => return copy_out("null", mut out),
+            .Some(pt) => {
+                let s = "["
+                std.text.push_f64_shortest(mut s, pt.0)
+                std.text.push(mut s, ",")
+                std.text.push_f64_shortest(mut s, pt.1)
+                std.text.push(mut s, "]")
+                return copy_out(s, mut out)
+            }
+        }
+    }
+    if op == 8u32 {
+        return copy_out(fmt_f64(orca.gcode.get_auto_brim_by_height(pj_f64(p, "height"))), mut out)
+    }
+    if op == 9u32 {
+        return copy_out(fmt_f64(orca.gcode.get_limit_depth_by_height(pj_f64(p, "height"))), mut out)
+    }
+    if op == 10u32 {
+        let model = orca.pipeline.cfg_str(cfg, "printer_model") ?? ""
+        let wt_s = orca.pipeline.cfg_str(cfg, "wipe_tower_type") ?? ""
+        let mut_wt = 2u32
+        if wt_s == "type1" || wt_s == "0" { mut_wt = 1u32 }
+        let t = orca.gcode.resolve_wipe_tower_type(model, mut_wt)
+        let v = if t is .Type1 { "0" } else { "1" }
+        return copy_out(v, mut out)
+    }
+    if op == 11u32 {
+        let enable = orca.pipeline.cfg_bool(cfg, "enable_prime_tower") ?? false
+        let used = pj_i64(p, "used_filaments").to_u32()
+        let instances = pj_i64(p, "num_instances").to_u32()
+        let mixed = pj_bool(p, "has_mixed_filament")
+        let seq = pj_bool(p, "print_sequence_by_object")
+        let smooth = (orca.pipeline.cfg_str(cfg, "timelapse_type") ?? "0") == "1"
+        let wrapping = orca.pipeline.cfg_bool(cfg, "enable_wrapping_detection") ?? false
+        let v = orca.gcode.prime_tower_is_printed(enable, used, instances, mixed, seq, smooth, wrapping)
+        return copy_out(if v { "1" } else { "0" }, mut out)
+    }
+    if op == 12u32 {
+        let no_sparse = orca.pipeline.cfg_bool(cfg, "wipe_tower_no_sparse_layers") ?? false
+        let smooth = (orca.pipeline.cfg_str(cfg, "timelapse_type") ?? "0") == "1"
+        let wrapping = orca.pipeline.cfg_bool(cfg, "enable_wrapping_detection") ?? false
+        let v = no_sparse && !smooth && !wrapping
+        return copy_out(if v { "1" } else { "0" }, mut out)
+    }
+    if op == 13u32 {
+        let enabled = orca.pipeline.cfg_bool(cfg, "prime_tower_side_scrape") ?? false
+        if !enabled { return copy_out("0", mut out) }
+        let gap = orca.pipeline.cfg_f64(cfg, "prime_tower_side_scrape_wall_gap") ?? 0.0
+        let len = orca.pipeline.cfg_f64(cfg, "prime_tower_side_scrape_length") ?? 0.0
+        let v = gap + len
+        return copy_out(fmt_f64(if v < 0.0 { 0.0 } else { v }), mut out)
+    }
+    if op == 14u32 {
+        let wait = orca.pipeline.cfg_bool(cfg, "wait_for_temp_on_wipe_tower") ?? false
+        let semm = orca.pipeline.cfg_bool(cfg, "single_extruder_multi_material") ?? false
+        let v = wait && !semm
+        return copy_out(if v { "1" } else { "0" }, mut out)
+    }
+    if op == 15u32 {
+        let poly_raw = try { sub_cursor(p, "polygon").raw()? } catch { std.json.Bad { .. } => [] }
+        let poly_s = try { std.text.from_utf8_slice(poly_raw)? } catch { std.Malformed { .. } => "[]" }
+        let poly = orca.gcode.polygon_from_json(poly_s)
+        let lh = pj_f64(p, "layer_height")
+        let area = orca.geom.polygon_area(poly.points)
+        if area < 1.0e-10 {
+            return copy_out("{\"vertices\":[],\"indices\":[]}", mut out)
+        }
+        let n = poly.points.len()
+        let s = "{\"vertices\":["
+        let i: u64 = 0
+        while i < n {
+            if i > 0 { std.text.push(mut s, ",") }
+            std.text.push(mut s, "[")
+            std.text.push_f64_shortest(mut s, poly.points[i].x)
+            std.text.push(mut s, ",")
+            std.text.push_f64_shortest(mut s, poly.points[i].y)
+            std.text.push(mut s, ",0]")
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            std.text.push(mut s, ",[")
+            std.text.push_f64_shortest(mut s, poly.points[i].x)
+            std.text.push(mut s, ",")
+            std.text.push_f64_shortest(mut s, poly.points[i].y)
+            std.text.push(mut s, ",")
+            std.text.push_f64_shortest(mut s, lh)
+            std.text.push(mut s, "]")
+            i = i + 1
+        }
+        std.text.push(mut s, "],\"indices\":[")
+        let tris = orca.geom.triangulate_polygon(poly)
+        let first = true
+        for t in tris {
+            if !first { std.text.push(mut s, ",") }
+            first = false
+            std.text.push(mut s, "[")
+            std.text.push_u64(mut s, t.b.to_u64())
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, t.a.to_u64())
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, t.c.to_u64())
+            std.text.push(mut s, "]")
+        }
+        for t in tris {
+            std.text.push(mut s, ",[")
+            std.text.push_u64(mut s, t.a.to_u64() + n)
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, t.b.to_u64() + n)
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, t.c.to_u64() + n)
+            std.text.push(mut s, "]")
+        }
+        let i2: u64 = 0
+        while i2 < n {
+            let a = i2
+            let b = (i2 + 1u64) % n
+            let c = i2 + n
+            let d = b + n
+            std.text.push(mut s, ",[")
+            std.text.push_u64(mut s, a)
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, b)
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, c)
+            std.text.push(mut s, "],[")
+            std.text.push_u64(mut s, d)
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, c)
+            std.text.push(mut s, ",")
+            std.text.push_u64(mut s, b)
+            std.text.push(mut s, "]")
+            i2 = i2 + 1
+        }
+        std.text.push(mut s, "]}")
+        return copy_out(s, mut out)
+    }
+    CALL_FAILED
+}

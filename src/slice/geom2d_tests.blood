@@ -1,0 +1,141 @@
+namespace orca.slice
+
+priv fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> orca.geom.ExPolygon {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(x0, y0),
+        orca.core.Point.new(x1, y0),
+        orca.core.Point.new(x1, y1),
+        orca.core.Point.new(x0, y1),
+    ]
+    orca.geom.ExPolygon { contour: orca.geom.Polygon { points: pts }, holes: [] }
+}
+
+priv fn sq_with_hole() -> orca.geom.ExPolygon {
+    let c: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    let h: Vec<orca.core.Point> = [
+        orca.core.Point.new(3.0, 3.0),
+        orca.core.Point.new(3.0, 7.0),
+        orca.core.Point.new(7.0, 7.0),
+        orca.core.Point.new(7.0, 3.0),
+    ]
+    orca.geom.ExPolygon {
+        contour: orca.geom.Polygon { points: c },
+        holes: [orca.geom.Polygon { points: h }],
+    }
+}
+
+test "ring area and winding" {
+    let s: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    assert ring_signed_area(s) == 100.0
+    assert point_in_ring(orca.core.Point.new(5.0, 5.0), s)
+    assert !point_in_ring(orca.core.Point.new(15.0, 5.0), s)
+    assert ring_winding(orca.core.Point.new(5.0, 5.0), s) == 1
+    let e = sq_with_hole()
+    assert expoly_area(e) == 84.0
+    assert !expoly_contains(e, orca.core.Point.new(5.0, 5.0))
+    assert expoly_contains(e, orca.core.Point.new(1.0, 1.0))
+}
+
+test "union of overlapping squares" {
+    let a = sq(0.0, 0.0, 10.0, 10.0)
+    let b = sq(5.0, 0.0, 15.0, 10.0)
+    let u = union_ex([a, b])
+    assert u.len() == 1
+    let area = expoly_area(u[0])
+    assert (area - 150.0).abs() < 1.0e-6
+    let bb = expoly_bbox(u[0])
+    assert (bb.min.x - 0.0).abs() < 1.0e-6 && (bb.max.x - 15.0).abs() < 1.0e-6
+}
+
+test "difference and intersection of squares" {
+    let a = sq(0.0, 0.0, 10.0, 10.0)
+    let b = sq(5.0, 0.0, 15.0, 10.0)
+    let d = diff_ex([a.clone()], [b.clone()])
+    assert d.len() == 1
+    assert (expoly_area(d[0]) - 50.0).abs() < 1.0e-6
+    let i = intersection_ex([a], [b])
+    assert i.len() == 1
+    assert (expoly_area(i[0]) - 50.0).abs() < 1.0e-6
+}
+
+test "difference creates a hole" {
+    let a = sq(0.0, 0.0, 10.0, 10.0)
+    let b = sq(3.0, 3.0, 7.0, 7.0)
+    let d = diff_ex([a.clone()], [b.clone()])
+    assert d.len() == 1
+    assert d[0].holes.len() == 1
+    assert (expoly_area(d[0]) - 84.0).abs() < 1.0e-6
+}
+
+test "offset square grows and shrinks with miter corners" {
+    let a = sq(20.0, 20.0, 40.0, 40.0)
+    let g = offset_ex([a.clone()], 0.21)
+    assert g.len() == 1
+    let bb = expoly_bbox(g[0])
+    assert (bb.min.x - 19.79).abs() < 1.0e-6
+    assert (bb.max.x - 40.21).abs() < 1.0e-6
+    assert (expoly_area(g[0]) - 20.42 * 20.42).abs() < 1.0e-4
+    let s = offset_ex([a], -0.21)
+    let bb2 = expoly_bbox(s[0])
+    assert (bb2.min.x - 20.21).abs() < 1.0e-6
+    assert (expoly_area(s[0]) - 19.58 * 19.58).abs() < 1.0e-4
+}
+
+test "offset with hole shrinks hole when growing" {
+    let e = sq_with_hole()
+    let g = offset_ex([e.clone()], 0.5)
+    assert g.len() == 1
+    assert g[0].holes.len() == 1
+    let hb = ring_bbox(g[0].holes[0].points)
+    assert (hb.min.x - 3.5).abs() < 1.0e-6
+    assert (hb.max.x - 6.5).abs() < 1.0e-6
+    let s = offset_ex([e], -0.5)
+    assert s.len() == 1
+    let hb2 = ring_bbox(s[0].holes[0].points)
+    assert (hb2.min.x - 2.5).abs() < 1.0e-6
+    assert (hb2.max.x - 7.5).abs() < 1.0e-6
+}
+
+test "offset2 shrinks then grows back" {
+    let a = sq(0.0, 0.0, 10.0, 10.0)
+    let r = offset2_ex([a], -1.0, 1.0)
+    assert r.len() == 1
+    assert (expoly_area(r[0]) - 100.0).abs() < 1.0e-4
+}
+
+test "offset collapses a small square to nothing" {
+    let a = sq(0.0, 0.0, 1.0, 1.0)
+    let r = offset_ex([a], -0.6)
+    assert r.len() == 0
+}
+
+test "simplify ring removes collinear points" {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(5.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    let s = simplify_ring(pts, 0.001)
+    assert s.len() == 4
+}
+
+test "medial axis of a narrow rectangle" {
+    let r = sq(0.0, 0.0, 10.0, 0.5)
+    let tp = medial_axis_approx(r, 0.1, 1.0)
+    assert tp.len() == 1
+    assert tp[0].points.len() > 10
+    let w = tp[0].widths[0]
+    assert (w - 0.5).abs() < 0.06
+}

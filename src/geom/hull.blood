@@ -1,0 +1,668 @@
+/// 3D convex hull (replaces qhull in the browser GUI build).
+///
+/// OrcaSlicer's `its_convex_hull` runs qhull with "Qt" (triangulated output).
+/// This module implements a quickhull-style incremental 3D convex hull with
+/// conflict lists: extreme points only, coplanar facets triangulated, outward
+/// oriented closed manifold triangles, original f32 coordinates preserved.
+namespace orca.geom
+
+pub struct Hull {
+    pub vertices: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+pub fn Hull.empty() -> Hull {
+    Hull { vertices: Vec.new<f32>(), indices: Vec.new<u32>() }
+}
+
+@derive(Copy)
+priv struct Facet {
+    a: u32
+    b: u32
+    c: u32
+    nx: f64
+    ny: f64
+    nz: f64
+    d: f64
+    n0: i32
+    n1: i32
+    n2: i32
+    alive: bool
+}
+
+@derive(Copy)
+priv struct HorizonEdge {
+    u: u32
+    v: u32
+    old: i32
+}
+
+priv fn facet_dist(f: Facet, x: f64, y: f64, z: f64) -> f64 {
+    f.nx * x + f.ny * y + f.nz * z - f.d
+}
+
+priv fn make_facet(a: u32, b: u32, c: u32, px: Vec<f64>, py: Vec<f64>, pz: Vec<f64>) -> Facet {
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    let cu = c.to_u64()
+    let ax = px[au]
+    let ay = py[au]
+    let az = pz[au]
+    let ux = px[bu] - ax
+    let uy = py[bu] - ay
+    let uz = pz[bu] - az
+    let vx = px[cu] - ax
+    let vy = py[cu] - ay
+    let vz = pz[cu] - az
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let len = (nx * nx + ny * ny + nz * nz).sqrt()
+    if len > 0.0 {
+        nx = nx / len
+        ny = ny / len
+        nz = nz / len
+    }
+    Facet {
+        a: a,
+        b: b,
+        c: c,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        d: nx * ax + ny * ay + nz * az,
+        n0: -1,
+        n1: -1,
+        n2: -1,
+        alive: true,
+    }
+}
+
+priv fn oriented_facet(a: u32, b: u32, c: u32, opp: u32, px: Vec<f64>, py: Vec<f64>, pz: Vec<f64>) -> Facet {
+    let f = make_facet(a, b, c, px, py, pz)
+    let ou = opp.to_u64()
+    let au = a.to_u64()
+    let side = f.nx * (px[ou] - px[au]) + f.ny * (py[ou] - py[au]) + f.nz * (pz[ou] - pz[au])
+    if side > 0.0 {
+        return make_facet(a, c, b, px, py, pz)
+    }
+    f
+}
+
+priv fn facet_edge(f: Facet, k: u32) -> (u32, u32) {
+    if k == 0 { (f.a, f.b) } else if k == 1 { (f.b, f.c) } else { (f.c, f.a) }
+}
+
+priv fn facet_adj(f: Facet, k: u32) -> i32 {
+    if k == 0 { f.n0 } else if k == 1 { f.n1 } else { f.n2 }
+}
+
+priv fn set_facet_adj(f: Facet, k: u32, v: i32) -> Facet {
+    let out = f
+    if k == 0 { out.n0 = v } else if k == 1 { out.n1 = v } else { out.n2 = v }
+    out
+}
+
+priv fn map_vertex(v: u32, mut remap: Vec<i32>, mut out_v: Vec<f32>, pts: [f32]) -> u32 {
+    let vu = v.to_u64()
+    let r = remap[vu]
+    if r >= 0 { return r.to_u32() }
+    let idx = (out_v.len() / 3).to_u32()
+    remap[vu] = idx.to_i32()
+    let base = vu * 3
+    out_v.push(pts[base])
+    out_v.push(pts[base + 1])
+    out_v.push(pts[base + 2])
+    idx
+}
+
+/// 3D convex hull of `pts` (x, y, z f32 triples). Returns the triangulated hull
+/// (outward CCW triangles, original coordinates) or an empty hull when the
+/// points are degenerate (fewer than 4 points, coplanar, collinear or identical).
+pub fn convex_hull_3d(pts: [f32]) -> Hull {
+    let total = pts.len()
+    if total % 3 != 0 { return Hull.empty() }
+    let n = total / 3
+    if n < 4 { return Hull.empty() }
+    let px = Vec.with_capacity<f64>(n)
+    let py = Vec.with_capacity<f64>(n)
+    let pz = Vec.with_capacity<f64>(n)
+    let min_x = pts[0].to_f64()
+    let max_x = min_x
+    let min_y = pts[1].to_f64()
+    let max_y = min_y
+    let min_z = pts[2].to_f64()
+    let max_z = min_z
+    for i in 0..n {
+        let b = i * 3
+        let x = pts[b].to_f64()
+        let y = pts[b + 1].to_f64()
+        let z = pts[b + 2].to_f64()
+        px.push(x)
+        py.push(y)
+        pz.push(z)
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+    }
+    let dx = max_x - min_x
+    let dy = max_y - min_y
+    let dz = max_z - min_z
+    let scale = (dx * dx + dy * dy + dz * dz).sqrt()
+    if scale <= 0.0 { return Hull.empty() }
+    let eps = scale * 1e-12
+
+    // Initial tetrahedron: p0 (min x), p1 (farthest), p2 (max area), p3 (max volume).
+    let i0: u64 = 0
+    for i in 1..n {
+        if px[i] < px[i0] { i0 = i }
+    }
+    let i1: u64 = 0
+    let best_d2 = -1.0
+    for i in 0..n {
+        let ax = px[i] - px[i0]
+        let ay = py[i] - py[i0]
+        let az = pz[i] - pz[i0]
+        let d2 = ax * ax + ay * ay + az * az
+        if d2 > best_d2 { best_d2 = d2; i1 = i }
+    }
+    if best_d2 <= eps * eps { return Hull.empty() }
+    let ux = px[i1] - px[i0]
+    let uy = py[i1] - py[i0]
+    let uz = pz[i1] - pz[i0]
+    let ulen = best_d2.sqrt()
+    let i2: u64 = 0
+    let best_area = -1.0
+    for i in 0..n {
+        let vx = px[i] - px[i0]
+        let vy = py[i] - py[i0]
+        let vz = pz[i] - pz[i0]
+        let cx = uy * vz - uz * vy
+        let cy = uz * vx - ux * vz
+        let cz = ux * vy - uy * vx
+        let a2 = (cx * cx + cy * cy + cz * cz).sqrt()
+        if a2 > best_area { best_area = a2; i2 = i }
+    }
+    if best_area <= eps * ulen { return Hull.empty() }
+    let vx2 = px[i2] - px[i0]
+    let vy2 = py[i2] - py[i0]
+    let vz2 = pz[i2] - pz[i0]
+    let nx2 = uy * vz2 - uz * vy2
+    let ny2 = uz * vx2 - ux * vz2
+    let nz2 = ux * vy2 - uy * vx2
+    let i3: u64 = 0
+    let best_vol = -1.0
+    for i in 0..n {
+        let wx = px[i] - px[i0]
+        let wy = py[i] - py[i0]
+        let wz = pz[i] - pz[i0]
+        let vol = std.f64.abs(nx2 * wx + ny2 * wy + nz2 * wz)
+        if vol > best_vol { best_vol = vol; i3 = i }
+    }
+    if best_vol <= eps * best_area { return Hull.empty() }
+
+    let p0 = i0.to_u32()
+    let p1 = i1.to_u32()
+    let p2 = i2.to_u32()
+    let p3 = i3.to_u32()
+    let facets = Vec.with_capacity<Facet>(64)
+    let head = Vec.with_capacity<i32>(64)
+    let queued = Vec.with_capacity<bool>(64)
+    let stamp = Vec.with_capacity<u32>(64)
+    let free_facets = Vec.new<u32>()
+
+    facets.push(oriented_facet(p0, p1, p2, p3, px, py, pz))
+    facets.push(oriented_facet(p0, p1, p3, p2, px, py, pz))
+    facets.push(oriented_facet(p0, p2, p3, p1, px, py, pz))
+    facets.push(oriented_facet(p1, p2, p3, p0, px, py, pz))
+    for _ in 0..4 {
+        head.push(-1)
+        queued.push(false)
+        stamp.push(0)
+    }
+    for f in 0..4 {
+        let ff = facets[f]
+        for k in 0..3 {
+            let (u, v) = facet_edge(ff, k.to_u32())
+            let found: i32 = -1
+            for g in 0..4 {
+                if g == f { continue }
+                let gg = facets[g]
+                for m in 0..3 {
+                    let (gu, gv) = facet_edge(gg, m.to_u32())
+                    if gu == v && gv == u { found = g.to_i32() }
+                }
+            }
+            facets[f] = set_facet_adj(facets[f], k.to_u32(), found)
+        }
+    }
+
+    let next = Vec.filled<i32>(n, -1)
+    let stack = Vec.new<u32>()
+    for i in 0..n {
+        if i == i0 || i == i1 || i == i2 || i == i3 { continue }
+        let x = px[i]
+        let y = py[i]
+        let z = pz[i]
+        let best = eps
+        let best_f: i32 = -1
+        for f in 0..4 {
+            let d = facet_dist(facets[f], x, y, z)
+            if d > best { best = d; best_f = f.to_i32() }
+        }
+        if best_f >= 0 {
+            let fi = best_f.to_u32()
+            let fu = fi.to_u64()
+            next[i] = head[fu]
+            head[fu] = i.to_i32()
+            if !queued[fu] {
+                queued[fu] = true
+                stack.push(fi)
+            }
+        }
+    }
+
+    let bfs = Vec.new<u32>()
+    let cand = Vec.new<u32>()
+    let horizon = Vec.new<HorizonEdge>()
+    let new_facets = Vec.new<u32>()
+    let next_map = Map.new<u32, u32>()
+    let prev_map = Map.new<u32, u32>()
+    let stamp_id: u32 = 0
+    while stack.try_pop() is .Some(fi0) {
+        let f0u = fi0.to_u64()
+        queued[f0u] = false
+        if !facets[f0u].alive { continue }
+        if head[f0u] < 0 { continue }
+        let p: u32 = 0
+        let best_d = -1e300
+        let q = head[f0u]
+        while q >= 0 {
+            let qi = q.to_u32()
+            let d = facet_dist(facets[f0u], px[qi.to_u64()], py[qi.to_u64()], pz[qi.to_u64()])
+            if d > best_d { best_d = d; p = qi }
+            q = next[qi.to_u64()]
+        }
+        cand.clear()
+        let q2 = head[f0u]
+        while q2 >= 0 {
+            let qi = q2.to_u32()
+            if qi != p { cand.push(qi) }
+            q2 = next[qi.to_u64()]
+        }
+        head[f0u] = -1
+        let pxp = px[p.to_u64()]
+        let pyp = py[p.to_u64()]
+        let pzp = pz[p.to_u64()]
+        stamp_id += 1
+        bfs.clear()
+        stamp[f0u] = stamp_id
+        bfs.push(fi0)
+        let bi: u64 = 0
+        while bi < bfs.len() {
+            let g = bfs[bi]
+            bi += 1
+            let gg = facets[g.to_u64()]
+            for k in 0..3 {
+                let h = facet_adj(gg, k.to_u32())
+                if h >= 0 {
+                    let hu = h.to_u32().to_u64()
+                    if stamp[hu] != stamp_id && facets[hu].alive {
+                        if facet_dist(facets[hu], pxp, pyp, pzp) > eps {
+                            stamp[hu] = stamp_id
+                            bfs.push(h.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        horizon.clear()
+        for k in 0..bfs.len() {
+            let g = bfs[k]
+            let gg = facets[g.to_u64()]
+            for m in 0..3 {
+                let h = facet_adj(gg, m.to_u32())
+                let is_horizon = true
+                if h >= 0 {
+                    if stamp[h.to_u32().to_u64()] == stamp_id { is_horizon = false }
+                }
+                if is_horizon {
+                    let (u, v) = facet_edge(gg, m.to_u32())
+                    horizon.push(HorizonEdge { u: u, v: v, old: h })
+                }
+            }
+        }
+        for k in 0..bfs.len() {
+            let g = bfs[k]
+            let gu = g.to_u64()
+            let gg = facets[gu]
+            gg.alive = false
+            facets[gu] = gg
+            free_facets.push(g)
+            let q3 = head[gu]
+            while q3 >= 0 {
+                let qi = q3.to_u32()
+                if qi != p { cand.push(qi) }
+                q3 = next[qi.to_u64()]
+            }
+            head[gu] = -1
+            queued[gu] = false
+        }
+        new_facets.clear()
+        next_map.clear()
+        prev_map.clear()
+        for k in 0..horizon.len() {
+            let he = horizon[k]
+            let nf: u32 = 0
+            if free_facets.try_pop() is .Some(slot) {
+                nf = slot
+                let su = slot.to_u64()
+                facets[su] = make_facet(he.u, he.v, p, px, py, pz)
+                head[su] = -1
+                queued[su] = false
+                stamp[su] = 0
+            } else {
+                nf = facets.len().to_u32()
+                facets.push(make_facet(he.u, he.v, p, px, py, pz))
+                head.push(-1)
+                queued.push(false)
+                stamp.push(0)
+            }
+            let nfu = nf.to_u64()
+            let f = facets[nfu]
+            f.n0 = he.old
+            facets[nfu] = f
+            new_facets.push(nf)
+            next_map.insert(he.u, nf)
+            prev_map.insert(he.v, nf)
+        }
+        for k in 0..new_facets.len() {
+            let nf = new_facets[k]
+            let nfu = nf.to_u64()
+            let he = horizon[k]
+            let f = facets[nfu]
+            let n1 = match next_map.lookup(he.v) { .Some(x) => x.to_i32(), .None => -1 }
+            let n2 = match prev_map.lookup(he.u) { .Some(x) => x.to_i32(), .None => -1 }
+            f.n1 = n1
+            f.n2 = n2
+            facets[nfu] = f
+            if he.old >= 0 {
+                let ou = he.old.to_u32().to_u64()
+                let of = facets[ou]
+                for m in 0..3 {
+                    let (eu, ev) = facet_edge(of, m.to_u32())
+                    if eu == he.v && ev == he.u {
+                        of = set_facet_adj(of, m.to_u32(), nf.to_i32())
+                    }
+                }
+                facets[ou] = of
+            }
+        }
+        for k in 0..cand.len() {
+            let qi = cand[k]
+            let x = px[qi.to_u64()]
+            let y = py[qi.to_u64()]
+            let z = pz[qi.to_u64()]
+            let best = eps
+            let best_f: i32 = -1
+            for m in 0..new_facets.len() {
+                let nf = new_facets[m]
+                let d = facet_dist(facets[nf.to_u64()], x, y, z)
+                if d > best { best = d; best_f = nf.to_i32() }
+            }
+            if best_f >= 0 {
+                let nf = best_f.to_u32()
+                let nfu = nf.to_u64()
+                next[qi.to_u64()] = head[nfu]
+                head[nfu] = qi.to_i32()
+                if !queued[nfu] {
+                    queued[nfu] = true
+                    stack.push(nf)
+                }
+            }
+        }
+    }
+
+    let remap = Vec.filled<i32>(n, -1)
+    let out_v = Vec.new<f32>()
+    let out_i = Vec.new<u32>()
+    let cx = (px[i0] + px[i1] + px[i2] + px[i3]) * 0.25
+    let cy = (py[i0] + py[i1] + py[i2] + py[i3]) * 0.25
+    let cz = (pz[i0] + pz[i1] + pz[i2] + pz[i3]) * 0.25
+    for f in 0..facets.len() {
+        if !facets[f].alive { continue }
+        let ff = facets[f]
+        let a = ff.a
+        let b = ff.b
+        let c = ff.c
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        let cu = c.to_u64()
+        let ax = px[au]
+        let ay = py[au]
+        let az = pz[au]
+        let ux = px[bu] - ax
+        let uy = py[bu] - ay
+        let uz = pz[bu] - az
+        let vx = px[cu] - ax
+        let vy = py[cu] - ay
+        let vz = pz[cu] - az
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        let b2 = b
+        let c2 = c
+        if nx * (cx - ax) + ny * (cy - ay) + nz * (cz - az) > 0.0 {
+            b2 = c
+            c2 = b
+        }
+        let ia = map_vertex(a, mut remap, mut out_v, pts)
+        let ib = map_vertex(b2, mut remap, mut out_v, pts)
+        let ic = map_vertex(c2, mut remap, mut out_v, pts)
+        out_i.push(ia)
+        out_i.push(ib)
+        out_i.push(ic)
+    }
+    Hull { vertices: out_v, indices: out_i }
+}
+
+priv fn hull_manifold(h: Hull) -> bool {
+    let ntri = h.indices.len() / 3
+    if ntri == 0 { return false }
+    let dir = Map.new<u64, u32>()
+    for t in 0..ntri {
+        let a = h.indices[t * 3]
+        let b = h.indices[t * 3 + 1]
+        let c = h.indices[t * 3 + 2]
+        dir.insert((a.to_u64() << 32) | b.to_u64(), 1)
+        dir.insert((b.to_u64() << 32) | c.to_u64(), 1)
+        dir.insert((c.to_u64() << 32) | a.to_u64(), 1)
+    }
+    if dir.len() != ntri * 3 { return false }
+    for t in 0..ntri {
+        let a = h.indices[t * 3]
+        let b = h.indices[t * 3 + 1]
+        let c = h.indices[t * 3 + 2]
+        if dir.lookup((b.to_u64() << 32) | a.to_u64()) is .None { return false }
+        if dir.lookup((c.to_u64() << 32) | b.to_u64()) is .None { return false }
+        if dir.lookup((a.to_u64() << 32) | c.to_u64()) is .None { return false }
+    }
+    true
+}
+
+priv fn hull_outward(h: Hull, cx: f64, cy: f64, cz: f64) -> bool {
+    let ntri = h.indices.len() / 3
+    for t in 0..ntri {
+        let ia = h.indices[t * 3].to_u64() * 3
+        let ib = h.indices[t * 3 + 1].to_u64() * 3
+        let ic = h.indices[t * 3 + 2].to_u64() * 3
+        let ax = h.vertices[ia].to_f64()
+        let ay = h.vertices[ia + 1].to_f64()
+        let az = h.vertices[ia + 2].to_f64()
+        let ux = h.vertices[ib].to_f64() - ax
+        let uy = h.vertices[ib + 1].to_f64() - ay
+        let uz = h.vertices[ib + 2].to_f64() - az
+        let vx = h.vertices[ic].to_f64() - ax
+        let vy = h.vertices[ic + 1].to_f64() - ay
+        let vz = h.vertices[ic + 2].to_f64() - az
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        if nx * (cx - ax) + ny * (cy - ay) + nz * (cz - az) >= 0.0 { return false }
+    }
+    true
+}
+
+test "convex hull cube" {
+    let pts: [f32] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+    ]
+    let h = convex_hull_3d(pts)
+    assert h.vertices.len() == 24
+    assert h.indices.len() == 36
+    assert hull_manifold(h)
+    assert hull_outward(h, 0.5, 0.5, 0.5)
+}
+
+test "convex hull tetrahedron" {
+    let pts: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let h = convex_hull_3d(pts)
+    assert h.vertices.len() == 12
+    assert h.indices.len() == 12
+    assert hull_manifold(h)
+    assert hull_outward(h, 0.25, 0.25, 0.25)
+}
+
+test "convex hull octahedron" {
+    let pts: [f32] = [
+        1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0,
+    ]
+    let h = convex_hull_3d(pts)
+    assert h.vertices.len() == 18
+    assert h.indices.len() == 24
+    assert hull_manifold(h)
+    assert hull_outward(h, 0.0, 0.0, 0.0)
+}
+
+test "convex hull ignores coplanar face edge and interior points" {
+    let pts = Vec.new<f32>()
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                pts.push(x.to_f32())
+                pts.push(y.to_f32())
+                pts.push(z.to_f32())
+            }
+        }
+    }
+    // face centers, edge midpoints, interior point, duplicates
+    let extra: [f32] = [
+        0.5, 0.5, 0.0, 0.5, 0.5, 1.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.5,
+        1.0, 0.5, 0.5, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0,
+    ]
+    for i in 0..extra.len() {
+        pts.push(extra[i])
+    }
+    let h = convex_hull_3d(pts)
+    assert h.vertices.len() == 24
+    assert h.indices.len() == 36
+    assert hull_manifold(h)
+    assert hull_outward(h, 0.5, 0.5, 0.5)
+}
+
+test "convex hull degenerate inputs are empty" {
+    let flat: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+    assert convex_hull_3d(flat).vertices.len() == 0
+    let line: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0]
+    assert convex_hull_3d(line).vertices.len() == 0
+    let dup: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert convex_hull_3d(dup).vertices.len() == 0
+    let empty: [f32] = []
+    assert convex_hull_3d(empty).vertices.len() == 0
+    let three: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    assert convex_hull_3d(three).vertices.len() == 0
+}
+
+test "convex hull rational sphere points" {
+    // Rational parametrization of the unit sphere (no trig): every point is extreme.
+    let pts = Vec.new<f32>()
+    let count: u64 = 0
+    for ia in 0..13 {
+        for ib in 0..13 {
+            let a = (ia.to_f64() - 6.0) * 0.35
+            let b = (ib.to_f64() - 6.0) * 0.35
+            let d = 1.0 + a * a + b * b
+            let x = 2.0 * a / d
+            let y = 2.0 * b / d
+            let z = (1.0 - a * a - b * b) / d
+            pts.push(x.to_f32())
+            pts.push(y.to_f32())
+            pts.push(z.to_f32())
+            count += 1
+        }
+    }
+    let h = convex_hull_3d(pts)
+    assert h.vertices.len() == count * 3
+    assert h.indices.len() == (count * 2 - 4) * 3
+    assert hull_manifold(h)
+    assert hull_outward(h, 0.0, 0.0, 0.0)
+}
+
+@overflow(wrap)
+priv fn hull_lcg_next(s: u64) -> u64 {
+    s * 6364136223846793005 + 1442695040888963407
+}
+
+test "convex hull random cloud" {
+    let pts = Vec.new<f32>()
+    let state: u64 = 88172645463325252
+    for i in 0..300 {
+        state = hull_lcg_next(state)
+        let x = ((state >> 11).to_f64() / 9007199254740992.0) * 10.0 - 5.0
+        state = hull_lcg_next(state)
+        let y = ((state >> 11).to_f64() / 9007199254740992.0) * 10.0 - 5.0
+        state = hull_lcg_next(state)
+        let z = ((state >> 11).to_f64() / 9007199254740992.0) * 10.0 - 5.0
+        pts.push(x.to_f32())
+        pts.push(y.to_f32())
+        pts.push(z.to_f32())
+    }
+    let h = convex_hull_3d(pts)
+    assert h.vertices.len() >= 12
+    assert h.indices.len() / 3 == (h.vertices.len() / 3) * 2 - 4
+    assert hull_manifold(h)
+    assert hull_outward(h, 0.0, 0.0, 0.0)
+    // Every input point must be inside or on the hull.
+    let nv = h.vertices.len() / 3
+    let ntri = h.indices.len() / 3
+    for i in 0..300 {
+        let px = pts[i * 3].to_f64()
+        let py = pts[i * 3 + 1].to_f64()
+        let pz = pts[i * 3 + 2].to_f64()
+        for t in 0..ntri {
+            let ia = h.indices[t * 3].to_u64() * 3
+            let ib = h.indices[t * 3 + 1].to_u64() * 3
+            let ic = h.indices[t * 3 + 2].to_u64() * 3
+            let ax = h.vertices[ia].to_f64()
+            let ay = h.vertices[ia + 1].to_f64()
+            let az = h.vertices[ia + 2].to_f64()
+            let ux = h.vertices[ib].to_f64() - ax
+            let uy = h.vertices[ib + 1].to_f64() - ay
+            let uz = h.vertices[ib + 2].to_f64() - az
+            let vx = h.vertices[ic].to_f64() - ax
+            let vy = h.vertices[ic + 1].to_f64() - ay
+            let vz = h.vertices[ic + 2].to_f64() - az
+            let nx = uy * vz - uz * vy
+            let ny = uz * vx - ux * vz
+            let nz = ux * vy - uy * vx
+            let len = (nx * nx + ny * ny + nz * nz).sqrt()
+            let d = (nx * (px - ax) + ny * (py - ay) + nz * (pz - az)) / len
+            assert d <= 1e-4
+        }
+    }
+}

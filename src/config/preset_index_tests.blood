@@ -1,0 +1,56 @@
+/// Preset index tests: cstyle list parsing, model normalization, inherits/include
+/// resolution against the collection defaults, and profile JSON emission.
+namespace orca.config
+
+test "unescape_cstyle splits on semicolons and unescapes quoted tokens" {
+    let xs = unescape_cstyle("0.4; 0.6;0.8")
+    assert xs.len() == 3
+    assert xs[0] == "0.4" && xs[1] == "0.6" && xs[2] == "0.8"
+    let q = unescape_cstyle("\"a;b\"; \"c\\\"d\"")
+    assert q.len() == 2
+    assert q[0] == "a;b" && q[1] == "c\"d"
+    assert unescape_cstyle("").len() == 0
+}
+
+test "parse_model_json normalizes nozzles and materials" {
+    let text = "{\"type\":\"machine_model\",\"name\":\"M1\",\"nozzle_diameter\":\"0.6; 0.4;0.6\",\"default_materials\":\"PLA @M1; ABS @M1;PLA @M1\"}"
+    let m = parse_model_json("V", "M1", "file:///cover.png", text)?
+    let model = m ?? fail ConfigError.NotFound("model")
+    assert model.vendor == "V" && model.model == "M1" && model.name == "M1"
+    assert model.nozzle_diameter == "0.6;0.4"
+    assert model.materials == "ABS @M1;PLA @M1"
+    assert model.cover == "file:///cover.png"
+    let none = parse_model_json("V", "M2", "c", "{\"name\":\"M2\",\"nozzle_diameter\":\"\"}")?
+    assert none is .None
+}
+
+test "inherits and include resolve the index keys" {
+    let idx = PresetIndex.new("/data/system")
+    let root = parse_vendor_root("{\"machine_model_list\":[{\"name\":\"M1\",\"sub_path\":\"machine/M1.json\"}],\"machine_list\":[{\"name\":\"m_base\",\"sub_path\":\"machine/m_base.json\"},{\"name\":\"M1 0.4 nozzle\",\"sub_path\":\"machine/M1 0.4.json\"}],\"filament_list\":[{\"name\":\"f_base\",\"sub_path\":\"filament/f_base.json\"},{\"name\":\"F1 @M1\",\"sub_path\":\"filament/F1.json\"}],\"process_list\":[{\"name\":\"P1 @M1\",\"sub_path\":\"process/P1.json\"}]}")?
+    assert root.models.len() == 1 && root.machines.len() == 2 && root.filaments.len() == 2 && root.processes.len() == 1
+    if parse_model_json("V", "M1", "file:///c.png", "{\"name\":\"M1\",\"nozzle_diameter\":\"0.4\",\"default_materials\":\"PLA @M1\"}")? is .Some(m) {
+        idx.models.push(m)
+    }
+    let base_m = parse_preset_json(IDX_KIND_MACHINE, "V", "m_base", "machine/m_base.json", "{\"name\":\"m_base\",\"instantiation\":\"false\",\"printer_model\":\"M1\",\"printer_variant\":\"0.4\"}")?
+    idx.add_preset(IDX_KIND_MACHINE, move base_m)
+    let m1 = parse_preset_json(IDX_KIND_MACHINE, "V", "M1 0.4 nozzle", "machine/M1 0.4.json", "{\"name\":\"M1 0.4 nozzle\",\"instantiation\":\"true\",\"inherits\":\"m_base\"}")?
+    idx.add_preset(IDX_KIND_MACHINE, move m1)
+    let f_base = parse_preset_json(IDX_KIND_FILAMENT, "V", "f_base", "filament/f_base.json", "{\"name\":\"f_base\",\"instantiation\":\"false\",\"filament_vendor\":[\"V\"],\"filament_type\":[\"PETG\"],\"compatible_printers\":[\"M1 0.4 nozzle\"]}")?
+    idx.add_preset(IDX_KIND_FILAMENT, move f_base)
+    let f1 = parse_preset_json(IDX_KIND_FILAMENT, "V", "F1 @M1", "filament/F1.json", "{\"name\":\"F1 @M1\",\"instantiation\":\"true\",\"inherits\":\"f_base\",\"include\":[\"f_base\"]}")?
+    idx.add_preset(IDX_KIND_FILAMENT, move f1)
+    let p1 = parse_preset_json(IDX_KIND_PROCESS, "V", "P1 @M1", "process/P1.json", "{\"name\":\"P1 @M1\",\"instantiation\":\"true\"}")?
+    idx.add_preset(IDX_KIND_PROCESS, move p1)
+    let profile = idx.build_profile()?
+    assert profile == "{\"filament\":{\"F1 @M1\":{\"models\":\"[M1++0.4]\",\"name\":\"F1 @M1\",\"selected\":0,\"sub_path\":\"/data/system/V/filament/F1.json\",\"type\":\"PETG\",\"vendor\":\"V\"}},\"machine\":{\"M1 0.4 nozzle\":{\"model\":\"M1\",\"nozzle\":\"0.4\"}},\"model\":[{\"cover\":\"file:///c.png\",\"materials\":\"PLA @M1\",\"model\":\"M1\",\"name\":\"M1\",\"nozzle_diameter\":\"0.4\",\"nozzle_selected\":\"\",\"sub_path\":\"\",\"vendor\":\"V\"}],\"process\":[{\"name\":\"P1 @M1\",\"sub_path\":\"/data/system/V/process/P1.json\"}]}"
+}
+
+test "filament defaults apply when no chain key sets them" {
+    let idx = PresetIndex.new("/d/system")
+    let f = parse_preset_json(IDX_KIND_FILAMENT, "V", "Plain", "filament/Plain.json", "{\"name\":\"Plain\",\"instantiation\":\"true\"}")?
+    idx.add_preset(IDX_KIND_FILAMENT, move f)
+    let profile = idx.build_profile()?
+    assert profile.contains("\"type\":\"PLA\"")
+    assert profile.contains("\"vendor\":\"(Undefined)\"")
+    assert profile.contains("\"models\":\"\"")
+}

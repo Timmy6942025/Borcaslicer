@@ -1,0 +1,296 @@
+/// Support configuration and derived parameters (port of SupportParameters.hpp
+/// for the resolved Creality Ender-3 V3 SE 0.4 / 0.20mm Standard profile used
+/// by the golden oracle runs).
+namespace orca.support
+
+@derive(Copy, Eq)
+pub enum SupportStyle {
+    Snug
+    Grid
+    TreeOrganic
+}
+
+@derive(Copy, Eq)
+pub enum SupportType {
+    NormalAuto
+    TreeAuto
+}
+
+@derive(Copy)
+pub struct SupportParams {
+    layer_height: f64
+    first_layer_height: f64
+    line_width: f64
+    outer_wall_line_width: f64
+    inner_wall_line_width: f64
+    support_line_width: f64
+    initial_layer_line_width: f64
+    nozzle_diameter: f64
+    support_top_z_distance: f64
+    support_bottom_z_distance: f64
+    support_interface_top_layers: u64
+    support_interface_bottom_layers: i64
+    support_base_pattern_spacing: f64
+    support_interface_spacing: f64
+    support_bottom_interface_spacing: f64
+    support_angle_deg: f64
+    support_threshold_angle: f64
+    support_expansion: f64
+    support_object_xy_distance: f64
+    support_object_first_layer_gap: f64
+    support_remove_small_overhang: bool
+    raft_first_layer_density: f64
+    raft_first_layer_expansion: f64
+    raft_layers: u64
+    bridge_flow_ratio: f64
+    thick_bridges: bool
+    support_ironing: bool
+    independent_support_layer_height: bool
+    min_layer_height: f64
+    max_layer_height: f64
+    enforce_support_layers: u64
+    tree_support_wall_count: u64
+    tree_support_branch_diameter_organic: f64
+    tree_support_branch_distance_organic: f64
+    tree_support_branch_angle_organic_deg: f64
+    tree_support_tip_diameter: f64
+    tree_support_top_rate: f64
+    tree_support_branch_diameter: f64
+    tree_support_branch_angle_deg: f64
+    tree_support_branch_distance: f64
+    tree_support_angle_slow_deg: f64
+    tree_support_branch_diameter_angle_deg: f64
+    tree_support_bp_diameter: f64
+    tree_support_auto_brim: bool
+    tree_support_brim_width: f64
+    filament_flow_ratio: f64
+    support_style: SupportStyle
+    support_type: SupportType
+}
+
+/// Resolved settings of the golden oracle profile (Creality Ender-3 V3 SE 0.4
+/// nozzle, 0.20mm Standard process, CR-PLA filament).
+pub fn SupportParams.creality(style: SupportStyle, stype: SupportType) -> SupportParams {
+    SupportParams {
+        layer_height: 0.2
+        first_layer_height: 0.2
+        line_width: 0.46
+        outer_wall_line_width: 0.42
+        inner_wall_line_width: 0.45
+        support_line_width: 0.38
+        initial_layer_line_width: 0.46
+        nozzle_diameter: 0.4
+        support_top_z_distance: 0.15
+        support_bottom_z_distance: 0.2
+        support_interface_top_layers: 2
+        support_interface_bottom_layers: -1
+        support_base_pattern_spacing: 2.5
+        support_interface_spacing: 0.5
+        support_bottom_interface_spacing: 0.5
+        support_angle_deg: 0.0
+        support_threshold_angle: 30.0
+        support_expansion: 0.0
+        support_object_xy_distance: 0.35
+        support_object_first_layer_gap: 0.2
+        support_remove_small_overhang: true
+        raft_first_layer_density: 0.9
+        raft_first_layer_expansion: 2.0
+        raft_layers: 0
+        bridge_flow_ratio: 0.95
+        thick_bridges: false
+        support_ironing: false
+        independent_support_layer_height: true
+        min_layer_height: 0.08
+        max_layer_height: 0.32
+        enforce_support_layers: 0
+        tree_support_wall_count: 2
+        tree_support_branch_diameter_organic: 2.0
+        tree_support_branch_distance_organic: 1.0
+        tree_support_branch_angle_organic_deg: 40.0
+        tree_support_tip_diameter: 0.8
+        tree_support_top_rate: 30.0
+        tree_support_branch_diameter: 5.0
+        tree_support_branch_angle_deg: 40.0
+        tree_support_branch_distance: 5.0
+        tree_support_angle_slow_deg: 25.0
+        tree_support_branch_diameter_angle_deg: 5.0
+        tree_support_bp_diameter: 7.5
+        tree_support_auto_brim: true
+        tree_support_brim_width: 3.0
+        filament_flow_ratio: 0.95
+        support_style: style
+        support_type: stype
+    }
+}
+
+pub fn SupportParams.first_layer_flow(p: SupportParams) -> Flow {
+    Flow.new(p.initial_layer_line_width, p.first_layer_height, p.nozzle_diameter)
+}
+
+pub fn SupportParams.support_flow(p: SupportParams) -> Flow {
+    Flow.new(p.support_line_width, p.layer_height, p.nozzle_diameter)
+}
+
+pub fn SupportParams.interface_flow(p: SupportParams) -> Flow {
+    Flow.new(p.support_line_width, p.layer_height, p.nozzle_diameter)
+}
+
+pub fn SupportParams.bottom_interface_flow(p: SupportParams) -> Flow {
+    p.interface_flow().with_flow_ratio(p.bridge_flow_ratio)
+}
+
+pub fn SupportParams.support_spacing(p: SupportParams) -> f64 {
+    p.support_base_pattern_spacing + p.support_flow().spacing()
+}
+
+pub fn SupportParams.support_density(p: SupportParams) -> f64 {
+    std.f64.min(1.0, p.support_flow().spacing() / p.support_spacing())
+}
+
+pub fn SupportParams.top_interface_spacing(p: SupportParams) -> f64 {
+    p.support_interface_spacing + p.interface_flow().spacing()
+}
+
+pub fn SupportParams.top_interface_density(p: SupportParams) -> f64 {
+    std.f64.min(1.0, p.interface_flow().spacing() / p.top_interface_spacing())
+}
+
+pub fn SupportParams.bottom_interface_spacing(p: SupportParams) -> f64 {
+    p.support_bottom_interface_spacing + p.interface_flow().spacing()
+}
+
+pub fn SupportParams.bottom_interface_density(p: SupportParams) -> f64 {
+    std.f64.min(1.0, p.interface_flow().spacing() / p.bottom_interface_spacing())
+}
+
+/// OrcaSlicer quirk: `support_layer_height_min` is initialized to
+/// scaled<coord_t>(0.01) = 10000 and then min'ed with unscaled layer heights,
+/// so it ends up as the unscaled min_layer_height (0.08mm).
+pub fn SupportParams.support_layer_height_min(p: SupportParams) -> f64 {
+    std.f64.max(0.01, p.min_layer_height)
+}
+
+pub fn SupportParams.gap_xy(p: SupportParams) -> f64 {
+    p.support_object_xy_distance
+}
+
+pub fn SupportParams.gap_xy_first_layer(p: SupportParams) -> f64 {
+    p.support_object_first_layer_gap
+}
+
+pub fn SupportParams.z_distance_top_layers(p: SupportParams) -> u64 {
+    std.f64.round(p.support_top_z_distance / p.layer_height).to_u64()
+}
+
+pub fn SupportParams.z_distance_bottom_layers(p: SupportParams) -> u64 {
+    std.f64.round(p.support_bottom_z_distance / p.layer_height).to_u64()
+}
+
+pub fn SupportParams.num_top_interface_layers(p: SupportParams) -> u64 {
+    p.support_interface_top_layers
+}
+
+pub fn SupportParams.num_bottom_interface_layers(p: SupportParams) -> u64 {
+    if p.support_interface_bottom_layers < 0 {
+        p.support_interface_top_layers
+    } else {
+        p.support_interface_bottom_layers.to_u64()
+    }
+}
+
+pub fn SupportParams.base_angle(p: SupportParams) -> f64 {
+    p.support_angle_deg * PI / 180.0
+}
+
+pub fn SupportParams.interface_angle(p: SupportParams) -> f64 {
+    (p.support_angle_deg + 90.0) * PI / 180.0
+}
+
+pub fn SupportParams.external_perimeter_width(p: SupportParams) -> f64 {
+    p.outer_wall_line_width
+}
+
+pub fn SupportParams.support_extrusion_width(p: SupportParams) -> f64 {
+    p.support_line_width
+}
+
+pub fn SupportParams.with_sheath(p: SupportParams) -> bool {
+    p.tree_support_wall_count > 0
+}
+
+pub fn SupportParams.tree_branch_radius(p: SupportParams) -> f64 {
+    p.tree_support_branch_diameter_organic * 0.5
+}
+
+pub fn SupportParams.tree_min_radius(p: SupportParams) -> f64 {
+    p.tree_support_tip_diameter * 0.5
+}
+
+pub fn SupportParams.tree_branch_radius_increase_per_layer(p: SupportParams) -> f64 {
+    std.f64.tan(p.tree_support_branch_diameter_angle_deg * PI / 180.0) * p.layer_height
+}
+
+pub fn SupportParams.tree_tip_layers(p: SupportParams) -> u64 {
+    let a = (p.tree_branch_radius() - p.tree_min_radius()) / (p.support_line_width / 3.0)
+    let b = p.tree_branch_radius() / p.layer_height
+    std.f64.max(a, b).to_u64()
+}
+
+pub fn SupportParams.tree_maximum_move_distance(p: SupportParams) -> f64 {
+    std.f64.tan(p.tree_support_branch_angle_organic_deg * PI / 180.0) * p.layer_height
+}
+
+pub fn SupportParams.tree_maximum_move_distance_slow(p: SupportParams) -> f64 {
+    std.f64.tan(p.tree_support_angle_slow_deg * PI / 180.0) * p.layer_height
+}
+
+pub fn SupportParams.tree_bp_radius(p: SupportParams) -> f64 {
+    p.tree_support_bp_diameter * 0.5
+}
+
+pub fn SupportParams.tree_bp_radius_increase_per_layer(p: SupportParams) -> f64 {
+    std.f64.min(std.f64.tan(0.7) * p.layer_height, 0.5 * p.support_line_width)
+}
+
+pub fn SupportParams.tree_layer_start_bp_radius(p: SupportParams) -> f64 {
+    (p.tree_bp_radius() - p.tree_branch_radius()) / p.tree_bp_radius_increase_per_layer()
+}
+
+/// Radius of a tree element at `distance_to_top` layers below the tip.
+pub fn SupportParams.tree_radius(p: SupportParams, dtt: u64) -> f64 {
+    let tip_layers = p.tree_tip_layers()
+    let r = if dtt <= tip_layers {
+        p.tree_min_radius() + (p.tree_branch_radius() - p.tree_min_radius()) * dtt.to_f64() / tip_layers.to_f64()
+    } else {
+        p.tree_branch_radius() + (dtt - tip_layers).to_f64() * p.tree_branch_radius_increase_per_layer()
+    }
+    r
+}
+
+/// Radius every element should aim to achieve at a given layer (build plate widening).
+pub fn SupportParams.tree_recommended_min_radius(p: SupportParams, layer_idx: u64) -> f64 {
+    let num_layers_widened = p.tree_layer_start_bp_radius() - layer_idx.to_f64()
+    if num_layers_widened > 0.0 {
+        p.tree_branch_radius() + num_layers_widened * p.tree_bp_radius_increase_per_layer()
+    } else {
+        0.0
+    }
+}
+
+test "support params derived values" {
+    let p = SupportParams.creality(.Snug, .NormalAuto)
+    assert std.f64.abs(p.support_spacing() - 2.83708) < 1e-6
+    assert std.f64.abs(p.support_density() - 0.1188) < 1e-4
+    assert std.f64.abs(p.top_interface_spacing() - 0.83708) < 1e-6
+    assert std.f64.abs(p.top_interface_density() - 0.402686) < 1e-5
+    assert std.f64.abs(p.support_layer_height_min() - 0.08) < 1e-12
+    assert p.z_distance_top_layers() == 1
+    assert p.z_distance_bottom_layers() == 1
+    assert p.num_top_interface_layers() == 2
+    assert p.num_bottom_interface_layers() == 2
+    assert p.tree_tip_layers() == 5
+    assert std.f64.abs(p.tree_radius(0) - 0.4) < 1e-9
+    assert std.f64.abs(p.tree_radius(5) - 1.0) < 1e-9
+    assert std.f64.abs(p.tree_radius(6) - 1.0175) < 1e-5
+    assert std.f64.abs(p.tree_recommended_min_radius(0) - 3.75) < 1e-6
+}

@@ -1,0 +1,642 @@
+/// Honeycomb and 3D honeycomb infill (FillHoneycomb.cpp, Fill3DHoneycomb.cpp).
+namespace orca.infill
+
+/// Offset an open polyline by delta along its left normal (miter joins).
+pub fn offset_polyline(pl: Polyline, delta: f64) -> Polyline {
+    let out = Polyline.new()
+    let n = pl.points.len()
+    if n < 2 { return out }
+    if std.f64.abs(delta) < 1e-12 {
+        for q in pl.points { out.points.push(q) }
+        return out
+    }
+    let nx: Vec<f64> = []
+    let ny: Vec<f64> = []
+    for i in 0..(n - 1) {
+        let a = pl.points[i]
+        let b = pl.points[i + 1]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l = std.f64.hypot(dx, dy)
+        if l < 1e-12 {
+            nx.push(0.0)
+            ny.push(0.0)
+        } else {
+            nx.push(-dy / l)
+            ny.push(dx / l)
+        }
+    }
+    // First point: shift by first segment normal.
+    out.points.push(pt(pl.points[0].x + nx[0] * delta, pl.points[0].y + ny[0] * delta))
+    for i in 1..(n - 1) {
+        let n0x = nx[i - 1]
+        let n0y = ny[i - 1]
+        let n1x = nx[i]
+        let n1y = ny[i]
+        let bx = n0x + n1x
+        let by = n0y + n1y
+        let bl = std.f64.hypot(bx, by)
+        if bl < 1e-9 {
+            out.points.push(pt(pl.points[i].x + n0x * delta, pl.points[i].y + n0y * delta))
+        } else {
+            let dot = bx * n1x + by * n1y
+            let scale = if dot > 0.2 { 1.0 / dot } else { 1.0 }
+            let k = if scale > 4.0 { 4.0 } else { scale }
+            out.points.push(pt(pl.points[i].x + bx * k * delta, pl.points[i].y + by * k * delta))
+        }
+    }
+    out.points.push(pt(pl.points[n - 1].x + nx[n - 2] * delta, pl.points[n - 1].y + ny[n - 2] * delta))
+    out
+}
+
+/// Fill::multiline_fill: replicate each polyline at offsets of the spacing.
+pub fn multiline_fill(polylines: Vec<Polyline>, job: FillJob) -> Vec<Polyline> {
+    if job.multiline <= 1 { return polylines.clone() }
+    let n_lines = job.multiline
+    let spacing = job.spacing
+    let all: Vec<Polyline> = []
+    let rings = n_lines / 2
+    let offsets: Vec<f64> = []
+    if (n_lines % 2) != 0 {
+        offsets.push(0.0)
+        for i in 1..=rings {
+            offsets.push(i.to_f64() * spacing)
+        }
+    } else {
+        let start = 0.5 * spacing
+        for i in 0..rings {
+            offsets.push(start + i.to_f64() * spacing)
+        }
+    }
+    for t in offsets {
+        if t == 0.0 {
+            for p in polylines {
+                if p.points.len() >= 2 { all.push(p.clone()) }
+            }
+            continue
+        }
+        for p in polylines {
+            if p.points.len() < 2 { continue }
+            let a = offset_polyline(p, t)
+            let b = offset_polyline(p, -t)
+            if a.points.len() >= 2 { all.push(a) }
+            if b.points.len() >= 2 { all.push(b) }
+        }
+    }
+    all
+}
+
+/// Join polyline ends that are within max_gap (Fill::join_close_ends, simplified).
+pub fn join_close_ends(polylines: Vec<Polyline>, max_gap: f64, can_reverse: bool) -> Vec<Polyline> {
+    let n = polylines.len()
+    if n < 2 || max_gap <= 0.0 { return polylines.clone() }
+    let used: Vec<bool> = []
+    for _ in 0..n { used.push(false) }
+    let out: Vec<Polyline> = []
+    for i in 0..n {
+        if used[i] { continue }
+        used[i] = true
+        let cur = polylines[i].clone()
+        let joined = true
+        while joined {
+            joined = false
+            let last = cur.last_point()
+            let best = 1000000
+            let best_rev = false
+            let best_d = max_gap + 1e-12
+            for j in 0..n {
+                if used[j] { continue }
+                let d0 = dist(last, polylines[j].first_point())
+                if d0 <= best_d {
+                    best_d = d0
+                    best = j
+                    best_rev = false
+                }
+                if can_reverse {
+                    let d1 = dist(last, polylines[j].last_point())
+                    if d1 <= best_d {
+                        best_d = d1
+                        best = j
+                        best_rev = true
+                    }
+                }
+            }
+            if best < n {
+                used[best] = true
+                let piece = polylines[best].clone()
+                if best_rev { piece.reverse() }
+                cur.append(move piece)
+                joined = true
+            }
+        }
+        out.push(cur)
+    }
+    out
+}
+
+pub fn join_cut_outlines(polylines: Vec<Polyline>, job: FillJob) -> Vec<Polyline> {
+    if job.multiline > 1 {
+        join_close_ends(polylines, 1e-6, true)
+    } else {
+        polylines
+    }
+}
+
+/// Chain or connect infill lines (Fill::chain_or_connect_infill).
+pub fn chain_or_connect_infill(polylines: Vec<Polyline>, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    if polylines.len() == 0 { return polylines.clone() }
+    if job.dont_connect() {
+        return chain_polylines(polylines)
+    }
+    let boundary = expolygon_rings(ex)
+    connect_infill(polylines, boundary, job.spacing, job)
+}
+
+pub fn fill_honeycomb(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let layer_angle = PI / 3.0 * (job.layer_id % 3).to_f64()
+    let dir = infill_direction(job, ex, layer_angle)
+    let angle = dir.0
+    let min_spacing = job.spacing * job.multiline.to_f64()
+    let distance = min_spacing / job.density
+    if distance <= 0.0 { return out }
+    let hex_side = distance / (std.f64.sqrt(3.0) * 0.5)
+    let hex_width = distance * 2.0
+    let hex_height = hex_side * 2.0
+    let pattern_height = hex_height + hex_side
+    let y_short = distance * std.f64.sqrt(3.0) / 3.0
+    let x_offset = min_spacing * 0.5
+    let y_offset = x_offset * std.f64.sqrt(3.0) / 3.0
+    let hex_center = pt(hex_width * 0.5, hex_side)
+    for e in expp {
+        let mut_bb = e.bbox()
+        // Rotate the bounding box polygon by angle around hex_center.
+        let corners: Vec<orca.core.Point> = [
+            pt(mut_bb.min.x, mut_bb.min.y),
+            pt(mut_bb.max.x, mut_bb.min.y),
+            pt(mut_bb.max.x, mut_bb.max.y),
+            pt(mut_bb.min.x, mut_bb.max.y),
+        ]
+        let rc = rotate_points_about(move corners, angle, hex_center)
+        let mut_bb2 = ring_bbox(rc)
+        let aligned = align_point_to_grid(mut_bb2.min, pt(hex_width, pattern_height), pt(0.0, 0.0))
+        let bb = bbox_merge_point(mut_bb2, aligned)
+        let all: Vec<Polyline> = []
+        let x = bb.min.x
+        let guard: u64 = 0
+        while x <= bb.max.x + 1e-9 && guard < 100000 {
+            guard += 1
+            let p = Polyline.new()
+            let ax0 = x + x_offset
+            let ax1 = x + distance - x_offset
+            let mut_ax0 = ax0
+            let mut_ax1 = ax1
+            let mut_x = x
+            for i in 0..2 {
+                p.reverse()
+                let y = bb.min.y
+                let gy: u64 = 0
+                while y <= bb.max.y + 1e-9 && gy < 100000 {
+                    gy += 1
+                    p.points.push(pt(mut_ax1, y + y_offset))
+                    p.points.push(pt(mut_ax0, y + y_short - y_offset))
+                    p.points.push(pt(mut_ax0, y + y_short + hex_side + y_offset))
+                    p.points.push(pt(mut_ax1, y + y_short + hex_side + y_short - y_offset))
+                    p.points.push(pt(mut_ax1, y + y_short + hex_side + y_short + hex_side + y_offset))
+                    y += y_short + hex_side + y_short + hex_side
+                }
+                mut_ax0 += distance
+                mut_ax1 += distance
+                let tmp = mut_ax0
+                mut_ax0 = mut_ax1
+                mut_ax1 = tmp
+                mut_x += distance
+            }
+            p.rotate_about(-angle, hex_center)
+            all.push(p)
+            x += distance
+        }
+        let multi = multiline_fill(all, job)
+        let clipped = clip_polylines_to_expolygon(multi, e)
+        let joined = join_cut_outlines(clipped, job)
+        let connected = chain_or_connect_infill(joined, e, job)
+        for pl in move connected { out.push(move pl) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3D honeycomb (Fill3DHoneycomb.cpp)
+// ---------------------------------------------------------------------------
+
+pub fn sgn_f(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+}
+
+pub fn tri_wave(pos: f64, grid_size: f64) -> f64 {
+    let mut_t = pos / (grid_size * 2.0) + 0.25
+    mut_t = mut_t - std.f64.floor(mut_t)
+    (1.0 - std.f64.abs(mut_t * 8.0 - 4.0)) * (grid_size * 0.25) + (grid_size * 0.25)
+}
+
+pub fn troct_wave(pos: f64, grid_size: f64, zpos: f64) -> f64 {
+    let zcycle = tri_wave(zpos, grid_size)
+    let perp_offset = zcycle * 0.5
+    let y = tri_wave(pos, grid_size)
+    if std.f64.abs(y) > std.f64.abs(perp_offset) {
+        sgn_f(y) * perp_offset
+    } else {
+        y * sgn_f(perp_offset)
+    }
+}
+
+pub fn critical_points(zpos: f64, grid_size: f64) -> Vec<f64> {
+    let res: Vec<f64> = []
+    let perp_offset = std.f64.abs(tri_wave(zpos, grid_size) * 0.5)
+    let normalised = perp_offset / grid_size
+    if normalised > 0.0 {
+        res.push(grid_size * normalised)
+        res.push(grid_size * (1.0 - normalised))
+        res.push(grid_size * (1.0 + normalised))
+        res.push(grid_size * (2.0 - normalised))
+    }
+    res
+}
+
+pub fn add_tops(zpos: f64, grid_size: f64, length_x: f64, length_y: f64, spacing_in: f64, multiline_count: u64, top_distance: u64) -> Vec<Polyline> {
+    let lines: Vec<Polyline> = []
+    let zcycle = (zpos + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+    let print_vert = zcycle < 0.5
+    let offset_x = multiline_count.to_f64()
+    let offset_y = multiline_count.to_f64()
+    let perp_offset = std.f64.abs(tri_wave(zpos, grid_size) * 0.5)
+    let grid_point = grid_size * (perp_offset / grid_size)
+    let top_offset = grid_size * 0.5 - std.f64.abs(troct_wave(grid_point, grid_size, zpos))
+    let multiline_adjust = (std.f64.sqrt(2.0) - 1.0) * 0.5
+    let mut_spacing = spacing_in
+    let grid_start_l0 = grid_size * 0.5 - top_offset
+    let grid_end_l0 = grid_size * 0.5 + top_offset
+    let mut_grid_start_l = grid_start_l0
+    let mut_grid_end_l = grid_end_l0
+    if top_distance == 0 && multiline_count == 1 {
+        mut_grid_start_l -= spacing_in
+        mut_grid_end_l += spacing_in
+    } else if multiline_count > 1 {
+        mut_grid_start_l -= spacing_in * multiline_count.to_f64() * multiline_adjust
+        mut_grid_end_l += spacing_in * multiline_count.to_f64() * multiline_adjust
+    }
+    let mut_grid_start_p = grid_size * 0.5 - top_offset + spacing_in * multiline_count.to_f64() * 0.5 + spacing_in * 0.5
+    let mut_grid_end_p = grid_size * 0.5 + top_offset - spacing_in * multiline_count.to_f64() * 0.5 - spacing_in * 0.5
+    if (top_distance % 2) == 0 {
+        let tmp = mut_grid_start_l
+        mut_grid_start_l = mut_grid_start_p
+        mut_grid_start_p = tmp
+        let tmp2 = mut_grid_end_l
+        mut_grid_end_l = mut_grid_end_p
+        mut_grid_end_p = tmp2
+    }
+    let region_count = std.f64.floor((mut_grid_end_p - mut_grid_start_p) / (spacing_in / std.f64.sqrt(2.0)))
+    if region_count <= 0.0 { return lines }
+    mut_spacing = (mut_grid_end_p - mut_grid_start_p) / region_count
+    let x = offset_x
+    let xm: u64 = 0
+    let gx: u64 = 0
+    while x <= length_x + 1e-9 && gx < 100000 {
+        gx += 1
+        let y = offset_y
+        let ym: u64 = 0
+        let gy: u64 = 0
+        while y <= length_y + 1e-9 && gy < 100000 {
+            gy += 1
+            if ((xm ^ ym) == 1) == print_vert {
+                ym ^= 1
+                y += grid_size
+                continue
+            }
+            let new_points = Polyline.new()
+            let mut_dirmod = xm ^ ym
+            if print_vert == ((top_distance % 2) == 0) {
+                if y < length_y - mut_spacing * multiline_count.to_f64() * 1.5 {
+                    let end_p_mod = min_f(length_x - (multiline_count.to_f64() * (mut_spacing + 1.0) * 0.5), x + mut_grid_end_p) - x
+                    let end_l_mod = min_f(length_y - (multiline_count.to_f64() * (mut_spacing + 1.0) * 0.5), y + mut_grid_end_l) - y
+                    let xi = mut_grid_start_p
+                    let gxi: u64 = 0
+                    while xi < end_p_mod + 1e-9 && gxi < 100000 {
+                        gxi += 1
+                        if mut_dirmod == 0 {
+                            new_points.points.push(pt(x + xi, y + mut_grid_start_l))
+                            new_points.points.push(pt(x + xi, y + end_l_mod))
+                        } else {
+                            new_points.points.push(pt(x + xi, y + end_l_mod))
+                            new_points.points.push(pt(x + xi, y + mut_grid_start_l))
+                        }
+                        mut_dirmod ^= 1
+                        xi += mut_spacing
+                    }
+                }
+            } else {
+                if x < length_x - mut_spacing * multiline_count.to_f64() * 1.5 {
+                    let end_p_mod = min_f(length_y - (multiline_count.to_f64() * (mut_spacing + 1.0) * 0.5), y + mut_grid_end_p) - y
+                    let end_l_mod = min_f(length_x - (multiline_count.to_f64() * (mut_spacing + 1.0) * 0.5), x + mut_grid_end_l) - x
+                    let yi = mut_grid_start_p
+                    let gyi: u64 = 0
+                    while yi < end_p_mod + 1e-9 && gyi < 100000 {
+                        gyi += 1
+                        if mut_dirmod == 0 {
+                            new_points.points.push(pt(x + mut_grid_start_l, y + yi))
+                            new_points.points.push(pt(x + end_l_mod, y + yi))
+                        } else {
+                            new_points.points.push(pt(x + end_l_mod, y + yi))
+                            new_points.points.push(pt(x + mut_grid_start_l, y + yi))
+                        }
+                        mut_dirmod ^= 1
+                        yi += mut_spacing
+                    }
+                }
+            }
+            lines.push(new_points)
+            ym ^= 1
+            y += grid_size
+        }
+        xm ^= 1
+        x += grid_size
+    }
+    lines
+}
+
+pub fn min_f(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn make_end_points(zpos: f64, grid_size: f64, crit: Vec<f64>, length_x: f64, length_y: f64, spacing: f64, multiline_count: u64) -> Vec<Polyline> {
+    let lines: Vec<Polyline> = []
+    let zcycle = (zpos + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+    let print_vert = zcycle < 0.5
+    let print_horiz = zcycle >= 0.5
+    let z_flip_offset: u64 = if (sgn_f((zcycle % 0.5) - 0.25) > 0.0) == print_vert { 0 } else { 1 }
+    let start_lines: Vec<Polyline> = []
+    let end_lines: Vec<Polyline> = []
+    for li in 0..multiline_count {
+        let o_adj = (li.to_f64() - ((multiline_count - 1) / 2).to_f64()) * spacing
+        let d_adj = o_adj * std.f64.sqrt(2.0)
+        let start_line = Polyline.new()
+        let end_line = Polyline.new()
+        if print_horiz {
+            start_line.points.push(pt(o_adj, -d_adj))
+            end_line.points.push(pt(-o_adj, -d_adj))
+        } else {
+            start_line.points.push(pt(-d_adj, o_adj))
+            end_line.points.push(pt(-d_adj, -o_adj))
+        }
+        for pi in 0..2 {
+            let p_dir = pi.to_f64() * 2.0 - 1.0
+            let p_adj = p_dir * (std.f64.sqrt(2.0) - 1.0) * o_adj
+            let troct_offset = std.f64.abs(troct_wave(crit[pi], grid_size, zpos))
+            if print_horiz {
+                start_line.points.push(pt(-troct_offset, crit[pi] + p_adj))
+                end_line.points.push(pt(troct_offset, crit[pi] + p_adj))
+            } else {
+                start_line.points.push(pt(crit[pi] + p_adj, -troct_offset))
+                end_line.points.push(pt(crit[pi] + p_adj, troct_offset))
+            }
+        }
+        if print_horiz {
+            start_line.points.push(pt(o_adj, grid_size + d_adj))
+            end_line.points.push(pt(-o_adj, grid_size + d_adj))
+        } else {
+            start_line.points.push(pt(grid_size + d_adj, o_adj))
+            end_line.points.push(pt(grid_size + d_adj, -o_adj))
+        }
+        start_lines.push(start_line)
+        end_lines.push(end_line)
+    }
+    let grid_max_x = std.f64.ceil((length_x - 1e-9) / grid_size) * grid_size
+    let grid_max_y = std.f64.ceil((length_y - 1e-9) / grid_size) * grid_size
+    for li in 0..multiline_count {
+        let ml_factor = (li.to_f64() - ((multiline_count - 1) / 2).to_f64()) * spacing
+        let c_loc = z_flip_offset.to_f64() * grid_size
+        let limit = if print_horiz { grid_max_y } else { grid_max_x }
+        let guard: u64 = 0
+        while c_loc < limit - 1e-9 && guard < 100000 {
+            guard += 1
+            let ts_line = start_lines[li].clone()
+            let te_line = end_lines[li].clone()
+            if print_vert {
+                ts_line.translate(c_loc, -ml_factor)
+                te_line.translate(c_loc, grid_max_y + ml_factor)
+            } else {
+                ts_line.translate(-ml_factor, c_loc)
+                te_line.translate(grid_max_x + ml_factor, c_loc)
+            }
+            lines.push(ts_line)
+            lines.push(te_line)
+            c_loc += grid_size * 2.0
+        }
+    }
+    lines
+}
+
+pub fn pattern_points(zpos: f64, grid_size: f64, crit: Vec<f64>, grid_length: f64, perp_dir: f64, print_dir: f64, o_adj: f64) -> Polyline {
+    let line = Polyline.new()
+    let d_adj = o_adj * (std.f64.sqrt(2.0) - 1.0)
+    let zcycle = (zpos + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+    let z_flip_direction = sgn_f((zcycle % 0.5) - 0.25)
+    if print_dir == 1.0 {
+        line.points.push(pt(d_adj, 0.0))
+    } else {
+        line.points.push(pt(0.0, d_adj))
+    }
+    let grid_max = std.f64.ceil((grid_length - 1e-9) / grid_size) * grid_size
+    let c_loc = 0.0
+    let pi_ofs: u64 = 0
+    let guard: u64 = 0
+    while c_loc < grid_max - 1e-9 && guard < 100000 {
+        guard += 1
+        for pi in pi_ofs..(pi_ofs + 2) {
+            let offset = troct_wave(crit[pi], grid_size, zpos)
+            let pos_flip = std.f64.floor(((pi + 1) % 4).to_f64() / 2.0) * 2.0 - 1.0
+            let pos_lin = c_loc - (pi_ofs.to_f64() * grid_size * 0.5) + crit[pi]
+            let pos_perp = offset * perp_dir
+            if print_dir == 1.0 {
+                line.points.push(pt(pos_perp, pos_lin + pos_flip * d_adj * perp_dir * z_flip_direction * print_dir))
+            } else {
+                line.points.push(pt(pos_lin + pos_flip * d_adj * perp_dir * z_flip_direction * print_dir, pos_perp))
+            }
+        }
+        c_loc += grid_size
+        pi_ofs = (pi_ofs + 2) % 4
+    }
+    if print_dir == 1.0 {
+        line.points.push(pt(d_adj, grid_max))
+    } else {
+        line.points.push(pt(grid_max, d_adj))
+    }
+    line
+}
+
+pub fn make_zigzag_3d(zpos: f64, grid_size: f64, length_x: f64, length_y: f64, spacing: f64, multiline_count: u64) -> Vec<Polyline> {
+    let lines: Vec<Polyline> = []
+    let crit = critical_points(zpos, grid_size)
+    let zcycle = (zpos + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+    let print_vert = zcycle < 0.5
+    let perp_dir: f64 = -1.0
+    let perp_dir_pattern: f64 = -1.0
+    let grid_max = std.f64.ceil(((if print_vert { length_x } else { length_y }) - 1e-9) / grid_size) * grid_size
+    let p_pos = 0.0
+    let mut_perp_dir = perp_dir
+    let mut_perp_dir_pattern = perp_dir_pattern
+    let guard: u64 = 0
+    while p_pos < grid_max - 1e-9 && guard < 100000 {
+        guard += 1
+        for li in 0..multiline_count {
+            let o_adj = (li.to_f64() - ((multiline_count - 1) / 2).to_f64()) * spacing
+            let new_points = pattern_points(zpos, grid_size, crit, if print_vert { length_y } else { length_x }, mut_perp_dir_pattern, if print_vert { 1.0 } else { -1.0 }, o_adj)
+            if mut_perp_dir == 1.0 { new_points.reverse() }
+            if print_vert {
+                new_points.translate(p_pos + o_adj, 0.0)
+            } else {
+                new_points.translate(0.0, p_pos + o_adj)
+            }
+            lines.push(new_points)
+            mut_perp_dir *= -1.0
+        }
+        p_pos += grid_size
+        mut_perp_dir_pattern *= -1.0
+    }
+    lines
+}
+
+pub fn make_grid_3d(z: f64, z_last: f64, grid_size: f64, length_x: f64, length_y: f64, complete_tops: bool, spacing: f64, multiline_count: u64, layer_count: u64) -> Vec<Polyline> {
+    let result: Vec<Polyline> = []
+    let zcycle = (z + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+    let print_vert = zcycle < 0.5
+    let zcycle_last = (z_last + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+    let print_vert_last = zcycle_last < 0.5
+    let poly_zag = make_zigzag_3d(z, grid_size, length_x, length_y, spacing, multiline_count)
+    for p in move poly_zag { result.push(move p) }
+    let crit = critical_points(z, grid_size)
+    let end_points = make_end_points(z, grid_size, crit, length_x, length_y, spacing, multiline_count)
+    for p in move end_points { result.push(move p) }
+    if complete_tops && (print_vert != print_vert_last) {
+        let layer_height = (z - z_last) / (multiline_count.to_f64() * layer_count.to_f64())
+        let top_distance: u64 = 0
+        let mut_td = top_distance
+        let z_check = z
+        let guard: u64 = 0
+        while z_check >= z_last + 1e-9 && guard < 100000 {
+            guard += 1
+            let z_check_cycle = (z_check + grid_size * 0.5) % (grid_size * 2.0) / (grid_size * 2.0)
+            if print_vert != (z_check_cycle < 0.5) { break }
+            mut_td += 1
+            z_check -= layer_height * layer_count.to_f64()
+        }
+        let polytops = add_tops(z, grid_size, length_x, length_y, spacing, multiline_count, mut_td)
+        for p in move polytops { result.push(move p) }
+    }
+    result
+}
+
+pub fn fill_3d_honeycomb(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let angle = job.angle
+    for e in expp {
+        let rot_ex = e.clone()
+        if std.f64.abs(angle) >= 1e-9 { rot_ex.rotate(-angle) }
+        let bb = rot_ex.bbox()
+        let expand_size = 5.0 * job.spacing
+        let mut_bb = bbox_inflate(bb, expand_size)
+        let layers_per_slice: u64 = if job.thickness_layers > 0 { job.thickness_layers.to_u64() } else { 1 }
+        let mut_zscale = std.f64.sqrt(2.0)
+        let mut_grid_size = job.spacing * ((mut_zscale + 1.0) * 0.5) * job.multiline.to_f64() / job.density
+        let layer_height = job.layer_height
+        let mut_layers_per_module = std.f64.floor((mut_grid_size * 2.0) / (mut_zscale * layer_height) + 0.05)
+        if job.density > 0.42 || mut_layers_per_module < 2.0 {
+            mut_layers_per_module = 2.0
+            mut_grid_size = job.spacing * 1.1 * job.multiline.to_f64() / job.density
+            mut_zscale = (mut_grid_size * 2.0) / (mut_layers_per_module * layer_height)
+        }
+        let aligned = align_point_to_grid(mut_bb.min, pt(mut_grid_size * 2.0, mut_grid_size * 2.0), pt(0.0, 0.0))
+        let bb2 = bbox_merge_point(mut_bb, aligned)
+        let start_offset = mut_grid_size * 0.5 + job.layer_height * 0.5
+        let polylines = make_grid_3d(
+            job.z * mut_zscale + start_offset,
+            (job.z - job.layer_height * job.multiline.to_f64() * layers_per_slice.to_f64()) * mut_zscale + start_offset,
+            mut_grid_size,
+            bb2.width(),
+            bb2.height(),
+            job.infill_complete_top,
+            job.spacing,
+            job.multiline.to_u64(),
+            layers_per_slice,
+        )
+        for pl in move polylines {
+            let mut_pl = move pl
+            mut_pl.translate(bb2.min.x, bb2.min.y)
+            out.push(move mut_pl)
+        }
+    }
+    let clipped = clip_polylines_to_expolygon(out, ex)
+    let minlength = 0.8 * job.spacing
+    let kept: Vec<Polyline> = []
+    for pl in move clipped {
+        if pl.length() >= minlength { kept.push(move pl) }
+    }
+    let connected = chain_or_connect_infill(kept, ex, job)
+    let res: Vec<Polyline> = []
+    for pl in move connected {
+        let mut_pl = move pl
+        if std.f64.abs(angle) >= 1e-9 { mut_pl.rotate(angle) }
+        res.push(move mut_pl)
+    }
+    res
+}
+
+test "honeycomb fills a square with connected paths" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_HONEYCOMB
+        density: 0.2
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 0
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_HONEYCOMB, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 100.0
+}
+
+test "3d honeycomb fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_3D_HONEYCOMB
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        layer_height: 0.2
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_surface(IP_3D_HONEYCOMB, ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 50.0
+}

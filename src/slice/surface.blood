@@ -1,0 +1,829 @@
+/// Surface classification and shell discovery: port of PrintObject.cpp
+/// detect_surfaces_type / discover_vertical_shells / discover_horizontal_shells
+/// and LayerRegion.cpp prepare_fill_surfaces / process_external_surfaces.
+namespace orca.slice
+
+priv const SURF_EPSILON: f64 = 1.0e-4
+priv const SURF_SAFETY: f64 = 1.0e-5
+
+@derive(Copy, Eq)
+pub enum SurfaceType {
+    Top
+    Bottom
+    BottomBridge
+    InternalAfterExternalBridge
+    Internal
+    InternalSolid
+    InternalBridge
+    SecondInternalBridge
+    InternalVoid
+    Perimeter
+}
+
+pub struct Surface {
+    pub surface_type: SurfaceType
+    pub expolygon: orca.geom.ExPolygon
+    pub thickness: f64
+    pub bridge_angle: f64
+    pub extra_perimeters: i64
+}
+
+pub fn Surface.new(t: SurfaceType, e: orca.geom.ExPolygon) -> Surface {
+    Surface { surface_type: t, expolygon: e.clone(), thickness: -1.0, bridge_angle: -1.0, extra_perimeters: 0i64 }
+}
+
+pub fn Surface.is_top(s: Surface) -> bool {
+    s.surface_type is .Top
+}
+
+pub fn Surface.is_bottom(s: Surface) -> bool {
+    s.surface_type is .Bottom || s.surface_type is .BottomBridge
+}
+
+pub fn Surface.is_bridge(s: Surface) -> bool {
+    s.surface_type is .BottomBridge || s.surface_type is .InternalBridge
+}
+
+pub fn Surface.is_external(s: Surface) -> bool {
+    s.is_top() || s.is_bottom()
+}
+
+pub fn Surface.is_internal(s: Surface) -> bool {
+    !s.is_external()
+}
+
+pub fn Surface.is_solid(s: Surface) -> bool {
+    s.is_external() || s.surface_type is .InternalSolid || s.surface_type is .InternalBridge
+}
+
+pub fn Surface.area(s: Surface) -> f64 {
+    expoly_area(s.expolygon)
+}
+
+/// Per-layer typed slices and fill surfaces (LayerRegion::slices / fill_surfaces).
+pub struct LayerSurfaces {
+    pub slices: Vec<Surface>
+    pub fill_surfaces: Vec<Surface>
+    pub fill_expolygons: Vec<orca.geom.ExPolygon>
+}
+
+pub fn LayerSurfaces.new() -> LayerSurfaces {
+    LayerSurfaces { slices: [], fill_surfaces: [], fill_expolygons: [] }
+}
+
+// ---------------------------------------------------------------------------
+// Surface collection helpers
+// ---------------------------------------------------------------------------
+
+pub fn surfaces_append(mut dst: Vec<Surface>, move exps: Vec<orca.geom.ExPolygon>, t: SurfaceType) {
+    for e in move exps {
+        dst.push(Surface { surface_type: t, expolygon: e, thickness: -1.0, bridge_angle: -1.0, extra_perimeters: 0i64 })
+    }
+}
+
+pub fn surfaces_to_expolygons(surfaces: [Surface]) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for i in 0..surfaces.len() {
+        out.push(surfaces[i].expolygon.clone())
+    }
+    out
+}
+
+pub fn surfaces_filter_type(surfaces: [Surface], t: SurfaceType) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for i in 0..surfaces.len() {
+        if surfaces[i].surface_type == t {
+            out.push(surfaces[i].expolygon.clone())
+        }
+    }
+    out
+}
+
+pub fn surfaces_filter_types(surfaces: [Surface], types: [SurfaceType]) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for i in 0..surfaces.len() {
+        let st = surfaces[i].surface_type
+        let keep = false
+        for k in 0..types.len() {
+            if st == types[k] { keep = true }
+        }
+        if keep {
+            out.push(surfaces[i].expolygon.clone())
+        }
+    }
+    out
+}
+
+pub fn surfaces_keep_types(surfaces: Vec<Surface>, types: [SurfaceType]) -> Vec<Surface> {
+    let out: Vec<Surface> = []
+    for i in 0..surfaces.len() {
+        let st = surfaces[i].surface_type
+        let keep = false
+        for k in 0..types.len() {
+            if st == types[k] { keep = true }
+        }
+        if keep {
+            out.push(surfaces[i].clone())
+        }
+    }
+    out
+}
+
+pub fn surfaces_remove_types(surfaces: Vec<Surface>, types: [SurfaceType]) -> Vec<Surface> {
+    let out: Vec<Surface> = []
+    for i in 0..surfaces.len() {
+        let st = surfaces[i].surface_type
+        let drop = false
+        for k in 0..types.len() {
+            if st == types[k] { drop = true }
+        }
+        if !drop {
+            out.push(surfaces[i].clone())
+        }
+    }
+    out
+}
+
+pub fn surfaces_set_type(mut surfaces: Vec<Surface>, types: [SurfaceType], new_type: SurfaceType) {
+    for i in 0..surfaces.len() {
+        let st = surfaces[i].surface_type
+        for k in 0..types.len() {
+            if st == types[k] {
+                surfaces[i].surface_type = new_type
+            }
+        }
+    }
+}
+
+/// diff_ex with ApplySafetyOffset::Yes (clip grown by ClipperSafetyOffset).
+pub fn diff_ex_safety(subject: Vec<orca.geom.ExPolygon>, clip: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if clip.len() == 0u64 { return union_ex(subject) }
+    let grown = offset_ex(clip, SURF_SAFETY)
+    diff_ex(subject, grown)
+}
+
+/// intersection_ex with ApplySafetyOffset::Yes (clip grown by ClipperSafetyOffset).
+pub fn intersection_ex_safety(a: Vec<orca.geom.ExPolygon>, b: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if a.len() == 0u64 || b.len() == 0u64 { return [] }
+    let grown = offset_ex(b, SURF_SAFETY)
+    intersection_ex(a, grown)
+}
+
+// ---------------------------------------------------------------------------
+// detect_surfaces_type (PrintObject.cpp:2071)
+// ---------------------------------------------------------------------------
+
+/// Classify per-layer slices into Top / Bottom / BottomBridge / Internal.
+/// `layers_slices` holds the untyped slices of each layer (bottom to top).
+pub fn detect_surfaces_type(layers_slices: [Vec<orca.geom.ExPolygon>], ext_width: f64) -> Vec<Vec<Surface>> {
+    let n = layers_slices.len()
+    let out: Vec<Vec<Surface>> = []
+    let offset = ext_width / 10.0
+    let small_crack_threshold = -ext_width * 1.5
+    for i in 0..n {
+        let slices = layers_slices[i]
+        // top surfaces
+        let top: Vec<orca.geom.ExPolygon> = []
+        if i + 1u64 < n {
+            let upper = layers_slices[i + 1u64]
+            let diff = diff_ex_safety(slices, upper)
+            top = opening_ex(diff, offset)
+        } else {
+            top = slices.clone()
+        }
+        // bottom surfaces
+        let bottom: Vec<orca.geom.ExPolygon> = []
+        if i > 0u64 {
+            let lower = layers_slices[i - 1u64]
+            let diff = diff_ex_safety(slices, lower)
+            bottom = opening_ex(diff, offset)
+        } else {
+            bottom = slices.clone()
+        }
+        // cracks: overlapping top and bottom (thin membrane)
+        if top.len() > 0u64 && bottom.len() > 0u64 {
+            let cracks = intersection_ex(top, bottom)
+            if cracks.len() > 0u64 {
+                if i > 0u64 {
+                    for ci in 0..cracks.len() {
+                        let crack = cracks[ci].clone()
+                        let grown_crack_test = offset_ex([crack.clone()], small_crack_threshold)
+                        if grown_crack_test.len() == 0u64 {
+                            // Small crack: keep it as bottom if it is part of a large bottom surface.
+                            let cb = expoly_bbox(crack)
+                            let part_of_large = false
+                            for bi in 0..bottom.len() {
+                                let se = bottom[bi]
+                                let sb = expoly_bbox(se)
+                                let contains = sb.min.x - SURF_EPSILON <= cb.min.x && sb.min.y - SURF_EPSILON <= cb.min.y &&
+                                    sb.max.x + SURF_EPSILON >= cb.max.x && sb.max.y + SURF_EPSILON >= cb.max.y
+                                if contains && diff_ex_safety([crack.clone()], [se.clone()]).len() == 0u64 &&
+                                    expoly_area(se) > expoly_area(crack) * 2.0 &&
+                                    offset_ex(diff_ex([se.clone()], [crack.clone()]), small_crack_threshold).len() > 0u64 {
+                                    part_of_large = true
+                                    break
+                                }
+                            }
+                            if part_of_large { continue }
+                            // Crack too small: remove it from bottom surfaces.
+                            let grown_crack = offset_ex([crack.clone()], -small_crack_threshold)
+                            let gb = if grown_crack.len() > 0u64 { expoly_bbox(grown_crack[0]) } else { cb }
+                            let bot_tmp: Vec<orca.geom.ExPolygon> = []
+                            for bi in 0..bottom.len() {
+                                let b = bottom[bi]
+                                let bb = expoly_bbox(b)
+                                let overlaps = bb.min.x <= gb.max.x && bb.max.x >= gb.min.x && bb.min.y <= gb.max.y && bb.max.y >= gb.min.y
+                                if overlaps {
+                                    let d = diff_ex([b.clone()], grown_crack)
+                                    for qi in 0..d.len() { bot_tmp.push(d[qi].clone()) }
+                                } else {
+                                    bot_tmp.push(b.clone())
+                                }
+                            }
+                            bottom = bot_tmp
+                        }
+                    }
+                }
+                let top_diff = diff_ex(top, bottom)
+                top = top_diff
+            }
+        }
+        // internal surfaces
+        let topbottom = top.clone()
+        for bi in 0..bottom.len() { topbottom.push(bottom[bi].clone()) }
+        let internal = diff_ex(slices, topbottom)
+        let surfaces: Vec<Surface> = []
+        surfaces_append(mut surfaces, move internal, .Internal)
+        surfaces_append(mut surfaces, move top, .Top)
+        surfaces_append(mut surfaces, move bottom, .BottomBridge)
+        // The first layer's bottom surfaces are stBottom (not bridge).
+        if i == 0u64 {
+            surfaces_set_type(mut surfaces, [.BottomBridge], .Bottom)
+        }
+        out.push(surfaces)
+    }
+    out
+}
+
+/// slices_to_fill_surfaces_clipped: trim typed slices by the fill boundaries
+/// (the fill area produced by the perimeter generator).
+pub fn slices_to_fill_surfaces_clipped(slices: [Surface], fill_boundaries: Vec<orca.geom.ExPolygon>) -> Vec<Surface> {
+    let out: Vec<Surface> = []
+    let types: Vec<SurfaceType> = [.Top, .Bottom, .BottomBridge, .InternalAfterExternalBridge, .Internal, .InternalSolid, .InternalBridge, .SecondInternalBridge, .InternalVoid, .Perimeter]
+    for ti in 0..types.len() {
+        let t = types[ti]
+        let exps = surfaces_filter_type(slices, t)
+        if exps.len() > 0u64 {
+            let clipped = intersection_ex(exps, fill_boundaries)
+            surfaces_append(mut out, move clipped, t)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// prepare_fill_surfaces (LayerRegion.cpp:971)
+// ---------------------------------------------------------------------------
+
+pub fn prepare_fill_surfaces(mut fill: Vec<Surface>, top_shell_layers: u64, bottom_shell_layers: u64, sparse_infill_density: f64) {
+    if top_shell_layers == 0u64 {
+        surfaces_set_type(mut fill, [.Top], .Internal)
+    }
+    if bottom_shell_layers == 0u64 {
+        surfaces_set_type(mut fill, [.Bottom, .BottomBridge], .Internal)
+    }
+    if (sparse_infill_density - 100.0).abs() < SURF_EPSILON {
+        surfaces_set_type(mut fill, [.Internal], .InternalSolid)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// discover_vertical_shells (PrintObject.cpp:2659)
+// ---------------------------------------------------------------------------
+
+pub struct ShellConfig {
+    pub top_shell_layers: u64
+    pub bottom_shell_layers: u64
+    pub top_shell_thickness: f64
+    pub bottom_shell_thickness: f64
+    pub ext_perimeter_width: f64
+    pub ext_perimeter_spacing: f64
+    pub solid_infill_spacing: f64
+}
+
+/// Add solid infill to guarantee the vertical shell thickness. Single-region
+/// port of discover_vertical_shells (ensure_vertical_shell_thickness = All).
+pub fn discover_vertical_shells(mut layers: Vec<LayerSurfaces>, layer_print_z: [f64], layer_bottom_z: [f64], cfg: ShellConfig) {
+    let n = layers.len()
+    if n == 0u64 { return }
+    let top_bottom_expansion = cfg.solid_infill_spacing * 0.05
+    // Cache top/bottom surfaces and holes per layer.
+    let cache_top: Vec<Vec<orca.geom.ExPolygon>> = []
+    let cache_bottom: Vec<Vec<orca.geom.ExPolygon>> = []
+    let cache_holes: Vec<Vec<orca.geom.ExPolygon>> = []
+    for i in 0..n {
+        let top_src = surfaces_filter_type(layers[i].slices, .Top)
+        let top_exp = if top_src.len() > 0u64 { offset_ex(top_src, top_bottom_expansion) } else { [] }
+        cache_top.push(top_exp)
+        let bot_src = surfaces_filter_types(layers[i].slices, [.Bottom, .BottomBridge])
+        let bot_exp = if bot_src.len() > 0u64 { offset_ex(bot_src, top_bottom_expansion) } else { [] }
+        cache_bottom.push(bot_exp)
+        cache_holes.push(layers[i].fill_expolygons.clone())
+    }
+    let infill_line_spacing = cfg.solid_infill_spacing
+    let min_perimeter_infill_spacing = infill_line_spacing * 1.05
+    let narrow_ensure = 0.5 * 0.65 * min_perimeter_infill_spacing
+    let narrow_sparse = 0.5 * 1.2 * min_perimeter_infill_spacing
+    let tiny_overlap = 0.2 * min_perimeter_infill_spacing
+    for idx in 0..n {
+        // accumulate_shell
+        let shell: Vec<orca.geom.ExPolygon> = []
+        let holes: Vec<orca.geom.ExPolygon> = cache_holes[idx].clone()
+        // top projection
+        if cfg.top_shell_layers > 0u64 {
+            let print_z = layer_print_z[idx]
+            let i = idx + 1u64
+            let itop = idx + cfg.top_shell_layers
+            let at_least_one = false
+            while i < n && (i < itop || layer_print_z[i] - print_z < cfg.top_shell_thickness - SURF_EPSILON) {
+                at_least_one = true
+                holes = combine_holes(holes, cache_holes[i])
+                shell = combine_shells(shell, cache_top[i])
+                i += 1u64
+            }
+            if !at_least_one && i < n {
+                let grown = offset_ex(cache_top[idx], cfg.ext_perimeter_spacing)
+                let anchor = intersection_ex(grown, layers[i].fill_expolygons)
+                shell = combine_shells(shell, anchor)
+            }
+        }
+        // bottom projection
+        if cfg.bottom_shell_layers > 0u64 {
+            let bottom_z = layer_bottom_z[idx]
+            let i: i64 = idx.to_i64() - 1i64
+            let ibottom: i64 = idx.to_i64() - cfg.bottom_shell_layers.to_i64()
+            let at_least_one = false
+            while i >= 0i64 && (i > ibottom || bottom_z - layer_bottom_z[i.to_u64()] < cfg.bottom_shell_thickness - SURF_EPSILON) {
+                at_least_one = true
+                let iu = i.to_u64()
+                holes = combine_holes(holes, cache_holes[iu])
+                shell = combine_shells(shell, cache_bottom[iu])
+                i -= 1i64
+            }
+            if !at_least_one && i >= 0i64 {
+                let iu = i.to_u64()
+                let grown = offset_ex(cache_bottom[idx], cfg.ext_perimeter_spacing)
+                let anchor = intersection_ex(grown, layers[iu].fill_expolygons)
+                shell = combine_shells(shell, anchor)
+            }
+        }
+        // Trim the shells region by the internal & internal void surfaces.
+        let polygons_internal = surfaces_filter_types(layers[idx].fill_surfaces, [.Internal, .InternalVoid, .InternalSolid])
+        // No safety offset here: the 1e-5 growth makes the shell and not_holes
+        // outer contours differ by less than clip_rings' SIDE_EPS probe, which
+        // splits the union into a spurious full-disk polygon on curved models.
+        let sh = intersection_ex(shell, polygons_internal)
+        let not_holes = diff_ex(polygons_internal, holes)
+        for qi in 0..not_holes.len() { sh.push(not_holes[qi].clone()) }
+        if sh.len() == 0u64 { continue }
+        let existing_solid = surfaces_filter_type(layers[idx].fill_surfaces, .InternalSolid)
+        for qi in 0..existing_solid.len() { sh.push(existing_solid[qi].clone()) }
+        // regularized_shell = shrink(offset2(union(shell), -narrow_ensure, narrow_ensure + narrow_sparse), narrow_sparse - tiny_overlap)
+        let u = union_ex(sh)
+        let o1 = offset2_ex(u, -narrow_ensure, narrow_ensure + narrow_sparse)
+        let regularized = offset_ex(o1, -(narrow_sparse - tiny_overlap))
+        if regularized.len() == 0u64 { continue }
+        // Filter scattered tiny drops.
+        let object_volume = if idx > 0u64 && idx + 1u64 < n {
+            intersection_ex(layers[idx - 1u64].fill_expolygons, offset_ex(layers[idx + 1u64].fill_expolygons, -1.0e-5))
+        } else {
+            []
+        }
+        let internal_volume = closing_ex(polygons_internal, SURF_EPSILON, SURF_EPSILON)
+        let kept: Vec<orca.geom.ExPolygon> = []
+        for ri in 0..regularized.len() {
+            let p = regularized[ri].clone()
+            let area = expoly_area(p)
+            let small = area < min_perimeter_infill_spacing * 1.5
+            if !small && area < min_perimeter_infill_spacing * 8.0 {
+                if diff_ex([p.clone()], object_volume).len() == 0u64 {
+                    small = true
+                }
+            }
+            let drop = false
+            if small {
+                let expanded = offset_ex([p.clone()], min_perimeter_infill_spacing)
+                let eb = if expanded.len() > 0u64 { expoly_bbox(expanded[0]) } else { expoly_bbox(p) }
+                let nearby: Vec<orca.geom.ExPolygon> = []
+                for vi in 0..internal_volume.len() {
+                    let vb = expoly_bbox(internal_volume[vi])
+                    if vb.min.x <= eb.max.x && vb.max.x >= eb.min.x && vb.min.y <= eb.max.y && vb.max.y >= eb.min.y {
+                        nearby.push(internal_volume[vi].clone())
+                    }
+                }
+                let remaining = diff_ex(nearby, expanded)
+                if remaining.len() >= nearby.len() {
+                    drop = true
+                }
+            }
+            if !drop { kept.push(p) }
+        }
+        if kept.len() == 0u64 { continue }
+        let new_internal_solid = intersection_ex(polygons_internal, kept)
+        let new_internal = diff_ex(surfaces_filter_type(layers[idx].fill_surfaces, .Internal), kept)
+        let new_internal_void = diff_ex(surfaces_filter_type(layers[idx].fill_surfaces, .InternalVoid), kept)
+        let kept_types = surfaces_keep_types(layers[idx].fill_surfaces, [.Top, .Bottom, .BottomBridge])
+        let nf: Vec<Surface> = []
+        for s in move kept_types { nf.push(s) }
+        surfaces_append(mut nf, move new_internal, .Internal)
+        surfaces_append(mut nf, move new_internal_void, .InternalVoid)
+        surfaces_append(mut nf, move new_internal_solid, .InternalSolid)
+        layers[idx].fill_surfaces = nf
+    }
+}
+
+priv fn combine_holes(holes: Vec<orca.geom.ExPolygon>, holes2: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if holes.len() == 0u64 || holes2.len() == 0u64 { return [] }
+    // Adjacent layers of curved models have nearly coincident fill boundaries;
+    // clip_rings can drop the intersection when the boundaries share vertices,
+    // so shrink the second operand by a negligible 1e-5 mm first.
+    let res = intersection_ex(holes, offset_ex(holes2, -1.0e-5))
+    if res.len() > 0u64 { return res }
+    // Fallback for near-identical polygons that clip_rings still drops: if the
+    // two sets differ by less than 1% of the smaller area, keep the smaller.
+    let a1 = 0.0
+    for h in holes { a1 = a1 + expoly_area(h) }
+    let a2 = 0.0
+    for h in holes2 { a2 = a2 + expoly_area(h) }
+    let d1 = 0.0
+    for h in diff_ex(holes, holes2) { d1 = d1 + expoly_area(h) }
+    let d2 = 0.0
+    for h in diff_ex(holes2, holes) { d2 = d2 + expoly_area(h) }
+    let small = if a1 < a2 { a1 } else { a2 }
+    if small > 0.0 && d1 + d2 < 0.01 * small {
+        return if a1 < a2 { holes.clone() } else { holes2.clone() }
+    }
+    []
+}
+
+priv fn combine_shells(shell: Vec<orca.geom.ExPolygon>, shells2: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if shell.len() == 0u64 { return shells2.clone() }
+    if shells2.len() == 0u64 { return shell.clone() }
+    let acc = shell.clone()
+    for qi in 0..shells2.len() { acc.push(shells2[qi].clone()) }
+    union_ex(acc)
+}
+
+// ---------------------------------------------------------------------------
+// discover_horizontal_shells (PrintObject.cpp:4965)
+// ---------------------------------------------------------------------------
+
+/// Propagate top/bottom surfaces into the configured number of shell layers
+/// (used when ensure_vertical_shell_thickness != All).
+pub fn discover_horizontal_shells(layers: Vec<LayerSurfaces>, layer_print_z: [f64], layer_bottom_z: [f64], top_shell_layers: u64, bottom_shell_layers: u64, top_shell_thickness: f64, bottom_shell_thickness: f64, ext_width: f64, solid_width: f64) -> Vec<LayerSurfaces> {
+    let n = layers.len()
+    let out = layers.clone()
+    for i in 0..n {
+        for kind in 0..3u64 {
+            let t: SurfaceType = if kind == 0u64 { .Top } else if kind == 1u64 { .Bottom } else { .BottomBridge }
+            let num_solid_layers = if kind == 0u64 { top_shell_layers } else { bottom_shell_layers }
+            if num_solid_layers == 0u64 { continue }
+            let solid = surfaces_filter_type(out[i].slices, t)
+            let fill_solid = surfaces_filter_type(out[i].fill_surfaces, t)
+            for qi in 0..fill_solid.len() { solid.push(fill_solid[qi].clone()) }
+            if solid.len() == 0u64 { continue }
+            let print_z = layer_print_z[i]
+            let bottom_z = layer_bottom_z[i]
+            if kind == 0u64 {
+                let ni: i64 = i.to_i64() - 1i64
+                while ni >= 0i64 && (i.to_i64() - ni < num_solid_layers.to_i64() || print_z - layer_print_z[ni.to_u64()] < top_shell_thickness - SURF_EPSILON) {
+                    let nn = ni.to_u64()
+                    solid = scatter_shell_to_layer(mut out, nn, solid, ext_width, solid_width)
+                    if solid.len() == 0u64 { break }
+                    ni -= 1i64
+                }
+            } else {
+                let ni = i + 1u64
+                while ni < n && (ni.to_i64() - i.to_i64() < num_solid_layers.to_i64() || layer_bottom_z[ni] - bottom_z < bottom_shell_thickness - SURF_EPSILON) {
+                    solid = scatter_shell_to_layer(mut out, ni, solid, ext_width, solid_width)
+                    if solid.len() == 0u64 { break }
+                    ni += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn scatter_shell_to_layer(mut out: Vec<LayerSurfaces>, n: u64, solid: Vec<orca.geom.ExPolygon>, ext_width: f64, solid_width: f64) -> Vec<orca.geom.ExPolygon> {
+    let internal = surfaces_filter_types(out[n].fill_surfaces, [.Internal, .InternalSolid])
+    let new_internal_solid = intersection_ex_safety(solid.clone(), internal)
+    if new_internal_solid.len() == 0u64 {
+        return []
+    }
+    // Make sure the new internal solid is wide enough.
+    let margin = 3.0 * solid_width
+    let opened = opening_ex(new_internal_solid.clone(), margin)
+    let too_narrow = diff_ex(new_internal_solid.clone(), opened)
+    if too_narrow.len() > 0u64 {
+        let grown = offset_ex(too_narrow, margin)
+        let internal_fill = surfaces_filter_types(out[n].fill_surfaces, [.Internal, .InternalSolid])
+        let clipped = intersection_ex(grown, internal_fill)
+        for qi in 0..clipped.len() { new_internal_solid.push(clipped[qi].clone()) }
+    }
+    let backup = out[n].fill_surfaces.clone()
+    let existing_solid = surfaces_filter_type(backup, .InternalSolid)
+    for qi in 0..existing_solid.len() { new_internal_solid.push(existing_solid[qi].clone()) }
+    let internal_solid = union_ex(new_internal_solid)
+    let internal = diff_ex_safety(surfaces_filter_type(backup, .Internal), internal_solid.clone())
+    let polygons_internal = internal_solid.clone()
+    for qi in 0..internal.len() { polygons_internal.push(internal[qi].clone()) }
+    let kept = surfaces_keep_types(backup, [.Top, .Bottom, .BottomBridge])
+    let nf: Vec<Surface> = []
+    surfaces_append(mut nf, internal_solid, .InternalSolid)
+    surfaces_append(mut nf, internal, .Internal)
+    for si in 0..kept.len() {
+        let s = kept[si].clone()
+        let d = diff_ex([s.expolygon.clone()], polygons_internal.clone())
+        for qi in 0..d.len() {
+            let ns = s.clone()
+            ns.expolygon = d[qi].clone()
+            nf.push(ns)
+        }
+    }
+    out[n].fill_surfaces = nf
+    // The next shell layer is limited to the area found on this one.
+    let next_solid: Vec<orca.geom.ExPolygon> = []
+    for qi in 0..solid.len() {
+        let inter = intersection_ex([solid[qi].clone()], polygons_internal.clone())
+        for ri in 0..inter.len() { next_solid.push(inter[ri].clone()) }
+    }
+    next_solid
+}
+
+// ---------------------------------------------------------------------------
+// process_external_surfaces (LayerRegion.cpp:515)
+// ---------------------------------------------------------------------------
+
+pub struct ExternalSurfaceConfig {
+    pub wall_loops: u64
+    pub ext_perimeter_width: f64
+    pub ext_perimeter_spacing: f64
+    pub perimeter_spacing: f64
+    pub solid_infill_spacing: f64
+    pub sparse_infill_density: f64
+    pub minimum_sparse_infill_area: f64
+    pub bridge_angle_deg: f64
+}
+
+/// RegionExpansionParameters::build (Algorithm/RegionExpansion.cpp).
+pub struct RegionExpansionParams {
+    pub tiny_expansion: f64
+    pub initial_step: f64
+    pub other_step: f64
+    pub num_other_steps: u64
+    pub max_inflation: f64
+}
+
+pub fn region_expansion_params(full_expansion: f64, expansion_step: f64, max_nr_steps: u64) -> RegionExpansionParams {
+    let tiny0 = 0.25 * full_expansion
+    let tiny = if tiny0 < 0.05 { tiny0 } else { 0.05 }
+    let nsteps0 = ((full_expansion - tiny) / expansion_step).ceil().to_u64()
+    let nsteps = if max_nr_steps > 0u64 && nsteps0 > max_nr_steps { max_nr_steps } else { nsteps0 }
+    let initial_step = (full_expansion - tiny) / nsteps.to_f64()
+    let nsteps2 = if nsteps > 1u64 && 0.25 * initial_step < tiny {
+        let k = ((full_expansion - tiny) / (4.0 * tiny)).floor().to_u64()
+        if k < 1u64 { 1u64 } else { k }
+    } else {
+        nsteps
+    }
+    let initial_step2 = (full_expansion - tiny) / nsteps2.to_f64()
+    let tiny2 = if 0.25 * initial_step2 < tiny || nsteps2 == 1u64 { 0.2 * full_expansion } else { tiny }
+    let initial_step3 = if 0.25 * initial_step2 < tiny || nsteps2 == 1u64 { 0.8 * full_expansion } else { initial_step2 }
+    let max_inflation = (tiny2 + nsteps2.to_f64() * initial_step3) * 1.1
+    RegionExpansionParams {
+        tiny_expansion: tiny2,
+        initial_step: initial_step3,
+        other_step: initial_step3,
+        num_other_steps: nsteps2 - 1u64,
+        max_inflation: max_inflation,
+    }
+}
+
+/// Expand source expolygons into the zones: wave by wave, clipped to each zone,
+/// returning the per-zone expansions (RegionExpansion propagate_waves).
+priv fn expand_into_zones(src: Vec<orca.geom.ExPolygon>, zones: Vec<Vec<orca.geom.ExPolygon>>, params: RegionExpansionParams) -> Vec<Vec<orca.geom.ExPolygon>> {
+    let out: Vec<Vec<orca.geom.ExPolygon>> = []
+    for zi in 0..zones.len() {
+        let zone = zones[zi].clone()
+        if zone.len() == 0u64 || src.len() == 0u64 {
+            out.push([])
+            continue
+        }
+        // wave_seeds: src grown by tiny_expansion, clipped to the zone.
+        let seed = intersection_ex(offset_ex(src.clone(), params.tiny_expansion), zone.clone())
+        if seed.len() == 0u64 {
+            out.push([])
+            continue
+        }
+        let current = intersection_ex(offset_ex(seed.clone(), params.initial_step), zone.clone())
+        let acc = seed.clone()
+        for qi in 0..current.len() { acc.push(current[qi].clone()) }
+        for _ in 0..params.num_other_steps {
+            if current.len() == 0u64 { break }
+            current = intersection_ex(offset_ex(current.clone(), params.other_step), zone.clone())
+            for qi in 0..current.len() { acc.push(current[qi].clone()) }
+        }
+        out.push(union_ex(acc))
+    }
+    out
+}
+
+/// Merge source expolygons with their expansions (union).
+priv fn merge_expansions(src: Vec<orca.geom.ExPolygon>, expansions: Vec<Vec<orca.geom.ExPolygon>>) -> Vec<orca.geom.ExPolygon> {
+    let acc = src.clone()
+    for zi in 0..expansions.len() {
+        for qi in 0..expansions[zi].len() {
+            acc.push(expansions[zi][qi].clone())
+        }
+    }
+    union_ex(acc)
+}
+
+/// expand_merge_surfaces: expand one surface type into the zones, close, clip
+/// to the fill boundaries and trim the zones.
+priv fn expand_merge_surfaces(fill: Vec<Surface>, t: SurfaceType, zones: Vec<Vec<orca.geom.ExPolygon>>, params: RegionExpansionParams, closing_radius: f64, fill_boundaries: Vec<orca.geom.ExPolygon>) -> Vec<Surface> {
+    let src = surfaces_filter_type(fill, t)
+    if src.len() == 0u64 { return [] }
+    let expanded = expand_into_zones(src, zones, params)
+    let merged = merge_expansions(src, expanded)
+    let closed = closing_ex(merged, closing_radius, closing_radius)
+    let clipped = intersection_ex(closed, fill_boundaries)
+    let out: Vec<Surface> = []
+    surfaces_append(mut out, move clipped, t)
+    out
+}
+
+/// process_external_surfaces (LayerRegion.cpp:515): expand bridges, bottoms
+/// and tops into the shell zones, detect bridge orientations, trim the zones.
+pub fn process_external_surfaces(mut layers: Vec<LayerSurfaces>, lower_slices: Vec<Vec<orca.geom.ExPolygon>>, cfg: ExternalSurfaceConfig) {
+    let n = layers.len()
+    let shell_width = if cfg.wall_loops > 0u64 {
+        0.5 * cfg.ext_perimeter_width + cfg.ext_perimeter_spacing + cfg.perimeter_spacing * (cfg.wall_loops - 1u64).to_f64()
+    } else {
+        SURF_EPSILON
+    }
+    let expansion_top = shell_width * 2.0_f64.sqrt()
+    let expansion_bottom_bridge = expansion_top
+    let closing_radius = 0.55 * 0.65 * 1.05 * cfg.solid_infill_spacing
+    let params_into_solid = region_expansion_params(expansion_bottom_bridge, 0.1, 5u64)
+    for i in 0..n {
+        let fill = layers[i].fill_surfaces
+        let fill_boundaries = layers[i].fill_expolygons
+        let shells = union_ex(surfaces_filter_type(fill, .InternalSolid))
+        let sparse = union_ex(surfaces_filter_type(fill, .Internal))
+        let tops_zone = union_ex(surfaces_filter_type(fill, .Top))
+        // Bridges: expand into all three zones, detect orientation, merge, close.
+        let bridge_src = surfaces_filter_type(fill, .BottomBridge)
+        let bridges: Vec<Surface> = []
+        if bridge_src.len() > 0u64 {
+            let lower = if i > 0u64 { lower_slices[i - 1u64].clone() } else { [] }
+            let zones: Vec<Vec<orca.geom.ExPolygon>> = [shells.clone(), sparse.clone(), tops_zone.clone()]
+            let expanded = expand_into_zones(bridge_src, zones, params_into_solid)
+            let merged = merge_expansions(bridge_src, expanded)
+            let closed = closing_ex(merged, closing_radius, closing_radius)
+            let clipped = intersection_ex(closed, fill_boundaries)
+            for bi in 0..clipped.len() {
+                let angle = detect_bridge_angle(clipped[bi], lower, cfg.solid_infill_spacing)
+                let s = Surface.new(.BottomBridge, clipped[bi])
+                s.bridge_angle = angle
+                bridges.push(s)
+            }
+            let bridge_exps = surfaces_to_expolygons(bridges)
+            shells = diff_ex(shells, bridge_exps)
+            sparse = diff_ex(sparse, bridge_exps)
+            tops_zone = diff_ex(tops_zone, bridge_exps)
+        }
+        // The remaining top zone is re-added as stTop and expanded into the
+        // shell and sparse zones (the top zone itself is popped).
+        let bottoms = expand_merge_surfaces(fill, .Bottom, [shells.clone(), sparse.clone()], params_into_solid, closing_radius, fill_boundaries)
+        let bottom_exps = surfaces_to_expolygons(bottoms)
+        shells = diff_ex(shells, bottom_exps)
+        sparse = diff_ex(sparse, bottom_exps)
+        let fill_for_tops: Vec<Surface> = []
+        surfaces_append(mut fill_for_tops, move tops_zone, .Top)
+        let tops = expand_merge_surfaces(fill_for_tops, .Top, [shells.clone(), sparse.clone()], params_into_solid, closing_radius, fill_boundaries)
+        let top_exps = surfaces_to_expolygons(tops)
+        shells = diff_ex(shells, top_exps)
+        sparse = diff_ex(sparse, top_exps)
+        // Small sparse regions become solid.
+        if cfg.sparse_infill_density > 0.0 {
+            // minimum_sparse_infill_area is already an area in mm^2 (scale_(scale_(v)) in OrcaSlicer).
+            let min_area = cfg.minimum_sparse_infill_area
+            let small: Vec<orca.geom.ExPolygon> = []
+            let big: Vec<orca.geom.ExPolygon> = []
+            for si in 0..sparse.len() {
+                if expoly_area(sparse[si]) <= min_area {
+                    small.push(sparse[si].clone())
+                } else {
+                    big.push(sparse[si].clone())
+                }
+            }
+            sparse = big
+            if small.len() > 0u64 {
+                let acc = shells
+                for qi in 0..small.len() { acc.push(small[qi].clone()) }
+                shells = union_ex(acc)
+            }
+        }
+        let nf: Vec<Surface> = []
+        surfaces_append(mut nf, move shells, .InternalSolid)
+        surfaces_append(mut nf, move sparse, .Internal)
+        for s in move bridges { nf.push(s) }
+        for s in move bottoms { nf.push(s) }
+        for s in move tops { nf.push(s) }
+        layers[i].fill_surfaces = nf
+    }
+}
+
+/// Basic BridgeDetector: pick the angle (0..175 deg, 5 deg steps) whose bridge
+/// lines are best supported by the lower layer. Returns radians, -1 if none.
+pub fn detect_bridge_angle(bridge: orca.geom.ExPolygon, lower: Vec<orca.geom.ExPolygon>, spacing: f64) -> f64 {
+    if lower.len() == 0u64 { return -1.0 }
+    let bb = expoly_bbox(bridge)
+    let cx = (bb.min.x + bb.max.x) * 0.5
+    let cy = (bb.min.y + bb.max.y) * 0.5
+    let radius = ((bb.max.x - bb.min.x).pow(2.0) + (bb.max.y - bb.min.y).pow(2.0)).sqrt() * 0.5 + spacing
+    let best_angle = -1.0
+    let best_score = -1.0
+    let deg: f64 = 0.0
+    while deg < 180.0 {
+        let ang = deg * 3.141592653589793238 / 180.0
+        let dx = ang.cos()
+        let dy = ang.sin()
+        let nx = -dy
+        let ny = dx
+        let total = 0.0
+        let supported = 0.0
+        let off = -radius
+        while off <= radius {
+            // line through (cx + nx*off, cy + ny*off) in direction (dx, dy)
+            let px = cx + nx * off
+            let py = cy + ny * off
+            let a = orca.core.Point.new(px - dx * radius, py - dy * radius)
+            let b = orca.core.Point.new(px + dx * radius, py + dy * radius)
+            let seg_len = line_in_expoly_length(a, b, bridge)
+            if seg_len > 0.0 {
+                total += seg_len
+                let sup_len = line_in_expolys_length(a, b, lower)
+                supported += seg_len.min(sup_len)
+            }
+            off += spacing
+        }
+        if total > 0.0 {
+            let score = supported / total
+            if score > best_score + 1.0e-9 {
+                best_score = score
+                best_angle = ang
+            }
+        }
+        deg += 5.0
+    }
+    best_angle
+}
+
+/// Length of the segment a-b inside the expolygon (sampled at 0.1 mm).
+priv fn line_in_expoly_length(a: orca.core.Point, b: orca.core.Point, e: orca.geom.ExPolygon) -> f64 {
+    let len = a.dist2(b).sqrt()
+    if len <= 0.0 { return 0.0 }
+    let steps = (len / 0.1).ceil().to_u64()
+    if steps == 0u64 { return 0.0 }
+    let inside = 0u64
+    for i in 0..steps {
+        let t = (i.to_f64() + 0.5) / steps.to_f64()
+        let p = orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        if expoly_contains(e, p) { inside += 1u64 }
+    }
+    len * inside.to_f64() / steps.to_f64()
+}
+
+priv fn line_in_expolys_length(a: orca.core.Point, b: orca.core.Point, es: Vec<orca.geom.ExPolygon>) -> f64 {
+    let len = a.dist2(b).sqrt()
+    if len <= 0.0 { return 0.0 }
+    let steps = (len / 0.1).ceil().to_u64()
+    if steps == 0u64 { return 0.0 }
+    let inside = 0u64
+    for i in 0..steps {
+        let t = (i.to_f64() + 0.5) / steps.to_f64()
+        let p = orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        let hit = false
+        for ei in 0..es.len() {
+            if expoly_contains(es[ei], p) {
+                hit = true
+                break
+            }
+        }
+        if hit { inside += 1u64 }
+    }
+    len * inside.to_f64() / steps.to_f64()
+}

@@ -1,0 +1,244 @@
+/// Plane-path infill: Hilbert curve, Archimedean chords, Octagram spiral.
+/// Port of FillPlanePath.cpp.
+namespace orca.infill
+
+pub fn hilbert_n_to_xy(n: u64) -> (i64, i64) {
+    let next_state: [i64; 16] = [4, 0, 0, 12, 0, 4, 4, 8, 12, 8, 8, 4, 8, 12, 12, 0]
+    let digit_to_x: [i64; 16] = [0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0]
+    let digit_to_y: [i64; 16] = [0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1]
+    let ndigits: u64 = 0
+    let nc = n
+    while nc > 0 {
+        nc >>= 2
+        ndigits += 1
+    }
+    let mut_state: i64 = if (ndigits & 1) == 1 { 4 } else { 0 }
+    let mut_x: i64 = 0
+    let mut_y: i64 = 0
+    let i = ndigits.to_i64() - 1
+    while i >= 0 {
+        let digit = ((n >> (i * 2).to_u64()) & 3).to_i64()
+        mut_state += digit
+        mut_x |= digit_to_x[mut_state.to_u64()] << i
+        mut_y |= digit_to_y[mut_state.to_u64()] << i
+        mut_state = next_state[mut_state.to_u64()]
+        i -= 1
+    }
+    (mut_x, mut_y)
+}
+
+pub fn generate_hilbert(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let mut_sz: u64 = 2
+    let sz0 = max_f(max_x + 1.0 - min_x, max_y + 1.0 - min_y).to_u64()
+    while mut_sz < sz0 {
+        mut_sz = mut_sz << 1
+    }
+    let sz2 = mut_sz * mut_sz
+    for i in 0..sz2 {
+        let p = hilbert_n_to_xy(i)
+        out.push((p.0.to_f64() + min_x, p.1.to_f64() + min_y))
+    }
+    out
+}
+
+pub fn generate_archimedean(min_x: f64, min_y: f64, max_x: f64, max_y: f64, resolution: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let rmax = std.f64.sqrt(max_x * max_x + max_y * max_y) * std.f64.sqrt(2.0) + 1.5
+    let a = 1.0
+    let b = 1.0 / (2.0 * PI)
+    let mut_theta = 0.0
+    let mut_r = 1.0
+    out.push((0.0, 0.0))
+    out.push((1.0, 0.0))
+    let guard: u64 = 0
+    while mut_r < rmax && guard < 2000000 {
+        guard += 1
+        let arg = 1.0 - resolution / mut_r
+        let ac = if arg > 1.0 { 1.0 } else if arg < -1.0 { -1.0 } else { arg }
+        mut_theta += 2.0 * std.f64.acos(ac)
+        mut_r = a + b * mut_theta
+        out.push((mut_r * std.f64.cos(mut_theta), mut_r * std.f64.sin(mut_theta)))
+    }
+    out
+}
+
+pub fn generate_octagram(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let rmax = std.f64.sqrt(max_x * max_x + max_y * max_y) * std.f64.sqrt(2.0) + 1.5
+    let mut_r = 0.0
+    let r_inc = std.f64.sqrt(2.0)
+    out.push((0.0, 0.0))
+    let guard: u64 = 0
+    while mut_r < rmax && guard < 100000 {
+        guard += 1
+        mut_r += r_inc
+        let rx = mut_r / std.f64.sqrt(2.0)
+        let r2 = mut_r + rx
+        out.push((mut_r, 0.0))
+        out.push((r2, rx))
+        out.push((rx, rx))
+        out.push((rx, r2))
+        out.push((0.0, mut_r))
+        out.push((-rx, r2))
+        out.push((-rx, rx))
+        out.push((-r2, rx))
+        out.push((-mut_r, 0.0))
+        out.push((-r2, -rx))
+        out.push((-rx, -rx))
+        out.push((-rx, -r2))
+        out.push((0.0, -mut_r))
+        out.push((rx, -r2))
+        out.push((rx, -rx))
+        out.push((r2 + r_inc, -rx))
+    }
+    out
+}
+
+/// Clip a generated plane path against a bounding box (InfillPolylineClipper).
+pub fn clip_plane_path(pts: Vec<(f64, f64)>, scale_out: f64, bb: orca.core.BBox) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let sides_prev: i64 = 0
+    let sides_this: i64 = 0
+    let mut_sp = sides_prev
+    let mut_st = sides_this
+    for fp in pts {
+        let p = pt(std.f64.floor(fp.0 * scale_out + 0.5), std.f64.floor(fp.1 * scale_out + 0.5))
+        let sides_next = (if p.x < bb.min.x { 1 } else { 0 }) + (if p.x > bb.max.x { 2 } else { 0 }) + (if p.y < bb.min.y { 8 } else { 0 }) + (if p.y > bb.max.y { 4 } else { 0 })
+        if out.len() < 2 {
+            if out.len() == 0 { mut_sp = sides_next } else { mut_st = sides_next }
+            out.push(p)
+        } else {
+            if mut_st == 0 || (mut_sp & mut_st & sides_next) == 0 {
+                mut_sp = mut_st
+            } else {
+                out.pop() ?? p
+            }
+            out.push(p)
+            mut_st = sides_next
+        }
+    }
+    out
+}
+
+pub fn fill_plane_path(ex: ExPolygon, job: FillJob, kind: u32) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let dir = infill_direction(job, ex, 0.0)
+    let angle = dir.0
+    for e in expp {
+        let rot_ex = e.clone()
+        rot_ex.rotate(-angle)
+        let align = job.extrusion_role == 0
+        let snug = bbox_inflate(rot_ex.bbox(), 1e-6)
+        let snug2 = bbox_inflate(snug, job.spacing * job.multiline.to_f64())
+        let mut_bb = snug2
+        if align {
+            if job.has_valid_bbox() {
+                let b = job.bbox()
+                let corners: Vec<orca.core.Point> = [b.min, pt(b.max.x, b.min.y), b.max, pt(b.min.x, b.max.y)]
+                mut_bb = ring_bbox(rotate_points(move corners, -angle))
+            } else {
+                mut_bb = snug2
+            }
+        } else if job.center_of_surface_pattern == 0 {
+            mut_bb = snug2
+        } else if job.has_valid_bbox() {
+            let b = job.bbox()
+            let corners: Vec<orca.core.Point> = [b.min, pt(b.max.x, b.min.y), b.max, pt(b.min.x, b.max.y)]
+            mut_bb = ring_bbox(rotate_points(move corners, -angle))
+        }
+        let centered = kind == IP_ARCHIMEDEAN_CHORDS || kind == IP_OCTAGRAM_SPIRAL
+        let shift = if centered { bbox_center(mut_bb) } else { mut_bb.min }
+        let rot_ex2 = rot_ex.clone()
+        rot_ex2.translate(-shift.x, -shift.y)
+        let bb = orca.core.BBox { min: pt(mut_bb.min.x - shift.x, mut_bb.min.y - shift.y), max: pt(mut_bb.max.x - shift.x, mut_bb.max.y - shift.y) }
+        let snug3 = orca.core.BBox { min: pt(snug2.min.x - shift.x, snug2.min.y - shift.y), max: pt(snug2.max.x - shift.x, snug2.max.y - shift.y) }
+        let dbl = job.spacing * job.multiline.to_f64() / job.density
+        if dbl <= 0.0 { continue }
+        let min_x = std.f64.ceil(bb.min.x / dbl)
+        let min_y = std.f64.ceil(bb.min.y / dbl)
+        let max_x = std.f64.ceil(bb.max.x / dbl)
+        let max_y = std.f64.ceil(bb.max.y / dbl)
+        let resolution = job.resolution / dbl
+        let raw = if kind == IP_HILBERT_CURVE {
+            generate_hilbert(min_x, min_y, max_x, max_y)
+        } else if kind == IP_ARCHIMEDEAN_CHORDS {
+            generate_archimedean(min_x, min_y, max_x, max_y, resolution)
+        } else {
+            generate_octagram(min_x, min_y, max_x, max_y)
+        }
+        let pts = if align {
+            clip_plane_path(raw, dbl, snug3)
+        } else {
+            let mut_p: Vec<orca.core.Point> = []
+            for fp in raw {
+                mut_p.push(pt(std.f64.floor(fp.0 * dbl + 0.5), std.f64.floor(fp.1 * dbl + 0.5)))
+            }
+            mut_p
+        }
+        if pts.len() < 2 { continue }
+        let pl = Polyline.from_points(pts)
+        let v: Vec<Polyline> = [pl]
+        let multi = multiline_fill(v, job)
+        let clipped = clip_polylines_to_expolygon(multi, rot_ex2)
+        let joined = join_cut_outlines(clipped, job)
+        if joined.len() == 0 { continue }
+        let chained = if job.dont_connect() || job.density > 0.5 {
+            chain_polylines(joined)
+        } else {
+            { let rings = expolygon_rings(rot_ex2); connect_infill(joined, rings, job.spacing, job) }
+        }
+        for p in move chained {
+            let mut_p = move p
+            mut_p.translate(shift.x, shift.y)
+            mut_p.rotate(angle)
+            out.push(move mut_p)
+        }
+    }
+    out
+}
+
+pub fn fill_hilbert(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_plane_path(ex, job, IP_HILBERT_CURVE)
+}
+
+pub fn fill_archimedean_chords(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_plane_path(ex, job, IP_ARCHIMEDEAN_CHORDS)
+}
+
+pub fn fill_octagram_spiral(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_plane_path(ex, job, IP_OCTAGRAM_SPIRAL)
+}
+
+test "hilbert curve visits every cell" {
+    let p0 = hilbert_n_to_xy(0)
+    let p1 = hilbert_n_to_xy(1)
+    let p2 = hilbert_n_to_xy(2)
+    let p3 = hilbert_n_to_xy(3)
+    assert p0 == (0, 0)
+    assert p1 == (0, 1)
+    assert p2 == (1, 1)
+    assert p3 == (1, 0)
+}
+
+test "plane paths fill a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 0
+        has_layer_id: true
+    }
+    let h = fill_surface(IP_HILBERT_CURVE, ex, job)
+    assert h.len() > 0
+    let a = fill_surface(IP_ARCHIMEDEAN_CHORDS, ex, job)
+    assert a.len() > 0
+    let o = fill_surface(IP_OCTAGRAM_SPIRAL, ex, job)
+    assert o.len() > 0
+}

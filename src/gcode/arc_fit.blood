@@ -1,0 +1,390 @@
+/// Arc fitting for G-code extrusion paths, ported from libslic3r/ArcFitter.cpp and
+/// Circle.cpp (ArcSegment::try_create_arc / Circle::try_create_circle). Coordinates
+/// are millimetres; `tolerance` is the allowed radial deviation in mm.
+namespace orca.gcode
+
+const ARC_MAX_RADIUS: f64 = 2000.0
+const ARC_LENGTH_TOLERANCE: f64 = 0.05
+const ARC_PARALLEL_AREA: f64 = 0.0001
+const ARC_ZERO_TOL: f64 = 0.000005
+const ARC_DIR_UNKNOWN: u8 = 0
+const ARC_DIR_CCW: u8 = 1
+const ARC_DIR_CW: u8 = 2
+
+pub struct ArcSeg {
+    is_arc: bool = false
+    cx: f64 = 0.0
+    cy: f64 = 0.0
+    radius: f64 = 0.0
+    sx: f64 = 0.0
+    sy: f64 = 0.0
+    ex: f64 = 0.0
+    ey: f64 = 0.0
+    dir: u8 = ARC_DIR_UNKNOWN
+    length: f64 = 0.0
+    angle: f64 = 0.0
+    ps: f64 = 0.0
+    pe: f64 = 0.0
+}
+
+/// kind: 0 linear, 1 cw, 2 ccw.
+pub struct FitSeg {
+    start: u64 = 0
+    end: u64 = 0
+    kind: u8 = 0
+    arc: ArcSeg = ArcSeg {}
+}
+
+fn polar(px: f64, py: f64, cx: f64, cy: f64) -> f64 {
+    let a = std.f64.atan2(py - cy, px - cx)
+    if a < 0.0 { a + 2.0 * PI } else { a }
+}
+
+fn closest_perpendicular(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> Option<(f64, f64)> {
+    let dx = bx - ax
+    let dy = by - ay
+    let denom = dx * dx + dy * dy
+    if denom <= 0.0 { return .None }
+    let t = ((cx - ax) * dx + (cy - ay) * dy) / denom
+    if t <= ARC_ZERO_TOL || t >= 1.0 - ARC_ZERO_TOL { return .None }
+    .Some((ax + t * dx, ay + t * dy))
+}
+
+fn try_create_circle3(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, max_radius: f64) -> Option<(f64, f64, f64)> {
+    let area2 = (y1 - y2) * (x1 - x3) - (y1 - y3) * (x1 - x2)
+    if std.f64.abs(area2) <= ARC_PARALLEL_AREA { return .None }
+    let a = x1 * (y2 - y3) - y1 * (x2 - x3) + x2 * y3 - x3 * y2
+    if std.f64.abs(a) < 1e-12 { return .None }
+    let b = (x1 * x1 + y1 * y1) * (y3 - y2) + (x2 * x2 + y2 * y2) * (y1 - y3) + (x3 * x3 + y3 * y3) * (y2 - y1)
+    let c = (x1 * x1 + y1 * y1) * (x2 - x3) + (x2 * x2 + y2 * y2) * (x3 - x1) + (x3 * x3 + y3 * y3) * (x1 - x2)
+    let cx = -b / (2.0 * a)
+    let cy = -c / (2.0 * a)
+    let dx = cx - x1
+    let dy = cy - y1
+    let r = std.f64.sqrt(dx * dx + dy * dy)
+    if r > max_radius { return .None }
+    .Some((cx, cy, r))
+}
+
+fn is_over_deviation(points: Vec<PathPoint>, cx: f64, cy: f64, r: f64, tolerance: f64) -> bool {
+    let n = points.len()
+    let mut_i: u64 = 0
+    while mut_i + 1 < n {
+        if mut_i != 0 {
+            let p = points[mut_i]
+            let dx = p.x - cx
+            let dy = p.y - cy
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            if std.f64.abs(dist - r) > tolerance { return true }
+        }
+        let p1 = points[mut_i]
+        let p2 = points[mut_i + 1]
+        if closest_perpendicular(p1.x, p1.y, p2.x, p2.y, cx, cy) is .Some(q) {
+            let dx = q.0 - cx
+            let dy = q.1 - cy
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            if std.f64.abs(dist - r) > tolerance { return true }
+        }
+        mut_i = mut_i + 1
+    }
+    false
+}
+
+fn deviation_sum_sq(points: Vec<PathPoint>, cx: f64, cy: f64, r: f64, tolerance: f64) -> Option<f64> {
+    let n = points.len()
+    let total = 0.0
+    let mut_i: u64 = 1
+    while mut_i + 1 < n {
+        let p = points[mut_i]
+        let dx = p.x - cx
+        let dy = p.y - cy
+        let dist = std.f64.sqrt(dx * dx + dy * dy)
+        let dev = std.f64.abs(dist - r)
+        total = total + dev * dev
+        if dev > tolerance { return .None }
+        mut_i = mut_i + 1
+    }
+    mut_i = 0
+    while mut_i + 1 < n {
+        let p1 = points[mut_i]
+        let p2 = points[mut_i + 1]
+        if closest_perpendicular(p1.x, p1.y, p2.x, p2.y, cx, cy) is .Some(q) {
+            let dx = q.0 - cx
+            let dy = q.1 - cy
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            let dev = std.f64.abs(dist - r)
+            total = total + dev * dev
+            if dev > tolerance { return .None }
+        }
+        mut_i = mut_i + 1
+    }
+    .Some(total)
+}
+
+fn try_create_circle(points: Vec<PathPoint>, tolerance: f64) -> Option<(f64, f64, f64)> {
+    let count = points.len()
+    if count < 3 { return .None }
+    let middle_index = count / 2
+    if count == 3 {
+        let p0 = points[0]
+        let p1 = points[1]
+        let p2 = points[2]
+        if try_create_circle3(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, ARC_MAX_RADIUS) is .Some(c) {
+            if !is_over_deviation(points, c.0, c.1, c.2, tolerance) { return .Some(c) }
+        }
+        return .None
+    }
+    let p0 = points[0]
+    let pn = points[count - 1]
+    let mx = if count % 2 == 0 { (points[middle_index].x + points[middle_index - 1].x) * 0.5 } else { (points[middle_index - 1].x + points[middle_index + 1].x) * 0.5 }
+    let my = if count % 2 == 0 { (points[middle_index].y + points[middle_index - 1].y) * 0.5 } else { (points[middle_index - 1].y + points[middle_index + 1].y) * 0.5 }
+    if try_create_circle3(p0.x, p0.y, mx, my, pn.x, pn.y, ARC_MAX_RADIUS) is .Some(c) {
+        if !is_over_deviation(points, c.0, c.1, c.2, tolerance) { return .Some(c) }
+    }
+    let found = false
+    let best_dev = 0.0
+    let bx = 0.0
+    let by = 0.0
+    let br = 0.0
+    let mut_i: u64 = 1
+    while mut_i + 1 < count {
+        if mut_i != middle_index {
+            let p = points[mut_i]
+            if try_create_circle3(p0.x, p0.y, p.x, p.y, pn.x, pn.y, ARC_MAX_RADIUS) is .Some(c) {
+                if deviation_sum_sq(points.clone(), c.0, c.1, c.2, tolerance) is .Some(dev) {
+                    if !found || dev < best_dev {
+                        found = true
+                        best_dev = dev
+                        bx = c.0
+                        by = c.1
+                        br = c.2
+                    }
+                }
+            }
+        }
+        mut_i = mut_i + 1
+    }
+    if found { .Some((bx, by, br)) } else { .None }
+}
+
+fn ray_intersects_segment(ox: f64, oy: f64, dx: f64, dy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    // Ray from (ox, oy) direction (dx, dy); segment a-b. Return true when crossing within the segment.
+    let sx = bx - ax
+    let sy = by - ay
+    let denom = dx * sy - dy * sx
+    if std.f64.abs(denom) < 1e-15 { return false }
+    let t = ((ax - ox) * sy - (ay - oy) * sx) / denom
+    let u = ((ax - ox) * dy - (ay - oy) * dx) / denom
+    if t > 0.0 && u >= 0.0 && u <= 1.0 { true } else { false }
+}
+
+fn arc_from_circle(cx: f64, cy: f64, r: f64, sx: f64, sy: f64, mx: f64, my: f64, ex: f64, ey: f64, approx_len: f64) -> Option<ArcSeg> {
+    let ps = polar(sx, sy, cx, cy)
+    let pm = polar(mx, my, cx, cy)
+    let pe = polar(ex, ey, cx, cy)
+    let dir: u8 = ARC_DIR_UNKNOWN
+    let angle = 0.0
+    if pe > ps {
+        if ps < pm && pm < pe {
+            dir = ARC_DIR_CCW
+            angle = pe - ps
+        } else if (pm >= 0.0 && pm < ps) || (pe < pm && pm < 2.0 * PI) {
+            dir = ARC_DIR_CW
+            angle = ps + (2.0 * PI - pe)
+        }
+    } else if ps > pe {
+        if (ps < pm && pm < 2.0 * PI) || (pm > 0.0 && pm < pe) {
+            dir = ARC_DIR_CCW
+            angle = pe + (2.0 * PI - ps)
+        } else if pe < pm && pm < ps {
+            dir = ARC_DIR_CW
+            angle = ps - pe
+        }
+    }
+    if dir == ARC_DIR_UNKNOWN || std.f64.abs(angle) < 1e-9 { return .None }
+    let arc_len = r * angle
+    let diff = (arc_len - approx_len) / approx_len
+    if std.f64.abs(diff) >= ARC_LENGTH_TOLERANCE {
+        let test_rad = std.f64.abs(angle - 2.0 * PI)
+        let test_len = r * test_rad
+        diff = (test_len - approx_len) / approx_len
+        if std.f64.abs(diff) >= ARC_LENGTH_TOLERANCE { return .None }
+        arc_len = test_len
+        dir = if dir == ARC_DIR_CCW { ARC_DIR_CW } else { ARC_DIR_CCW }
+    }
+    if dir == ARC_DIR_CW { angle = -angle }
+    let a = ArcSeg {}
+    a.is_arc = true
+    a.cx = cx; a.cy = cy; a.radius = r
+    a.sx = sx; a.sy = sy; a.ex = ex; a.ey = ey
+    a.dir = dir; a.length = arc_len; a.angle = angle
+    a.ps = ps; a.pe = pe
+    .Some(a)
+}
+
+fn points_within_slice(arc: ArcSeg, points: Vec<PathPoint>) -> bool {
+    let n = points.len()
+    let prev_polar = arc.ps
+    let will_cross_zero = false
+    let crossed_zero = false
+    let start_nx = (arc.sx - arc.cx) / arc.radius
+    let start_ny = (arc.sy - arc.cy) / arc.radius
+    let end_nx = (arc.ex - arc.cx) / arc.radius
+    let end_ny = (arc.ey - arc.cy) / arc.radius
+    if arc.dir == ARC_DIR_CCW {
+        will_cross_zero = arc.ps > arc.pe
+    } else {
+        will_cross_zero = arc.ps < arc.pe
+    }
+    if n < 2 { return false }
+    let idx = n - 2
+    while idx < n {
+        let polar_test = if idx < n - 1 { let p = points[idx]; polar(p.x, p.y, arc.cx, arc.cy) } else { arc.pe }
+        if arc.dir == ARC_DIR_CCW {
+            if idx < n - 1 {
+                if will_cross_zero {
+                    if !(polar_test > arc.ps || polar_test < arc.pe) { return false }
+                } else if !(arc.ps < polar_test && polar_test < arc.pe) { return false }
+            }
+            if prev_polar > polar_test {
+                if !will_cross_zero { return false }
+                if crossed_zero { return false }
+                crossed_zero = true
+            }
+        } else {
+            if idx < n - 1 {
+                if will_cross_zero {
+                    if !(polar_test < arc.ps || polar_test > arc.pe) { return false }
+                } else if !(arc.ps > polar_test && polar_test > arc.pe) { return false }
+            }
+            if prev_polar < polar_test {
+                if !will_cross_zero { return false }
+                if crossed_zero { return false }
+                crossed_zero = true
+            }
+        }
+        let pa = points[idx - 1]
+        let pb = points[idx]
+        if (idx != 1 && ray_intersects_segment(arc.cx, arc.cy, start_nx, start_ny, pa.x, pa.y, pb.x, pb.y)) ||
+            (idx != n - 1 && ray_intersects_segment(arc.cx, arc.cy, end_nx, end_ny, pa.x, pa.y, pb.x, pb.y)) {
+            return false
+        }
+        prev_polar = polar_test
+        idx = idx + 1
+    }
+    will_cross_zero == crossed_zero
+}
+
+fn polyline_length(points: Vec<PathPoint>) -> f64 {
+    let len = 0.0
+    let i: u64 = 1
+    while i < points.len() {
+        let dx = points[i].x - points[i - 1].x
+        let dy = points[i].y - points[i - 1].y
+        len = len + std.f64.sqrt(dx * dx + dy * dy)
+        i = i + 1
+    }
+    len
+}
+
+fn try_create_arc(points: Vec<PathPoint>, tolerance: f64) -> Option<ArcSeg> {
+    if try_create_circle(points.clone(), tolerance) is .Some(c) {
+        let n = points.len()
+        let mid_idx = ((n - 2) / 2) + 1
+        let approx = polyline_length(points.clone())
+        let p0 = points[0]
+        let pm = points[mid_idx]
+        let pn = points[n - 1]
+        if arc_from_circle(c.0, c.1, c.2, p0.x, p0.y, pm.x, pm.y, pn.x, pn.y, approx) is .Some(a) {
+            if points_within_slice(a, points.clone()) {
+                return .Some(a)
+            }
+        }
+    }
+    .None
+}
+
+/// Greedy arc fitting over a point sequence (ArcFitter::do_arc_fitting).
+pub fn fit_arcs(points: Vec<PathPoint>, tolerance: f64) -> Vec<FitSeg> {
+    let result: Vec<FitSeg> = []
+    let n = points.len()
+    if n < 3 {
+        if n >= 2 {
+            result.push(FitSeg { start: 0, end: n - 1, kind: 0 })
+        }
+        return result
+    }
+    let front: u64 = 0
+    let back: u64 = 0
+    let last_arc = ArcSeg {}
+    let cur: Vec<PathPoint> = []
+    let i: u64 = 0
+    while i < n {
+        back = i
+        cur.push(points[i].clone())
+        if back - front >= 2 {
+            if try_create_arc(cur.clone(), tolerance) is .Some(target_arc) {
+                last_arc = target_arc
+                if back == n - 1 {
+                    result.push(FitSeg { start: front, end: back, kind: if last_arc.dir == ARC_DIR_CCW { 2 } else { 1 }, arc: last_arc.clone() })
+                    front = back
+                }
+            } else {
+                if back - front > 2 {
+                    result.push(FitSeg { start: front, end: back - 1, kind: if last_arc.dir == ARC_DIR_CCW { 2 } else { 1 }, arc: last_arc.clone() })
+                } else {
+                    if result.len() == 0 || result[result.len() - 1].kind != 0 {
+                        result.push(FitSeg { start: front, end: front + 1, kind: 0 })
+                    } else {
+                        let k = result.len() - 1
+                        let s0 = result[k]
+                        result[k] = FitSeg { start: s0.start, end: front + 1, kind: 0, arc: ArcSeg {} }
+                    }
+                }
+                front = back - 1
+                cur.clear()
+                cur.push(points[front].clone())
+                cur.push(points[front + 1].clone())
+            }
+        }
+        i = i + 1
+    }
+    if front != back {
+        if result.len() == 0 || result[result.len() - 1].kind != 0 {
+            result.push(FitSeg { start: front, end: back, kind: 0 })
+        } else {
+            let k = result.len() - 1
+            let s0 = result[k]
+            result[k] = FitSeg { start: s0.start, end: back, kind: 0, arc: ArcSeg {} }
+        }
+    }
+    result
+}
+
+test "arc fit straight line is linear" {
+    let pts: Vec<PathPoint> = []
+    pts.push(PathPoint { x: 0.0, y: 0.0 })
+    pts.push(PathPoint { x: 10.0, y: 0.0 })
+    pts.push(PathPoint { x: 20.0, y: 0.0 })
+    let segs = fit_arcs(pts, 0.012)
+    assert segs.len() == 1
+    assert segs[0].kind == 0
+}
+
+test "arc fit circle quadrants produce arcs" {
+    let pts: Vec<PathPoint> = []
+    let r = 10.0
+    let n: u64 = 128
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let a = 2.0 * PI * (mut_i.to_f64()) / (n.to_f64())
+        pts.push(PathPoint { x: 10.0 + r * std.f64.cos(a), y: 10.0 + r * std.f64.sin(a) })
+        mut_i = mut_i + 1
+    }
+    let segs = fit_arcs(pts, 0.012)
+    let arcs: u64 = 0
+    for s in segs {
+        if s.kind != 0 { arcs = arcs + 1 }
+    }
+    assert arcs >= 1
+}

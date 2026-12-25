@@ -1,0 +1,1731 @@
+/// Normal (snug / grid) support generation pipeline: port of OrcaSlicer
+/// SupportMaterial.cpp + SupportCommon.cpp for the resolved Creality profile.
+/// Produces support layers (base, top contact, top interface) and the
+/// extruded toolpath length / volume (sum(length * flow.mm3_per_mm) * flow ratio).
+namespace orca.support
+
+pub const KIND_BASE: u64 = 0
+pub const KIND_TOP_CONTACT: u64 = 1
+pub const KIND_TOP_INTERFACE: u64 = 2
+pub const KIND_BOTTOM_CONTACT: u64 = 3
+pub const KIND_BOTTOM_INTERFACE: u64 = 4
+
+pub struct SupportLayer {
+    print_z: f64
+    height: f64
+    bottom_z: f64
+    kind: u64
+    polygons: Vec<Vec<orca.core.Point>>
+    interface_polygons: Vec<Vec<orca.core.Point>>
+    contact_polygons: Vec<Vec<orca.core.Point>>
+    overhang_polygons: Vec<Vec<orca.core.Point>>
+    interface_id: u64
+    idx_object_layer_above: u64 = 0
+}
+
+pub struct SupportResult {
+    layers: Vec<SupportLayer>
+    length_mm: f64
+    volume_mm3: f64
+    base_length_mm: f64
+    interface_length_mm: f64
+    first_layer_length_mm: f64
+}
+
+fn mk_layer(print_z: f64, height: f64, bottom_z: f64, kind: u64) -> SupportLayer {
+    let e: Vec<Vec<orca.core.Point>> = []
+    SupportLayer {
+        print_z: print_z
+        height: height
+        bottom_z: bottom_z
+        kind: kind
+        polygons: e.clone()
+        interface_polygons: e.clone()
+        contact_polygons: e.clone()
+        overhang_polygons: e.clone()
+        interface_id: 0
+    }
+}
+
+fn union2(a: Vec<Vec<orca.core.Point>>, b: Vec<Vec<orca.core.Point>>) -> Vec<Vec<orca.core.Point>> {
+    let all: Vec<Vec<orca.core.Point>> = []
+    for r in a {
+        all.push(r.clone())
+    }
+    for r in b {
+        all.push(r.clone())
+    }
+    union_polys(all)
+}
+
+fn expand_miter(ps: Vec<Vec<orca.core.Point>>, d: f64) -> Vec<Vec<orca.core.Point>> {
+    offset_polys(ps, d, .Miter, 3.0)
+}
+
+fn expand_sq(ps: Vec<Vec<orca.core.Point>>, d: f64) -> Vec<Vec<orca.core.Point>> {
+    offset_polys(ps, d, .Square, 0.0)
+}
+
+fn shrink_sq(ps: Vec<Vec<orca.core.Point>>, d: f64) -> Vec<Vec<orca.core.Point>> {
+    offset_polys(ps, -d, .Square, 0.0)
+}
+
+fn close_sq(ps: Vec<Vec<orca.core.Point>>, d: f64) -> Vec<Vec<orca.core.Point>> {
+    closing_polys(ps, d, .Square, 0.0)
+}
+
+fn is_snug(p: SupportParams) -> bool {
+    match p.support_style {
+        .Snug => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grid rasterizer (SupportGridPattern with SUPPORT_USE_AGG_RASTERIZER)
+// ---------------------------------------------------------------------------
+
+fn seg_rect_overlap(ax: f64, ay: f64, bx: f64, by: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    let t0 = 0.0
+    let t1 = 1.0
+    let dx = bx - ax
+    let dy = by - ay
+    if std.f64.abs(dx) < 1e-15 {
+        if ax < x0 || ax > x1 {
+            return false
+        }
+    } else {
+        let ta = (x0 - ax) / dx
+        let tb = (x1 - ax) / dx
+        let lo = std.f64.min(ta, tb)
+        let hi = std.f64.max(ta, tb)
+        if lo > t0 {
+            t0 = lo
+        }
+        if hi < t1 {
+            t1 = hi
+        }
+        if t0 > t1 {
+            return false
+        }
+    }
+    if std.f64.abs(dy) < 1e-15 {
+        if ay < y0 || ay > y1 {
+            return false
+        }
+    } else {
+        let ta = (y0 - ay) / dy
+        let tb = (y1 - ay) / dy
+        let lo = std.f64.min(ta, tb)
+        let hi = std.f64.max(ta, tb)
+        if lo > t0 {
+            t0 = lo
+        }
+        if hi < t1 {
+            t1 = hi
+        }
+        if t0 > t1 {
+            return false
+        }
+    }
+    true
+}
+
+fn rasterize(rings: Vec<Vec<orca.core.Point>>, minx: f64, miny: f64, pixel: f64, w: u64, h: u64) -> Vec<u8> {
+    let g: Vec<u8> = []
+    for i in 0..(w * h) {
+        g.push(0)
+    }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for r in rings {
+        let n = r.len()
+        if n < 3 {
+            continue
+        }
+        for i in 0..n {
+            let a = r[i]
+            let b = r[(i + 1) % n]
+            let x0 = std.f64.min(a.x, b.x)
+            let x1 = std.f64.max(a.x, b.x)
+            let y0 = std.f64.min(a.y, b.y)
+            let y1 = std.f64.max(a.y, b.y)
+            let c0 = std.f64.floor((x0 - minx) / pixel).to_i64()
+            let c1 = std.f64.floor((x1 - minx) / pixel).to_i64()
+            let r0 = std.f64.floor((y0 - miny) / pixel).to_i64()
+            let r1 = std.f64.floor((y1 - miny) / pixel).to_i64()
+            let cc0 = if c0 < 0 { 0 } else { c0 }
+            let cc1 = if c1 >= wi { wi - 1 } else { c1 }
+            let rr0 = if r0 < 0 { 0 } else { r0 }
+            let rr1 = if r1 >= hi { hi - 1 } else { r1 }
+            for rr in rr0..(rr1 + 1) {
+                for cc in cc0..(cc1 + 1) {
+                    let cx0 = minx + cc.to_f64() * pixel
+                    let cy0 = miny + rr.to_f64() * pixel
+                    if seg_rect_overlap(a.x, a.y, b.x, b.y, cx0, cy0, cx0 + pixel, cy0 + pixel) {
+                        g[cc.to_u64() + rr.to_u64() * w] = 1
+                    }
+                }
+            }
+        }
+    }
+    for rr in 0..h {
+        let y = miny + (rr.to_f64() + 0.5) * pixel
+        let xs: Vec<f64> = []
+        for r in rings {
+            let n = r.len()
+            if n < 3 {
+                continue
+            }
+            for i in 0..n {
+                let a = r[i]
+                let b = r[(i + 1) % n]
+                if (a.y <= y && b.y > y) || (b.y <= y && a.y > y) {
+                    let t = (y - a.y) / (b.y - a.y)
+                    xs.push(a.x + t * (b.x - a.x))
+                }
+            }
+        }
+        xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            let xa = xs[k]
+            let xb = xs[k + 1]
+            let c0 = std.f64.floor((xa - minx) / pixel).to_i64()
+            let c1 = std.f64.ceil((xb - minx) / pixel).to_i64() - 1
+            let cc0 = if c0 < 0 { 0 } else { c0 }
+            let cc1 = if c1 >= wi { wi - 1 } else { c1 }
+            for cc in cc0..(cc1 + 1) {
+                g[cc.to_u64() + rr * w] = 1
+            }
+            k += 2
+        }
+    }
+    g
+}
+
+fn dilate_trimming(trimming: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..(w * h) {
+        out.push(0)
+    }
+    if w < 3 || h < 3 {
+        return out
+    }
+    let horiz: Vec<u8> = []
+    for i in 0..(w * h) {
+        horiz.push(0)
+    }
+    for r in 0..h {
+        for c in 1..(w - 1) {
+            let a = trimming[c - 1 + r * w]
+            let b = trimming[c + r * w]
+            let d = trimming[c + 1 + r * w]
+            if a != 0 && b != 0 && d != 0 {
+                horiz[c + r * w] = 1
+            }
+        }
+    }
+    for r in 1..(h - 1) {
+        for c in 1..(w - 1) {
+            let a = horiz[c + (r - 1) * w]
+            let b = horiz[c + r * w]
+            let d = horiz[c + (r + 1) * w]
+            if a != 0 && b != 0 && d != 0 {
+                out[c + r * w] = 1
+            }
+        }
+    }
+    out
+}
+
+fn seed_fill_block(mut grid: Vec<u8>, w: u64, h: u64, trimming: Vec<u8>, block_w: u64, block_h: u64, os: u64) {
+    if os <= 1 {
+        return
+    }
+    let size = os.to_i64()
+    let stride = w.to_i64()
+    for br in 0..block_h {
+        for bc in 0..block_w {
+            let base_c = (bc * os + 1).to_i64()
+            let base_r = (br * os + 1).to_i64()
+            let any_grid = false
+            let any_mask = false
+            for r in 0..os {
+                for c in 0..os {
+                    let idx = (base_c + c.to_i64()) + (base_r + r.to_i64()) * stride
+                    if grid[idx.to_u64()] != 0 {
+                        any_grid = true
+                    }
+                    if trimming[idx.to_u64()] != 0 {
+                        any_mask = true
+                    }
+                }
+            }
+            if !any_grid {
+                continue
+            }
+            if !any_mask {
+                for r in 0..os {
+                    for c in 0..os {
+                        let idx = (base_c + c.to_i64()) + (base_r + r.to_i64()) * stride
+                        grid[idx.to_u64()] = 1
+                    }
+                }
+                continue
+            }
+            // Top to bottom propagation.
+            for r in 0..size {
+                if r > 0 {
+                    for c in 0..size {
+                        let a = (base_c + c) + (base_r + r) * stride
+                        let b = a - stride
+                        if grid[b.to_u64()] != 0 && trimming[a.to_u64()] == 0 && trimming[b.to_u64()] == 0 {
+                            grid[a.to_u64()] = 1
+                        }
+                    }
+                }
+                for c in 1..size {
+                    let a = (base_c + c) + (base_r + r) * stride
+                    let b = a - 1
+                    if grid[b.to_u64()] != 0 && trimming[a.to_u64()] == 0 && trimming[b.to_u64()] == 0 {
+                        grid[a.to_u64()] = 1
+                    }
+                }
+                let c = size - 2
+                while c >= 0 {
+                    let a = (base_c + c) + (base_r + r) * stride
+                    let b = a + 1
+                    if grid[b.to_u64()] != 0 && trimming[a.to_u64()] == 0 && trimming[b.to_u64()] == 0 {
+                        grid[a.to_u64()] = 1
+                    }
+                    c -= 1
+                }
+            }
+            // Bottom to top propagation.
+            let r = size - 2
+            while r >= 0 {
+                for c in 0..size {
+                    let a = (base_c + c) + (base_r + r) * stride
+                    let b = a + stride
+                    if grid[b.to_u64()] != 0 && trimming[a.to_u64()] == 0 && trimming[b.to_u64()] == 0 {
+                        grid[a.to_u64()] = 1
+                    }
+                }
+                for c in 1..size {
+                    let a = (base_c + c) + (base_r + r) * stride
+                    let b = a - 1
+                    if grid[b.to_u64()] != 0 && trimming[a.to_u64()] == 0 && trimming[b.to_u64()] == 0 {
+                        grid[a.to_u64()] = 1
+                    }
+                }
+                let c = size - 2
+                while c >= 0 {
+                    let a = (base_c + c) + (base_r + r) * stride
+                    let b = a + 1
+                    if grid[b.to_u64()] != 0 && trimming[a.to_u64()] == 0 && trimming[b.to_u64()] == 0 {
+                        grid[a.to_u64()] = 1
+                    }
+                    c -= 1
+                }
+                r -= 1
+            }
+        }
+    }
+}
+
+fn contours_simplified(grid: Vec<u8>, w: u64, h: u64, minx: f64, miny: f64, pixel: f64, off: f64, fill_holes: bool) -> Vec<Vec<orca.core.Point>> {
+    let inside: Vec<u8> = []
+    for i in 0..(w * h) {
+        inside.push(grid[i])
+    }
+    if fill_holes {
+        for r in 1..(h - 1) {
+            for c in 1..(w - 1) {
+                if grid[c + r * w] == 0 {
+                    let l = grid[c - 1 + r * w] != 0
+                    let rt = grid[c + 1 + r * w] != 0
+                    let up = grid[c + (r - 1) * w] != 0
+                    let dn = grid[c + (r + 1) * w] != 0
+                    if (l && rt) || (up && dn) {
+                        inside[c + r * w] = 1
+                    }
+                }
+            }
+        }
+    }
+    // Collect boundary lines (grid coordinates).
+    let axs: Vec<i64> = []
+    let ays: Vec<i64> = []
+    let bxs: Vec<i64> = []
+    let bys: Vec<i64> = []
+    for r in 1..h {
+        for c in 1..w {
+            let left = inside[c - 1 + r * w] != 0
+            let top = inside[c + (r - 1) * w] != 0
+            let cur = inside[c + r * w] != 0
+            let ci = c.to_i64()
+            let ri = r.to_i64()
+            if left != cur {
+                if left {
+                    axs.push(ci)
+                    ays.push(ri + 1)
+                    bxs.push(ci)
+                    bys.push(ri)
+                } else {
+                    axs.push(ci)
+                    ays.push(ri)
+                    bxs.push(ci)
+                    bys.push(ri + 1)
+                }
+            }
+            if top != cur {
+                if top {
+                    axs.push(ci)
+                    ays.push(ri)
+                    bxs.push(ci + 1)
+                    bys.push(ri)
+                } else {
+                    axs.push(ci + 1)
+                    ays.push(ri)
+                    bxs.push(ci)
+                    bys.push(ri)
+                }
+            }
+        }
+    }
+    let nl = axs.len()
+    if nl == 0 {
+        return []
+    }
+    // Vertex -> outgoing line indices.
+    let vmap: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..nl {
+        let key = (axs[i] * 100000 + ays[i]).to_u64()
+        let cur = vmap.get(key) ?? []
+        cur.push(i)
+        vmap.insert(key, cur)
+    }
+    let processed: Vec<bool> = []
+    for i in 0..nl {
+        processed.push(false)
+    }
+    let out: Vec<Vec<orca.core.Point>> = []
+    for i_cand in 0..nl {
+        if processed[i_cand] {
+            continue
+        }
+        let pts: Vec<orca.core.Point> = []
+        processed[i_cand] = true
+        pts.push(pt(bxs[i_cand].to_f64(), bys[i_cand].to_f64()))
+        let cur = i_cand
+        let done = false
+        while !done {
+            let key = (bxs[cur] * 100000 + bys[cur]).to_u64()
+            let cands = vmap.get(key) ?? []
+            let next: i64 = -1
+            let closed = false
+            for idx in cands {
+                let ii = idx
+                if ii == i_cand {
+                    closed = true
+                    break
+                }
+                if processed[ii] {
+                    continue
+                }
+                if next < 0 {
+                    next = idx.to_i64()
+                } else {
+                    let v1x = bxs[cur] - axs[cur]
+                    let v1y = bys[cur] - ays[cur]
+                    let v2x = bxs[ii] - axs[ii]
+                    let v2y = bys[ii] - ays[ii]
+                    let cross = v1x * v2y - v2x * v1y
+                    if cross > 0 {
+                        next = idx.to_i64()
+                        break
+                    }
+                }
+            }
+            if closed || next < 0 {
+                done = true
+            } else {
+                let ni = next.to_u64()
+                processed[ni] = true
+                pts.push(pt(bxs[ni].to_f64(), bys[ni].to_f64()))
+                cur = ni
+            }
+        }
+        // Scale back to world, shrink corners, drop collinear points.
+        let n = pts.len()
+        let scaled: Vec<orca.core.Point> = []
+        for j in 0..n {
+            scaled.push(pt(pts[j].x * pixel + minx, pts[j].y * pixel + miny))
+        }
+        let res: Vec<orca.core.Point> = []
+        for j in 0..n {
+            let j0 = if j == 0 { n - 1 } else { j - 1 }
+            let j2 = if j + 1 == n { 0 } else { j + 1 }
+            let vx = scaled[j2].x - scaled[j0].x
+            let vy = scaled[j2].y - scaled[j0].y
+            if vx != 0.0 && vy != 0.0 {
+                let p = scaled[j]
+                let ny = if vx < 0.0 { p.y - off } else { p.y + off }
+                let nx = if vy > 0.0 { p.x - off } else { p.x + off }
+                res.push(pt(nx, ny))
+            }
+        }
+        let c = clean_ring(res)
+        if c.len() >= 3 {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// SupportGridPattern::extract_support for smsGrid. `off` is the corner
+/// offset in mm (expansion_to_slice = +0.1685445, expansion_to_propagate = -0.000003).
+pub fn grid_extract(support: Vec<Vec<orca.core.Point>>, trimming: Vec<Vec<orca.core.Point>>, off: f64, fill_holes: bool, refpt: orca.core.Point) -> Vec<Vec<orca.core.Point>> {
+    if support.len() == 0 {
+        return []
+    }
+    let grid_res = 2.8370796326794897
+    let (sminx, sminy, smaxx, smaxy) = polys_bbox(support)
+    let kx = std.f64.ceil((refpt.x - (sminx - 0.00002)) / grid_res)
+    let ky = std.f64.ceil((refpt.y - (sminy - 0.00002)) / grid_res)
+    let bminx = refpt.x - kx * grid_res
+    let bminy = refpt.y - ky * grid_res
+    let bmaxx = smaxx + 0.00002
+    let bmaxy = smaxy + 0.00002
+    let pixel = 0.4728465
+    let minx = bminx - pixel
+    let miny = bminy - pixel
+    let maxx = bmaxx + pixel
+    let maxy = bmaxy + pixel
+    let raw_w = std.f64.ceil((maxx - minx) / pixel).to_u64()
+    let raw_h = std.f64.ceil((maxy - miny) / pixel).to_u64()
+    let os = 6
+    let block_w = (raw_w + os - 1 - 2) / os
+    let block_h = (raw_h + os - 1 - 2) / os
+    let w = block_w * os + 2
+    let h = block_h * os + 2
+    let g = rasterize(support, minx, miny, pixel, w, h)
+    let trim_mask = rasterize(trimming, minx, miny, pixel, w, h)
+    let dilated = dilate_trimming(trim_mask, w, h)
+    seed_fill_block(mut g, w, h, dilated, block_w, block_h, os)
+    let simplified = contours_simplified(g, w, h, minx, miny, pixel, off, fill_holes)
+    if simplified.len() == 0 {
+        return []
+    }
+    let islands = diff_polys(simplified, trimming)
+    // Group rings into islands (positive outer ring + its negative hole rings)
+    // and keep islands that overlap the support polygons, matching
+    // SupportGridPattern::extract_support's island_samples test.
+    let out: Vec<Vec<orca.core.Point>> = []
+    for oi in 0..islands.len() {
+        let outer = islands[oi]
+        if ring_area(outer.clone()) <= 0.0 {
+            continue
+        }
+        let one: Vec<Vec<orca.core.Point>> = []
+        one.push(outer.clone())
+        if intersect_polys(one, support).len() == 0 {
+            continue
+        }
+        out.push(outer.clone())
+        for hi in 0..islands.len() {
+            let hole = islands[hi]
+            if ring_area(hole.clone()) >= 0.0 {
+                continue
+            }
+            if hole.len() > 0u64 && point_in_ring(hole[0], outer.clone()) {
+                out.push(hole.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rectilinear fill length (FillRectilinear / FillSupportBase)
+// ---------------------------------------------------------------------------
+
+fn line_intervals(rings: Vec<Vec<orca.core.Point>>, x: f64) -> Vec<(f64, f64)> {
+    let ys: Vec<f64> = []
+    for r in rings {
+        let n = r.len()
+        if n < 3 {
+            continue
+        }
+        for i in 0..n {
+            let a = r[i]
+            let b = r[(i + 1) % n]
+            if (a.x <= x && b.x > x) || (b.x <= x && a.x > x) {
+                let t = (x - a.x) / (b.x - a.x)
+                ys.push(a.y + t * (b.y - a.y))
+            }
+        }
+    }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<(f64, f64)> = []
+    let k: u64 = 0
+    while k + 1 < ys.len() {
+        if ys[k + 1] - ys[k] > 1e-9 {
+            out.push((ys[k], ys[k + 1]))
+        }
+        k += 2
+    }
+    out
+}
+
+fn ring_param(r: Vec<orca.core.Point>, p: orca.core.Point) -> (f64, f64) {
+    // Returns (arc length position of closest point, distance).
+    let n = r.len()
+    let total = ring_length(r)
+    let best_s = 0.0
+    let best_d = 1e300
+    let acc = 0.0
+    for i in 0..n {
+        let a = r[i]
+        let b = r[(i + 1) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = dx * dx + dy * dy
+        let t = if l2 < 1e-18 { 0.0 } else { std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0) }
+        let qx = a.x + t * dx
+        let qy = a.y + t * dy
+        let d = std.f64.sqrt((p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy))
+        if d < best_d {
+            best_d = d
+            best_s = acc + t * std.f64.sqrt(l2)
+        }
+        acc += std.f64.sqrt(l2)
+    }
+    (best_s, best_d)
+}
+
+fn boundary_path_len(rings: Vec<Vec<orca.core.Point>>, p: orca.core.Point, q: orca.core.Point) -> f64 {
+    let best = 1e300
+    for r in rings {
+        let n = r.len()
+        if n < 3 {
+            continue
+        }
+        let (sp, dp) = ring_param(r.clone(), p)
+        let (sq, dq) = ring_param(r.clone(), q)
+        if dp < 1e-5 && dq < 1e-5 {
+            let total = ring_length(r)
+            let d = std.f64.abs(sp - sq)
+            let cand = std.f64.min(d, total - d)
+            if cand < best {
+                best = cand
+            }
+        }
+    }
+    if best < 1e299 {
+        return best
+    }
+    std.f64.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y))
+}
+
+fn rot_pt(p: orca.core.Point, angle: f64) -> orca.core.Point {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    pt(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+
+fn fill_dist(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+fn fill_group_rings(rings: Vec<Vec<orca.core.Point>>) -> Vec<Vec<Vec<orca.core.Point>>> {
+    let out: Vec<Vec<Vec<orca.core.Point>>> = []
+    for r in rings.clone() {
+        if r.len() < 3u64 { continue }
+        if ring_area(r.clone()) > 0.0 {
+            let g: Vec<Vec<orca.core.Point>> = []
+            g.push(r.clone())
+            out.push(g)
+        }
+    }
+    for r in rings {
+        if r.len() < 3u64 { continue }
+        if ring_area(r.clone()) < 0.0 {
+            let p = r[0]
+            for k in 0..out.len() {
+                if point_in_ring(p, out[k][0].clone()) {
+                    out[k].push(r.clone())
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fill_ring_param(ring: Vec<orca.core.Point>, p: orca.core.Point) -> (f64, orca.core.Point) {
+    let n = ring.len()
+    let best_d = 1.0e30
+    let best_s = 0.0
+    let best_q = p
+    let acc = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0 { ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2 } else { 0.0 }
+        let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        let qx = a.x + tc * dx
+        let qy = a.y + tc * dy
+        let d = (p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy)
+        if d < best_d {
+            best_d = d
+            best_s = acc + tc * std.f64.sqrt(l2)
+            best_q = orca.core.Point.new(qx, qy)
+        }
+        acc += std.f64.sqrt(l2)
+    }
+    (best_s, best_q)
+}
+
+fn fill_find_ring(rings: Vec<Vec<orca.core.Point>>, p: orca.core.Point) -> u64 {
+    let best = 0u64
+    let best_d = 1.0e30
+    for i in 0..rings.len() {
+        let (_, q) = fill_ring_param(rings[i].clone(), p)
+        let dx = p.x - q.x
+        let dy = p.y - q.y
+        let d = dx * dx + dy * dy
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best
+}
+
+fn fill_ring_arc_forward(ring: Vec<orca.core.Point>, s_start: f64, s_end: f64, q_start: orca.core.Point) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    out.push(q_start)
+    let wraps = s_end < s_start - 1.0e-12
+    if !wraps {
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = fill_dist(a, b)
+            let seg_start = acc
+            let seg_end = acc + d
+            if seg_end > s_start && seg_start < s_end {
+                if seg_end <= s_end {
+                    out.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s_end - seg_start) / d } else { 0.0 }
+                    out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc = seg_end
+        }
+    } else {
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = fill_dist(a, b)
+            let seg_end = acc + d
+            if seg_end > s_start {
+                out.push(b.clone())
+            }
+            acc = seg_end
+        }
+        let acc2 = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = fill_dist(a, b)
+            let seg_start = acc2
+            let seg_end = acc2 + d
+            if seg_start < s_end {
+                if seg_end <= s_end {
+                    out.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s_end - seg_start) / d } else { 0.0 }
+                    out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc2 = seg_end
+        }
+    }
+    out
+}
+
+fn fill_ring_arc_legacy(ring: Vec<orca.core.Point>, p_from: orca.core.Point, p_to: orca.core.Point) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    if n < 3u64 { return out }
+    let total = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        total += fill_dist(a, b)
+    }
+    let (s0, q0) = fill_ring_param(ring.clone(), p_from)
+    let (s1, q1) = fill_ring_param(ring.clone(), p_to)
+    let mut_fwd = s1 - s0
+    if mut_fwd < 0.0 { mut_fwd += total }
+    let mut_bwd = total - mut_fwd
+    if mut_fwd <= mut_bwd {
+        out.push(q0)
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = fill_dist(a, b)
+            let seg_start = acc
+            let seg_end = acc + d
+            if seg_end > s0 && seg_start < s1 {
+                if seg_end <= s1 {
+                    out.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s1 - seg_start) / d } else { 0.0 }
+                    out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc = seg_end
+        }
+    } else {
+        let tmp: Vec<orca.core.Point> = []
+        tmp.push(q1)
+        let acc = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            let d = fill_dist(a, b)
+            let seg_start = acc
+            let seg_end = acc + d
+            if seg_end > s1 && seg_start < s0 {
+                if seg_end <= s0 {
+                    tmp.push(b.clone())
+                } else {
+                    let t = if d > 0.0 { (s0 - seg_start) / d } else { 0.0 }
+                    tmp.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+                }
+            }
+            acc = seg_end
+        }
+        let j = tmp.len()
+        while j > 0u64 {
+            out.push(tmp[j - 1u64].clone())
+            j = j - 1u64
+        }
+    }
+    out
+}
+
+fn fill_ring_arc(ring: Vec<orca.core.Point>, p_from: orca.core.Point, p_to: orca.core.Point) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    if n < 3u64 { return out }
+    let total = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        total += fill_dist(a, b)
+    }
+    let (s0, q0) = fill_ring_param(ring.clone(), p_from)
+    let (s1, q1) = fill_ring_param(ring.clone(), p_to)
+    let mut_fwd = s1 - s0
+    if mut_fwd < 0.0 { mut_fwd += total }
+    let mut_bwd = total - mut_fwd
+    if mut_fwd <= mut_bwd {
+        fill_ring_arc_forward(ring, s0, s1, q0)
+    } else {
+        let tmp = fill_ring_arc_forward(ring, s1, s0, q1)
+        let j = tmp.len()
+        while j > 0u64 {
+            out.push(tmp[j - 1u64].clone())
+            j = j - 1u64
+        }
+        out
+    }
+}
+
+fn fill_trim_arc_start(arc: Vec<orca.core.Point>, dist: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = arc.len()
+    if n < 2u64 { return arc.clone() }
+    let rem = dist
+    let i = 0u64
+    while i + 1 < n {
+        let a = arc[i]
+        let b = arc[i + 1u64]
+        let d = fill_dist(a, b)
+        if rem <= 0.0 {
+            out.push(a.clone())
+            for j in i + 1u64..n { out.push(arc[j].clone()) }
+            return out
+        }
+        if d > rem {
+            let t = rem / d
+            out.push(orca.core.Point.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            for j in i + 1u64..n { out.push(arc[j].clone()) }
+            return out
+        }
+        rem -= d
+        i += 1u64
+    }
+    out
+}
+
+fn fill_trim_arc_end(arc: Vec<orca.core.Point>, dist: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = arc.len()
+    if n < 2u64 { return arc.clone() }
+    let rem = dist
+    let i = n - 1u64
+    while i > 0u64 {
+        let a = arc[i - 1u64]
+        let b = arc[i]
+        let d = fill_dist(a, b)
+        if rem <= 0.0 {
+            for j in 0..i + 1u64 { out.push(arc[j].clone()) }
+            return out
+        }
+        if d > rem {
+            let t = rem / d
+            for j in 0..i { out.push(arc[j].clone()) }
+            out.push(orca.core.Point.new(b.x + (a.x - b.x) * t, b.y + (a.y - b.y) * t))
+            return out
+        }
+        rem -= d
+        i -= 1u64
+    }
+    out
+}
+
+fn fill_arc_cost(arc: Vec<orca.core.Point>, p0: orca.core.Point, p1: orca.core.Point) -> f64 {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let l = std.f64.sqrt(dx * dx + dy * dy)
+    if l < 1.0e-12 { return 0.0 }
+    let dmax = 0.0
+    for q in arc {
+        let d = std.f64.abs((q.x - p0.x) * dy - (q.y - p0.y) * dx) / l
+        if d > dmax { dmax = d }
+    }
+    dmax
+}
+
+fn fill_append_arc(mut pts: Vec<orca.core.Point>, rings: Vec<Vec<orca.core.Point>>, p_from: orca.core.Point, p_to: orca.core.Point, wrap_fix: bool) -> () {
+    if rings.len() == 0u64 { return }
+    let ri = fill_find_ring(rings.clone(), p_from)
+    let ri2 = fill_find_ring(rings.clone(), p_to)
+    if ri != ri2 { return }
+    let arc = if wrap_fix { fill_ring_arc(rings[ri].clone(), p_from, p_to) } else { fill_ring_arc_legacy(rings[ri].clone(), p_from, p_to) }
+    for k in 0..arc.len() {
+        let q = arc[k]
+        let n = pts.len()
+        if n > 0u64 {
+            let last = pts[n - 1u64]
+            let dx = q.x - last.x
+            let dy = q.y - last.y
+            if dx * dx + dy * dy < 1.0e-12 { continue }
+        }
+        pts.push(q)
+    }
+}
+
+/// Extrusion length of a rectilinear fill of `surface` (list of rings).
+/// mode 0 = FillRectilinear (base / first layer): lines clipped to
+/// offset(surface, -0.5*spacing), connected along that boundary, first/last
+/// line ends extended to offset(surface, -0.05*spacing).
+/// mode 1 = FillSupportBase (interface): lines clipped to offset(surface,
+/// -0.5*spacing), connected along the boundary including the two end caps.
+pub fn fill_length(surface: Vec<Vec<orca.core.Point>>, spacing: f64, density: f64, angle: f64, refpt: orca.core.Point, mode: u64) -> f64 {
+    if surface.len() == 0 || density <= 0.0 {
+        return 0.0
+    }
+    let mut_surface: Vec<Vec<orca.core.Point>> = []
+    for r in surface.clone() {
+        if ring_length(r.clone()) <= 100000.0 {
+            mut_surface.push(r.clone())
+        }
+    }
+    let surface = mut_surface
+    if surface.len() == 0 {
+        return 0.0
+    }
+    let exps = fill_group_rings(surface)
+    let line_spacing = spacing / density
+    let rot_angle = -(angle + PI * 0.5)
+    let ref_r = rot_pt(refpt, rot_angle)
+    let total = 0.0
+    for ex in exps {
+        let rot_rings: Vec<Vec<orca.core.Point>> = []
+        for r in ex.clone() {
+            let rr: Vec<orca.core.Point> = []
+            for q in r.clone() { rr.push(rot_pt(q, rot_angle)) }
+            rot_rings.push(rr)
+        }
+        let (sminx, sminy, smaxx, smaxy) = polys_bbox(rot_rings.clone())
+        let inner_rings = offset_polys(rot_rings.clone(), -0.5 * spacing, .Miter, 3.0)
+        if inner_rings.len() == 0 {
+            continue
+        }
+        let outer_rings = offset_polys(rot_rings.clone(), -0.05 * spacing, .Miter, 3.0)
+        let inner_exps = fill_group_rings(inner_rings.clone())
+        let outer_exps = fill_group_rings(outer_rings.clone())
+        let alx = ref_r.x + std.f64.floor((sminx - ref_r.x) / line_spacing) * line_spacing
+        let bx0 = std.f64.min(sminx, alx)
+        let x_min = sminx + spacing + 1.0e-9
+        let x_max = smaxx - spacing - 1.0e-9
+        for inner in inner_exps {
+            let xs: Vec<f64> = []
+            let line_ivs: Vec<Vec<(f64, f64)>> = []
+            let x = bx0
+            let guard = 0u64
+            while x <= smaxx + 1.0e-9 && guard < 200000u64 {
+                guard += 1u64
+                if x >= x_min && x <= x_max {
+                    let ivs = line_intervals(inner.clone(), x)
+                    if ivs.len() > 0u64 {
+                        xs.push(x)
+                        line_ivs.push(ivs)
+                    }
+                }
+                x += line_spacing
+            }
+            let nl = xs.len()
+            if nl == 0u64 { continue }
+            let mut_max_iv = 0u64
+            for k in 0..nl {
+                if line_ivs[k].len() > mut_max_iv { mut_max_iv = line_ivs[k].len() }
+            }
+            let mut_prev_end = orca.core.Point.new(0.0, 0.0)
+            let mut_has_prev = false
+            for j in 0..mut_max_iv {
+                let seg_x: Vec<f64> = []
+                let seg_y0: Vec<f64> = []
+                let seg_y1: Vec<f64> = []
+                for k in 0..nl {
+                    if line_ivs[k].len() > j {
+                        let iv = line_ivs[k][j]
+                        seg_x.push(xs[k])
+                        seg_y0.push(iv.0)
+                        seg_y1.push(iv.1)
+                    }
+                }
+                let ns = seg_x.len()
+                if ns == 0u64 { continue }
+                let pts: Vec<orca.core.Point> = []
+                let mut_flip = false
+                if mode == 1 && ns > 0u64 {
+                    let p0 = orca.core.Point.new(seg_x[0], seg_y0[0])
+                    let p1 = orca.core.Point.new(seg_x[0], seg_y1[0])
+                    let r0 = fill_find_ring(inner_rings.clone(), p0)
+                    let r1 = fill_find_ring(inner_rings.clone(), p1)
+                    if r0 == r1 {
+                        let arc = fill_ring_arc(inner_rings[r0].clone(), p0, p1)
+                        if fill_arc_cost(arc.clone(), p0, p1) <= 0.65 {
+                            let trimmed = fill_trim_arc_start(arc, 0.5 * spacing)
+                            for q in trimmed { pts.push(q) }
+                            mut_flip = true
+                        }
+                    }
+                }
+                if mut_has_prev {
+                    let p_start = if mut_flip { orca.core.Point.new(seg_x[0], seg_y1[0]) } else { orca.core.Point.new(seg_x[0], seg_y0[0]) }
+                    fill_append_arc(mut pts, inner_rings.clone(), mut_prev_end, p_start, mode == 1)
+                }
+                for k in 0..ns {
+                    let xk = seg_x[k]
+                    let ya = seg_y0[k]
+                    let yb = seg_y1[k]
+                    let even = (k & 1u64) == 0u64
+                    let fwd = if mut_flip { !even } else { even }
+                    let p0 = if fwd { orca.core.Point.new(xk, ya) } else { orca.core.Point.new(xk, yb) }
+                    let p1 = if fwd { orca.core.Point.new(xk, yb) } else { orca.core.Point.new(xk, ya) }
+                    if k > 0u64 {
+                        fill_append_arc(mut pts, inner_rings.clone(), pts[pts.len() - 1u64], p0, mode == 1)
+                    }
+                    let n = pts.len()
+                    if n == 0u64 {
+                        pts.push(p0)
+                    } else {
+                        let last = pts[n - 1u64]
+                        let dx = p0.x - last.x
+                        let dy = p0.y - last.y
+                        if dx * dx + dy * dy > 1.0e-12 { pts.push(p0) }
+                    }
+                    pts.push(p1)
+                }
+                if mode == 1 && ns > 0u64 && pts.len() >= 2u64 {
+                    let last = ns - 1u64
+                    let even = (last & 1u64) == 0u64
+                    let fwd = if mut_flip { !even } else { even }
+                    let p_end = if fwd { orca.core.Point.new(seg_x[last], seg_y1[last]) } else { orca.core.Point.new(seg_x[last], seg_y0[last]) }
+                    let p_other = if fwd { orca.core.Point.new(seg_x[last], seg_y0[last]) } else { orca.core.Point.new(seg_x[last], seg_y1[last]) }
+                    let r0 = fill_find_ring(inner_rings.clone(), p_end)
+                    let r1 = fill_find_ring(inner_rings.clone(), p_other)
+                    if r0 == r1 {
+                        let arc = fill_ring_arc(inner_rings[r0].clone(), p_end, p_other)
+                        if fill_arc_cost(arc.clone(), p_end, p_other) <= 0.65 {
+                            let trimmed = fill_trim_arc_end(arc, 0.5 * spacing)
+                            for q in trimmed {
+                                let n = pts.len()
+                                if n > 0u64 {
+                                    let lp = pts[n - 1u64]
+                                    let dx = q.x - lp.x
+                                    let dy = q.y - lp.y
+                                    if dx * dx + dy * dy < 1.0e-12 { continue }
+                                }
+                                pts.push(q)
+                            }
+                        }
+                    }
+                }
+                if mode == 0 && outer_exps.len() > 0u64 && pts.len() >= 2u64 {
+                    let outer = outer_exps[0].clone()
+                    let p_first = pts[0]
+                    let rf = fill_find_ring(inner_rings.clone(), p_first)
+                    if ring_area(inner_rings[rf].clone()) > 0.0 {
+                        let ivf = line_intervals(outer.clone(), p_first.x)
+                        for iv in ivf {
+                            if p_first.y >= iv.0 - 1.0e-6 && p_first.y <= iv.1 + 1.0e-6 {
+                                if (p_first.y - seg_y0[0]).abs() <= (p_first.y - seg_y1[0]).abs() {
+                                    pts[0] = orca.core.Point.new(p_first.x, iv.0)
+                                } else {
+                                    pts[0] = orca.core.Point.new(p_first.x, iv.1)
+                                }
+                                break
+                            }
+                        }
+                    }
+                    let p_last = pts[pts.len() - 1u64]
+                    let rl = fill_find_ring(inner_rings.clone(), p_last)
+                    if ring_area(inner_rings[rl].clone()) > 0.0 {
+                        let last_k = ns - 1u64
+                        let ivl = line_intervals(outer.clone(), p_last.x)
+                        for iv in ivl {
+                            if p_last.y >= iv.0 - 1.0e-6 && p_last.y <= iv.1 + 1.0e-6 {
+                                if (p_last.y - seg_y0[last_k]).abs() <= (p_last.y - seg_y1[last_k]).abs() {
+                                    pts[pts.len() - 1u64] = orca.core.Point.new(p_last.x, iv.0)
+                                } else {
+                                    pts[pts.len() - 1u64] = orca.core.Point.new(p_last.x, iv.1)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                for k in 1..pts.len() {
+                    total += fill_dist(pts[k - 1u64], pts[k])
+                }
+                mut_prev_end = pts[pts.len() - 1u64]
+                mut_has_prev = true
+            }
+        }
+    }
+    total
+}
+
+/// Sheath perimeter length of closing_ex(polygons, eps, eps + 0.5*width)
+/// with clip_length = spacing*0.15 per contour.
+fn sheath_length(polygons: Vec<Vec<orca.core.Point>>, width: f64, spacing: f64) -> f64 {
+    let sheath = offset_polys(polygons, -0.5 * width, .Miter, 3.0)
+    let clip = spacing * 0.15
+    let total = 0.0
+    for r in sheath {
+        let per = ring_length(r.clone())
+        if per > 100000.0 {
+            continue
+        }
+        let l = per - clip
+        if l > 0.0 {
+            total += l
+        }
+    }
+    total
+}
+
+/// Length of a base / first-layer fill with sheath.
+fn sheath_fill_length(polygons: Vec<Vec<orca.core.Point>>, filler_spacing: f64, density: f64, angle: f64, refpt: orca.core.Point, flow_width: f64, flow_spacing: f64) -> f64 {
+    if polygons.len() == 0 {
+        return 0.0
+    }
+    let mut_polys: Vec<Vec<orca.core.Point>> = []
+    for r in polygons.clone() {
+        let per = ring_length(r.clone())
+        if per <= 100000.0 {
+            mut_polys.push(r.clone())
+        }
+    }
+    let polygons = mut_polys
+    if polygons.len() == 0 {
+        return 0.0
+    }
+    let sheath_poly = offset_polys(polygons.clone(), -0.5 * flow_width, .Miter, 3.0)
+    let fill_surface = offset_polys(sheath_poly, -0.4 * flow_spacing, .Miter, 3.0)
+    let total = sheath_length(polygons, flow_width, flow_spacing)
+    total += fill_length(fill_surface, filler_spacing, density, angle, refpt, 0)
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Normal support pipeline
+// ---------------------------------------------------------------------------
+
+fn merge_layer(dst: SupportLayer, src: SupportLayer) -> SupportLayer {
+    let p = union2(dst.polygons.clone(), src.polygons.clone())
+    let c = union2(dst.contact_polygons.clone(), src.contact_polygons.clone())
+    let o = union2(dst.overhang_polygons.clone(), src.overhang_polygons.clone())
+    let itf = union2(dst.interface_polygons.clone(), src.interface_polygons.clone())
+    SupportLayer {
+        print_z: dst.print_z
+        height: dst.height
+        bottom_z: dst.bottom_z
+        kind: dst.kind
+        polygons: p
+        interface_polygons: itf
+        contact_polygons: c
+        overhang_polygons: o
+        interface_id: dst.interface_id
+        idx_object_layer_above: dst.idx_object_layer_above
+    }
+}
+
+fn fill_contact_layer(contact: Vec<Vec<orca.core.Point>>, overhang: Vec<Vec<orca.core.Point>>, lower: Vec<Vec<orca.core.Point>>, layer_id: u64, p: SupportParams, refpt: orca.core.Point) -> (Vec<Vec<orca.core.Point>>, Vec<Vec<orca.core.Point>>) {
+    let support_flow = p.support_flow()
+    let spacing = support_flow.spacing()
+    let expansion_to_slice = spacing * 0.5 + 0.000005
+    let expansion_to_propagate = -0.000003
+    let closing_radius = 2.0
+    let smoothing = spacing
+    if is_snug(p) {
+        let cp = smooth_outward(closing_polys(contact, closing_radius, .Square, 0.0), smoothing)
+        return (cp.clone(), cp)
+    }
+    // Grid style.
+    let contact_polygons = grid_extract(contact, lower, expansion_to_propagate, true, refpt)
+    let reduce_interfaces = layer_id > 0
+    if reduce_interfaces {
+        let opened = opening_polys(lower, 0.21, 0.462, .Square, 0.0)
+        let dense_interface = diff_polys(overhang, opened)
+        if dense_interface.len() > 0 {
+            let dense = diff_polys(expand_miter(dense_interface, 0.042), lower)
+            let dense_trimmed = intersect_polys(dense, contact_polygons)
+            let polys = grid_extract(dense_trimmed, lower, expansion_to_slice, false, refpt)
+            return (contact_polygons, polys)
+        }
+        return (contact_polygons, [])
+    }
+    let polys = grid_extract(contact, lower, expansion_to_slice, true, refpt)
+    (contact_polygons, polys)
+}
+
+fn extract_support_style(support: Vec<Vec<orca.core.Point>>, trimming: Vec<Vec<orca.core.Point>>, off: f64, fill_holes: bool, p: SupportParams, refpt: orca.core.Point) -> Vec<Vec<orca.core.Point>> {
+    if support.len() == 0 {
+        return []
+    }
+    if is_snug(p) {
+        return smooth_outward(closing_polys(support, 2.0, .Square, 0.0), p.support_flow().spacing())
+    }
+    grid_extract(support, trimming, off, fill_holes, refpt)
+}
+
+/// trim_support_layers_by_object: trim support layer polygons by the object
+/// layers overlapping them (plus gap_extra_above/below), with gap_xy for
+/// overlapping layers and no_overlap_xy_gap (0.2) otherwise.
+fn trim_support_layers_by_object(support_layers: Vec<SupportLayer>, object_layers: Vec<Vec<Vec<orca.core.Point>>>, gap_extra_above: f64, gap_extra_below: f64, gap_xy: f64) -> Vec<SupportLayer> {
+    let out: Vec<SupportLayer> = []
+    let n = object_layers.len()
+    for si in 0..support_layers.len() {
+        let layer = support_layers[si].clone()
+        if layer.polygons.len() == 0 || layer.print_z < 1e-9 {
+            out.push(layer)
+            continue
+        }
+        let z_threshold = (layer.print_z - layer.height) - gap_extra_below + 1e-9
+        let trimming: Vec<Vec<orca.core.Point>> = []
+        for k in 0..n {
+            let obj_print_z = 0.2 + k.to_f64() * 0.2
+            let obj_bottom_z = k.to_f64() * 0.2
+            if obj_print_z < z_threshold {
+                continue
+            }
+            if obj_bottom_z > layer.print_z + gap_extra_above - 1e-9 {
+                break
+            }
+            let is_overlap = std.f64.abs(layer.print_z - obj_print_z) < 1e-9 || (layer.print_z < obj_print_z && layer.print_z > obj_print_z - 0.2) || (layer.print_z > obj_print_z && layer.bottom_z < obj_print_z - 1e-9)
+            let trim_source = if layer.kind == KIND_TOP_CONTACT && k > 0u64 && k >= layer.idx_object_layer_above && obj_bottom_z > layer.print_z + 1e-9 {
+                intersect_polys(object_layers[k].clone(), object_layers[k - 1u64].clone())
+            } else {
+                object_layers[k].clone()
+            }
+            let off = if is_overlap { gap_xy } else { 0.2 }
+            let grown = offset_polys(trim_source, off, .Square, 0.0)
+            for r in grown {
+                trimming.push(r.clone())
+            }
+        }
+        let mut_layer = layer.clone()
+        if trimming.len() > 0 {
+            mut_layer.polygons = diff_polys(layer.polygons.clone(), union_polys(trimming))
+        }
+        out.push(mut_layer)
+    }
+    out
+}
+
+/// Generate normal (snug / grid) support layers and toolpath length/volume.
+pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -> SupportResult {
+    let n = layers.len()
+    let empty: Vec<Vec<orca.core.Point>> = []
+    // Object bbox center (fill pattern reference point).
+    let (ominx, ominy, omaxx, omaxy) = polys_bbox(flatten_polys(layers.clone()))
+    let refpt = pt(0.5 * (ominx + omaxx), 0.5 * (ominy + omaxy))
+    let overhangs = detect_overhangs_all(layers.clone(), p)
+    let support_flow = p.support_flow()
+    let spacing = support_flow.spacing()
+    let expansion_to_slice = spacing * 0.5 + 0.000005
+    let expansion_to_propagate = -0.000003
+    let gap_xy = p.gap_xy()
+    let gap_xy_first = p.gap_xy_first_layer()
+    let support_layer_height_min = p.support_layer_height_min()
+    let first_layer_height = p.first_layer_height
+
+    // 1) Top contacts.
+    let top_contacts: Vec<SupportLayer> = []
+    for layer_id in 1..n {
+        let ov = overhangs[layer_id]
+        if ov.len() == 0 {
+            continue
+        }
+        let lower = layers[layer_id - 1]
+        let contact = detect_contacts(ov.clone(), lower.clone(), layer_id, p)
+        if contact.len() == 0 {
+            continue
+        }
+        let print_z = layer_id.to_f64() * 0.2 - 0.15
+        let bottom_z = print_z
+        let height = 0.0
+        if print_z < first_layer_height - 1e-9 {
+            continue
+        }
+        if print_z < first_layer_height + support_layer_height_min - 1e-9 {
+            print_z = first_layer_height
+            bottom_z = 0.0
+            height = first_layer_height
+        }
+        let (contact_polygons, polygons) = fill_contact_layer(contact, ov.clone(), lower, layer_id, p, refpt)
+        let l = mk_layer(print_z, height, bottom_z, KIND_TOP_CONTACT)
+        l.polygons = polygons
+        l.contact_polygons = contact_polygons
+        l.overhang_polygons = ov.clone()
+        l.idx_object_layer_above = layer_id
+        top_contacts.push(l)
+    }
+    // 2) merge_contact_layers.
+    top_contacts.sort_by { a, b => if a.print_z < b.print_z { .Less } else if a.print_z > b.print_z { .Greater } else { .Equal } }
+    let merged: Vec<SupportLayer> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < top_contacts.len() && top_contacts[j].print_z < first_layer_height + support_layer_height_min - 1e-9 {
+        j += 1
+    }
+    if j > 0 {
+        let dst = top_contacts[0].clone()
+        for u in 1..j {
+            dst = merge_layer(dst, top_contacts[u].clone())
+        }
+        dst.print_z = first_layer_height
+        dst.height = first_layer_height
+        dst.bottom_z = 0.0
+        merged.push(dst)
+    }
+    i = j
+    while i < top_contacts.len() {
+        let dst = top_contacts[i].clone()
+        let jj = i + 1
+        let zmax = top_contacts[i].print_z + support_layer_height_min + 1e-9
+        while jj < top_contacts.len() && top_contacts[jj].print_z < zmax {
+            dst = merge_layer(dst, top_contacts[jj].clone())
+            jj += 1
+        }
+        merged.push(dst)
+        i = jj
+    }
+    let top_contacts = trim_support_layers_by_object(merged, layers.clone(), p.support_top_z_distance, p.support_bottom_z_distance, gap_xy)
+
+    // 3) layer_support_areas projection.
+    let layer_support_areas: Vec<Vec<Vec<orca.core.Point>>> = []
+    for i in 0..n {
+        layer_support_areas.push(empty.clone())
+    }
+    let overhangs_projection: Vec<Vec<orca.core.Point>> = []
+    let contact_idx = top_contacts.len().to_i64() - 1
+    let layer_id = n.to_i64() - 2
+    while layer_id >= 0 {
+        let li = layer_id.to_u64()
+        let layer_print_z = 0.2 + li.to_f64() * 0.2
+        let polygons_new: Vec<Vec<orca.core.Point>> = []
+        while contact_idx >= 0 && top_contacts[contact_idx.to_u64()].print_z > layer_print_z - 1e-9 {
+            let tc = top_contacts[contact_idx.to_u64()]
+            polygons_new = union2(polygons_new, tc.contact_polygons.clone())
+            polygons_new = union2(polygons_new, expand_miter(tc.overhang_polygons.clone(), 0.0001))
+            contact_idx -= 1
+        }
+        if polygons_new.len() > 0 {
+            overhangs_projection = union2(overhangs_projection, polygons_new)
+        }
+        if overhangs_projection.len() == 0 {
+            layer_id -= 1
+            continue
+        }
+        let raw = union_polys(overhangs_projection.clone())
+        let trimming = offset_polys(layers[li].clone(), 0.0001, .Miter, 3.0)
+        let proj = diff_polys(raw, trimming)
+        layer_support_areas[li] = extract_support_style(proj.clone(), trimming.clone(), expansion_to_slice, true, p, refpt)
+        overhangs_projection = extract_support_style(proj, trimming, expansion_to_propagate, true, p, refpt)
+        layer_id -= 1
+    }
+
+    // 4) raft_and_intermediate_support_layers (no bottom contacts, no raft).
+    let intermediate: Vec<SupportLayer> = []
+    let extremes: Vec<u64> = []
+    for i in 0..top_contacts.len() {
+        extremes.push(i)
+    }
+    extremes.sort_by { a, b => if top_contacts[a].bottom_z < top_contacts[b].bottom_z { .Less } else if top_contacts[a].bottom_z > top_contacts[b].bottom_z { .Greater } else { .Equal } }
+    let idx_first: u64 = 0
+    if extremes.len() > 0 && std.f64.abs(top_contacts[extremes[0]].bottom_z - 0.0) < 1e-9 {
+        idx_first = 1
+    }
+    let max_step = p.max_layer_height
+    let idx = idx_first
+    while idx < extremes.len() {
+        let e2i = extremes[idx]
+        let extr2 = top_contacts[e2i].clone()
+        let extr2z = extr2.bottom_z
+        if std.f64.abs(extr2z - first_layer_height) < 1e-9 {
+            if intermediate.len() == 0 || intermediate[intermediate.len() - 1].print_z < first_layer_height {
+                let l = mk_layer(first_layer_height, first_layer_height, 0.0, KIND_BASE)
+                l.kind = KIND_BASE
+                intermediate.push(l)
+            }
+            idx += 1
+            continue
+        }
+        let has_extr1 = idx > idx_first
+        let extr1z = if has_extr1 { top_contacts[extremes[idx - 1]].bottom_z } else { 0.0 }
+        if std.f64.abs(extr1z) < 1e-9 {
+            let l = mk_layer(first_layer_height, first_layer_height, 0.0, KIND_BASE)
+            l.kind = KIND_BASE
+            intermediate.push(l)
+            extr1z = first_layer_height
+        }
+        let dist = extr2z - extr1z
+        if dist == 0.0 {
+            idx += 1
+            continue
+        }
+        let n_extra = std.f64.ceil((dist - 1e-9) / max_step).to_u64()
+        let step = dist / n_extra.to_f64()
+        if has_extr1 && top_contacts[extremes[idx - 1]].kind == KIND_TOP_CONTACT && top_contacts[extremes[idx - 1]].print_z + support_layer_height_min > top_contacts[extremes[idx - 1]].bottom_z + step {
+            let e1 = top_contacts[extremes[idx - 1]].clone()
+            let l = mk_layer(e1.print_z, e1.height, e1.bottom_z, KIND_BASE)
+            l.kind = KIND_BASE
+            intermediate.push(l)
+            extr1z = e1.print_z
+            dist = extr2z - extr1z
+            n_extra = std.f64.ceil((dist - 1e-9) / max_step).to_u64()
+            if n_extra == 0 {
+                idx += 1
+                continue
+            }
+            step = dist / n_extra.to_f64()
+        }
+        let extr2_layer = extr2.clone()
+        if extr2.kind == KIND_TOP_CONTACT {
+            extr2_layer.height = step
+            extr2_layer.bottom_z = extr2_layer.print_z - step
+            extr2z = extr2_layer.bottom_z
+            top_contacts[e2i] = extr2_layer.clone()
+            n_extra -= 1
+            if n_extra == 0 {
+                idx += 1
+                continue
+            }
+        }
+        let extr2z_large = extr2z
+        for i in 0..n_extra {
+            let l = mk_layer(0.0, 0.0, 0.0, KIND_BASE)
+            l.kind = KIND_BASE
+            if i + 1 == n_extra {
+                l.bottom_z = if i == 0 { extr1z } else { intermediate[intermediate.len() - 1].print_z }
+                l.print_z = extr2z_large
+                l.height = l.print_z - l.bottom_z
+            } else {
+                l.height = step
+                l.bottom_z = extr1z + i.to_f64() * step
+                l.print_z = l.bottom_z + step
+            }
+            intermediate.push(l)
+        }
+        idx += 1
+    }
+
+    // 5) generate_base_layers.
+    let idx_top_above: i64 = -2
+    let idx_obj_above: i64 = -2
+    let ii = intermediate.len().to_i64() - 1
+    while ii >= 0 {
+        let iu = ii.to_u64()
+        let layer = intermediate[iu].clone()
+        // idx_lower_or_equal: last object layer with print_z <= layer.print_z + eps.
+        let idx_obj: i64 = -1
+        for k in 0..n {
+            if 0.2 + k.to_f64() * 0.2 <= layer.print_z + 1e-9 {
+                idx_obj = k.to_i64()
+            }
+        }
+        // Top contacts overlapping this intermediate layer.
+        let trimming: Vec<Vec<orca.core.Point>> = []
+        for k in 0..top_contacts.len() {
+            let tc = top_contacts[k]
+            if tc.bottom_z <= layer.print_z - 1e-9 {
+                if tc.print_z >= layer.bottom_z + 1e-9 {
+                    if layer.print_z <= tc.print_z + 1e-9 && layer.bottom_z >= tc.bottom_z - 1e-9 {
+                        trimming = union2(trimming, tc.polygons.clone())
+                    }
+                }
+            }
+        }
+        let polygons_new: Vec<Vec<orca.core.Point>> = []
+        if idx_obj < 0 {
+            polygons_new = layer_support_areas[0].clone()
+            let first_layer_z = 0.2
+            for k in 0..top_contacts.len() {
+                let tc = top_contacts[k]
+                if tc.print_z > first_layer_z + 1e-9 {
+                    break
+                }
+                polygons_new = union2(polygons_new, tc.polygons.clone())
+            }
+        } else {
+            polygons_new = layer_support_areas[idx_obj.to_u64()].clone()
+        }
+        if trimming.len() > 0 {
+            layer.polygons = diff_polys(polygons_new, trimming)
+        } else {
+            layer.polygons = polygons_new
+        }
+        layer.kind = KIND_BASE
+        intermediate[iu] = layer
+        ii -= 1
+    }
+
+    // 6) trim_support_layers_by_object on intermediate layers.
+    let intermediate = trim_support_layers_by_object(intermediate, layers.clone(), p.support_top_z_distance, p.support_bottom_z_distance, gap_xy)
+
+    // 7) generate_interface_layers.
+    let num_top_interface = if top_contacts.len() > 0 { p.num_top_interface_layers() - 1 } else { 0 }
+    let interface_flow = p.interface_flow()
+    let smoothing_distance = interface_flow.spacing() * 1.5
+    let minimum_island_radius_top = interface_flow.spacing() / p.top_interface_density()
+    let closing_distance = smoothing_distance
+    let interface_layers: Vec<SupportLayer> = []
+    let base_layers: Vec<SupportLayer> = []
+    for i in 0..intermediate.len() {
+        let layer = intermediate[i].clone()
+        let top_polys: Vec<Vec<orca.core.Point>> = []
+        if num_top_interface > 0 {
+            let top_idx = std.f64.min((intermediate.len() - 1).to_f64(), (i + num_top_interface - 1).to_f64()).to_u64()
+            let top_z = intermediate[top_idx].print_z
+            for k in 0..top_contacts.len() {
+                let tc = top_contacts[k]
+                if tc.print_z < layer.print_z - 1e-9 {
+                    continue
+                }
+                if tc.bottom_z - 1e-9 > top_z {
+                    break
+                }
+                if is_snug(p) {
+                    top_polys = union2(top_polys, tc.overhang_polygons.clone())
+                } else {
+                    top_polys = union2(top_polys, tc.polygons.clone())
+                }
+            }
+        }
+        if top_polys.len() > 0 {
+            let regularized = if is_snug(p) {
+                let grown = offset_polys(top_polys, closing_distance + minimum_island_radius_top, .Square, 0.0)
+                let shrunk = offset_polys(grown, -closing_distance, .Square, 0.0)
+                smooth_outward(shrunk, smoothing_distance)
+            } else {
+                union_polys(top_polys)
+            }
+            let inter = intersect_polys(regularized, layer.polygons.clone())
+            if inter.len() > 0 {
+                let il = mk_layer(layer.print_z, layer.height, layer.bottom_z, KIND_TOP_INTERFACE)
+                il.polygons = inter.clone()
+                il.interface_polygons = inter.clone()
+                interface_layers.push(il)
+                layer.polygons = diff_polys(layer.polygons, inter)
+            }
+        }
+        base_layers.push(layer.clone())
+        intermediate[i] = layer
+    }
+
+    // 8) generate_raft_base: inflate the first base layer by 2mm in 5 steps.
+    if base_layers.len() > 0 && base_layers[0].polygons.len() > 0 {
+        let raft = base_layers[0].polygons.clone()
+        let trimming = expand_sq(layers[0].clone(), gap_xy_first)
+        let inflate_factor = 2.0
+        let nsteps = std.f64.max(5.0, std.f64.ceil(inflate_factor / p.first_layer_flow().width)).to_u64()
+        let step = inflate_factor / nsteps.to_f64()
+        for i in 0..nsteps {
+            raft = diff_polys(expand_miter(raft, step), trimming.clone())
+        }
+        base_layers[0].polygons = raft
+    }
+    if base_layers.len() > 0 && base_layers[0].polygons.len() > 0 {
+        let ip: Vec<Vec<orca.core.Point>> = []
+        for k in 0..top_contacts.len() {
+            let tc = top_contacts[k]
+            if std.f64.abs(tc.print_z - base_layers[0].print_z) < 1e-9 {
+                for r in offset_polys(tc.polygons.clone(), 0.000001, .Square, 0.0) { ip.push(r.clone()) }
+            }
+        }
+        for k in 0..interface_layers.len() {
+            let il = interface_layers[k]
+            if std.f64.abs(il.print_z - base_layers[0].print_z) < 1e-9 {
+                for r in offset_polys(il.polygons.clone(), 0.000001, .Square, 0.0) { ip.push(r.clone()) }
+            }
+        }
+        if ip.len() > 0 {
+            let ipu = union_polys(ip.clone())
+            let fl = diff_polys(base_layers[0].polygons.clone(), ipu)
+            let kept: Vec<Vec<orca.core.Point>> = []
+            for r in fl {
+                if std.f64.abs(ring_area(r.clone())) >= 4.0 {
+                    kept.push(r.clone())
+                }
+            }
+            base_layers[0].polygons = kept
+        }
+    }
+
+    // 9) generate_support_layers: combine, sort, group by print_z and kind.
+    let all: Vec<SupportLayer> = []
+    for l in base_layers {
+        all.push(l.clone())
+    }
+    for l in interface_layers {
+        all.push(l.clone())
+    }
+    for l in top_contacts {
+        all.push(l.clone())
+    }
+    all.sort_by { a, b => if a.print_z < b.print_z { .Less } else if a.print_z > b.print_z { .Greater } else if a.kind < b.kind { .Less } else if a.kind > b.kind { .Greater } else if a.height > b.height { .Less } else if a.height < b.height { .Greater } else { .Equal } }
+    let groups: Vec<SupportLayer> = []
+    let gi: u64 = 0
+    while gi < all.len() {
+        let g = all[gi].clone()
+        let gj = gi + 1
+        while gj < all.len() && std.f64.abs(all[gj].print_z - all[gi].print_z) < 1e-9 && all[gj].kind == all[gi].kind {
+            g = merge_layer(g, all[gj].clone())
+            if all[gj].height < g.height {
+                g.height = all[gj].height
+            }
+            gj += 1
+        }
+        groups.push(g)
+        gi = gj
+    }
+    // Assign interface ids and drop empty layers.
+    let interface_id: u64 = 0
+    let prev_interface_id: u64 = 0
+    let out_layers: Vec<SupportLayer> = []
+    for g in groups {
+        let l = g.clone()
+        let kept_polys: Vec<Vec<orca.core.Point>> = []
+        for r in l.polygons.clone() {
+            if std.f64.abs(ring_area(r.clone())) >= 1.0e-4 {
+                kept_polys.push(r.clone())
+            }
+        }
+        let kept_iface: Vec<Vec<orca.core.Point>> = []
+        for r in l.interface_polygons.clone() {
+            if std.f64.abs(ring_area(r.clone())) >= 1.0e-4 {
+                kept_iface.push(r.clone())
+            }
+        }
+        l.polygons = kept_polys
+        l.interface_polygons = kept_iface
+        if l.polygons.len() == 0 && l.interface_polygons.len() == 0 {
+            continue
+        }
+        let has_interface = l.kind == KIND_TOP_INTERFACE || l.kind == KIND_TOP_CONTACT
+        if has_interface {
+            interface_id += 1
+            l.interface_id = interface_id
+            prev_interface_id = interface_id
+        } else {
+            l.interface_id = prev_interface_id + 1
+        }
+        out_layers.push(l)
+    }
+
+    // 10) Toolpath lengths and volume.
+    let base_angle = p.base_angle()
+    let interface_angle = p.interface_angle()
+    let support_density = p.support_density()
+    let top_interface_density = p.top_interface_density()
+    let first_layer_flow = p.first_layer_flow()
+    let base_len = 0.0
+    let interface_len = 0.0
+    let first_len = 0.0
+    let volume = 0.0
+    for l in out_layers {
+        if l.kind == KIND_TOP_CONTACT || l.kind == KIND_TOP_INTERFACE {
+            let polys = if l.kind == KIND_TOP_CONTACT { l.polygons.clone() } else { l.interface_polygons.clone() }
+            if polys.len() > 0 {
+                let flow = interface_flow.with_height(l.height)
+                let len = fill_length(polys, interface_flow.spacing(), top_interface_density, interface_angle, refpt, 1)
+                interface_len += len
+                volume += len * flow.mm3_per_mm()
+            }
+        } else {
+            if l.polygons.len() > 0 {
+                if l.bottom_z < 1e-9 {
+                    let flow = first_layer_flow
+                    let len = sheath_fill_length(l.polygons.clone(), first_layer_flow.spacing(), p.raft_first_layer_density, base_angle + PI * 0.5, refpt, flow.width, flow.spacing())
+                    first_len += len
+                    volume += len * flow.mm3_per_mm()
+                } else {
+                    let flow = support_flow.with_height(l.height)
+                    let len = sheath_fill_length(l.polygons.clone(), support_flow.spacing(), support_density, base_angle, refpt, flow.width, flow.spacing())
+                    base_len += len
+                    volume += len * flow.mm3_per_mm()
+                }
+            }
+        }
+    }
+    volume = volume * p.filament_flow_ratio
+    SupportResult {
+        layers: out_layers
+        length_mm: base_len + interface_len + first_len
+        volume_mm3: volume
+        base_length_mm: base_len
+        interface_length_mm: interface_len
+        first_layer_length_mm: first_len
+    }
+}

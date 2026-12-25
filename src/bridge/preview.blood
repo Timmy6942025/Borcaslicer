@@ -1,0 +1,1906 @@
+/// G-code preview extraction for the export path.
+///
+/// A port of libslic3r's GCodeProcessor move/tag/command extraction, UsedFilaments
+/// accounting and time-machine recording, run on Blood's own generated G-code at export
+/// time so the GUI shim can fill GCodeProcessorResult directly instead of re-parsing the
+/// text with GCodeProcessor. The extracted moves are streamed to the shim as packed
+/// 100-byte records; the final G-code text (with the six filament-used lines replaced by
+/// the extracted values) replaces the session's raw G-code for the text export stream.
+namespace orca.bridge
+
+pub const PREVIEW_MOVE_BYTES: u64 = 100
+pub const PREVIEW_STATS_MAGIC: u32 = 0x50525657
+pub const PREVIEW_STATS_VERSION: u32 = 1
+pub const PREVIEW_ROLE_COUNT: u64 = 20
+pub const PREVIEW_PROCESSED_BYTES: u64 = 36
+
+// Move record byte offsets (packed little-endian, 100 bytes).
+pub const PM_X: u64 = 0
+pub const PM_Y: u64 = 4
+pub const PM_Z: u64 = 8
+pub const PM_DELTA_E: u64 = 12
+pub const PM_FEEDRATE: u64 = 16
+pub const PM_ACTUAL_FEEDRATE: u64 = 20
+pub const PM_WIDTH: u64 = 24
+pub const PM_HEIGHT: u64 = 28
+pub const PM_MM3_PER_MM: u64 = 32
+pub const PM_TRAVEL_DIST: u64 = 36
+pub const PM_FAN_SPEED: u64 = 40
+pub const PM_TEMPERATURE: u64 = 44
+pub const PM_PRESSURE_ADVANCE: u64 = 48
+pub const PM_ACCELERATION: u64 = 52
+pub const PM_JERK: u64 = 56
+pub const PM_TIME_NORMAL: u64 = 60
+pub const PM_TIME_STEALTH: u64 = 64
+pub const PM_PRINT_Z: u64 = 68
+pub const PM_OVERHANG_PCT: u64 = 72
+pub const PM_OVERHANG_WIDTH_RATIO: u64 = 76
+pub const PM_GCODE_ID: u64 = 80
+pub const PM_LAYER_ID: u64 = 84
+pub const PM_OBJECT_LABEL_ID: u64 = 88
+pub const PM_TYPE: u64 = 92
+pub const PM_ROLE: u64 = 93
+pub const PM_EXTRUDER_ID: u64 = 94
+pub const PM_CP_COLOR_ID: u64 = 95
+pub const PM_FLAGS: u64 = 96
+
+// EMoveType ordinals (GCodeProcessor.hpp).
+pub const MOVE_NOOP: u32 = 0
+pub const MOVE_RETRACT: u32 = 1
+pub const MOVE_UNRETRACT: u32 = 2
+pub const MOVE_SEAM: u32 = 3
+pub const MOVE_TOOL_CHANGE: u32 = 4
+pub const MOVE_COLOR_CHANGE: u32 = 5
+pub const MOVE_PAUSE_PRINT: u32 = 6
+pub const MOVE_CUSTOM_GCODE: u32 = 7
+pub const MOVE_TRAVEL: u32 = 8
+pub const MOVE_WIPE: u32 = 9
+pub const MOVE_EXTRUDE: u32 = 10
+
+// ExtrusionRole ordinals (ExtrusionEntity.hpp).
+pub const ROLE_NONE: u32 = 0
+pub const ROLE_PERIMETER: u32 = 1
+pub const ROLE_EXTERNAL_PERIMETER: u32 = 2
+pub const ROLE_OVERHANG_PERIMETER: u32 = 3
+pub const ROLE_INTERNAL_INFILL: u32 = 4
+pub const ROLE_SOLID_INFILL: u32 = 5
+pub const ROLE_TOP_SOLID_INFILL: u32 = 6
+pub const ROLE_BOTTOM_SURFACE: u32 = 7
+pub const ROLE_IRONING: u32 = 8
+pub const ROLE_BRIDGE_INFILL: u32 = 9
+pub const ROLE_INTERNAL_BRIDGE_INFILL: u32 = 10
+pub const ROLE_GAP_FILL: u32 = 11
+pub const ROLE_SKIRT: u32 = 12
+pub const ROLE_BRIM: u32 = 13
+pub const ROLE_SUPPORT_MATERIAL: u32 = 14
+pub const ROLE_SUPPORT_MATERIAL_INTERFACE: u32 = 15
+pub const ROLE_SUPPORT_TRANSITION: u32 = 16
+pub const ROLE_WIPE_TOWER: u32 = 17
+pub const ROLE_CUSTOM: u32 = 18
+pub const ROLE_MIXED: u32 = 19
+
+const EPS: f64 = 1e-4
+const DEFAULT_TOOLPATH_WIDTH: f64 = 0.4
+const DEFAULT_TOOLPATH_HEIGHT: f64 = 0.2
+const DEFAULT_ACCELERATION: f64 = 1500.0
+const DEFAULT_RETRACT_ACCELERATION: f64 = 1500.0
+const DEFAULT_TRAVEL_ACCELERATION: f64 = 1250.0
+
+fn is_word_end_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 59u8 || b == 10u8 || b == 13u8
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+fn parse_number_at(s: str, start: u64) -> (f64, u64, bool) {
+    let n = s.len()
+    let i = start
+    if i >= n { return (0.0, start, false) }
+    let b0 = std.text.byte(s, i)
+    if b0 == 43u8 || b0 == 45u8 { i = i + 1 }
+    let digits: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 48u8 && b <= 57u8 {
+        digits = digits + 1
+        i = i + 1
+    } else { break }
+    }
+    if i < n && std.text.byte(s, i) == 46u8 {
+        i = i + 1
+        while i < n {
+            let b = std.text.byte(s, i)
+            if b >= 48u8 && b <= 57u8 {
+        digits = digits + 1
+        i = i + 1
+    } else { break }
+        }
+    }
+    if digits == 0 { return (0.0, start, false) }
+    if i < n {
+        let b = std.text.byte(s, i)
+        if b == 101u8 || b == 69u8 {
+            let j = i + 1
+            if j < n {
+                let sb = std.text.byte(s, j)
+                if sb == 43u8 || sb == 45u8 { j = j + 1 }
+            }
+            let ed: u64 = 0
+            while j < n {
+                let b2 = std.text.byte(s, j)
+                if b2 >= 48u8 && b2 <= 57u8 {
+        ed = ed + 1
+        j = j + 1
+    } else { break }
+            }
+            if ed > 0 { i = j }
+        }
+    }
+    let tok = s[start..i].clone()
+    let v = std.num.parse_f64(tok) ?? 0.0
+    (v, i, true)
+}
+
+/// Round a double through f32, matching GCodeLine's float accessors.
+fn f32v(v: f64) -> f64 {
+    v.to_f32().to_f64()
+}
+
+fn role_from_name(name: str) -> u32 {
+    if name == "Inner wall" { return ROLE_PERIMETER }
+    if name == "Outer wall" { return ROLE_EXTERNAL_PERIMETER }
+    if name == "Overhang wall" { return ROLE_OVERHANG_PERIMETER }
+    if name == "Sparse infill" { return ROLE_INTERNAL_INFILL }
+    if name == "Internal solid infill" { return ROLE_SOLID_INFILL }
+    if name == "Top surface" { return ROLE_TOP_SOLID_INFILL }
+    if name == "Bottom surface" { return ROLE_BOTTOM_SURFACE }
+    if name == "Ironing" { return ROLE_IRONING }
+    if name == "Bridge" { return ROLE_BRIDGE_INFILL }
+    if name == "Internal Bridge" { return ROLE_INTERNAL_BRIDGE_INFILL }
+    if name == "Gap infill" { return ROLE_GAP_FILL }
+    if name == "Skirt" { return ROLE_SKIRT }
+    if name == "Brim" { return ROLE_BRIM }
+    if name == "Support" { return ROLE_SUPPORT_MATERIAL }
+    if name == "Support interface" { return ROLE_SUPPORT_MATERIAL_INTERFACE }
+    if name == "Support transition" { return ROLE_SUPPORT_TRANSITION }
+    if name == "Prime tower" { return ROLE_WIPE_TOWER }
+    if name == "Custom" { return ROLE_CUSTOM }
+    if name == "Multiple" { return ROLE_MIXED }
+    ROLE_NONE
+}
+
+fn role_is_perimeter(role: u32) -> bool {
+    role == ROLE_PERIMETER || role == ROLE_EXTERNAL_PERIMETER || role == ROLE_OVERHANG_PERIMETER
+}
+
+fn role_measures_overhang(role: u32) -> bool {
+    role_is_perimeter(role) || role == ROLE_TOP_SOLID_INFILL || role == ROLE_BOTTOM_SURFACE || role == ROLE_BRIDGE_INFILL
+}
+
+fn role_is_support(role: u32) -> bool {
+    role == ROLE_SUPPORT_MATERIAL || role == ROLE_SUPPORT_MATERIAL_INTERFACE || role == ROLE_SUPPORT_TRANSITION
+}
+
+fn role_is_extrusion_only(role: u32) -> bool {
+    role == ROLE_PERIMETER || role == ROLE_EXTERNAL_PERIMETER || role == ROLE_OVERHANG_PERIMETER || role == ROLE_INTERNAL_INFILL ||
+        role == ROLE_SOLID_INFILL || role == ROLE_TOP_SOLID_INFILL || role == ROLE_BOTTOM_SURFACE || role == ROLE_IRONING ||
+        role == ROLE_BRIDGE_INFILL || role == ROLE_INTERNAL_BRIDGE_INFILL || role == ROLE_GAP_FILL || role == ROLE_SKIRT ||
+        role == ROLE_BRIM || role == ROLE_SUPPORT_MATERIAL || role == ROLE_SUPPORT_MATERIAL_INTERFACE || role == ROLE_SUPPORT_TRANSITION ||
+        role == ROLE_WIPE_TOWER
+}
+
+struct PreviewLine {
+    has_x: bool = false
+    has_y: bool = false
+    has_z: bool = false
+    has_e: bool = false
+    has_f: bool = false
+    has_i: bool = false
+    has_j: bool = false
+    has_p: bool = false
+    has_unknown: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    e: f64 = 0.0
+    f: f64 = 0.0
+    i: f64 = 0.0
+    j: f64 = 0.0
+    p: f64 = 0.0
+}
+
+/// GCodeLine::has_value(char, float&): scan words after the command for `ch` and parse its number.
+fn word_value(raw: str, ch: u8) -> (f64, bool) {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if !is_ws_byte(b) { break }
+        i = i + 1
+    }
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if is_word_end_byte(b) { break }
+        i = i + 1
+    }
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if is_ws_byte(b) {
+        i = i + 1
+        continue
+    }
+        if b == ch {
+            let (v, end, ok) = parse_number_at(raw, i + 1)
+            if ok {
+                if end >= n { return (f32v(v), true) }
+                if is_word_end_byte(std.text.byte(raw, end)) { return (f32v(v), true) }
+            }
+            return (0.0, false)
+        }
+        while i < n {
+            let wb = std.text.byte(raw, i)
+            if is_word_end_byte(wb) { break }
+            i = i + 1
+        }
+    }
+    (0.0, false)
+}
+
+/// GCodeLine::has(char): whether a word starting with `ch` exists after the command.
+fn has_word(raw: str, ch: u8) -> bool {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if !is_ws_byte(b) { break }
+        i = i + 1
+    }
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if is_word_end_byte(b) { break }
+        i = i + 1
+    }
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if is_ws_byte(b) {
+        i = i + 1
+        continue
+    }
+        if b == ch { return true }
+        while i < n {
+            let wb = std.text.byte(raw, i)
+            if is_word_end_byte(wb) { break }
+            i = i + 1
+        }
+    }
+    false
+}
+
+fn g28_homed_axes(raw: str) -> Vec<bool> {
+    let homed: Vec<bool> = [false, false, false]
+    let n = raw.len()
+    let mut_pos: u64 = 0
+    while mut_pos < n {
+        let b = std.text.byte(raw, mut_pos)
+        if b == 32u8 || b == 9u8 || b == 59u8 { break }
+        mut_pos = mut_pos + 1
+    }
+    while mut_pos < n {
+        let b = std.text.byte(raw, mut_pos)
+        if b == 32u8 || b == 9u8 {
+        mut_pos = mut_pos + 1
+        continue
+    }
+        if b == 59u8 { break }
+        let ws = mut_pos
+        while mut_pos < n {
+            let wb = std.text.byte(raw, mut_pos)
+            if wb == 32u8 || wb == 9u8 || wb == 59u8 { break }
+            mut_pos = mut_pos + 1
+        }
+        let word = raw[ws..mut_pos].clone()
+        if word.len() > 0 {
+            let compact = true
+            let wi: u64 = 0
+            while wi < word.len() {
+                let c = std.text.byte(word, wi)
+                let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+                if up != 88u8 && up != 89u8 && up != 90u8 { compact = false }
+                wi = wi + 1
+            }
+            if compact {
+                let wi2: u64 = 0
+                while wi2 < word.len() {
+                    let c = std.text.byte(word, wi2)
+                    let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+                    if up == 88u8 { homed[0] = true }
+                    if up == 89u8 { homed[1] = true }
+                    if up == 90u8 { homed[2] = true }
+                    wi2 = wi2 + 1
+                }
+            } else {
+                let c0 = std.text.byte(word, 0)
+                let up = if c0 >= 97u8 && c0 <= 122u8 { c0 - 32u8 } else { c0 }
+                let numeric = word.len() > 1 && {
+                    let c1 = std.text.byte(word, 1)
+                    (c1 >= 48u8 && c1 <= 57u8) || c1 == 43u8 || c1 == 45u8 || c1 == 46u8
+                }
+                if numeric && up >= 88u8 && up <= 90u8 {
+                    homed[(up - 88u8).to_u64()] = true
+                }
+            }
+        }
+    }
+    homed
+}
+
+fn parse_object_label_id(comment: str) -> i64 {
+    let n = comment.len()
+    let found: i64 = -1
+    let i: u64 = 0
+    while i + 3 <= n {
+        if std.text.byte(comment, i) == 105u8 && std.text.byte(comment, i + 1) == 100u8 && std.text.byte(comment, i + 2) == 58u8 {
+            found = i.to_i64()
+        }
+        i = i + 1
+    }
+    if found < 0 { return -1 }
+    let start = found.to_u64() + 3
+    let (v, _, ok) = parse_number_at(comment, start)
+    if !ok { return -1 }
+    v.to_i64()
+}
+
+fn parse_z_height(comment: str) -> f64 {
+    let n = comment.len()
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(comment, i) == 58u8 {
+            let (v, _, ok) = parse_number_at(comment, i + 1)
+            if ok { return f32v(v) }
+            return 0.0
+        }
+        i = i + 1
+    }
+    0.0
+}
+
+fn vec_at(v: Vec<f64>, idx: u64) -> f64 {
+    if idx < v.len() { return v[idx] }
+    0.0
+}
+
+struct Extractor {
+    flavor: orca.gcode.GCodeFlavor
+    is_bbl: bool
+    diameter32: f32
+    density32: f32
+    cost32: f32
+    ext_off_x: f64
+    ext_off_y: f64
+    x_offset: f64
+    y_offset: f64
+    z_offset: f64
+    first_layer_height: f64
+    timer: orca.gcode.LayerTimer
+    moves: std.bytes.Bytes
+    moves_raw: RawBuf
+    live: u64
+    budget: u64
+    move_count: u64
+    supported: bool
+    unsupported_reason: str
+    // positions
+    start_pos: Vec<f64>
+    end_pos: Vec<f64>
+    origin: Vec<f64>
+    global_rel: bool
+    e_rel: bool
+    units_inches: bool
+    feedrate: f64
+    // machine limits (Normal mode)
+    acc_ext: f64
+    acc_ret: f64
+    acc_trav: f64
+    acc_x: f64
+    acc_y: f64
+    acc_z: f64
+    acc_e: f64
+    spd_x: f64
+    spd_y: f64
+    spd_z: f64
+    spd_e: f64
+    jerk_x: f64
+    jerk_y: f64
+    jerk_z: f64
+    jerk_e: f64
+    jd: f64
+    min_ext: f64
+    min_trav: f64
+    max_acc: f64
+    max_ret: f64
+    max_trav: f64
+    acceleration: f64
+    retract_acceleration: f64
+    travel_acceleration: f64
+    extrude_factor: f64
+    // move state
+    wiping: bool
+    role: u32
+    processing_start_custom: bool
+    g1_line_id: u64
+    layer_id: u64
+    line_id: u64
+    last_line_id: u64
+    object_label_id: i64
+    print_z: f64
+    overhang_percentage: f64
+    overhang_z_distance: f64
+    forced_width: f64
+    forced_height: f64
+    width: f64
+    height: f64
+    mm3_per_mm: f64
+    travel_dist: f64
+    fan_speed: f64
+    temp: f64
+    pressure_advance: f64
+    extruded_last_z: f64
+    highest_bed_temp: i64
+    cp_color_current: u8
+    cp_color_counter: u64
+    // used filaments
+    model_cache: f64
+    support_cache: f64
+    wipe_cache: f64
+    total_cache: f64
+    role_cache: f64
+    model_volume: f64
+    support_volume: f64
+    wipe_volume: f64
+    total_volume: f64
+    flush_volume: f64
+    role_first: Vec<f64>
+    role_second: Vec<f64>
+    role_used: Vec<bool>
+    // travel stats
+    total_travel_moves: u64
+    total_travel_distance: f64
+    // seams detector
+    seams_active: bool
+    seams_has_first: bool
+    seams_first_x: f64
+    seams_first_y: f64
+    seams_first_z: f64
+    detect_layer_based_on_tag: bool
+    outer_overhang_pending: bool
+    outer_overhang_candidate: bool
+    last_pos_x: f64
+    last_pos_y: f64
+    last_pos_z: f64
+    // flags
+    in_config_block: bool
+    skip_end_delays: bool
+    measure_g29: bool
+    g29_added: bool
+    wipe_tower: bool
+}
+
+fn Extractor.new(cfg: orca.gcode.GCodeConfig, x_offset: f64, y_offset: f64) -> Extractor {
+    let flavor = cfg.gcode_flavor
+    let is_bbl = cfg.is_bbl_machine
+    let dia = vec_at(cfg.filament_diameter.clone(), 0)
+    let diameter32 = dia.to_f32()
+    let density32 = vec_at(cfg.filament_density.clone(), 0).to_f32()
+    let cost32 = vec_at(cfg.filament_cost.clone(), 0).to_f32()
+    let fmap_idx: u64 = if cfg.filament_map.len() > 0 && cfg.filament_map[0] >= 1u32 { (cfg.filament_map[0] - 1u32).to_u64() } else { 0u64 }
+    let ext_off_x = vec_at(cfg.extruder_offset_x.clone(), fmap_idx).to_f32().to_f64()
+    let ext_off_y = vec_at(cfg.extruder_offset_y.clone(), fmap_idx).to_f32().to_f64()
+    let acc_ext = vec_at(cfg.machine_max_acceleration_extruding.clone(), 0)
+    let acc_ret = vec_at(cfg.machine_max_acceleration_retracting.clone(), 0)
+    let acc_trav_raw = if flavor is .MarlinLegacy || flavor is .Klipper {
+        acc_ext
+    } else {
+        vec_at(cfg.machine_max_acceleration_travel.clone(), 0)
+    }
+    let max_acc = acc_ext
+    let max_ret = acc_ret
+    let max_trav = if !flavor.supports_separate_travel_acceleration() { 0.0 } else { acc_trav_raw }
+    let mut_timer = orca.gcode.LayerTimer.new(cfg.clone())
+    mut_timer.enable_preview_recording()
+    Extractor {
+        flavor: flavor
+        is_bbl: is_bbl
+        diameter32: diameter32
+        density32: density32
+        cost32: cost32
+        ext_off_x: ext_off_x
+        ext_off_y: ext_off_y
+        x_offset: x_offset
+        y_offset: y_offset
+        z_offset: cfg.z_offset
+        first_layer_height: std.f64.abs(cfg.initial_layer_print_height)
+        timer: mut_timer
+        moves: std.bytes.Bytes.with_capacity(65536)
+        moves_raw: raw_empty()
+        live: 0
+        budget: 0
+        move_count: 0
+        supported: true
+        unsupported_reason: ""
+        start_pos: [0.0, 0.0, 0.0, 0.0]
+        end_pos: [0.0, 0.0, 0.0, 0.0]
+        origin: [0.0, 0.0, 0.0, 0.0]
+        global_rel: false
+        e_rel: false
+        units_inches: false
+        feedrate: 0.0
+        acc_ext: acc_ext
+        acc_ret: acc_ret
+        acc_trav: acc_trav_raw
+        acc_x: vec_at(cfg.machine_max_acceleration_x.clone(), 0)
+        acc_y: vec_at(cfg.machine_max_acceleration_y.clone(), 0)
+        acc_z: vec_at(cfg.machine_max_acceleration_z.clone(), 0)
+        acc_e: vec_at(cfg.machine_max_acceleration_e.clone(), 0)
+        spd_x: vec_at(cfg.machine_max_speed_x.clone(), 0)
+        spd_y: vec_at(cfg.machine_max_speed_y.clone(), 0)
+        spd_z: vec_at(cfg.machine_max_speed_z.clone(), 0)
+        spd_e: vec_at(cfg.machine_max_speed_e.clone(), 0)
+        jerk_x: vec_at(cfg.machine_max_jerk_x.clone(), 0)
+        jerk_y: vec_at(cfg.machine_max_jerk_y.clone(), 0)
+        jerk_z: vec_at(cfg.machine_max_jerk_z.clone(), 0)
+        jerk_e: vec_at(cfg.machine_max_jerk_e.clone(), 0)
+        jd: vec_at(cfg.machine_max_junction_deviation.clone(), 0)
+        min_ext: vec_at(cfg.machine_min_extruding_rate.clone(), 0)
+        min_trav: vec_at(cfg.machine_min_travel_rate.clone(), 0)
+        max_acc: max_acc
+        max_ret: max_ret
+        max_trav: max_trav
+        acceleration: if max_acc > 0.0 { max_acc } else { DEFAULT_ACCELERATION }
+        retract_acceleration: if max_ret > 0.0 { max_ret } else { DEFAULT_RETRACT_ACCELERATION }
+        travel_acceleration: if max_trav > 0.0 { max_trav } else { DEFAULT_TRAVEL_ACCELERATION }
+        extrude_factor: 1.0
+        wiping: false
+        role: ROLE_NONE
+        processing_start_custom: false
+        g1_line_id: 0
+        layer_id: 0
+        line_id: 0
+        last_line_id: 0
+        object_label_id: -1
+        print_z: 0.0
+        overhang_percentage: 0.0
+        overhang_z_distance: 0.0
+        forced_width: 0.0
+        forced_height: 0.0
+        width: 0.0
+        height: 0.0
+        mm3_per_mm: 0.0
+        travel_dist: 0.0
+        fan_speed: 0.0
+        temp: 0.0
+        pressure_advance: 0.0
+        extruded_last_z: 0.0
+        highest_bed_temp: 0
+        cp_color_current: 0u8
+        cp_color_counter: 0
+        model_cache: 0.0
+        support_cache: 0.0
+        wipe_cache: 0.0
+        total_cache: 0.0
+        role_cache: 0.0
+        model_volume: 0.0
+        support_volume: 0.0
+        wipe_volume: 0.0
+        total_volume: 0.0
+        flush_volume: 0.0
+        role_first: Vec.filled(20u64, 0.0)
+        role_second: Vec.filled(20u64, 0.0)
+        role_used: Vec.filled(20u64, false)
+        total_travel_moves: 0
+        total_travel_distance: 0.0
+        seams_active: false
+        seams_has_first: false
+        seams_first_x: 0.0
+        seams_first_y: 0.0
+        seams_first_z: 0.0
+        detect_layer_based_on_tag: false
+        outer_overhang_pending: false
+        outer_overhang_candidate: false
+        last_pos_x: 0.0
+        last_pos_y: 0.0
+        last_pos_z: 0.0
+        in_config_block: false
+        skip_end_delays: false
+        measure_g29: false
+        g29_added: false
+        wipe_tower: false
+    }
+}
+
+fn Extractor.mark_unsupported(mut e: Extractor, reason: str) {
+    if e.supported {
+        e.supported = false
+        e.unsupported_reason = reason.clone()
+    }
+}
+
+fn Extractor.flush_role_cache(mut e: Extractor) {
+    if e.role_cache != 0.0 {
+        let d = e.diameter32.to_f64()
+        let s = orca.gcode.PI * (0.5 * d) * (0.5 * d)
+        let first = e.role_cache / s * 0.001
+        let second = e.role_cache * e.density32.to_f64() * 0.001
+        let r = e.role.to_u64()
+        if r < PREVIEW_ROLE_COUNT {
+            e.role_first[r] = e.role_first[r] + first
+            e.role_second[r] = e.role_second[r] + second
+            e.role_used[r] = true
+        }
+        e.role_cache = 0.0
+    }
+}
+
+fn Extractor.flush_model_cache(mut e: Extractor) {
+    if e.model_cache != 0.0 {
+        e.model_volume = e.model_volume + e.model_cache
+        e.model_cache = 0.0
+    }
+}
+
+fn Extractor.flush_support_cache(mut e: Extractor) {
+    if e.support_cache != 0.0 {
+        e.support_volume = e.support_volume + e.support_cache
+        e.support_cache = 0.0
+    }
+}
+
+fn Extractor.flush_wipe_cache(mut e: Extractor) {
+    if e.wipe_cache != 0.0 {
+        e.wipe_volume = e.wipe_volume + e.wipe_cache
+        e.wipe_cache = 0.0
+    }
+}
+
+fn Extractor.flush_total_cache(mut e: Extractor) {
+    if e.total_cache != 0.0 {
+        e.total_volume = e.total_volume + e.total_cache
+        e.total_cache = 0.0
+    }
+}
+
+fn Extractor.set_role(mut e: Extractor, role: u32) {
+    e.flush_role_cache()
+    e.role = role
+}
+
+fn Extractor.set_nozzle_temp(mut e: Extractor, raw: str, value: f64) {
+    let (tv, ht) = word_value(raw, 84u8)
+    if !ht || tv.to_i64() == 0 {
+        e.temp = value
+    }
+}
+
+fn Extractor.process_tags(mut e: Extractor, comment: str) {
+    if std.text.starts_with(comment, "TYPE:") {
+        let role = role_from_name(comment[5..].clone())
+        e.set_role(role)
+        if !role_measures_overhang(role) { e.overhang_percentage = 0.0 }
+        if role == ROLE_EXTERNAL_PERIMETER && !e.seams_active {
+            e.seams_active = true
+            e.seams_has_first = false
+        }
+        e.processing_start_custom = role == ROLE_CUSTOM && e.g1_line_id == 0
+        return
+    }
+    if std.text.starts_with(comment, " start printing object") || std.text.starts_with(comment, " printing object") {
+        e.object_label_id = parse_object_label_id(comment)
+        return
+    }
+    if std.text.starts_with(comment, " stop printing object") {
+        e.object_label_id = -1
+        return
+    }
+    if std.text.starts_with(comment, " Z_HEIGHT:") {
+        e.print_z = parse_z_height(comment)
+        return
+    }
+    if std.text.starts_with(comment, " CONFIG_BLOCK_START") {
+        e.in_config_block = true
+        return
+    }
+    if std.text.starts_with(comment, " CONFIG_BLOCK_END") {
+        e.in_config_block = false
+        return
+    }
+    if std.text.starts_with(comment, " belt_slice_rotation_angle = ") {
+        return
+    }
+    if std.text.starts_with(comment, "WIPE_START") {
+        e.wiping = true
+        return
+    }
+    if std.text.starts_with(comment, "WIPE_END") {
+        e.wiping = false
+        return
+    }
+    if std.text.starts_with(comment, " WIPE_TOWER_START") {
+        e.wipe_tower = true
+        return
+    }
+    if std.text.starts_with(comment, " WIPE_TOWER_END") {
+        e.wipe_tower = false
+        e.flush_wipe_cache()
+        return
+    }
+    if std.text.starts_with(comment, " SKIPPABLE_START") {
+        return
+    }
+    if std.text.starts_with(comment, " SKIPPABLE_END") {
+        return
+    }
+    if std.text.starts_with(comment, " SKIPTYPE: ") {
+        return
+    }
+    if std.text.starts_with(comment, " FLUSH_START") || std.text.starts_with(comment, " VFLUSH_START") {
+        e.mark_unsupported("flush tag")
+        return
+    }
+    if comment == " MACHINE_END_GCODE_START" {
+        e.skip_end_delays = true
+        return
+    }
+    if std.text.starts_with(comment, "HEIGHT:") {
+        let (v, _, ok) = parse_number_at(comment, 7u64)
+        if ok { e.forced_height = f32v(v) }
+        return
+    }
+    if std.text.starts_with(comment, "WIDTH:") {
+        let (v, _, ok) = parse_number_at(comment, 6u64)
+        if ok { e.forced_width = f32v(v) }
+        return
+    }
+    if std.text.starts_with(comment, "OVERHANG") {
+        e.mark_unsupported("overhang metadata")
+        return
+    }
+    if std.text.starts_with(comment, "COLOR_CHANGE") || comment == "PAUSE_PRINT" || comment == "CUSTOM_GCODE" {
+        e.mark_unsupported("custom gcode tag")
+        return
+    }
+    if comment == " OUTER_OVERHANG_WALL" {
+        e.outer_overhang_pending = true
+        return
+    }
+    if comment == "LAYER_CHANGE" {
+        e.layer_id = e.layer_id + 1
+        return
+    }
+}
+
+fn Extractor.process_G92(mut e: Extractor, line: PreviewLine) {
+    let any_found = false
+    if line.has_x {
+        let ret = if e.units_inches { (line.x.to_f32() * 25.4f32).to_f64() } else { line.x }
+        e.origin[0] = e.end_pos[0] - ret
+        any_found = true
+    }
+    if line.has_y {
+        let ret = if e.units_inches { (line.y.to_f32() * 25.4f32).to_f64() } else { line.y }
+        e.origin[1] = e.end_pos[1] - ret
+        any_found = true
+    }
+    if line.has_z {
+        let ret = if e.units_inches { (line.z.to_f32() * 25.4f32).to_f64() } else { line.z }
+        e.origin[2] = e.end_pos[2] - ret
+        any_found = true
+    }
+    if line.has_e {
+        let ret = if e.units_inches { (line.e.to_f32() * 25.4f32).to_f64() } else { line.e }
+        e.end_pos[3] = ret
+        any_found = true
+    }
+    if !any_found && !line.has_unknown {
+        e.origin[0] = e.end_pos[0]
+        e.origin[1] = e.end_pos[1]
+        e.origin[2] = e.end_pos[2]
+        e.origin[3] = e.end_pos[3]
+    }
+}
+
+fn Extractor.process_G28(mut e: Extractor, raw: str) {
+    let homed = g28_homed_axes(raw)
+    let found = homed[0] || homed[1] || homed[2]
+    let hx = if found { homed[0] } else { true }
+    let hy = if found { homed[1] } else { true }
+    let hz = if found { homed[2] } else { true }
+    let line = PreviewLine {}
+    if hx {
+        line.has_x = true
+        line.x = 0.0
+    }
+    if hy {
+        line.has_y = true
+        line.y = 0.0
+    }
+    if hz {
+        line.has_z = true
+        line.z = 0.0
+    }
+    e.process_G1(line, true)
+}
+
+fn Extractor.get_axis_max_feedrate(e: Extractor, axis: u64) -> f64 {
+    if axis == 0 { return e.spd_x }
+    if axis == 1 { return e.spd_y }
+    if axis == 2 { return e.spd_z }
+    if axis == 3 { return e.spd_e }
+    0.0
+}
+
+fn Extractor.get_axis_max_acceleration(e: Extractor, axis: u64) -> f64 {
+    if axis == 0 { return e.acc_x }
+    if axis == 1 { return e.acc_y }
+    if axis == 2 { return e.acc_z }
+    if axis == 3 { return e.acc_e }
+    0.0
+}
+
+fn Extractor.get_axis_max_jerk_with_jd(e: Extractor, axis: u64, acceleration: f64) -> f64 {
+    if e.jd <= 0.0 { return 0.0 }
+    let axis_max_acc = e.get_axis_max_acceleration(axis)
+    let effective_acc = acceleration
+    if effective_acc <= 0.0 { effective_acc = e.acceleration }
+    if axis_max_acc > 0.0 {
+        if effective_acc > 0.0 { effective_acc = std.f64.min(effective_acc, axis_max_acc) } else { effective_acc = axis_max_acc }
+    }
+    if effective_acc <= 0.0 { return 0.0 }
+    std.f64.sqrt(e.jd * effective_acc * 2.5)
+}
+
+fn Extractor.get_axis_max_jerk(e: Extractor, axis: u64) -> f64 {
+    if e.flavor is .MarlinFirmware && e.jd > 0.0 {
+        return e.get_axis_max_jerk_with_jd(axis, e.acceleration)
+    }
+    if axis == 0 { return e.jerk_x }
+    if axis == 1 { return e.jerk_y }
+    if axis == 2 { return e.jerk_z }
+    if axis == 3 { return e.jerk_e }
+    0.0
+}
+
+fn Extractor.store_move_vertex(mut e: Extractor, mtype: u32, internal_only: bool, owr: f64) {
+    let dx = std.f64.abs(e.end_pos[0] - e.start_pos[0])
+    let dy = std.f64.abs(e.end_pos[1] - e.start_pos[1])
+    let dz = std.f64.abs(e.end_pos[2] - e.start_pos[2])
+    let de = std.f64.abs(e.end_pos[3] - e.start_pos[3])
+    let has_x = dx > 0.0
+    let has_y = dy > 0.0
+    let has_z = dz > 0.0
+    let has_e = de > 0.0
+    let move_acceleration = if mtype == MOVE_TRAVEL {
+        e.travel_acceleration
+    } else if mtype == MOVE_RETRACT || mtype == MOVE_UNRETRACT {
+        e.retract_acceleration
+    } else {
+        e.acceleration
+    }
+    let use_jd_jerk = e.flavor is .MarlinFirmware && e.jd > 0.0
+    let jerk_x = if use_jd_jerk { e.get_axis_max_jerk_with_jd(0, move_acceleration) } else { e.get_axis_max_jerk(0) }
+    let jerk_y = if use_jd_jerk { e.get_axis_max_jerk_with_jd(1, move_acceleration) } else { e.get_axis_max_jerk(1) }
+    let jerk_z = if use_jd_jerk { e.get_axis_max_jerk_with_jd(2, move_acceleration) } else { e.get_axis_max_jerk(2) }
+    let jerk_e = if use_jd_jerk { e.get_axis_max_jerk_with_jd(3, move_acceleration) } else { e.get_axis_max_jerk(3) }
+    let move_jerk = if has_e && !has_x && !has_y && !has_z {
+        jerk_e
+    } else if has_z && !has_x && !has_y {
+        jerk_z
+    } else if has_x && has_y {
+        std.f64.min(jerk_x, jerk_y)
+    } else if has_x {
+        jerk_x
+    } else if has_y {
+        jerk_y
+    } else if has_z {
+        jerk_z
+    } else {
+        std.f64.min(jerk_x, jerk_y)
+    }
+    e.last_line_id = if mtype == MOVE_COLOR_CHANGE || mtype == MOVE_PAUSE_PRINT || mtype == MOVE_CUSTOM_GCODE {
+        e.line_id + 1
+    } else if mtype == MOVE_SEAM {
+        e.last_line_id
+    } else {
+        e.line_id
+    }
+    if mtype == MOVE_TRAVEL {
+        e.total_travel_moves = e.total_travel_moves + 1
+        e.total_travel_distance = e.total_travel_distance + e.travel_dist
+    }
+    let store_z = if e.processing_start_custom { e.first_layer_height } else { e.end_pos[2] - e.z_offset }
+    let pos_x = (e.end_pos[0] + e.x_offset + e.ext_off_x).to_f32()
+    let pos_y = (e.end_pos[1] + e.y_offset + e.ext_off_y).to_f32()
+    let pos_z = store_z.to_f32()
+    e.last_pos_x = pos_x.to_f64()
+    e.last_pos_y = pos_y.to_f64()
+    e.last_pos_z = pos_z.to_f64()
+    let overhang_pct = if role_measures_overhang(e.role) { e.overhang_percentage } else { -1.0 }
+    let layer_id_out = if e.layer_id < 1 { 0u32 } else { (e.layer_id - 1).to_u32() }
+    e.moves.push_u32_le(pos_x.to_bits())
+    e.moves.push_u32_le(pos_y.to_bits())
+    e.moves.push_u32_le(pos_z.to_bits())
+    e.moves.push_u32_le((e.end_pos[3] - e.start_pos[3]).to_f32().to_bits())
+    e.moves.push_u32_le(e.feedrate.to_f32().to_bits())
+    e.moves.push_u32_le(0u32)
+    e.moves.push_u32_le(e.width.to_f32().to_bits())
+    e.moves.push_u32_le(e.height.to_f32().to_bits())
+    e.moves.push_u32_le(e.mm3_per_mm.to_f32().to_bits())
+    e.moves.push_u32_le(e.travel_dist.to_f32().to_bits())
+    e.moves.push_u32_le(e.fan_speed.to_f32().to_bits())
+    e.moves.push_u32_le(e.temp.to_f32().to_bits())
+    e.moves.push_u32_le(e.pressure_advance.to_f32().to_bits())
+    e.moves.push_u32_le(move_acceleration.to_f32().to_bits())
+    e.moves.push_u32_le(move_jerk.to_f32().to_bits())
+    e.moves.push_u32_le(0u32)
+    e.moves.push_u32_le(0u32)
+    e.moves.push_u32_le(e.print_z.to_f32().to_bits())
+    e.moves.push_u32_le(overhang_pct.to_f32().to_bits())
+    e.moves.push_u32_le(owr.to_f32().to_bits())
+    e.moves.push_u32_le(e.last_line_id.to_u32())
+    e.moves.push_u32_le(layer_id_out)
+    e.moves.push_u32_le(e.object_label_id.to_i32().to_u32())
+    e.moves.push_byte(mtype.to_u8())
+    e.moves.push_byte(e.role.to_u8())
+    e.moves.push_byte(0u8)
+    e.moves.push_byte(e.cp_color_current)
+    e.moves.push_byte(if internal_only { 1u8 } else { 0u8 })
+    e.moves.push_byte(0u8)
+    e.moves.push_byte(0u8)
+    e.moves.push_byte(0u8)
+    e.move_count = e.move_count + 1
+}
+
+fn Extractor.process_G1(mut e: Extractor, line: PreviewLine, origin_g1: bool) {
+    let radius32 = 0.5f32 * e.diameter32
+    let area32 = orca.gcode.PI.to_f32() * (radius32 * radius32)
+    let area = area32.to_f64()
+    e.g1_line_id = e.g1_line_id + 1
+    let scale = if e.units_inches { 25.4f32.to_f64() } else { 1.0 }
+    if line.has_x {
+        let ret = line.x * scale
+        e.end_pos[0] = if e.global_rel { e.start_pos[0] + ret } else { e.origin[0] + ret }
+    } else {
+        e.end_pos[0] = e.start_pos[0]
+    }
+    if line.has_y {
+        let ret = line.y * scale
+        e.end_pos[1] = if e.global_rel { e.start_pos[1] + ret } else { e.origin[1] + ret }
+    } else {
+        e.end_pos[1] = e.start_pos[1]
+    }
+    if line.has_z {
+        let ret = line.z * scale
+        e.end_pos[2] = if e.global_rel { e.start_pos[2] + ret } else { e.origin[2] + ret }
+    } else {
+        e.end_pos[2] = e.start_pos[2]
+    }
+    if line.has_e {
+        let is_rel = e.global_rel || e.e_rel
+        let ret = line.e * scale
+        e.end_pos[3] = if is_rel { e.start_pos[3] + ret } else { e.origin[3] + ret }
+    } else {
+        e.end_pos[3] = e.start_pos[3]
+    }
+    if line.has_f {
+        let mmmin_to_mmsec = (1.0f32 / 60.0f32).to_f64()
+        e.feedrate = (line.f * mmmin_to_mmsec).to_f32().to_f64()
+    }
+    let dx = e.end_pos[0] - e.start_pos[0]
+    let dy = e.end_pos[1] - e.start_pos[1]
+    let dz = e.end_pos[2] - e.start_pos[2]
+    let de = e.end_pos[3] - e.start_pos[3]
+    let max_abs_delta = std.f64.max(std.f64.max(std.f64.abs(dx), std.f64.abs(dy)), std.f64.max(std.f64.abs(dz), std.f64.abs(de)))
+    if max_abs_delta == 0.0 { return }
+    let mtype: u32 = if e.wiping {
+        MOVE_WIPE
+    } else if de < 0.0 {
+        if dx != 0.0 || dy != 0.0 || dz != 0.0 { MOVE_TRAVEL } else { MOVE_RETRACT }
+    } else if de > 0.0 {
+        if dx == 0.0 && dy == 0.0 {
+            if dz != 0.0 { MOVE_TRAVEL } else { MOVE_UNRETRACT }
+        } else {
+            MOVE_EXTRUDE
+        }
+    } else if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+        MOVE_TRAVEL
+    } else {
+        MOVE_NOOP
+    }
+    let delta_xyz32 = std.f64.sqrt(dx * dx + dy * dy + dz * dz).to_f32()
+    let delta_xyz = delta_xyz32.to_f64()
+    e.travel_dist = delta_xyz
+    let volume = area * de
+    let accounted = if mtype == MOVE_EXTRUDE { volume } else { 0.0 }
+    if accounted > 0.0 {
+        if role_is_support(e.role) {
+            e.support_cache = e.support_cache + accounted
+            e.role_cache = e.role_cache + accounted
+            e.total_cache = e.total_cache + accounted
+        } else if e.role == ROLE_WIPE_TOWER {
+            e.wipe_cache = e.wipe_cache + accounted
+            e.role_cache = e.role_cache + accounted
+            e.total_cache = e.total_cache + accounted
+        } else {
+            e.model_cache = e.model_cache + accounted
+            e.role_cache = e.role_cache + accounted
+            e.total_cache = e.total_cache + accounted
+        }
+    }
+    let overhang_width_ratio = 0.0
+    if mtype == MOVE_EXTRUDE {
+        e.mm3_per_mm = (volume.to_f32() / delta_xyz32).to_f64()
+        if e.forced_height > 0.0 {
+            e.height = e.forced_height
+        } else if origin_g1 {
+            if e.end_pos[2] > e.extruded_last_z + EPS {
+                e.height = (e.end_pos[2] - e.extruded_last_z).to_f32().to_f64()
+            }
+        }
+        if e.height == 0.0 { e.height = DEFAULT_TOOLPATH_HEIGHT }
+        if e.end_pos[2] == 0.0 { e.end_pos[2] = e.height }
+        if origin_g1 { e.extruded_last_z = e.end_pos[2].to_f32().to_f64() }
+        let height32 = e.height.to_f32()
+        if e.forced_width > 0.0 {
+            e.width = e.forced_width
+        } else if e.role == ROLE_EXTERNAL_PERIMETER {
+            let r105 = 1.05f32 * radius32
+            let c32 = (orca.gcode.PI * (r105 * r105).to_f64()).to_f32()
+            let denom = (delta_xyz32 * height32).to_f64()
+            e.width = (de * c32.to_f64() / denom).to_f32().to_f64()
+        } else if e.role == ROLE_BRIDGE_INFILL || e.role == ROLE_INTERNAL_BRIDGE_INFILL || e.role == ROLE_NONE {
+            e.width = (e.diameter32.to_f64() * std.f64.sqrt(de / delta_xyz)).to_f32().to_f64()
+        } else {
+            let c32 = (orca.gcode.PI * (radius32 * radius32).to_f64()).to_f32()
+            let denom = (delta_xyz32 * height32).to_f64()
+            let k32 = (1.0 - 0.25 * orca.gcode.PI).to_f32()
+            let term2 = (k32 * height32).to_f64()
+            e.width = (de * c32.to_f64() / denom + term2).to_f32().to_f64()
+        }
+        if e.width == 0.0 { e.width = DEFAULT_TOOLPATH_WIDTH }
+        if role_measures_overhang(e.role) {
+            let denom = if e.overhang_z_distance > 0.0 { e.overhang_z_distance } else { e.height }
+            overhang_width_ratio = e.width / denom
+        }
+        let cap = std.f64.max(2.0, 4.0 * e.height)
+        e.width = std.f64.min(e.width, cap)
+    }
+    let external_for_seam = e.role == ROLE_EXTERNAL_PERIMETER || (e.role == ROLE_OVERHANG_PERIMETER && e.outer_overhang_candidate)
+    if e.seams_active {
+        if mtype == MOVE_EXTRUDE && external_for_seam {
+            let new_x = e.last_pos_x - e.ext_off_x - e.x_offset
+            let new_y = e.last_pos_y - e.ext_off_y - e.y_offset
+            let new_z = e.last_pos_z
+            if !e.seams_has_first {
+                e.seams_has_first = true
+                e.seams_first_x = new_x
+                e.seams_first_y = new_y
+                e.seams_first_z = new_z
+            } else if e.detect_layer_based_on_tag {
+                if new_z > e.seams_first_z {
+                    e.seams_first_x = new_x
+                    e.seams_first_y = new_y
+                    e.seams_first_z = new_z
+                }
+            }
+        } else if (mtype != MOVE_EXTRUDE || (e.role != ROLE_EXTERNAL_PERIMETER && e.role != ROLE_OVERHANG_PERIMETER)) && e.seams_has_first {
+            let new_x = e.last_pos_x - e.ext_off_x - e.x_offset
+            let new_y = e.last_pos_y - e.ext_off_y - e.y_offset
+            let new_z = e.last_pos_z
+            let ddx = new_x - e.seams_first_x
+            let ddy = new_y - e.seams_first_y
+            let ddz = new_z - e.seams_first_z
+            if ddx * ddx + ddy * ddy + ddz * ddz < 0.0625 {
+                let curr_x = e.end_pos[0]
+                let curr_y = e.end_pos[1]
+                let curr_z = e.end_pos[2]
+                e.end_pos[0] = (0.5 * (new_x + e.seams_first_x)).to_f32().to_f64()
+                e.end_pos[1] = (0.5 * (new_y + e.seams_first_y)).to_f32().to_f64()
+                e.end_pos[2] = (0.5 * (new_z + e.seams_first_z) + e.z_offset).to_f32().to_f64()
+                e.store_move_vertex(MOVE_SEAM, false, 0.0)
+                e.end_pos[0] = curr_x.to_f32().to_f64()
+                e.end_pos[1] = curr_y.to_f32().to_f64()
+                e.end_pos[2] = curr_z.to_f32().to_f64()
+            }
+            e.seams_active = false
+            e.outer_overhang_candidate = false
+        }
+    } else if mtype == MOVE_EXTRUDE && external_for_seam {
+        e.seams_active = true
+        e.seams_has_first = true
+        e.seams_first_x = e.last_pos_x - e.ext_off_x - e.x_offset
+        e.seams_first_y = e.last_pos_y - e.ext_off_y - e.y_offset
+        e.seams_first_z = e.last_pos_z
+    }
+    e.store_move_vertex(mtype, false, overhang_width_ratio)
+}
+
+fn Extractor.process_command(mut e: Extractor, raw: str, cmd: str, line: PreviewLine) {
+    if cmd == "G0" || cmd == "G1" {
+        e.process_G1(line, true)
+    } else if cmd == "G2" || cmd == "G3" {
+        e.mark_unsupported("arc move")
+    } else if cmd == "G4" {
+        // timer handles the delay
+    } else if cmd == "G28" {
+        e.process_G28(raw)
+    } else if cmd == "G29" {
+        // timer handles the bed-leveling delay
+    } else if cmd == "G90" {
+        e.global_rel = false
+    } else if cmd == "G91" {
+        e.global_rel = true
+    } else if cmd == "G92" {
+        e.process_G92(line)
+    } else if cmd == "G20" {
+        e.units_inches = true
+    } else if cmd == "G21" {
+        e.units_inches = false
+    } else if cmd == "M82" {
+        e.e_rel = false
+    } else if cmd == "M83" {
+        e.e_rel = true
+    } else if cmd == "M104" {
+        let (sv, hs) = word_value(raw, 83u8)
+        if hs { e.set_nozzle_temp(raw, sv) }
+    } else if cmd == "M109" {
+        let (rv, hr) = word_value(raw, 82u8)
+        let (sv, hs) = word_value(raw, 83u8)
+        if hr { e.set_nozzle_temp(raw, rv) } else if hs { e.set_nozzle_temp(raw, sv) }
+    } else if cmd == "M140" || cmd == "M190" {
+        let (sv, hs) = word_value(raw, 83u8)
+        if hs {
+            let t = sv.to_i64()
+            if t > e.highest_bed_temp { e.highest_bed_temp = t }
+        }
+    } else if cmd == "M106" {
+        let has_p = has_word(raw, 80u8)
+        if !has_p || line.p == 1.0 {
+            let (sv, hs) = word_value(raw, 83u8)
+            if hs {
+                let k = 100.0f32 / 255.0f32
+                e.fan_speed = (k * sv.to_f32()).to_f64()
+            } else {
+                e.fan_speed = 100.0
+            }
+        }
+    } else if cmd == "M107" {
+        e.fan_speed = 0.0
+    } else if cmd == "M900" {
+        let (kv, hk) = word_value(raw, 75u8)
+        let v = if hk { kv } else { e.pressure_advance }
+        e.pressure_advance = std.f64.max(0.0, v)
+    } else if cmd == "M572" {
+        let (sv, hs) = word_value(raw, 83u8)
+        let v = if hs { sv } else { e.pressure_advance }
+        e.pressure_advance = std.f64.max(0.0, v)
+    } else if cmd == "M201" {
+        let factor = if e.units_inches { 25.4f32.to_f64() } else { 1.0 }
+        if line.has_x { e.acc_x = (line.x * factor).to_f32().to_f64() }
+        if line.has_y { e.acc_y = (line.y * factor).to_f32().to_f64() }
+        if line.has_z { e.acc_z = (line.z * factor).to_f32().to_f64() }
+        if line.has_e { e.acc_e = (line.e * factor).to_f32().to_f64() }
+    } else if cmd == "M203" {
+        if !(e.flavor is .Repetier) {
+            let factor = if e.flavor is .MarlinLegacy || e.flavor is .MarlinFirmware || e.flavor is .Smoothie || e.flavor is .Klipper {
+                1.0
+            } else {
+                (1.0f32 / 60.0f32).to_f64()
+            }
+            if line.has_x { e.spd_x = (line.x * factor).to_f32().to_f64() }
+            if line.has_y { e.spd_y = (line.y * factor).to_f32().to_f64() }
+            if line.has_z { e.spd_z = (line.z * factor).to_f32().to_f64() }
+            if line.has_e { e.spd_e = (line.e * factor).to_f32().to_f64() }
+        }
+    } else if cmd == "M204" {
+        let (sv, hs) = word_value(raw, 83u8)
+        let (tv, ht) = word_value(raw, 84u8)
+        let (pv, hp) = word_value(raw, 80u8)
+        let (rv, hr) = word_value(raw, 82u8)
+        if hs {
+            e.set_acceleration(sv)
+            e.set_travel_acceleration(sv)
+            if ht { e.set_retract_acceleration(tv) }
+        } else {
+            if hp { e.set_acceleration(pv) }
+            if hr { e.set_retract_acceleration(rv) }
+            if ht { e.set_travel_acceleration(tv) }
+        }
+    } else if cmd == "M205" {
+        if line.has_x {
+            e.jerk_x = line.x
+            e.jerk_y = line.x
+        }
+        if line.has_y { e.jerk_y = line.y }
+        if line.has_z { e.jerk_z = line.z }
+        if line.has_e { e.jerk_e = line.e }
+        let (sv, hs) = word_value(raw, 83u8)
+        if hs { e.min_ext = sv }
+        let (tv, ht) = word_value(raw, 84u8)
+        if ht { e.min_trav = tv }
+        let (jv, hj) = word_value(raw, 74u8)
+        if hj { e.jd = jv }
+    } else if cmd == "M221" {
+        let (sv, hs) = word_value(raw, 83u8)
+        let (tv, ht) = word_value(raw, 84u8)
+        if hs && !ht {
+            e.extrude_factor = (sv.to_f32() * 0.01f32).to_f64()
+        }
+    } else if cmd == "M400" {
+        // timer handles the dwell
+    } else if cmd == "M566" {
+        let k = (1.0f32 / 60.0f32).to_f64()
+        if line.has_x { e.jerk_x = (line.x * k).to_f32().to_f64() }
+        if line.has_y { e.jerk_y = (line.y * k).to_f32().to_f64() }
+        if line.has_z { e.jerk_z = (line.z * k).to_f32().to_f64() }
+        if line.has_e { e.jerk_e = (line.e * k).to_f32().to_f64() }
+    } else if cmd == "M622" {
+        let (jv, hj) = word_value(raw, 74u8)
+        if hj {
+            if std.f64.round(jv).to_i64() == 1 && !e.measure_g29 {
+                e.measure_g29 = true
+            }
+        }
+    } else if cmd == "M623" {
+        if e.measure_g29 { e.measure_g29 = false }
+    } else if cmd == "G10" || cmd == "G11" || cmd == "G22" || cmd == "G23" || cmd == "M1" || cmd == "M108" || cmd == "M132" ||
+        cmd == "M135" || cmd == "M191" || cmd == "M401" || cmd == "M402" || cmd == "M702" || cmd == "M1020" || cmd == "SYNC" ||
+        cmd == "VG1" || cmd == "VM104" || cmd == "VM109" || cmd == "M6211" || cmd == "SET_VELOCITY_LIMIT" ||
+        cmd == "SET_PRESSURE_ADVANCE" || cmd == "SAVE_GCODE_STATE" || cmd == "RESTORE_GCODE_STATE" {
+        e.mark_unsupported("unsupported command")
+    } else if cmd.len() > 1 && std.text.byte(cmd, 0) == 84u8 {
+        e.mark_unsupported("tool change")
+    } else if cmd.len() > 0 && (std.text.byte(cmd, 0) == 103u8 || std.text.byte(cmd, 0) == 109u8 || std.text.byte(cmd, 0) == 116u8) {
+        e.mark_unsupported("lowercase command")
+    }
+}
+
+fn Extractor.set_acceleration(mut e: Extractor, value: f64) {
+    e.acceleration = if e.max_acc == 0.0 { value } else { std.f64.min(value, e.max_acc) }
+}
+
+fn Extractor.set_retract_acceleration(mut e: Extractor, value: f64) {
+    e.retract_acceleration = if e.max_ret == 0.0 { value } else { std.f64.min(value, e.max_ret) }
+}
+
+fn Extractor.set_travel_acceleration(mut e: Extractor, value: f64) {
+    e.travel_acceleration = if e.max_trav == 0.0 { value } else { std.f64.min(value, e.max_trav) }
+}
+
+fn Extractor.process_line(mut e: Extractor, raw: str) {
+    e.line_id = e.line_id + 1
+    e.start_pos = e.end_pos.clone()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if !is_ws_byte(b) { break }
+        i = i + 1
+    }
+    let cs = i
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if is_word_end_byte(b) { break }
+        i = i + 1
+    }
+    let cmd = raw[cs..i].clone()
+    let line = PreviewLine {}
+    let j = i
+    while j < n {
+        let b = std.text.byte(raw, j)
+        if b == 59u8 || b == 13u8 || b == 10u8 { break }
+        if is_ws_byte(b) {
+        j = j + 1
+        continue
+    }
+        let ch = b
+        let (v, end, ok) = parse_number_at(raw, j + 1)
+        if ok && (end >= n || is_word_end_byte(std.text.byte(raw, end))) {
+            let vf = f32v(v)
+            if ch == 88u8 {
+                line.has_x = true
+                line.x = vf
+            } else if ch == 89u8 {
+                line.has_y = true
+                line.y = vf
+            } else if ch == 90u8 {
+                line.has_z = true
+                line.z = vf
+            } else if ch == 70u8 {
+                line.has_f = true
+                line.f = vf
+            } else if ch == 73u8 {
+                line.has_i = true
+                line.i = vf
+            } else if ch == 74u8 {
+                line.has_j = true
+                line.j = vf
+            } else if ch == 69u8 {
+                line.has_e = true
+                line.e = vf
+            } else if ch == 80u8 {
+                line.has_p = true
+                line.p = vf
+            } else if ch >= 65u8 && ch <= 90u8 {
+                line.has_unknown = true
+            }
+            j = end
+            continue
+        }
+        if ch >= 65u8 && ch <= 90u8 { line.has_unknown = true }
+        while j < n {
+            let wb = std.text.byte(raw, j)
+            if is_word_end_byte(wb) { break }
+            j = j + 1
+        }
+    }
+    if cmd.len() > 1 {
+        e.process_command(raw, cmd, line)
+    } else {
+        let k: u64 = 0
+        while k < n {
+            let b = std.text.byte(raw, k)
+            if !is_ws_byte(b) { break }
+            k = k + 1
+        }
+        if k < n && std.text.byte(raw, k) == 59u8 && n - k > 2 {
+            let comment = raw[k + 1..n].clone()
+            if comment.len() > 0 && (std.text.byte(comment, 0) == 86u8 || std.text.byte(comment, 0) == 118u8) {
+                e.mark_unsupported("V-command comment")
+            } else {
+                e.process_tags(comment)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Raw buffer helpers for the preview state.
+// ---------------------------------------------------------------------------------------------------
+fn rb_u32(b: RawBuf, off: u64) -> u32 needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(b.ptr.to_u64())
+    p.read_at(off).to_u32() | (p.read_at(off + 1u64).to_u32() << 8) | (p.read_at(off + 2u64).to_u32() << 16) | (p.read_at(off + 3u64).to_u32() << 24)
+}
+
+fn rb_put_u32(mut b: RawBuf, off: u64, v: u32) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    p.write_at(off, (v & 0xFFu32).to_u8())
+    p.write_at(off + 1u64, ((v >> 8) & 0xFFu32).to_u8())
+    p.write_at(off + 2u64, ((v >> 16) & 0xFFu32).to_u8())
+    p.write_at(off + 3u64, ((v >> 24) & 0xFFu32).to_u8())
+}
+
+fn rb_f32(b: RawBuf, off: u64) -> f32 needs { std.Unsafe } {
+    std.f32.from_bits(rb_u32(b, off))
+}
+
+fn rb_put_f32(mut b: RawBuf, off: u64, v: f32) needs { std.Unsafe } {
+    rb_put_u32(mut b, off, v.to_bits())
+}
+
+fn rb_copy_to_bytes(mut out: std.bytes.Bytes, src: RawBuf, off: u64, n: u64) needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(src.ptr.to_u64())
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(p.read_at(off + i))
+        i = i + 1
+    }
+}
+
+fn rb_copy_to_bytes_patched(mut out: std.bytes.Bytes, src: RawBuf, off: u64, n: u64, patch_off: u64, patch_val: u32) needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(src.ptr.to_u64())
+    let i: u64 = 0
+    while i < n {
+        if i >= patch_off && i < patch_off + 4u64 {
+            let shift = (i - patch_off) * 8u64
+            out.push_byte(((patch_val >> shift.to_u32()) & 0xFFu32).to_u8())
+        } else {
+            out.push_byte(p.read_at(off + i))
+        }
+        i = i + 1
+    }
+}
+
+fn rb_copy_from_bytes(mut b: RawBuf, src: std.bytes.Bytes, live: u64, budget: u64) -> (bool, u64) needs { Heap, std.Unsafe } {
+    let v = src.view_of()
+    raw_append_bytes(mut b, v, live, budget)
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Extractor output: stats blob and final G-code text.
+// ---------------------------------------------------------------------------------------------------
+fn fmt2(v: f64) -> str {
+    let scaled = std.f64.round_ties_even(v * 100.0)
+    let neg = scaled < 0.0
+    let absv = if neg { 0.0 - scaled } else { scaled }
+    let whole = (absv / 100.0).to_i64()
+    let frac = (absv - whole.to_f64() * 100.0).to_i64()
+    let out = ""
+    if neg { std.text.push(mut out, "-") }
+    std.text.push_i64(mut out, whole)
+    std.text.push(mut out, ".")
+    if frac < 10 { std.text.push(mut out, "0") }
+    std.text.push_i64(mut out, frac)
+    out
+}
+
+fn replace_filament_line(line: str, filament_mm: f64, filament_cm3: f64, filament_g: f64, filament_cost: f64, total_g: f64, total_cost: f64) -> (bool, str) {
+    if std.text.starts_with(line, "; filament used [mm] =") {
+        let s = "; filament used [mm] = "
+        std.text.push(mut s, fmt2(filament_mm))
+        return (true, s)
+    }
+    if std.text.starts_with(line, "; filament used [g] =") {
+        let s = "; filament used [g] = "
+        std.text.push(mut s, fmt2(filament_g))
+        return (true, s)
+    }
+    if std.text.starts_with(line, "; total filament used [g] =") {
+        let s = "; total filament used [g] = "
+        std.text.push(mut s, fmt2(total_g))
+        return (true, s)
+    }
+    if std.text.starts_with(line, "; filament used [cm3] =") {
+        let s = "; filament used [cm3] = "
+        std.text.push(mut s, fmt2(filament_cm3))
+        return (true, s)
+    }
+    if std.text.starts_with(line, "; filament cost =") {
+        let s = "; filament cost = "
+        std.text.push(mut s, fmt2(filament_cost))
+        return (true, s)
+    }
+    if std.text.starts_with(line, "; total filament cost =") {
+        let s = "; total filament cost = "
+        std.text.push(mut s, fmt2(total_cost))
+        return (true, s)
+    }
+    (false, "")
+}
+
+fn build_final_gcode(gcode: str, filament_mm: f64, filament_cm3: f64, filament_g: f64, filament_cost: f64, total_g: f64, total_cost: f64) -> str {
+    let out = ""
+    let n = gcode.len()
+    let start: u64 = 0
+    while start < n {
+        let pos = start
+        while pos < n && std.text.byte(gcode, pos) != 10u8 {
+            pos = pos + 1
+        }
+        let line = gcode[start..pos].clone()
+        let (replaced, repl) = replace_filament_line(line, filament_mm, filament_cm3, filament_g, filament_cost, total_g, total_cost)
+        if replaced {
+            std.text.push(mut out, repl)
+        } else {
+            std.text.push(mut out, line)
+        }
+        if pos < n {
+            std.text.push(mut out, "\n")
+            start = pos + 1
+        } else {
+            start = n
+        }
+    }
+    out
+}
+
+fn Extractor.build_stats(e: Extractor) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(512)
+    let role_count: u32 = 0
+    let ri: u64 = 0
+    while ri < PREVIEW_ROLE_COUNT {
+        if e.role_used[ri] { role_count = role_count + 1 }
+        ri = ri + 1
+    }
+    b.push_u32_le(PREVIEW_STATS_MAGIC)
+    b.push_u32_le(PREVIEW_STATS_VERSION)
+    b.push_u32_le(e.move_count.to_u32())
+    b.push_u32_le(1u32)
+    b.push_u32_le(role_count)
+    b.push_u32_le(0u32)
+    b.push_u64_le(e.timer.time.to_bits())
+    b.push_u64_le(e.timer.prepare_time.to_bits())
+    b.push_u64_le(e.timer.first_layer_time.to_bits())
+    b.push_u64_le(e.total_travel_distance.to_bits())
+    b.push_u64_le(e.total_travel_moves)
+    b.push_u64_le(e.z_offset.to_bits())
+    b.push_u64_le(e.first_layer_height.to_bits())
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0.0f64.to_bits())
+    b.push_u64_le(0.0f64.to_bits())
+    b.push_u64_le(0.0f64.to_bits())
+    b.push_u64_le(0.0f64.to_bits())
+    b.push_u64_le(0.0f64.to_bits())
+    // per filament
+    b.push_u64_le(e.total_volume.to_bits())
+    b.push_u64_le(e.model_volume.to_bits())
+    b.push_u64_le(e.support_volume.to_bits())
+    b.push_u64_le(e.wipe_volume.to_bits())
+    b.push_u64_le(e.flush_volume.to_bits())
+    b.push_u64_le(0.0f64.to_bits())
+    b.push_u64_le(0.0f64.to_bits())
+    // per used role
+    let rj: u64 = 0
+    while rj < PREVIEW_ROLE_COUNT {
+        if e.role_used[rj] {
+            b.push_u32_le(rj.to_u32())
+            b.push_u32_le(0u32)
+            b.push_u64_le(e.role_first[rj].to_bits())
+            b.push_u64_le(e.role_second[rj].to_bits())
+        }
+        rj = rj + 1
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Preview state (Copy, stored in a heap block) and streaming.
+// ---------------------------------------------------------------------------------------------------
+pub const PREVIEW_STATE_MAGIC: u32 = 0x50565354
+pub const PREVIEW_PENDING_NONE: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+pub struct PreviewState {
+    pub magic: u32
+    pub move_count: u32
+    pub processed_count: u32
+    pub time_count: u32
+    pub stream_move: u32
+    pub stream_proc: u32
+    pub pending_off: u32
+    pub pending_ins_len: u32
+    pub moves: RawBuf
+    pub processed: RawBuf
+    pub times: RawBuf
+    pub stats: RawBuf
+    pub pending_ins: RawBuf
+}
+
+pub fn preview_state_empty() -> PreviewState {
+    PreviewState {
+        magic: PREVIEW_STATE_MAGIC
+        move_count: 0
+        processed_count: 0
+        time_count: 0
+        stream_move: 0
+        stream_proc: 0
+        pending_off: PREVIEW_PENDING_NONE
+        pending_ins_len: 0
+        moves: raw_empty()
+        processed: raw_empty()
+        times: raw_empty()
+        stats: raw_empty()
+        pending_ins: raw_empty()
+    }
+}
+
+pub fn preview_state_free(mut st: PreviewState, live: u64) -> u64 needs { Heap } {
+    let l = live
+    l = raw_free(mut st.moves, l)
+    l = raw_free(mut st.processed, l)
+    l = raw_free(mut st.times, l)
+    l = raw_free(mut st.stats, l)
+    l = raw_free(mut st.pending_ins, l)
+    st.magic = 0
+    l
+}
+
+pub struct PreviewBuild {
+    pub ok: bool
+    pub state: PreviewState
+    pub live: u64
+    pub final_gcode: str
+    pub reason: str
+}
+
+fn Extractor.flush_moves(mut e: Extractor) -> bool needs { Heap, std.Unsafe } {
+    if e.moves.len() == 0 { return true }
+    let (ok, nl) = rb_copy_from_bytes(mut e.moves_raw, e.moves, e.live, e.budget)
+    if !ok { return false }
+    e.live = nl
+    e.moves.clear()
+    true
+}
+
+pub fn preview_build(cfg: orca.gcode.GCodeConfig, gcode: str, x_offset: f64, y_offset: f64, live: u64, budget: u64) -> PreviewBuild needs { Heap, std.Unsafe } {
+    let e = Extractor.new(cfg, x_offset, y_offset)
+    e.live = live
+    e.budget = budget
+    let n = gcode.len()
+    let start: u64 = 0
+    while start < n {
+        let pos = start
+        while pos < n && std.text.byte(gcode, pos) != 10u8 {
+            pos = pos + 1
+        }
+        let raw = gcode[start..pos].clone()
+        let prev_moves = e.move_count
+        let base_next = prev_moves.to_u32()
+        e.timer.next_move_id = base_next
+        e.timer.process_line(raw)
+        e.process_line(raw)
+        let blocks_added = e.timer.next_move_id - base_next
+        let moves_added = e.move_count - prev_moves
+        if blocks_added == 0 && moves_added != 0 {
+            let r = "move desync line "
+            std.text.push_u64(mut r, e.line_id)
+            std.text.push(mut r, " b=")
+            std.text.push_u64(mut r, blocks_added.to_u64())
+            std.text.push(mut r, " m=")
+            std.text.push_u64(mut r, moves_added)
+            e.mark_unsupported(r)
+        } else if blocks_added != 0 && moves_added == 0 {
+            let r = "move desync line "
+            std.text.push_u64(mut r, e.line_id)
+            std.text.push(mut r, " b=")
+            std.text.push_u64(mut r, blocks_added.to_u64())
+            std.text.push(mut r, " m=")
+            std.text.push_u64(mut r, moves_added)
+            e.mark_unsupported(r)
+        }
+        if e.moves.len() >= 65536 {
+            if !e.flush_moves() {
+                e.mark_unsupported("oom")
+            }
+        }
+        if !e.supported { break }
+        if pos < n { start = pos + 1 } else { start = n }
+    }
+    if e.supported && !e.flush_moves() {
+        e.mark_unsupported("oom")
+    }
+    if !e.supported || e.move_count == 0 {
+        let l = raw_free(mut e.moves_raw, e.live)
+        return PreviewBuild { ok: false, state: preview_state_empty(), live: l, final_gcode: "", reason: e.unsupported_reason }
+    }
+    e.timer.finalize()
+    e.flush_model_cache()
+    e.flush_support_cache()
+    e.flush_wipe_cache()
+    e.flush_total_cache()
+    e.flush_role_cache()
+    let stats_bytes = e.build_stats()
+    let d = e.diameter32.to_f64()
+    let s = orca.gcode.PI * (0.5 * d) * (0.5 * d)
+    let filament_mm = e.total_volume / s
+    let filament_cm3 = e.total_volume * 0.001
+    let filament_g = filament_cm3 * e.density32.to_f64()
+    let filament_cost = filament_g * e.cost32.to_f64() * 0.001
+    let final_gcode = build_final_gcode(gcode, filament_mm, filament_cm3, filament_g, filament_cost, filament_g, filament_cost)
+    let mut_live = e.live
+    let st = preview_state_empty()
+    st.move_count = e.move_count.to_u32()
+    let (ok_s, nl_s) = rb_copy_from_bytes(mut st.stats, stats_bytes, mut_live, budget)
+    if !ok_s {
+        let l = raw_free(mut e.moves_raw, mut_live)
+        return PreviewBuild { ok: false, state: preview_state_empty(), live: l, final_gcode: "", reason: e.unsupported_reason }
+    }
+    mut_live = nl_s
+    // processed blocks
+    let proc_bytes = std.bytes.Bytes.with_capacity(e.timer.processed.len() * PREVIEW_PROCESSED_BYTES)
+    let pi: u64 = 0
+    while pi < e.timer.processed.len() {
+        let p = e.timer.processed[pi]
+        proc_bytes.push_u32_le(p.move_id)
+        proc_bytes.push_u32_le(p.move_type)
+        proc_bytes.push_u32_le(p.distance.to_f32().to_bits())
+        proc_bytes.push_u32_le(p.accelerate_until.to_f32().to_bits())
+        proc_bytes.push_u32_le(p.decelerate_after.to_f32().to_bits())
+        proc_bytes.push_u32_le(p.cruise_feedrate.to_f32().to_bits())
+        proc_bytes.push_u32_le(p.entry.to_f32().to_bits())
+        proc_bytes.push_u32_le(p.exit.to_f32().to_bits())
+        proc_bytes.push_u32_le(p.acceleration.to_f32().to_bits())
+        pi = pi + 1
+    }
+    let (ok_p, nl_p) = rb_copy_from_bytes(mut st.processed, proc_bytes, mut_live, budget)
+    if !ok_p {
+        let l = raw_free(mut st.stats, mut_live)
+        let l2 = raw_free(mut e.moves_raw, l)
+        return PreviewBuild { ok: false, state: preview_state_empty(), live: l2, final_gcode: "", reason: "oom" }
+    }
+    mut_live = nl_p
+    let time_bytes = std.bytes.Bytes.with_capacity(e.timer.block_times.len() * 4u64)
+    let ti: u64 = 0
+    while ti < e.timer.block_times.len() {
+        time_bytes.push_u32_le(e.timer.block_times[ti].to_bits())
+        ti = ti + 1
+    }
+    let (ok_t, nl_t) = rb_copy_from_bytes(mut st.times, time_bytes, mut_live, budget)
+    if !ok_t {
+        let l = raw_free(mut st.processed, mut_live)
+        let l2 = raw_free(mut st.stats, l)
+        let l3 = raw_free(mut e.moves_raw, l2)
+        return PreviewBuild { ok: false, state: preview_state_empty(), live: l3, final_gcode: "", reason: "oom" }
+    }
+    mut_live = nl_t
+    let (ok_ins, nl_ins) = raw_reserve(mut st.pending_ins, 256u32, mut_live, budget)
+    if !ok_ins {
+        let l = raw_free(mut st.times, mut_live)
+        let l2 = raw_free(mut st.processed, l)
+        let l3 = raw_free(mut st.stats, l2)
+        let l4 = raw_free(mut e.moves_raw, l3)
+        return PreviewBuild { ok: false, state: preview_state_empty(), live: l4, final_gcode: "", reason: "oom" }
+    }
+    mut_live = nl_ins
+    st.moves = e.moves_raw
+    st.processed_count = e.timer.processed.len().to_u32()
+    st.time_count = e.timer.block_times.len().to_u32()
+    PreviewBuild { ok: true, state: st, live: mut_live, final_gcode: final_gcode, reason: "" }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Streaming: emit the next chunk of packed move records, inserting the actual-speed vertices
+// the way GCodeProcessor::calculate_time does (one move of look-ahead so the previous move's
+// actual_feedrate can still be patched).
+// ---------------------------------------------------------------------------------------------------
+fn rb_write_bytes(mut b: RawBuf, src: std.bytes.Bytes) needs { std.Unsafe } {
+    let dp = std.ffi.MutPtr.from_raw<u8>(b.ptr.to_u64())
+    let v = src.view_of()
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        dp.write_at(i, v[i])
+        i = i + 1
+    }
+}
+
+fn f32_lerp(a: f32, b: f32, t: f32) -> f32 {
+    (1.0f32 - t) * a + t * b
+}
+
+fn f32_norm3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+fn emit_record(mut out: std.bytes.Bytes, src: RawBuf, off: u64, time_bits: u32) needs { std.Unsafe } {
+    let base = out.len()
+    rb_copy_to_bytes(mut out, src, off, PREVIEW_MOVE_BYTES)
+    out.put_u32_le(base + PM_TIME_NORMAL, time_bits)
+    out.put_u32_le(base + PM_TIME_STEALTH, 0u32)
+}
+
+fn make_inserted(mut ins: std.bytes.Bytes, src: RawBuf, off: u64, px: f32, py: f32, pz: f32, actual: f32, delta_e: f32, width: f32, height: f32, temp: f32) needs { std.Unsafe } {
+    let base = ins.len()
+    rb_copy_to_bytes(mut ins, src, off, PREVIEW_MOVE_BYTES)
+    ins.put_u32_le(base + PM_X, px.to_bits())
+    ins.put_u32_le(base + PM_Y, py.to_bits())
+    ins.put_u32_le(base + PM_Z, pz.to_bits())
+    ins.put_u32_le(base + PM_DELTA_E, delta_e.to_bits())
+    ins.put_u32_le(base + PM_ACTUAL_FEEDRATE, actual.to_bits())
+    ins.put_u32_le(base + PM_WIDTH, width.to_bits())
+    ins.put_u32_le(base + PM_HEIGHT, height.to_bits())
+    ins.put_u32_le(base + PM_TEMPERATURE, temp.to_bits())
+    ins.put_u32_le(base + PM_TIME_NORMAL, 0u32)
+    ins.put_u32_le(base + PM_TIME_STEALTH, 0u32)
+    let flags = rb_u32(src, off + PM_FLAGS)
+    ins.put_u32_le(base + PM_FLAGS, flags | 1u32)
+}
+
+fn preview_emit_pending(mut st: PreviewState, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    if st.pending_off == PREVIEW_PENDING_NONE { return }
+    let pbase = st.pending_off.to_u64()
+    if st.pending_ins_len > 0 {
+        rb_copy_to_bytes(mut out, st.pending_ins, 0u64, st.pending_ins_len.to_u64())
+    }
+    let pi = pbase / PREVIEW_MOVE_BYTES
+    let tbits = if pi < st.time_count.to_u64() { rb_u32(st.times, pi * 4u64) } else { 0u32 }
+    emit_record(mut out, st.moves, pbase, tbits)
+    st.pending_off = PREVIEW_PENDING_NONE
+    st.pending_ins_len = 0
+}
+
+pub fn preview_next_chunk(mut st: PreviewState, max_bytes: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let out = std.bytes.Bytes.with_capacity(max_bytes + 512u64)
+    let eps: f64 = 1e-4
+    while st.stream_move < st.move_count {
+        if out.len() + 600u64 > max_bytes { break }
+        let i = st.stream_move.to_u64()
+        let off = i * PREVIEW_MOVE_BYTES
+        let packed = rb_u32(st.moves, off + 92u64)
+        let mtype = packed & 0xFFu32
+        while st.stream_proc < st.processed_count {
+            let poff = st.stream_proc.to_u64() * PREVIEW_PROCESSED_BYTES
+            let pmid = rb_u32(st.processed, poff)
+            if pmid < i.to_u32() {
+                st.stream_proc = st.stream_proc + 1
+            } else {
+                break
+            }
+        }
+        let has_proc = st.stream_proc < st.processed_count && rb_u32(st.processed, st.stream_proc.to_u64() * PREVIEW_PROCESSED_BYTES) == i.to_u32()
+        let ins = std.bytes.Bytes.with_capacity(200u64)
+        if has_proc && (mtype == MOVE_EXTRUDE || mtype == MOVE_TRAVEL || mtype == MOVE_WIPE) {
+            let poff = st.stream_proc.to_u64() * PREVIEW_PROCESSED_BYTES
+            let distance = rb_f32(st.processed, poff + 8u64)
+            let accel_until = rb_f32(st.processed, poff + 12u64)
+            let decel_after = rb_f32(st.processed, poff + 16u64)
+            let cruise = rb_f32(st.processed, poff + 20u64)
+            let entry = rb_f32(st.processed, poff + 24u64)
+            let exit = rb_f32(st.processed, poff + 28u64)
+            let prev_type: u32 = if i > 0 { rb_u32(st.moves, off - PREVIEW_MOVE_BYTES + PM_TYPE) & 0xFFu32 } else { MOVE_NOOP }
+            let interpolate = prev_type == mtype
+            if !interpolate && prev_type != MOVE_EXTRUDE && prev_type != MOVE_TRAVEL && prev_type != MOVE_WIPE {
+                if i > 0 {
+                    rb_put_f32(mut st.moves, off - PREVIEW_MOVE_BYTES + PM_ACTUAL_FEEDRATE, entry)
+                }
+            }
+            let prev_x: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_X) } else { 0.0f32 }
+            let prev_y: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_Y) } else { 0.0f32 }
+            let prev_z: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_Z) } else { 0.0f32 }
+            let prev_de: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_DELTA_E) } else { 0.0f32 }
+            let prev_width: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_WIDTH) } else { 0.0f32 }
+            let prev_height: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_HEIGHT) } else { 0.0f32 }
+            let prev_temp: f32 = if i > 0 { rb_f32(st.moves, off - PREVIEW_MOVE_BYTES + PM_TEMPERATURE) } else { 0.0f32 }
+            let curr_x = rb_f32(st.moves, off + PM_X)
+            let curr_y = rb_f32(st.moves, off + PM_Y)
+            let curr_z = rb_f32(st.moves, off + PM_Z)
+            let curr_de = rb_f32(st.moves, off + PM_DELTA_E)
+            let curr_width = rb_f32(st.moves, off + PM_WIDTH)
+            let curr_height = rb_f32(st.moves, off + PM_HEIGHT)
+            let curr_temp = rb_f32(st.moves, off + PM_TEMPERATURE)
+            if eps < accel_until.to_f64() && accel_until.to_f64() < distance.to_f64() - eps {
+                let t = accel_until / distance
+                let px = f32_lerp(prev_x, curr_x, t)
+                let py = f32_lerp(prev_y, curr_y, t)
+                let pz = f32_lerp(prev_z, curr_z, t)
+                if f32_norm3(px - prev_x, py - prev_y, pz - prev_z).to_f64() > eps && f32_norm3(px - curr_x, py - curr_y, pz - curr_z).to_f64() > eps {
+                    let de = if interpolate { f32_lerp(prev_de, curr_de, t) } else { curr_de }
+                    let w = if interpolate { f32_lerp(prev_width, curr_width, t) } else { curr_width }
+                    let h = if interpolate { f32_lerp(prev_height, curr_height, t) } else { curr_height }
+                    let temp = if interpolate { f32_lerp(prev_temp, curr_temp, t) } else { curr_temp }
+                    make_inserted(mut ins, st.moves, off, px, py, pz, cruise, de, w, h, temp)
+                }
+            }
+            let decel_dist = distance - decel_after
+            let has_decel = decel_dist.to_f64() > eps
+            if has_decel && decel_after.to_f64() > accel_until.to_f64() + eps {
+                let t = decel_after / distance
+                let px = f32_lerp(prev_x, curr_x, t)
+                let py = f32_lerp(prev_y, curr_y, t)
+                let pz = f32_lerp(prev_z, curr_z, t)
+                if f32_norm3(px - prev_x, py - prev_y, pz - prev_z).to_f64() > eps && f32_norm3(px - curr_x, py - curr_y, pz - curr_z).to_f64() > eps {
+                    let de = if interpolate { f32_lerp(prev_de, curr_de, t) } else { curr_de }
+                    let w = if interpolate { f32_lerp(prev_width, curr_width, t) } else { curr_width }
+                    let h = if interpolate { f32_lerp(prev_height, curr_height, t) } else { curr_height }
+                    let temp = if interpolate { f32_lerp(prev_temp, curr_temp, t) } else { curr_temp }
+                    make_inserted(mut ins, st.moves, off, px, py, pz, cruise, de, w, h, temp)
+                }
+            }
+            let cruise_dist = decel_after - accel_until
+            let is_cruise_only = std.f32.abs(cruise_dist - distance).to_f64() < eps
+            let actual = if is_cruise_only || !has_decel { cruise } else { exit }
+            rb_put_f32(mut st.moves, off + PM_ACTUAL_FEEDRATE, actual)
+            if i + 1 < st.move_count.to_u64() {
+                let noff = off + PREVIEW_MOVE_BYTES
+                let ntype = rb_u32(st.moves, noff + PM_TYPE) & 0xFFu32
+                if ntype == MOVE_SEAM {
+                    rb_put_f32(mut st.moves, noff + PM_ACTUAL_FEEDRATE, actual)
+                }
+            }
+        }
+        preview_emit_pending(mut st, mut out)
+        st.pending_off = off.to_u32()
+        st.pending_ins_len = ins.len().to_u32()
+        if ins.len() > 0 {
+            rb_write_bytes(mut st.pending_ins, ins)
+        }
+        st.stream_move = st.stream_move + 1
+    }
+    if st.stream_move >= st.move_count {
+        preview_emit_pending(mut st, mut out)
+    }
+    out
+}

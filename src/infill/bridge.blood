@@ -1,0 +1,467 @@
+/// Bridge detection (BridgeDetector.cpp) and bridge infill.
+namespace orca.infill
+
+/// Principal direction of a polygon set (smallest-variance axis).
+pub fn principal_direction(polys: Vec<Polygon>) -> orca.core.Point {
+    let n: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for p in polys {
+        for q in p.points {
+            sx += q.x
+            sy += q.y
+            n += 1.0
+        }
+    }
+    if n <= 0.0 { return pt(1.0, 0.0) }
+    let cx = sx / n
+    let cy = sy / n
+    let sxx: f64 = 0.0
+    let syy: f64 = 0.0
+    let sxy: f64 = 0.0
+    for p in polys {
+        for q in p.points {
+            let dx = q.x - cx
+            let dy = q.y - cy
+            sxx += dx * dx
+            syy += dy * dy
+            sxy += dx * dy
+        }
+    }
+    // Eigenvector of the smaller eigenvalue.
+    let theta = 0.5 * std.f64.atan2(2.0 * sxy, sxx - syy)
+    // Major axis direction is (cos theta, sin theta); minor is perpendicular.
+    pt(-std.f64.sin(theta), std.f64.cos(theta))
+}
+
+/// detect_bridging_direction: ideal bridge direction and unsupported edge cost.
+pub fn detect_bridging_direction(floating_edges: Vec<(orca.core.Point, orca.core.Point)>, overhang_area: Vec<Polygon>) -> (orca.core.Point, f64) {
+    if floating_edges.len() == 0 {
+        return (principal_direction(overhang_area), 0.0)
+    }
+    // Quantized normals of floating edges.
+    let dirs: Vec<orca.core.Point> = []
+    let keys: Vec<f64> = []
+    for e in floating_edges {
+        let dx = e.1.x - e.0.x
+        let dy = e.1.y - e.0.y
+        let l = std.f64.hypot(dx, dy)
+        if l < 1e-12 { continue }
+        let nx = dy / l
+        let ny = -dx / l
+        let q = std.f64.ceil(std.f64.atan2(ny, nx) * 1000.0)
+        let mut_seen = false
+        for k in keys {
+            if std.f64.abs(k - q) < 1e-9 { mut_seen = true }
+        }
+        if !mut_seen {
+            keys.push(q)
+            dirs.push(pt(nx, ny))
+        }
+    }
+    let costs: Vec<f64> = []
+    for _ in 0..dirs.len() { costs.push(0.0) }
+    for e in floating_edges {
+        let lx = e.1.x - e.0.x
+        let ly = e.1.y - e.0.y
+        for i in 0..dirs.len() {
+            costs[i] += std.f64.abs(lx * dirs[i].x + ly * dirs[i].y)
+        }
+    }
+    let mut_best = 0
+    let mut_min = 1e30
+    for i in 0..costs.len() {
+        if costs[i] < mut_min {
+            mut_min = costs[i]
+            mut_best = i
+        }
+    }
+    if dirs.len() == 0 { return (pt(1.0, 0.0), 0.0) }
+    let d = dirs[mut_best]
+    (pt(d.y, -d.x), mut_min)
+}
+
+pub struct BridgeDetector {
+    pub expolygons: Vec<ExPolygon> = []
+    pub lower_slices: Vec<ExPolygon> = []
+    pub spacing: f64 = 0.45
+    pub resolution: f64 = 0.08726646259971647
+    pub angle: f64 = -1.0
+    pub edges: Vec<Polyline> = []
+    pub anchor_regions: Vec<ExPolygon> = []
+}
+
+pub fn bridge_detector_new(move expolygons: Vec<ExPolygon>, move lower_slices: Vec<ExPolygon>, spacing: f64) -> BridgeDetector {
+    let grown = offset_expolygons(expolygons, spacing)
+    let grown_rings: Vec<Polygon> = expolygons_to_polygons(grown)
+    let lower_contours: Vec<Polygon> = []
+    for le in lower_slices {
+        lower_contours.push(Polygon { points: le.contour.points.clone() })
+    }
+    let edges: Vec<Polyline> = []
+    for r in grown_rings {
+        let pl = Polyline.new()
+        for q in r.points { pl.points.push(q) }
+        if r.points.len() > 0 { pl.points.push(r.points[0]) }
+        let clipped = clip_polyline_to_rings(pl, lower_contours)
+        for c in move clipped { edges.push(move c) }
+    }
+    let anchors = intersection_expolygons(grown, lower_slices)
+    BridgeDetector {
+        expolygons: expolygons
+        lower_slices: lower_slices
+        spacing: spacing
+        resolution: PI / 36.0
+        angle: -1.0
+        edges: edges
+        anchor_regions: anchors
+    }
+}
+
+pub fn directions_parallel(a: f64, b: f64, tol: f64) -> bool {
+    let d = std.f64.abs(a - b)
+    let m = d % PI
+    m < tol || PI - m < tol
+}
+
+pub fn bridge_direction_candidates(d: BridgeDetector) -> Vec<f64> {
+    let angles: Vec<f64> = []
+    let n = (PI / d.resolution).to_i64()
+    for i in 0..=n {
+        angles.push(i.to_f64() * d.resolution)
+    }
+    for e in d.expolygons {
+        for r in expolygon_rings(e) {
+            let m = r.points.len()
+            for i in 0..m {
+                let a = r.points[i]
+                let b = r.points[(i + 1) % m]
+                angles.push(std.f64.atan2(b.y - a.y, b.x - a.x))
+            }
+        }
+    }
+    for edge in d.edges {
+        if edge.points.len() >= 2 {
+            let a = edge.first_point()
+            let b = edge.last_point()
+            if a != b {
+                angles.push(std.f64.atan2(b.y - a.y, b.x - a.x))
+            }
+        }
+    }
+    angles.sort()
+    let out: Vec<f64> = []
+    for a in angles {
+        if out.len() == 0 || !directions_parallel(a, out[out.len() - 1], PI / 180.0) {
+            out.push(a)
+        }
+    }
+    if out.len() > 1 && directions_parallel(out[0], out[out.len() - 1], PI / 180.0) {
+        out.pop() ?? 0.0
+    }
+    out
+}
+
+pub fn bridge_detector_detect_angle(mut d: BridgeDetector, override_angle: f64) -> bool {
+    if d.edges.len() == 0 || d.anchor_regions.len() == 0 { return false }
+    let candidates: Vec<f64> = if override_angle == 0.0 {
+        bridge_direction_candidates(d)
+    } else {
+        let v: Vec<f64> = [override_angle]
+        v
+    }
+    let clip_area = offset_expolygons(d.expolygons, 0.5 * d.spacing)
+    let clip_rings: Vec<Polygon> = expolygons_to_polygons(clip_area)
+    let anchor_rings: Vec<Polygon> = expolygons_to_polygons(d.anchor_regions)
+    let mut_cov: Vec<f64> = []
+    let mut_maxlen: Vec<f64> = []
+    for _ in 0..candidates.len() {
+        mut_cov.push(0.0)
+        mut_maxlen.push(0.0)
+    }
+    let mut_have = false
+    for ci in 0..candidates.len() {
+        let angle = candidates[ci]
+        // Oriented bounding box of anchor regions.
+        let mut_bb = orca.core.BBox { min: pt(1e30, 1e30), max: pt(-1e30, -1e30) }
+        for ar in d.anchor_regions {
+            for r in expolygon_rings(ar) {
+                for q in r.points {
+                    let rq = rot_point(q, -angle)
+                    mut_bb = bbox_merge(mut_bb, orca.core.BBox { min: rq, max: rq })
+                }
+            }
+        }
+        if mut_bb.max.x < mut_bb.min.x { continue }
+        let s = std.f64.sin(angle)
+        let c = std.f64.cos(angle)
+        let mut_total = 0.0
+        let mut_max = 0.0
+        let y = mut_bb.min.y
+        let guard: u64 = 0
+        while y <= mut_bb.max.y + 1e-9 && guard < 100000 {
+            guard += 1
+            let a = pt(c * mut_bb.min.x - s * y, c * y + s * mut_bb.min.x)
+            let b = pt(c * mut_bb.max.x - s * y, c * y + s * mut_bb.max.x)
+            let pl = Polyline.from_points([a, b])
+            let clipped = clip_polyline_to_rings(pl, clip_rings)
+            for seg in clipped {
+                if seg.points.len() >= 2 {
+                    let p0 = seg.first_point()
+                    let p1 = seg.last_point()
+                    if point_in_rings_evenodd(p0, anchor_rings) && point_in_rings_evenodd(p1, anchor_rings) {
+                        let l = dist(p0, p1)
+                        mut_total += l
+                        if l > mut_max { mut_max = l }
+                    }
+                }
+            }
+            y += d.spacing
+        }
+        if mut_total == 0.0 { continue }
+        mut_have = true
+        mut_cov[ci] = mut_total
+        mut_maxlen[ci] = mut_max
+    }
+    if !mut_have { return false }
+    // Sort candidates by coverage descending.
+    let order: Vec<u64> = []
+    for i in 0..candidates.len() { order.push(i) }
+    order.sort_by { a, b => mut_cov[b].cmp(mut_cov[a]) }
+    let mut_best = order[0]
+    let mut_i = 1
+    while mut_i < order.len() && mut_cov[mut_best] - mut_cov[order[mut_i]] < d.spacing {
+        let idx = order[mut_i]
+        if mut_maxlen[idx] < mut_maxlen[mut_best] { mut_best = idx }
+        mut_i += 1
+    }
+    let mut_angle = candidates[mut_best]
+    if mut_angle >= PI { mut_angle -= PI }
+    d.angle = mut_angle
+    true
+}
+
+/// Coverage polygons of the bridge at the detected angle.
+pub fn bridge_detector_coverage(d: BridgeDetector, angle_in: f64) -> Vec<ExPolygon> {
+    let mut_angle = if angle_in == -1.0 { d.angle } else { angle_in }
+    if mut_angle == -1.0 { return [] }
+    let rot = PI * 0.5 - mut_angle
+    let anchors: Vec<Polygon> = expolygons_to_polygons(d.anchor_regions)
+    let mut_anchors: Vec<Polygon> = []
+    for r in anchors {
+        let pts = rotate_points(r.points.clone(), rot)
+        mut_anchors.push(Polygon { points: pts })
+    }
+    let covered: Vec<ExPolygon> = []
+    for e in d.expolygons {
+        let rot_ex = e.clone()
+        rot_ex.rotate(rot)
+        let grown = offset_expolygon(rot_ex, 0.5 * d.spacing)
+        for ge in grown {
+            let bb = ge.bbox()
+            let x = bb.min.x
+            let guard: u64 = 0
+            while x < bb.max.x - 1e-9 && guard < 100000 {
+                guard += 1
+                let strip = rect_expolygon(x + d.spacing * 0.25, bb.min.y - 1.0, x + d.spacing * 0.75, bb.max.y + 1.0)
+                let inter = intersection_expolygons([ge.clone()], [strip])
+                if inter.len() > 0 {
+                    // Count anchor intersections across all anchor polygons.
+                    let mut_count: u64 = 0
+                    for ar in mut_anchors {
+                        let ae = ExPolygon { contour: Polygon { points: ar.points.clone() }, holes: [] }
+                        let h = intersection_expolygons(inter, [ae])
+                        if h.len() > 0 { mut_count += 1 }
+                    }
+                    if mut_count >= 2 {
+                        for piece in inter {
+                            let mut_p = piece.clone()
+                            mut_p.rotate(-rot)
+                            covered.push(mut_p)
+                        }
+                    }
+                }
+                x += d.spacing
+            }
+        }
+    }
+    covered
+}
+
+/// Unsupported bridge edges at the given angle.
+pub fn bridge_detector_unsupported_edges(d: BridgeDetector, angle_in: f64) -> Vec<Polyline> {
+    let mut_angle = if angle_in == -1.0 { d.angle } else { angle_in }
+    let out: Vec<Polyline> = []
+    if mut_angle == -1.0 { return out }
+    let grown_lower = offset_expolygons(d.lower_slices, d.spacing)
+    let lower_rings: Vec<Polygon> = expolygons_to_polygons(grown_lower)
+    for e in d.expolygons {
+        let rings = expolygon_rings(e)
+        let diff = boolean_rings(rings, lower_rings, 2)
+        for r in diff {
+            let m = r.points.len()
+            for i in 0..m {
+                let a = r.points[i]
+                let b = r.points[(i + 1) % m]
+                let dir = std.f64.atan2(b.y - a.y, b.x - a.x)
+                if !directions_parallel(dir, mut_angle, 1e-3) {
+                    out.push(Polyline.from_points([a, b]))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bridge infill: full-density rectilinear lines along the bridge direction.
+pub fn fill_bridge(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let j2 = FillJob {
+        pattern: IP_RECTILINEAR
+        density: 1.0
+        dont_adjust: true
+        anchor_length: 1000.0
+        anchor_length_max: 1000.0
+        monotonic: false
+        ..job.clone()
+    }
+    fill_surface_by_lines(ex, j2, 0.0, 0.0, 0.0, false)
+}
+
+/// BridgeHold: 0 = Everywhere, 1 = BothSides, 2 = OneSide.
+pub fn bridge_hold(bridge: ExPolygon, lower_slices: Vec<ExPolygon>, walls: f64) -> u32 {
+    let lower = lower_slices
+    let hanging = opening_expolygons(diff_expolygons([bridge.clone()], lower), 0.05)
+    if expolygons_area(hanging) < 0.05 * bridge.area() {
+        return 0
+    }
+    let touching = offset_expolygons(lower, 0.1)
+    let touching_rings: Vec<Polygon> = expolygons_to_polygons(touching)
+    let mut_out_of_reach = 0.0
+    let mut_open_ends = 0.0
+    let mut_outline = 0.0
+    for piece in hanging {
+        let rings = expolygon_rings(piece)
+        let mut_held: Vec<Polyline> = []
+        for r in rings {
+            let pl = Polyline.new()
+            for q in r.points { pl.points.push(q) }
+            if r.points.len() > 0 { pl.points.push(r.points[0]) }
+            let parts = clip_polyline_to_rings(pl, touching_rings)
+            let before = mut_held.len()
+            for p in move parts { mut_held.push(move p) }
+            if mut_held.len() == before {
+                return 2
+            }
+        }
+        let polys = rings
+        let anchors = offset_polygons_simple(mut_held_polylines_to_polygons(mut_held), 0.1)
+        let reach = 0.5
+        let mut_anchors = anchors
+        let hull = convex_hull_points(mut_anchors)
+        let hull_poly: Vec<Polygon> = [Polygon { points: hull }]
+        let grown_hull = offset_polygons_simple(hull_poly, reach)
+        let diff = boolean_rings(polys.clone(), grown_hull, 2)
+        mut_out_of_reach += polygons_area(diff)
+        let edges: Vec<(orca.core.Point, orca.core.Point)> = []
+        for r in diff {
+            let m = r.points.len()
+            for i in 0..m {
+                edges.push((r.points[i], r.points[(i + 1) % m]))
+            }
+        }
+        let (_, cost) = detect_bridging_direction(edges, diff)
+        mut_open_ends += cost
+        mut_outline += total_ring_length(polys)
+    }
+    if mut_out_of_reach >= 0.2 * expolygons_area(hanging) || mut_open_ends >= 0.2 * mut_outline { 2 } else { 1 }
+}
+
+pub fn mut_held_polylines_to_polygons(pls: Vec<Polyline>) -> Vec<Polygon> {
+    let out: Vec<Polygon> = []
+    for pl in pls {
+        if pl.points.len() >= 3 {
+            let pts: Vec<orca.core.Point> = []
+            for i in 0..(pl.points.len() - 1) { pts.push(pl.points[i]) }
+            out.push(Polygon { points: pts })
+        }
+    }
+    out
+}
+
+pub fn total_ring_length(polys: Vec<Polygon>) -> f64 {
+    let acc = 0.0
+    for r in polys {
+        let m = r.points.len()
+        for i in 0..m {
+            acc += dist(r.points[i], r.points[(i + 1) % m])
+        }
+    }
+    acc
+}
+
+pub fn convex_hull_points(polys: Vec<Polygon>) -> Vec<orca.core.Point> {
+    let pts: Vec<orca.core.Point> = []
+    for r in polys {
+        for q in r.points { pts.push(q) }
+    }
+    if pts.len() < 3 { return pts }
+    pts.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    let lower: Vec<orca.core.Point> = []
+    for p in pts {
+        while lower.len() >= 2 && cross3(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop() ?? p
+        }
+        lower.push(p)
+    }
+    let upper: Vec<orca.core.Point> = []
+    let n = pts.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let p = pts[i]
+        while upper.len() >= 2 && cross3(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop() ?? p
+        }
+        upper.push(p)
+    }
+    lower.pop() ?? pt(0.0, 0.0)
+    upper.pop() ?? pt(0.0, 0.0)
+    for p in upper { lower.push(p) }
+    lower
+}
+
+pub fn cross3(o: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+test "bridge detector finds angle for a square over a smaller support" {
+    let bridge = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let lower: Vec<ExPolygon> = []
+    lower.push(rect_expolygon(-10.0, -10.0, 30.0, 30.0))
+    let exs: Vec<ExPolygon> = []
+    exs.push(bridge)
+    let d = bridge_detector_new(exs, lower, 0.45)
+    assert d.anchor_regions.len() > 0
+    let ok = bridge_detector_detect_angle(mut d, 0.0)
+    assert ok
+    assert d.angle >= 0.0 && d.angle < PI
+}
+
+test "bridge infill fills a square" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_RECTILINEAR
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        bridge_angle: 0.0
+        dont_adjust: true
+        layer_id: 5
+        has_layer_id: true
+    }
+    let lines = fill_bridge(ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 300.0
+}

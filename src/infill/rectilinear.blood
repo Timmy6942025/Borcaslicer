@@ -1,0 +1,494 @@
+/// Rectilinear-family infill: rectilinear, monotonic, grid, triangles, stars,
+/// cubic, quarter cubic, zigzag/crosszag/lockedzag, line, lateral patterns.
+/// Port of libslic3r/Fill/FillRectilinear.cpp and FillLine.cpp.
+namespace orca.infill
+
+/// Intersections of the vertical line x with an expolygon: sorted (y0, y1) intervals.
+pub fn vertical_intervals(x: f64, ex: ExPolygon) -> Vec<(f64, f64)> {
+    let ys: Vec<f64> = []
+    collect_ring_crossings(x, ex.contour.points, mut ys)
+    for h in ex.holes {
+        collect_ring_crossings(x, h.points, mut ys)
+    }
+    ys.sort()
+    let out: Vec<(f64, f64)> = []
+    let n = ys.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let y0 = ys[i]
+        let y1 = ys[i + 1]
+        if y1 - y0 > 1e-9 { out.push((y0, y1)) }
+        i += 2
+    }
+    out
+}
+
+pub fn collect_ring_crossings(x: f64, ring: [orca.core.Point], mut ys: Vec<f64>) {
+    let n = ring.len()
+    if n < 2 { return }
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        if (a.x <= x && b.x > x) || (b.x <= x && a.x > x) {
+            let t = (x - a.x) / (b.x - a.x)
+            ys.push(a.y + (b.y - a.y) * t)
+        }
+    }
+}
+
+/// Fill::fill_surface_by_lines: single-direction lines clipped to the region,
+/// connected along the boundary. Returns polylines in world coordinates.
+pub fn fill_surface_by_lines(ex: ExPolygon, job: FillJob, angle_base: f64, pattern_shift: f64, layer_angle: f64, monotonic: bool) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let dir = infill_direction(job, ex, layer_angle)
+    let mut_angle = dir.0 + angle_base
+    if job.locked_zag { mut_angle += PI * 0.5 }
+    let rot_ex = ex.clone()
+    rot_ex.rotate(-mut_angle)
+    let inner = offset_expolygon(rot_ex, job.overlap - 0.5 * job.spacing)
+    if inner.len() == 0 { return out }
+    let bbox_src = rot_ex.bbox()
+    let mut_spacing = job.spacing / job.density
+    let mut_bbox = bbox_src
+    if job.full_infill() && !job.dont_adjust {
+        mut_spacing = adjust_solid_spacing(bbox_src.width(), mut_spacing)
+    } else {
+        let refpt = rot_point(dir.1, -mut_angle)
+        let mut_ref = refpt
+        let shift_scaled = pattern_shift % mut_spacing
+        if shift_scaled >= 0.0 {
+            mut_ref.x -= shift_scaled
+        } else {
+            mut_ref.x -= mut_spacing + shift_scaled
+        }
+        let aligned = align_point_to_grid(mut_bbox.min, pt(mut_spacing, mut_spacing), mut_ref)
+        mut_bbox = bbox_merge_point(mut_bbox, aligned)
+    }
+    let x0 = if job.full_infill() { mut_bbox.min.x + (mut_spacing + 1e-9) * 0.5 } else { mut_bbox.min.x }
+    let x_min = bbox_src.min.x + job.spacing + 1e-9
+    let x_max = bbox_src.max.x - job.spacing - 1e-9
+    let lines: Vec<Polyline> = []
+    let x = x0
+    let guard: u64 = 0
+    while x <= mut_bbox.max.x + 1e-9 && guard < 200000 {
+        guard += 1
+        if x >= x_min && x <= x_max {
+            for e in inner {
+                let ivs = vertical_intervals(x, e)
+                for iv in ivs {
+                    let pl = Polyline.from_points([pt(x, iv.0), pt(x, iv.1)])
+                    lines.push(pl)
+                }
+            }
+        }
+        x += mut_spacing
+    }
+    if lines.len() == 0 { return out }
+    // Orient lines: monotonic keeps all lines in one direction; otherwise zigzag.
+    if !monotonic {
+        for i in 0..lines.len() {
+            if (i & 1) == 1 { lines[i].reverse() }
+        }
+    }
+    let boundary: Vec<Polygon> = []
+    for e in inner {
+        boundary.push(Polygon { points: e.contour.points.clone() })
+        for h in e.holes {
+            boundary.push(Polygon { points: h.points.clone() })
+        }
+    }
+    let connected = if job.dont_connect() {
+        chain_polylines(lines)
+    } else {
+        connect_infill(lines, boundary, job.spacing, job)
+    }
+    for pl in move connected {
+        let mut_pl = move pl
+        mut_pl.rotate(mut_angle)
+        if job.symmetric_infill_y_axis {
+            symmetric_y(mut mut_pl, job.symmetric_y_axis)
+        }
+        out.push(move mut_pl)
+    }
+    out
+}
+
+pub fn symmetric_y(mut p: Polyline, axis_x: f64) {
+    for q in mut p.points {
+        q.x = 2.0 * axis_x - q.x
+    }
+}
+
+/// Fill::fill_surface_by_multilines: multiple sweeps of lines, each sweep at
+/// its own angle, all clipped to the region and connected along the boundary.
+pub fn fill_surface_by_multilines(ex: ExPolygon, job: FillJob, sweeps: [(f64, f64)], layer_angle: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let nsweeps = sweeps.len()
+    if nsweeps == 0 { return out }
+    let density = job.density / nsweeps.to_f64()
+    if density <= 0.0001 { return out }
+    let inner = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if inner.len() == 0 { return out }
+    let line_width = job.spacing
+    let line_spacing = job.spacing * job.multiline.to_f64() / density
+    let dir = infill_direction(job, ex, layer_angle)
+    let fill_lines: Vec<Polyline> = []
+    for sw in sweeps {
+        let angle = dir.0 + sw.0
+        let pattern_shift = sw.1
+        let rot_ex = ex.clone()
+        rot_ex.rotate(-angle)
+        let bbox = rot_ex.bbox()
+        let rot_inner: Vec<ExPolygon> = []
+        for e in inner {
+            let r = e.clone()
+            r.rotate(-angle)
+            rot_inner.push(r)
+        }
+        let refpt = rot_point(dir.1, -angle)
+        let x_min = bbox.min.x + line_width + 1e-9
+        let x_max = bbox.max.x - line_width - 1e-9
+        let n_lines = job.multiline
+        for li in 0..n_lines {
+            let shift = pattern_shift + (li.to_f64() - 0.5 * (n_lines.to_f64() - 1.0)) * line_width
+            let mut_ref = refpt
+            let shift_scaled = shift % line_spacing
+            if shift_scaled >= 0.0 {
+                mut_ref.x -= shift_scaled
+            } else {
+                mut_ref.x -= line_spacing + shift_scaled
+            }
+            let aligned = align_point_to_grid(bbox.min, pt(line_spacing, line_spacing), mut_ref)
+            let mut_bbox = bbox_merge_point(bbox, aligned)
+            let x = mut_bbox.min.x
+            let guard: u64 = 0
+            while x <= mut_bbox.max.x + 1e-9 && guard < 200000 {
+                guard += 1
+                if x >= x_min && x <= x_max {
+                    for e in rot_inner {
+                        let ivs = vertical_intervals(x, e)
+                        for iv in ivs {
+                            let pl = Polyline.from_points([pt(x, iv.0), pt(x, iv.1)])
+                            pl.rotate(angle)
+                            fill_lines.push(pl)
+                        }
+                    }
+                }
+                x += line_spacing
+            }
+        }
+    }
+    if fill_lines.len() == 0 { return out }
+    let boundary: Vec<Polygon> = []
+    for e in inner {
+        boundary.push(Polygon { points: e.contour.points.clone() })
+        for h in e.holes {
+            boundary.push(Polygon { points: h.points.clone() })
+        }
+    }
+    if job.dont_connect() {
+        let chained = chain_polylines(fill_lines)
+        for p in move chained { out.push(move p) }
+    } else {
+        let connected = connect_infill(fill_lines, boundary, job.spacing, job)
+        for p in move connected { out.push(move p) }
+    }
+    out
+}
+
+pub fn fill_rectilinear(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    if job.full_infill() || job.multiline == 1 || job.pattern == IP_CROSSZAG || job.pattern == IP_ZIGZAG || job.pattern == IP_LOCKEDZAG {
+        fill_surface_by_lines(ex, job, 0.0, 0.0, layer_angle, job.monotonic)
+    } else {
+        fill_surface_by_multilines(ex, job, [(0.0, 0.0)], layer_angle)
+    }
+}
+
+pub fn fill_aligned_rectilinear(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    if job.full_infill() || job.multiline == 1 {
+        fill_surface_by_lines(ex, job, 0.0, 0.0, 0.0, job.monotonic)
+    } else {
+        fill_surface_by_multilines(ex, job, [(0.0, 0.0)], 0.0)
+    }
+}
+
+pub fn fill_monotonic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, job, 0.0, 0.0, layer_angle, true)
+}
+
+pub fn fill_monotonic_line(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let j2 = FillJob { anchor_length_max: 0.0, anchor_length: 0.0, ..job.clone() }
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, j2, 0.0, 0.0, layer_angle, true)
+}
+
+pub fn fill_zigzag(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, job, 0.0, 0.0, layer_angle, false)
+}
+
+pub fn fill_crosszag(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, job, 0.0, 0.0, layer_angle, false)
+}
+
+pub fn fill_lockedzag(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let j2 = FillJob { locked_zag: true, ..job.clone() }
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, j2, 0.0, 0.0, layer_angle, false)
+}
+
+pub fn fill_one_way_rectilinear(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let j2 = FillJob { anchor_length: 0.0, anchor_length_max: 0.0, ..job.clone() }
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, j2, 0.0, 0.0, layer_angle, true)
+}
+
+pub fn fill_grid(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out = fill_surface_by_multilines(ex, job, [(0.0, 0.0), (PI * 0.5, 0.0)], 0.0)
+    if (job.layer_id & 1) == 1 {
+        for p in mut out { p.reverse() }
+    }
+    out
+}
+
+pub fn fill_triangles(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_surface_by_multilines(ex, job, [(0.0, 0.0), (PI / 3.0, 0.0), (2.0 * PI / 3.0, 0.0)], 0.0)
+}
+
+pub fn fill_stars(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let shift = 1.5 * job.spacing * job.multiline.to_f64() / job.density
+    fill_surface_by_multilines(ex, job, [(0.0, 0.0), (PI / 3.0, 0.0), (2.0 * PI / 3.0, shift)], 0.0)
+}
+
+pub fn fill_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let dx = std.f64.sqrt(0.5) * job.z
+    fill_surface_by_multilines(ex, job, [(0.0, dx), (PI / 3.0, -dx), (2.0 * PI / 3.0, dx)], 0.0)
+}
+
+pub fn quarter_cubic_shift(z: f64, pattern_z_shift: f64, period: f64, min_shift: f64) -> f64 {
+    let mut_shift = (0.7071067811865476 * (z + pattern_z_shift * period * 2.0)) % period
+    if mut_shift < 0.0 { mut_shift += period }
+    let s1 = if mut_shift < period - mut_shift { mut_shift } else { period - mut_shift }
+    let s2 = if s1 < period * 0.5 - min_shift { s1 } else { period * 0.5 - min_shift }
+    if s2 > min_shift { s2 } else { min_shift }
+}
+
+pub fn fill_quarter_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let line_width = job.spacing * job.multiline.to_f64()
+    let period = job.spacing * job.multiline.to_f64() / job.density * 4.0
+    let dx1 = quarter_cubic_shift(job.z, 0.0, period, line_width * 0.5)
+    let dx2 = quarter_cubic_shift(job.z, 0.5, period, line_width * 0.5)
+    fill_surface_by_multilines(ex, job, [(0.0, dx1), (0.0, -dx1), (PI * 0.5, dx2), (PI * 0.5, -dx2)], 0.0)
+}
+
+pub fn fill_lateral_lattice(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let dx1 = std.f64.tan(job.lateral_lattice_angle_1 * PI / 180.0) * job.z
+    let dx2 = std.f64.tan(job.lateral_lattice_angle_2 * PI / 180.0) * job.z
+    let out = fill_surface_by_multilines(ex, job, [(PI * 0.5, dx1), (PI * 0.5, dx2)], 0.0)
+    if (job.layer_id & 1) == 1 {
+        for p in mut out { p.reverse() }
+    }
+    out
+}
+
+pub fn fill_lateral_honeycomb(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let half_horizontal_period = 0.5 * (1.0 * (2.0 / 3.0) + 2.0 * (1.0 / 3.0)) * job.spacing * job.multiline.to_f64() / job.density
+    let vertical_period = 3.0 * half_horizontal_period / std.f64.tan(job.infill_overhang_angle * PI / 180.0)
+    let vertical_thirds_float = 3.0 * job.z / vertical_period
+    let vertical_thirds_int = std.f64.floor(vertical_thirds_float).to_i64()
+    let single_line = ((vertical_thirds_int + 1) % 3) != 0
+    let odd_layer = (((vertical_thirds_int + 1) / 3) % 2) != 0
+    let horizontal_offset = if odd_layer { half_horizontal_period } else { 0.0 }
+    let out: Vec<Polyline> = []
+    if single_line {
+        let j2 = FillJob { density: job.density / (1.0 * (2.0 / 3.0) + 2.0 * (1.0 / 3.0)), ..job.clone() }
+        let res = fill_surface_by_multilines(ex, j2, [(PI * 0.5, horizontal_offset)], 0.0)
+        for p in move res { out.push(move p) }
+    } else {
+        let j2 = FillJob { density: job.density * 2.0 / (1.0 * (2.0 / 3.0) + 2.0 * (1.0 / 3.0)), ..job.clone() }
+        let horizontal_position = (1.0 - (vertical_thirds_float - vertical_thirds_int.to_f64())) * half_horizontal_period
+        let res = fill_surface_by_multilines(ex, j2, [(PI * 0.5, -horizontal_position + horizontal_offset), (PI * 0.5, horizontal_position + horizontal_offset)], 0.0)
+        for p in move res { out.push(move p) }
+    }
+    if (job.layer_id & 1) == 1 {
+        for p in mut out { p.reverse() }
+    }
+    out
+}
+
+/// FillLine: lines with alternating oscillation, clipped and connected.
+pub fn fill_line(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    let dir = infill_direction(job, ex, layer_angle)
+    let angle = dir.0
+    let min_spacing = job.spacing
+    let line_spacing = min_spacing / job.density
+    let oscillation = line_spacing - min_spacing
+    for e in expp {
+        let rot_ex = e.clone()
+        rot_ex.rotate(-angle)
+        let bbox = rot_ex.bbox()
+        let mut_bbox = bbox
+        if job.full_infill() && !job.dont_adjust {
+            // spacing adjustment handled below
+        } else {
+            let refpt = rot_point(dir.1, -angle)
+            let aligned = align_point_to_grid(mut_bbox.min, pt(line_spacing, line_spacing), refpt)
+            mut_bbox = bbox_merge_point(mut_bbox, aligned)
+        }
+        let clip_ex = offset_expolygon(rot_ex, 0.02)
+        let lines: Vec<Polyline> = []
+        let x = mut_bbox.min.x
+        let idx: u64 = 0
+        let guard: u64 = 0
+        while x <= mut_bbox.max.x + 1e-9 && guard < 200000 {
+            guard += 1
+            let osc = if (idx & 1) == 1 { oscillation } else { 0.0 }
+            for ce in clip_ex {
+                let ivs = vertical_intervals(x, ce)
+                for iv in ivs {
+                    let pl = Polyline.from_points([pt(x - osc, iv.0), pt(x + osc, iv.1)])
+                    lines.push(pl)
+                }
+            }
+            x += line_spacing
+            idx += 1
+        }
+        let connected = chain_polylines(lines)
+        for pl in move connected {
+            let mut_pl = move pl
+            mut_pl.rotate(angle)
+            out.push(move mut_pl)
+        }
+    }
+    out
+}
+
+pub fn fill_support_base(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let layer_angle = default_layer_angle(job.layer_id / job.thickness_layers)
+    fill_surface_by_lines(ex, job, 0.0, 0.0, layer_angle, false)
+}
+
+test "vertical intervals of a square" {
+    let ex = rect_expolygon(0.0, 0.0, 10.0, 10.0)
+    let ivs = vertical_intervals(5.0, ex)
+    assert ivs.len() == 1
+    assert std.f64.abs(ivs[0].0 - 0.0) < 1e-9 && std.f64.abs(ivs[0].1 - 10.0) < 1e-9
+    let ivs2 = vertical_intervals(15.0, ex)
+    assert ivs2.len() == 0
+}
+
+test "rectilinear lines on a square: spacing and angle" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_RECTILINEAR
+        density: 0.25
+        spacing: 0.4
+        angle: 0.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 0
+        has_layer_id: true
+        bbox_min_x: 0.0
+        bbox_min_y: 0.0
+        bbox_max_x: 20.0
+        bbox_max_y: 20.0
+        has_bbox: true
+    }
+    let lines = fill_surface(IP_RECTILINEAR, ex, job)
+    assert lines.len() > 0
+    // spacing = 0.4/0.25 = 1.6 mm; lines within x_margin=0.4 of the surface edge are skipped -> 11 lines
+    assert lines.len() == 11
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert std.f64.abs(total - 11.0 * 19.6) < 1e-6
+}
+
+test "grid 15 percent on cube20 matches golden line equations" {
+    // Golden cube20__standard: grid 15%, spacing 0.40708 (0.45 width, 0.2 layer),
+    // infill region [20.993, 39.007]^2, lines at 45/135 deg spaced 5.4277 mm.
+    let s = flow_spacing(0.45, 0.2)
+    let ex = rect_expolygon(20.7895, 20.7895, 39.2105, 39.2105)
+    let job = FillJob {
+        pattern: IP_GRID
+        density: 0.15
+        spacing: s
+        angle: 0.7853981633974483
+        dont_adjust: true
+        anchor_length: 4.0 * s
+        anchor_length_max: 20.0
+        layer_id: 5
+        has_layer_id: true
+        bbox_min_x: 20.0
+        bbox_min_y: 20.0
+        bbox_max_x: 40.0
+        bbox_max_y: 40.0
+        has_bbox: true
+    }
+    let lines = fill_surface(IP_GRID, ex, job)
+    assert lines.len() == 1
+    let total_len = 0.0
+    for pl in lines { total_len += pl.length() }
+    // Golden layer 6 grid path: 10 diagonal lines + 9 boundary arcs + 2 anchors = 156.408 mm.
+    assert std.f64.abs(total_len - 156.408) < 0.05
+    // Collect diagonal segments and check their line equations.
+    let sums: Vec<f64> = []
+    let diffs: Vec<f64> = []
+    for pl in lines {
+        for i in 1..pl.points.len() {
+            let a = pl.points[i - 1]
+            let b = pl.points[i]
+            let l = dist(a, b)
+            if l > 2.0 {
+                let ang = std.f64.atan2(b.y - a.y, b.x - a.x)
+                let deg = ang * 180.0 / PI
+                let mut_d = deg
+                if mut_d < 0.0 { mut_d += 180.0 }
+                if mut_d > 90.0 { mut_d -= 180.0 }
+                if std.f64.abs(mut_d - 45.0) < 0.01 {
+                    diffs.push((a.y - a.x + b.y - b.x) * 0.5)
+                } else if std.f64.abs(mut_d + 45.0) < 0.01 {
+                    sums.push((a.y + a.x + b.y + b.x) * 0.5)
+                }
+            }
+        }
+    }
+    // 45-degree lines: y - x = -15.352, -7.676, 0, 7.676, 15.352
+    assert diffs.len() >= 5
+    let mut_diffs = diffs
+    mut_diffs.sort()
+    let mut_uniq: Vec<f64> = []
+    for d in mut_diffs {
+        if mut_uniq.len() == 0 || std.f64.abs(d - mut_uniq[mut_uniq.len() - 1]) > 0.01 {
+            mut_uniq.push(d)
+        }
+    }
+    assert mut_uniq.len() == 5
+    assert std.f64.abs(mut_uniq[0] + 15.352) < 0.02
+    assert std.f64.abs(mut_uniq[1] + 7.676) < 0.01
+    assert std.f64.abs(mut_uniq[2]) < 0.01
+    assert std.f64.abs(mut_uniq[3] - 7.676) < 0.01
+    assert std.f64.abs(mut_uniq[4] - 15.352) < 0.02
+    // 135-degree lines: x + y = 44.648, 52.324, 60.0, 67.676, 75.352
+    let mut_sums = sums
+    mut_sums.sort()
+    let mut_suniq: Vec<f64> = []
+    for d in mut_sums {
+        if mut_suniq.len() == 0 || std.f64.abs(d - mut_suniq[mut_suniq.len() - 1]) > 0.01 {
+            mut_suniq.push(d)
+        }
+    }
+    assert mut_suniq.len() == 5
+    assert std.f64.abs(mut_suniq[0] - 44.648) < 0.02
+    assert std.f64.abs(mut_suniq[1] - 52.324) < 0.01
+    assert std.f64.abs(mut_suniq[2] - 60.0) < 0.01
+    assert std.f64.abs(mut_suniq[3] - 67.676) < 0.01
+    assert std.f64.abs(mut_suniq[4] - 75.352) < 0.02
+}

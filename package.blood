@@ -1,0 +1,19 @@
+/// Root package: native CLI entry (`orca.main`) and workspace-wide integration
+/// tests. The browser deliverable is the `orca_wasm` member under src/wasm,
+/// built to WebAssembly by tools/build.sh.
+Package {
+    name: "borcaslicer"
+    version: "0.1.0"
+    entry: "orca.main"
+    deps: [
+        Dep { name: "orca_core" }
+        Dep { name: "orca_geom" }
+        Dep { name: "orca_config" }
+        Dep { name: "orca_slice" }
+        Dep { name: "orca_arachne" }
+        Dep { name: "orca_infill" }
+        Dep { name: "orca_support" }
+        Dep { name: "orca_gcode" }
+        Dep { name: "orca_bridge", allow_ffi: true }
+    ]
+}

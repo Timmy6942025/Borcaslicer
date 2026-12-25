@@ -1,0 +1,86 @@
+/// Preset index builder bridge: unpacks the packed vendor JSON payload the GUI
+/// reads from its virtual filesystem and returns the wizard profile JSON
+/// (model/machine/filament/process), so the GUI never builds C++ preset objects
+/// for vendors that are not installed.
+namespace orca.bridge
+
+pub const PRESET_INDEX_FAILED: u32 = 0xFFFFFFFF
+
+priv struct PayloadReader {
+    pub data: [u8]
+    pub at: u64
+}
+
+priv fn read_u32(mut r: PayloadReader) -> u32 {
+    let v = read_u32_slice(r.data, r.at)
+    r.at += 4
+    v
+}
+
+priv fn read_text(mut r: PayloadReader) -> str fails { std.Malformed } {
+    let n = read_u32(mut r).to_u64()
+    if r.at + n > r.data.len() { fail std.Malformed { at: r.at } }
+    let s = std.text.from_utf8_slice(r.data[r.at..r.at + n])?
+    r.at += n
+    s
+}
+
+/// Build the wizard profile JSON from `payload` and copy it into `out`.
+/// Returns the required output length (bytes); the caller retries with a
+/// larger buffer when it exceeds `out.len()`. Returns PRESET_INDEX_FAILED on
+/// a malformed payload or profile.
+pub fn preset_index_build(payload: [u8], mut out: [u8]) -> u32 needs { Heap, std.Unsafe } {
+    let profile: str = try {
+        build_profile_from_payload(payload)?
+    } catch {
+        _ => return PRESET_INDEX_FAILED,
+    }
+    let n = profile.len()
+    let cap = out.len()
+    let copy = if n < cap { n } else { cap }
+    let pb: [u8] = profile
+    for i in 0..copy { out[i] = pb[i] }
+    n.to_u32()
+}
+
+priv fn build_profile_from_payload(payload: [u8]) -> str fails { orca.config.ConfigError, std.Malformed } {
+    let r = PayloadReader { data: payload, at: 0 }
+    let system_dir = read_text(mut r)?
+    let idx = orca.config.PresetIndex.new(system_dir)
+    let n_vendors = read_u32(mut r).to_u64()
+    for _v in 0..n_vendors {
+        let vendor = read_text(mut r)?
+        let root_text = read_text(mut r)?
+        let root = orca.config.parse_vendor_root(root_text)?
+        for _m in 0..root.models.len() {
+            let model_id = read_text(mut r)?
+            let cover = read_text(mut r)?
+            let json_text = read_text(mut r)?
+            if orca.config.parse_model_json(vendor.clone(), model_id, cover, json_text)? is .Some(m) {
+                idx.models.push(m)
+            }
+        }
+        for _m in 0..root.machines.len() {
+            let name = read_text(mut r)?
+            let sub_path = read_text(mut r)?
+            let json_text = read_text(mut r)?
+            let rec = orca.config.parse_preset_json(orca.config.IDX_KIND_MACHINE, vendor.clone(), name, sub_path, json_text)?
+            idx.add_preset(orca.config.IDX_KIND_MACHINE, move rec)
+        }
+        for _f in 0..root.filaments.len() {
+            let name = read_text(mut r)?
+            let sub_path = read_text(mut r)?
+            let json_text = read_text(mut r)?
+            let rec = orca.config.parse_preset_json(orca.config.IDX_KIND_FILAMENT, vendor.clone(), name, sub_path, json_text)?
+            idx.add_preset(orca.config.IDX_KIND_FILAMENT, move rec)
+        }
+        for _p in 0..root.processes.len() {
+            let name = read_text(mut r)?
+            let sub_path = read_text(mut r)?
+            let json_text = read_text(mut r)?
+            let rec = orca.config.parse_preset_json(orca.config.IDX_KIND_PROCESS, vendor.clone(), name, sub_path, json_text)?
+            idx.add_preset(orca.config.IDX_KIND_PROCESS, move rec)
+        }
+    }
+    idx.build_profile()?
+}

@@ -1,0 +1,2104 @@
+/// 2D geometry kernel seam (orca.geom): polygon types, orientation, area,
+/// bounding boxes, point-in-polygon, Douglas-Peucker simplification, convex
+/// hull, line predicates, and scaled-integer conversions.
+/// Ported from OrcaSlicer nightly libslic3r: Polygon.cpp, ExPolygon.cpp,
+/// Geometry.cpp, Line.cpp, BoundingBox.cpp, MultiPoint.cpp, ConvexHull.cpp.
+namespace orca.geom
+
+/// OrcaSlicer coordinate scale: 1 scaled unit = 1e-6 mm (1 nm).
+pub const SCALING_FACTOR: f64 = 0.000001
+/// OrcaSlicer EPSILON (1e-4 mm) expressed in scaled units.
+pub const SCALED_EPSILON: f64 = 100.0
+/// OrcaSlicer EPSILON in mm.
+pub const EPSILON: f64 = 0.0001
+pub const PI: f64 = 3.141592653589793238
+pub const TAU: f64 = 6.283185307179586476
+/// ClipperSafetyOffset in scaled units (10 scaled units = 1e-5 mm).
+pub const CLIPPER_SAFETY_OFFSET: f64 = 10.0
+pub const DEFAULT_MITER_LIMIT: f64 = 3.0
+pub const CLIPPER_OFFSET_SHORTEST_EDGE_FACTOR: f64 = 0.005
+
+/// Integer point on the scaled grid (1 unit = 1e-6 mm), matching OrcaSlicer's
+/// coord_t Point. Clipper operations run on these exact coordinates.
+@derive(Copy, Eq, Hash)
+pub struct IPoint {
+    pub x: i64
+    pub y: i64
+}
+
+pub fn IPoint.new(x: i64, y: i64) -> IPoint {
+    IPoint { x: x, y: y }
+}
+
+pub fn IPoint.add(a: IPoint, b: IPoint) -> IPoint {
+    IPoint { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn IPoint.sub(a: IPoint, b: IPoint) -> IPoint {
+    IPoint { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn IPoint.neg(a: IPoint) -> IPoint {
+    IPoint { x: -a.x, y: -a.y }
+}
+
+pub fn IPoint.cross(a: IPoint, b: IPoint) -> i64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn IPoint.dot(a: IPoint, b: IPoint) -> i64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn IPoint.dist2(a: IPoint, b: IPoint) -> f64 {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    dx * dx + dy * dy
+}
+
+/// Lexicographic order used for canonical edge directions and sorting.
+pub fn IPoint.lex_less(a: IPoint, b: IPoint) -> bool {
+    a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+pub fn IPoint.lex_eq(a: IPoint, b: IPoint) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+/// A closed polygon in mm (f64), matching the Wave 1 stub surface.
+pub struct Polygon {
+    pub points: Vec<orca.core.Point>
+}
+
+pub fn Polygon.new(move points: Vec<orca.core.Point>) -> Polygon {
+    Polygon { points: points }
+}
+
+/// An open polyline in mm (f64).
+pub struct Polyline {
+    pub points: Vec<orca.core.Point>
+}
+
+pub fn Polyline.new(move points: Vec<orca.core.Point>) -> Polyline {
+    Polyline { points: points }
+}
+
+/// A polygon with holes in mm (f64): contour CCW, holes CW.
+pub struct ExPolygon {
+    pub contour: Polygon
+    pub holes: Vec<Polygon>
+}
+
+pub fn ExPolygon.new(move contour: Polygon, move holes: Vec<Polygon>) -> ExPolygon {
+    ExPolygon { contour: contour, holes: holes }
+}
+
+/// A closed polygon on the scaled integer grid.
+pub struct IPolygon {
+    pub points: Vec<IPoint>
+}
+
+pub fn IPolygon.new(move points: Vec<IPoint>) -> IPolygon {
+    IPolygon { points: points }
+}
+
+/// A polygon with holes on the scaled integer grid.
+pub struct IExPolygon {
+    pub contour: IPolygon
+    pub holes: Vec<IPolygon>
+}
+
+pub fn IExPolygon.new(move contour: IPolygon, move holes: Vec<IPolygon>) -> IExPolygon {
+    IExPolygon { contour: contour, holes: holes }
+}
+
+/// A line segment in mm (f64).
+@derive(Copy, Eq)
+pub struct Line {
+    pub a: orca.core.Point
+    pub b: orca.core.Point
+}
+
+pub fn Line.new(a: orca.core.Point, b: orca.core.Point) -> Line {
+    Line { a: a, b: b }
+}
+
+/// A line segment on the scaled integer grid.
+@derive(Copy, Eq, Hash)
+pub struct ILine {
+    pub a: IPoint
+    pub b: IPoint
+}
+
+pub fn ILine.new(a: IPoint, b: IPoint) -> ILine {
+    ILine { a: a, b: b }
+}
+
+// ---------------------------------------------------------------------------
+// Scaling between mm (f64) and OrcaSlicer's scaled integer grid (i64).
+// ---------------------------------------------------------------------------
+
+/// scale_(v): mm -> scaled units, truncated toward zero like coord_t(scale_(v)).
+pub fn scale_coord(v: f64) -> i64 {
+    (v / SCALING_FACTOR).to_i64()
+}
+
+/// unscale_(v): scaled units -> mm.
+pub fn unscale_coord(v: i64) -> f64 {
+    v.to_f64() * SCALING_FACTOR
+}
+
+pub fn scale_point(p: orca.core.Point) -> IPoint {
+    IPoint { x: scale_coord(p.x), y: scale_coord(p.y) }
+}
+
+pub fn unscale_point(p: IPoint) -> orca.core.Point {
+    orca.core.Point.new(unscale_coord(p.x), unscale_coord(p.y))
+}
+
+pub fn to_scaled_line(l: Line) -> ILine {
+    ILine.new(scale_point(l.a), scale_point(l.b))
+}
+
+pub fn from_scaled_line(l: ILine) -> Line {
+    Line.new(unscale_point(l.a), unscale_point(l.b))
+}
+
+pub fn to_scaled_polygon(p: Polygon) -> IPolygon {
+    let out = Vec.with_capacity<IPoint>(p.points.len())
+    for pt in p.points {
+        out.push(scale_point(pt))
+    }
+    IPolygon { points: out }
+}
+
+pub fn from_scaled_polygon(p: IPolygon) -> Polygon {
+    let out = Vec.with_capacity<orca.core.Point>(p.points.len())
+    for pt in p.points {
+        out.push(unscale_point(pt))
+    }
+    Polygon { points: out }
+}
+
+pub fn to_scaled_polyline(p: Polyline) -> Vec<IPoint> {
+    let out = Vec.with_capacity<IPoint>(p.points.len())
+    for pt in p.points {
+        out.push(scale_point(pt))
+    }
+    out
+}
+
+pub fn from_scaled_polyline(pts: Vec<IPoint>) -> Polyline {
+    let out = Vec.with_capacity<orca.core.Point>(pts.len())
+    for pt in pts {
+        out.push(unscale_point(pt))
+    }
+    Polyline { points: out }
+}
+
+pub fn to_scaled_expolygon(e: ExPolygon) -> IExPolygon {
+    let holes = Vec.with_capacity<IPolygon>(e.holes.len())
+    for h in e.holes {
+        holes.push(to_scaled_polygon(h))
+    }
+    IExPolygon { contour: to_scaled_polygon(e.contour), holes: holes }
+}
+
+pub fn from_scaled_expolygon(e: IExPolygon) -> ExPolygon {
+    let holes = Vec.with_capacity<Polygon>(e.holes.len())
+    for h in e.holes {
+        holes.push(from_scaled_polygon(h))
+    }
+    ExPolygon { contour: from_scaled_polygon(e.contour), holes: holes }
+}
+
+pub fn to_scaled_polygons(ps: Vec<Polygon>) -> Vec<IPolygon> {
+    let out = Vec.with_capacity<IPolygon>(ps.len())
+    for p in ps {
+        out.push(to_scaled_polygon(p))
+    }
+    out
+}
+
+pub fn from_scaled_polygons(ps: Vec<IPolygon>) -> Vec<Polygon> {
+    let out = Vec.with_capacity<Polygon>(ps.len())
+    for p in ps {
+        out.push(from_scaled_polygon(p))
+    }
+    out
+}
+
+pub fn to_scaled_expolygons(es: Vec<ExPolygon>) -> Vec<IExPolygon> {
+    let out = Vec.with_capacity<IExPolygon>(es.len())
+    for e in es {
+        out.push(to_scaled_expolygon(e))
+    }
+    out
+}
+
+pub fn from_scaled_expolygons(es: Vec<IExPolygon>) -> Vec<ExPolygon> {
+    let out = Vec.with_capacity<ExPolygon>(es.len())
+    for e in es {
+        out.push(from_scaled_expolygon(e))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Area, orientation, bounding boxes (Wave 1 stub API kept stable).
+// ---------------------------------------------------------------------------
+
+/// Twice the signed area (shoelace); positive for counter-clockwise rings.
+pub fn signed_area2(pts: [orca.core.Point]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        acc += a.cross(b)
+    }
+    acc
+}
+
+pub fn polygon_area(pts: [orca.core.Point]) -> f64 {
+    let a2 = signed_area2(pts)
+    if a2 < 0.0 { -a2 / 2.0 } else { a2 / 2.0 }
+}
+
+pub fn is_ccw(pts: [orca.core.Point]) -> bool {
+    signed_area2(pts) > 0.0
+}
+
+pub fn bbox_of(pts: [orca.core.Point]) -> orca.core.BBox {
+    if pts.len() == 0 {
+        return orca.core.BBox.empty()
+    }
+    let min_x = pts[0].x
+    let min_y = pts[0].y
+    let max_x = pts[0].x
+    let max_y = pts[0].y
+    for p in pts {
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+    }
+    orca.core.BBox { min: orca.core.Point { x: min_x, y: min_y }, max: orca.core.Point { x: max_x, y: max_y } }
+}
+
+/// Signed area of a scaled integer path (shoelace / 2), matching Clipper2 Area().
+pub fn ipolygon_area(p: IPolygon) -> f64 {
+    let n = p.points.len()
+    if n < 3 { return 0.0 }
+    let a = 0.0
+    let j = n - 1
+    for i in 0..n {
+        let pj = p.points[j]
+        let pi = p.points[i]
+        a += pj.x.to_f64() * pi.y.to_f64() - pi.x.to_f64() * pj.y.to_f64()
+        j = i
+    }
+    a * 0.5
+}
+
+pub fn ipolygon_area2(p: IPolygon) -> f64 {
+    ipolygon_area(p) * 2.0
+}
+
+pub fn ipolygon_is_ccw(p: IPolygon) -> bool {
+    ipolygon_area(p) >= 0.0
+}
+
+pub fn ipolygon_reverse(mut p: IPolygon) {
+    let n = p.points.len()
+    if n < 2 { return }
+    let i = 0
+    let j = n - 1
+    while i < j {
+        let tmp = p.points[i]
+        p.points[i] = p.points[j]
+        p.points[j] = tmp
+        i += 1
+        j -= 1
+    }
+}
+
+pub fn ipolygon_bbox(p: IPolygon) -> orca.core.BBox {
+    if p.points.len() == 0 {
+        return orca.core.BBox.empty()
+    }
+    let min_x = p.points[0].x
+    let min_y = p.points[0].y
+    let max_x = p.points[0].x
+    let max_y = p.points[0].y
+    for pt in p.points {
+        if pt.x < min_x { min_x = pt.x }
+        if pt.y < min_y { min_y = pt.y }
+        if pt.x > max_x { max_x = pt.x }
+        if pt.y > max_y { max_y = pt.y }
+    }
+    orca.core.BBox {
+        min: orca.core.Point.new(min_x.to_f64(), min_y.to_f64()),
+        max: orca.core.Point.new(max_x.to_f64(), max_y.to_f64()),
+    }
+}
+
+pub fn ipolygon_length(p: IPolygon) -> f64 {
+    let n = p.points.len()
+    if n < 2 { return 0.0 }
+    let l = 0.0
+    for i in 0..n {
+        let a = p.points[i]
+        let b = p.points[(i + 1) % n]
+        l += IPoint.dist2(a, b).sqrt()
+    }
+    l
+}
+
+pub fn Polygon.area(p: Polygon) -> f64 {
+    orca.geom.signed_area2(p.points) / 2.0
+}
+
+pub fn Polygon.signed_area2(p: Polygon) -> f64 {
+    orca.geom.signed_area2(p.points)
+}
+
+/// OrcaSlicer Polygon::is_counter_clockwise(): area >= 0.
+pub fn Polygon.is_counter_clockwise(p: Polygon) -> bool {
+    p.area() >= 0.0
+}
+
+pub fn Polygon.is_clockwise(p: Polygon) -> bool {
+    !p.is_counter_clockwise()
+}
+
+pub fn Polygon.reverse(mut p: Polygon) {
+    let n = p.points.len()
+    if n < 2 { return }
+    let i = 0
+    let j = n - 1
+    while i < j {
+        let tmp = p.points[i]
+        p.points[i] = p.points[j]
+        p.points[j] = tmp
+        i += 1
+        j -= 1
+    }
+}
+
+pub fn Polygon.make_counter_clockwise(mut p: Polygon) -> bool {
+    if !p.is_counter_clockwise() {
+        p.reverse()
+        return true
+    }
+    false
+}
+
+pub fn Polygon.make_clockwise(mut p: Polygon) -> bool {
+    if p.is_counter_clockwise() {
+        p.reverse()
+        return true
+    }
+    false
+}
+
+pub fn Polygon.is_valid(p: Polygon) -> bool {
+    p.points.len() >= 3
+}
+
+pub fn Polygon.length(p: Polygon) -> f64 {
+    let n = p.points.len()
+    if n < 2 { return 0.0 }
+    let l = 0.0
+    for i in 0..n {
+        let a = p.points[i]
+        let b = p.points[(i + 1) % n]
+        l += orca.core.Point.dist2(a, b).sqrt()
+    }
+    l
+}
+
+pub fn Polygon.bbox(p: Polygon) -> orca.core.BBox {
+    bbox_of(p.points)
+}
+
+pub fn Polygon.centroid(p: Polygon) -> orca.core.Point {
+    let n = p.points.len()
+    if n < 3 {
+        return orca.core.Point.new(0.0, 0.0)
+    }
+    let area_sum = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    let p1 = p.points[n - 1]
+    for i in 0..n {
+        let p2 = p.points[i]
+        let a = p1.cross(p2)
+        area_sum += a
+        cx += (p1.x + p2.x) * a
+        cy += (p1.y + p2.y) * a
+        p1 = p2
+    }
+    if area_sum == 0.0 {
+        return orca.core.Point.new(0.0, 0.0)
+    }
+    orca.core.Point.new(cx / (3.0 * area_sum), cy / (3.0 * area_sum))
+}
+
+pub fn ExPolygon.area(e: ExPolygon) -> f64 {
+    let a = e.contour.area()
+    let holes = 0.0
+    for h in e.holes {
+        holes += h.area()
+    }
+    a + holes
+}
+
+pub fn IExPolygon.area(e: IExPolygon) -> f64 {
+    let a = ipolygon_area(e.contour)
+    let holes = 0.0
+    for h in e.holes {
+        holes += ipolygon_area(h)
+    }
+    a + holes
+}
+
+pub fn ExPolygon.is_valid(e: ExPolygon) -> bool {
+    if !e.contour.is_valid() || !e.contour.is_counter_clockwise() { return false }
+    for h in e.holes {
+        if !h.is_valid() || h.is_counter_clockwise() { return false }
+    }
+    true
+}
+
+pub fn ExPolygon.bbox(e: ExPolygon) -> orca.core.BBox {
+    let bb = e.contour.bbox()
+    for h in e.holes {
+        bb = bbox_merge(bb, h.bbox())
+    }
+    bb
+}
+
+pub fn ExPolygon.reverse(mut e: ExPolygon) {
+    e.contour.reverse()
+    for h in mut e.holes {
+        h.reverse()
+    }
+}
+
+pub fn ExPolygon.make_counter_clockwise(mut e: ExPolygon) {
+    e.contour.make_counter_clockwise()
+    for h in mut e.holes {
+        h.make_clockwise()
+    }
+}
+
+pub fn Polyline.length(pl: Polyline) -> f64 {
+    let n = pl.points.len()
+    if n < 2 { return 0.0 }
+    let l = 0.0
+    for i in 1..n {
+        l += orca.core.Point.dist2(pl.points[i - 1], pl.points[i]).sqrt()
+    }
+    l
+}
+
+pub fn Polyline.reverse(mut pl: Polyline) {
+    let n = pl.points.len()
+    if n < 2 { return }
+    let i = 0
+    let j = n - 1
+    while i < j {
+        let tmp = pl.points[i]
+        pl.points[i] = pl.points[j]
+        pl.points[j] = tmp
+        i += 1
+        j -= 1
+    }
+}
+
+pub fn Polyline.bbox(pl: Polyline) -> orca.core.BBox {
+    bbox_of(pl.points)
+}
+
+// ---------------------------------------------------------------------------
+// Bounding box helpers (orca.core.BBox has min/max/width/height/empty).
+// ---------------------------------------------------------------------------
+
+pub fn bbox_merge(a: orca.core.BBox, b: orca.core.BBox) -> orca.core.BBox {
+    let min_x = if a.min.x < b.min.x { a.min.x } else { b.min.x }
+    let min_y = if a.min.y < b.min.y { a.min.y } else { b.min.y }
+    let max_x = if a.max.x > b.max.x { a.max.x } else { b.max.x }
+    let max_y = if a.max.y > b.max.y { a.max.y } else { b.max.y }
+    orca.core.BBox { min: orca.core.Point.new(min_x, min_y), max: orca.core.Point.new(max_x, max_y) }
+}
+
+pub fn bbox_merge_point(b: orca.core.BBox, p: orca.core.Point) -> orca.core.BBox {
+    let min_x = if p.x < b.min.x { p.x } else { b.min.x }
+    let min_y = if p.y < b.min.y { p.y } else { b.min.y }
+    let max_x = if p.x > b.max.x { p.x } else { b.max.x }
+    let max_y = if p.y > b.max.y { p.y } else { b.max.y }
+    orca.core.BBox { min: orca.core.Point.new(min_x, min_y), max: orca.core.Point.new(max_x, max_y) }
+}
+
+pub fn bbox_inflate(b: orca.core.BBox, delta: f64) -> orca.core.BBox {
+    orca.core.BBox {
+        min: orca.core.Point.new(b.min.x - delta, b.min.y - delta),
+        max: orca.core.Point.new(b.max.x + delta, b.max.y + delta),
+    }
+}
+
+pub fn bbox_contains_point(b: orca.core.BBox, p: orca.core.Point) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y
+}
+
+pub fn bbox_contains_bbox(outer: orca.core.BBox, inner: orca.core.BBox) -> bool {
+    inner.min.x >= outer.min.x && inner.max.x <= outer.max.x && inner.min.y >= outer.min.y && inner.max.y <= outer.max.y
+}
+
+pub fn bbox_overlaps(a: orca.core.BBox, b: orca.core.BBox) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y
+}
+
+pub fn bbox_center(b: orca.core.BBox) -> orca.core.Point {
+    orca.core.Point.new((b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5)
+}
+
+pub fn bbox_size(b: orca.core.BBox) -> orca.core.Point {
+    orca.core.Point.new(b.max.x - b.min.x, b.max.y - b.min.y)
+}
+
+pub fn bbox_radius(b: orca.core.BBox) -> f64 {
+    0.5 * orca.core.Point.dist2(b.min, b.max).sqrt()
+}
+
+pub fn get_extents(p: Polygon) -> orca.core.BBox {
+    p.bbox()
+}
+
+pub fn get_extents_polygons(ps: Vec<Polygon>) -> orca.core.BBox {
+    if ps.len() == 0 { return orca.core.BBox.empty() }
+    let bb = ps[0].bbox()
+    for i in 1..ps.len() {
+        bb = bbox_merge(bb, ps[i].bbox())
+    }
+    bb
+}
+
+pub fn get_extents_expolygon(e: ExPolygon) -> orca.core.BBox {
+    e.bbox()
+}
+
+pub fn get_extents_expolygons(es: Vec<ExPolygon>) -> orca.core.BBox {
+    if es.len() == 0 { return orca.core.BBox.empty() }
+    let bb = es[0].bbox()
+    for i in 1..es.len() {
+        bb = bbox_merge(bb, es[i].bbox())
+    }
+    bb
+}
+
+pub fn get_extents_polyline(pl: Polyline) -> orca.core.BBox {
+    pl.bbox()
+}
+
+pub fn get_extents_polylines(pls: Vec<Polyline>) -> orca.core.BBox {
+    if pls.len() == 0 { return orca.core.BBox.empty() }
+    let bb = pls[0].bbox()
+    for i in 1..pls.len() {
+        bb = bbox_merge(bb, pls[i].bbox())
+    }
+    bb
+}
+
+pub fn get_extents_lines(lines: Vec<Line>) -> orca.core.BBox {
+    if lines.len() == 0 { return orca.core.BBox.empty() }
+    let bb = orca.core.BBox { min: lines[0].a, max: lines[0].a }
+    for l in lines {
+        bb = bbox_merge_point(bb, l.a)
+        bb = bbox_merge_point(bb, l.b)
+    }
+    bb
+}
+
+pub fn get_extents_rotated(p: Polygon, angle: f64) -> orca.core.BBox {
+    let c = angle.cos()
+    let s = angle.sin()
+    if p.points.len() == 0 { return orca.core.BBox.empty() }
+    let rx = p.points[0].x * c - p.points[0].y * s
+    let ry = p.points[0].x * s + p.points[0].y * c
+    let bb = orca.core.BBox { min: orca.core.Point.new(rx, ry), max: orca.core.Point.new(rx, ry) }
+    for pt in p.points {
+        let x = pt.x * c - pt.y * s
+        let y = pt.x * s + pt.y * c
+        bb = bbox_merge_point(bb, orca.core.Point.new(x, y))
+    }
+    bb
+}
+
+pub fn get_extents_vector(ps: Vec<Polygon>) -> Vec<orca.core.BBox> {
+    let out = Vec.with_capacity<orca.core.BBox>(ps.len())
+    for p in ps {
+        out.push(p.bbox())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Orientation predicates (Geometry::orient / is_ccw exact corner).
+// ---------------------------------------------------------------------------
+
+/// Orientation of three points: 1 = CCW, -1 = CW, 0 = collinear.
+/// Exact in i64 for coordinates within +-1e9 scaled units (1 m), f64 fallback.
+pub fn orient(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point) -> i32 {
+    let ax = a.x
+    let ay = a.y
+    let bx = b.x
+    let by = b.y
+    let cx = c.x
+    let cy = c.y
+    let max_abs = ax.abs()
+    if ay.abs() > max_abs { max_abs = ay.abs() }
+    if bx.abs() > max_abs { max_abs = bx.abs() }
+    if by.abs() > max_abs { max_abs = by.abs() }
+    if cx.abs() > max_abs { max_abs = cx.abs() }
+    if cy.abs() > max_abs { max_abs = cy.abs() }
+    if max_abs <= 1.0e9 {
+        let ia = IPoint.new(ax.to_i64(), ay.to_i64())
+        let ib = IPoint.new(bx.to_i64(), by.to_i64())
+        let ic = IPoint.new(cx.to_i64(), cy.to_i64())
+        let d = (ib.x - ia.x) * (ic.y - ia.y) - (ib.y - ia.y) * (ic.x - ia.x)
+        if d > 0 { return 1 }
+        if d < 0 { return -1 }
+        return 0
+    }
+    let d = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if d > 0.0 { 1 } else if d < 0.0 { -1 } else { 0 }
+}
+
+/// Exact orientation of scaled integer points: 1 CCW, -1 CW, 0 collinear.
+pub fn orient_i(a: IPoint, b: IPoint, c: IPoint) -> i32 {
+    let max_abs = a.x.abs()
+    if a.y.abs() > max_abs { max_abs = a.y.abs() }
+    if b.x.abs() > max_abs { max_abs = b.x.abs() }
+    if b.y.abs() > max_abs { max_abs = b.y.abs() }
+    if c.x.abs() > max_abs { max_abs = c.x.abs() }
+    if c.y.abs() > max_abs { max_abs = c.y.abs() }
+    if max_abs <= 1_000_000_000 {
+        let d = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if d > 0 { return 1 }
+        if d < 0 { return -1 }
+        return 0
+    }
+    let d = (b.x - a.x).to_f64() * (c.y - a.y).to_f64() - (b.y - a.y).to_f64() * (c.x - a.x).to_f64()
+    if d > 0.0 { 1 } else if d < 0.0 { -1 } else { 0 }
+}
+
+/// Geometry::is_ccw(const Polygon&): orientation of the lowest-left corner.
+pub fn is_ccw_exact(p: Polygon) -> bool {
+    let n = p.points.len()
+    if n < 3 { return true }
+    let imin = 0
+    for i in 1..n {
+        let pmin = p.points[imin]
+        let pt = p.points[i]
+        if pt.x < pmin.x || (pt.x == pmin.x && pt.y < pmin.y) {
+            imin = i
+        }
+    }
+    let iprev = if imin == 0 { n - 1 } else { imin - 1 }
+    let inext = if imin + 1 == n { 0 } else { imin + 1 }
+    let o = orient(p.points[iprev], p.points[imin], p.points[inext])
+    o == 1
+}
+
+/// Polygon must be valid (>= 3 points), collinear/duplicate points removed.
+pub fn polygon_is_convex(pts: [orca.core.Point]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let p0 = pts[n - 2]
+    let p1 = pts[n - 1]
+    for i in 0..n {
+        let p2 = pts[i]
+        let det = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x)
+        if det < 0.0 { return false }
+        p0 = p1
+        p1 = p2
+    }
+    true
+}
+
+pub fn polygon_is_convex_i(p: IPolygon) -> bool {
+    let n = p.points.len()
+    if n < 3 { return false }
+    let p0 = p.points[n - 2]
+    let p1 = p.points[n - 1]
+    for i in 0..n {
+        let p2 = p.points[i]
+        let det = orient_i(p0, p1, p2)
+        if det < 0 { return false }
+        p0 = p1
+        p1 = p2
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Point in polygon (Clipper1's PointInPolygon: 1 inside, 0 outside, -1 on edge).
+// ---------------------------------------------------------------------------
+
+/// Returns 1 inside, 0 outside, -1 on the boundary.
+pub fn point_in_polygon_i(pt: IPoint, path: Vec<IPoint>) -> i32 {
+    let cnt = path.len()
+    if cnt < 3 { return 0 }
+    let result: i32 = 0
+    let ip = path[0]
+    for i in 1..=cnt {
+        let ip_next = if i == cnt { path[0] } else { path[i] }
+        if ip_next.y == pt.y && (ip_next.x == pt.x || (ip.y == pt.y && ((ip_next.x > pt.x) == (ip.x < pt.x)))) {
+            return -1
+        }
+        if (ip.y < pt.y) != (ip_next.y < pt.y) {
+            if ip.x >= pt.x {
+                if ip_next.x > pt.x {
+                    result = 1 - result
+                } else {
+                    let d = (ip.x - pt.x) * (ip_next.y - pt.y) - (ip_next.x - pt.x) * (ip.y - pt.y)
+                    if d == 0 { return -1 }
+                    if (d > 0) == (ip_next.y > ip.y) { result = 1 - result }
+                }
+            } else if ip_next.x > pt.x {
+                let d = (ip.x - pt.x) * (ip_next.y - pt.y) - (ip_next.x - pt.x) * (ip.y - pt.y)
+                if d == 0 { return -1 }
+                if (d > 0) == (ip_next.y > ip.y) { result = 1 - result }
+            }
+        }
+        ip = ip_next
+    }
+    result
+}
+
+/// OrcaSlicer contains(Polygon, Point, border_result).
+pub fn Polygon.contains_point(poly: Polygon, p: orca.core.Point, border_result: bool = true) -> bool {
+    let ip = scale_point(p)
+    let inside = point_in_polygon_i(ip, to_scaled_polygon(poly).points)
+    if inside == -1 { return border_result }
+    inside % 2 == 1
+}
+
+pub fn IPolygon.contains_point(poly: IPolygon, p: IPoint, border_result: bool = true) -> bool {
+    let inside = point_in_polygon_i(p, poly.points)
+    if inside == -1 { return border_result }
+    inside % 2 == 1
+}
+
+pub fn contains_point_polygons(polys: Vec<Polygon>, p: orca.core.Point, border_result: bool = true) -> bool {
+    let ip = scale_point(p)
+    let count = 0
+    for poly in polys {
+        let inside = point_in_polygon_i(ip, to_scaled_polygon(poly).points)
+        if inside == -1 { return border_result }
+        count += inside
+    }
+    count % 2 == 1
+}
+
+pub fn contains_point_polygons_i(polys: Vec<IPolygon>, p: IPoint, border_result: bool = true) -> bool {
+    let count = 0
+    for poly in polys {
+        let inside = point_in_polygon_i(p, poly.points)
+        if inside == -1 { return border_result }
+        count += inside
+    }
+    count % 2 == 1
+}
+
+pub fn ExPolygon.contains_point(e: ExPolygon, p: orca.core.Point, border_result: bool = true) -> bool {
+    if !e.contour.contains_point(p, border_result) { return false }
+    for h in e.holes {
+        if h.contains_point(p, !border_result) { return false }
+    }
+    true
+}
+
+pub fn IExPolygon.contains_point(e: IExPolygon, p: IPoint, border_result: bool = true) -> bool {
+    if !e.contour.contains_point(p, border_result) { return false }
+    for h in e.holes {
+        if h.contains_point(p, !border_result) { return false }
+    }
+    true
+}
+
+/// Winding number of a point with respect to a closed path (positive CCW).
+pub fn winding_number_i(pt: IPoint, path: Vec<IPoint>) -> i32 {
+    let n = path.len()
+    if n < 3 { return 0 }
+    let wn = 0
+    for i in 0..n {
+        let a = path[i]
+        let b = path[(i + 1) % n]
+        if a.y <= pt.y {
+            if b.y > pt.y && orient_i(a, b, pt) > 0 {
+                wn += 1
+            }
+        } else if b.y <= pt.y && orient_i(a, b, pt) < 0 {
+            wn -= 1
+        }
+    }
+    wn
+}
+
+pub fn winding_number(pt: orca.core.Point, path: Vec<IPoint>) -> i32 {
+    winding_number_i(scale_point(pt), path)
+}
+
+// ---------------------------------------------------------------------------
+// Line predicates and intersections (Line.cpp / Line.hpp / Geometry.hpp).
+// ---------------------------------------------------------------------------
+
+pub fn line_distance_to_squared(p: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let vax = p.x - a.x
+    let vay = p.y - a.y
+    let l2 = vx * vx + vy * vy
+    if l2 == 0.0 {
+        return vax * vax + vay * vay
+    }
+    let t = (vax * vx + vay * vy) / l2
+    if t <= 0.0 {
+        return vax * vax + vay * vay
+    }
+    if t >= 1.0 {
+        let dx = p.x - b.x
+        let dy = p.y - b.y
+        return dx * dx + dy * dy
+    }
+    let dx = t * vx - vax
+    let dy = t * vy - vay
+    dx * dx + dy * dy
+}
+
+pub fn line_distance_to_squared_i(p: IPoint, a: IPoint, b: IPoint) -> f64 {
+    let vx = (b.x - a.x).to_f64()
+    let vy = (b.y - a.y).to_f64()
+    let vax = (p.x - a.x).to_f64()
+    let vay = (p.y - a.y).to_f64()
+    let l2 = vx * vx + vy * vy
+    if l2 == 0.0 {
+        return vax * vax + vay * vay
+    }
+    let t = (vax * vx + vay * vy) / l2
+    if t <= 0.0 {
+        return vax * vax + vay * vay
+    }
+    if t >= 1.0 {
+        let dx = (p.x - b.x).to_f64()
+        let dy = (p.y - b.y).to_f64()
+        return dx * dx + dy * dy
+    }
+    let dx = t * vx - vax
+    let dy = t * vy - vay
+    dx * dx + dy * dy
+}
+
+/// Closest point on segment a-b to p (rounded to the scaled grid).
+pub fn closest_point_on_segment_i(p: IPoint, a: IPoint, b: IPoint) -> IPoint {
+    if a.x == b.x && a.y == b.y { return a }
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let q = ((p.x - a.x).to_f64() * dx + (p.y - a.y).to_f64() * dy) / (dx * dx + dy * dy)
+    let qq = if q < 0.0 { 0.0 } else if q > 1.0 { 1.0 } else { q }
+    IPoint.new(a.x + (qq * dx).round_ties_even().to_i64(), a.y + (qq * dy).round_ties_even().to_i64())
+}
+
+/// Line::intersection: segment-segment intersection rounded to the grid.
+pub fn line_intersection(l1: Line, l2: Line, mut out: orca.core.Point) -> bool {
+    let v1x = l1.b.x - l1.a.x
+    let v1y = l1.b.y - l1.a.y
+    let v2x = l2.b.x - l2.a.x
+    let v2y = l2.b.y - l2.a.y
+    let denom = v1x * v2y - v2x * v1y
+    if denom.abs() < EPSILON { return false }
+    let v12x = l1.a.x - l2.a.x
+    let v12y = l1.a.y - l2.a.y
+    let t1 = (v2x * v12y - v2y * v12x) / denom
+    let t2 = (v1x * v12y - v1y * v12x) / denom
+    if t1 < 0.0 || t1 > 1.0 || t2 < 0.0 || t2 > 1.0 { return false }
+    out = orca.core.Point.new(l1.a.x + t1 * v1x, l1.a.y + t1 * v1y)
+    true
+}
+
+/// Scaled integer segment intersection, matching Clipper2's GetLineIntersectPt
+/// (bottom-end evaluation, round-to-nearest, clamped to seg1).
+pub fn line_intersection_i(seg1a: IPoint, seg1b: IPoint, seg2a: IPoint, seg2b: IPoint) -> Option<IPoint> {
+    let rev1 = seg1b.y > seg1a.y || (seg1b.y == seg1a.y && seg1b.x < seg1a.x)
+    let rev2 = seg2b.y > seg2a.y || (seg2b.y == seg2a.y && seg2b.x < seg2a.x)
+    let ln1a = if rev1 { seg1b } else { seg1a }
+    let ln1b = if rev1 { seg1a } else { seg1b }
+    let ln2a = if rev2 { seg2b } else { seg2a }
+    let ln2b = if rev2 { seg2a } else { seg2b }
+    let dx1 = (ln1b.x - ln1a.x).to_f64()
+    let dy1 = (ln1b.y - ln1a.y).to_f64()
+    let dx2 = (ln2b.x - ln2a.x).to_f64()
+    let dy2 = (ln2b.y - ln2a.y).to_f64()
+    let det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0 { return .None }
+    let t = ((ln1a.x - ln2a.x).to_f64() * dy2 - (ln1a.y - ln2a.y).to_f64() * dx2) / det
+    if t <= 0.0 { return .Some(ln1a) }
+    if t >= 1.0 { return .Some(ln1b) }
+    let min_x = if ln1a.x < ln1b.x { ln1a.x } else { ln1b.x }
+    let max_x = if ln1a.x > ln1b.x { ln1a.x } else { ln1b.x }
+    let min_y = if ln1a.y < ln1b.y { ln1a.y } else { ln1b.y }
+    let max_y = if ln1a.y > ln1b.y { ln1a.y } else { ln1b.y }
+    let rx = (ln1a.x.to_f64() + t * dx1).round_ties_even().to_i64()
+    let ry = (ln1a.y.to_f64() + t * dy1).round_ties_even().to_i64()
+    let cx = if rx < min_x { min_x } else if rx > max_x { max_x } else { rx }
+    let cy = if ry < min_y { min_y } else if ry > max_y { max_y } else { ry }
+    .Some(IPoint.new(cx, cy))
+}
+
+pub fn segments_intersect_i(ip1: IPoint, ip2: IPoint, jp1: IPoint, jp2: IPoint) -> bool {
+    let ivx = ip2.x - ip1.x
+    let ivy = ip2.y - ip1.y
+    let tij1 = ivx * (jp1.y - ip1.y) - ivy * (jp1.x - ip1.x)
+    let tij2 = ivx * (jp2.y - ip1.y) - ivy * (jp2.x - ip1.x)
+    let sign1: i32 = if tij1 > 0 { 1 } else if tij1 < 0 { -1 } else { 0 }
+    let sign2: i32 = if tij2 > 0 { 1 } else if tij2 < 0 { -1 } else { 0 }
+    let jvx = jp2.x - jp1.x
+    let jvy = jp2.y - jp1.y
+    let tji1 = jvx * (ip1.y - jp1.y) - jvy * (ip1.x - jp1.x)
+    let tji2 = jvx * (ip2.y - jp1.y) - jvy * (ip2.x - jp1.x)
+    let sign3: i32 = if tji1 > 0 { 1 } else if tji1 < 0 { -1 } else { 0 }
+    let sign4: i32 = if tji2 > 0 { 1 } else if tji2 < 0 { -1 } else { 0 }
+    let test1 = sign1 * sign2
+    let test2 = sign3 * sign4
+    if test1 <= 0 && test2 <= 0 {
+        if test1 != 0 || test2 != 0 { return true }
+        if sign1 == 0 && sign2 == 0 {
+            let axis_x = ivx.abs() > ivy.abs()
+            let i0 = if axis_x { ip1.x } else { ip1.y }
+            let j0 = if axis_x { ip2.x } else { ip2.y }
+            let k0 = if axis_x { jp1.x } else { jp1.y }
+            let l0 = if axis_x { jp2.x } else { jp2.y }
+            let i = if i0 > j0 { j0 } else { i0 }
+            let j = if i0 > j0 { i0 } else { j0 }
+            let k = if k0 > l0 { l0 } else { k0 }
+            let l = if k0 > l0 { k0 } else { l0 }
+            return (k >= i && k <= j) || (i >= k && i <= l)
+        }
+    }
+    false
+}
+
+pub fn Line.length(l: Line) -> f64 {
+    orca.core.Point.dist2(l.a, l.b).sqrt()
+}
+
+pub fn Line.distance_to_squared(l: Line, p: orca.core.Point) -> f64 {
+    line_distance_to_squared(p, l.a, l.b)
+}
+
+pub fn Line.perp_distance_to(l: Line, p: orca.core.Point) -> f64 {
+    let vx = l.b.x - l.a.x
+    let vy = l.b.y - l.a.y
+    let vax = p.x - l.a.x
+    let vay = p.y - l.a.y
+    if l.a.x == l.b.x && l.a.y == l.b.y {
+        return (vax * vax + vay * vay).sqrt()
+    }
+    (vx * vay - vy * vax).abs() / (vx * vx + vy * vy).sqrt()
+}
+
+pub fn Line.parallel_to(l: Line, other: Line) -> bool {
+    let v1x = l.b.x - l.a.x
+    let v1y = l.b.y - l.a.y
+    let v2x = other.b.x - other.a.x
+    let v2y = other.b.y - other.a.y
+    let c = v1x * v2y - v1y * v2x
+    c * c < EPSILON * EPSILON * (v1x * v1x + v1y * v1y) * (v2x * v2x + v2y * v2y)
+}
+
+pub fn Line.perpendicular_to(l: Line, other: Line) -> bool {
+    let v1x = l.b.x - l.a.x
+    let v1y = l.b.y - l.a.y
+    let v2x = other.b.x - other.a.x
+    let v2y = other.b.y - other.a.y
+    let d = v1x * v2x + v1y * v2y
+    d * d < EPSILON * EPSILON * (v1x * v1x + v1y * v1y) * (v2x * v2x + v2y * v2y)
+}
+
+/// Liang-Barsky line clipping to a bbox; returns the clipped endpoints.
+pub fn liang_barsky_clip(x0: orca.core.Point, x1: orca.core.Point, bbox: orca.core.BBox) -> Option<(orca.core.Point, orca.core.Point)> {
+    let vx = x1.x - x0.x
+    let vy = x1.y - x0.y
+    let t0 = 0.0
+    let t1 = 1.0
+    let ok = true
+    let p = -vx
+    let q = x0.x - bbox.min.x
+    if p == 0.0 {
+        if q < 0.0 { ok = false }
+    } else {
+        let r = q / p
+        if p < 0.0 {
+            if r > t1 { ok = false } else if r > t0 { t0 = r }
+        } else {
+            if r < t0 { ok = false } else if r < t1 { t1 = r }
+        }
+    }
+    if ok {
+        let p2 = vx
+        let q2 = bbox.max.x - x0.x
+        if p2 == 0.0 {
+            if q2 < 0.0 { ok = false }
+        } else {
+            let r = q2 / p2
+            if p2 < 0.0 {
+                if r > t1 { ok = false } else if r > t0 { t0 = r }
+            } else {
+                if r < t0 { ok = false } else if r < t1 { t1 = r }
+            }
+        }
+    }
+    if ok {
+        let p3 = -vy
+        let q3 = x0.y - bbox.min.y
+        if p3 == 0.0 {
+            if q3 < 0.0 { ok = false }
+        } else {
+            let r = q3 / p3
+            if p3 < 0.0 {
+                if r > t1 { ok = false } else if r > t0 { t0 = r }
+            } else {
+                if r < t0 { ok = false } else if r < t1 { t1 = r }
+            }
+        }
+    }
+    if ok {
+        let p4 = vy
+        let q4 = bbox.max.y - x0.y
+        if p4 == 0.0 {
+            if q4 < 0.0 { ok = false }
+        } else {
+            let r = q4 / p4
+            if p4 < 0.0 {
+                if r > t1 { ok = false } else if r > t0 { t0 = r }
+            } else {
+                if r < t0 { ok = false } else if r < t1 { t1 = r }
+            }
+        }
+    }
+    if !ok { return .None }
+    .Some((
+        orca.core.Point.new(x0.x + t0 * vx, x0.y + t0 * vy),
+        orca.core.Point.new(x0.x + t1 * vx, x0.y + t1 * vy),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Douglas-Peucker simplification (MultiPoint::_douglas_peucker).
+// ---------------------------------------------------------------------------
+
+pub fn douglas_peucker(pts: [orca.core.Point], tolerance: f64) -> Vec<orca.core.Point> {
+    let result = Vec.with_capacity<orca.core.Point>(pts.len())
+    if pts.len() == 0 { return result }
+    let tolerance_sq = tolerance * tolerance
+    let anchor_idx = 0
+    let floater_idx = pts.len() - 1
+    result.push(pts[0])
+    if anchor_idx != floater_idx {
+        let dp_stack = Vec.with_capacity<u64>(pts.len())
+        dp_stack.push(floater_idx)
+        let anchor = pts[0]
+        let floater = pts[floater_idx]
+        let done = false
+        while !done {
+            let max_dist_sq = 0.0
+            let furthest_idx = anchor_idx
+            for i in (anchor_idx + 1)..floater_idx {
+                let dist_sq = line_distance_to_squared(pts[i], anchor, floater)
+                if dist_sq > max_dist_sq {
+                    max_dist_sq = dist_sq
+                    furthest_idx = i
+                }
+            }
+            if max_dist_sq <= tolerance_sq {
+                result.push(pts[floater_idx])
+                anchor_idx = floater_idx
+                anchor = floater
+                let _ = dp_stack.pop() ?? 0
+                if dp_stack.len() == 0 {
+                    done = true
+                } else {
+                    floater_idx = dp_stack[dp_stack.len() - 1]
+                    floater = pts[floater_idx]
+                }
+            } else {
+                floater_idx = furthest_idx
+                floater = pts[floater_idx]
+                dp_stack.push(floater_idx)
+            }
+        }
+    }
+    result
+}
+
+pub fn douglas_peucker_i(pts: [IPoint], tolerance: f64) -> Vec<IPoint> {
+    let result = Vec.with_capacity<IPoint>(pts.len())
+    if pts.len() == 0 { return result }
+    let tolerance_sq = tolerance * tolerance
+    let anchor_idx = 0
+    let floater_idx = pts.len() - 1
+    result.push(pts[0])
+    if anchor_idx != floater_idx {
+        let dp_stack = Vec.with_capacity<u64>(pts.len())
+        dp_stack.push(floater_idx)
+        let anchor = pts[0]
+        let floater = pts[floater_idx]
+        let done = false
+        while !done {
+            let max_dist_sq = 0.0
+            let furthest_idx = anchor_idx
+            for i in (anchor_idx + 1)..floater_idx {
+                let dist_sq = line_distance_to_squared_i(pts[i], anchor, floater)
+                if dist_sq > max_dist_sq {
+                    max_dist_sq = dist_sq
+                    furthest_idx = i
+                }
+            }
+            if max_dist_sq <= tolerance_sq {
+                result.push(pts[floater_idx])
+                anchor_idx = floater_idx
+                anchor = floater
+                let _ = dp_stack.pop() ?? 0
+                if dp_stack.len() == 0 {
+                    done = true
+                } else {
+                    floater_idx = dp_stack[dp_stack.len() - 1]
+                    floater = pts[floater_idx]
+                }
+            } else {
+                floater_idx = furthest_idx
+                floater = pts[floater_idx]
+                dp_stack.push(floater_idx)
+            }
+        }
+    }
+    result
+}
+
+/// Polygon::douglas_peucker: closes the ring, simplifies, reopens it.
+pub fn Polygon.douglas_peucker(mut p: Polygon, tolerance: f64) {
+    let n = p.points.len()
+    if n < 3 { return }
+    let closed = Vec.with_capacity<orca.core.Point>(n + 1)
+    for pt in p.points {
+        closed.push(pt)
+    }
+    closed.push(p.points[0])
+    let simplified = orca.geom.douglas_peucker(closed, tolerance)
+    let _ = simplified.pop() ?? orca.core.Point.new(0.0, 0.0)
+    p.points = simplified
+}
+
+pub fn Polyline.douglas_peucker(mut pl: Polyline, tolerance: f64) {
+    pl.points = orca.geom.douglas_peucker(pl.points, tolerance)
+}
+
+pub fn ExPolygon.douglas_peucker(mut e: ExPolygon, tolerance: f64) {
+    e.contour.douglas_peucker(tolerance)
+    for h in mut e.holes {
+        h.douglas_peucker(tolerance)
+    }
+}
+
+/// Geometry::simplify_polygons: Douglas-Peucker each ring, then union.
+pub fn simplify_polygons_dp(polygons: Vec<Polygon>, tolerance: f64) -> Vec<Polygon> {
+    let pp = Vec.with_capacity<Polygon>(polygons.len())
+    for poly in polygons {
+        if poly.points.len() < 3 { continue }
+        let closed = Vec.with_capacity<orca.core.Point>(poly.points.len() + 1)
+        for pt in poly.points {
+            closed.push(pt)
+        }
+        closed.push(poly.points[0])
+        let simplified = orca.geom.douglas_peucker(closed, tolerance)
+        let _ = simplified.pop() ?? orca.core.Point.new(0.0, 0.0)
+        pp.push(Polygon.new(simplified))
+    }
+    orca.geom.simplify_polygons(pp)
+}
+
+/// polygons_simplify: DP each polygon, union, preserve original orientation.
+pub fn polygons_simplify(polygons: Vec<Polygon>, tolerance: f64) -> Vec<Polygon> {
+    let out = Vec.with_capacity<Polygon>(polygons.len())
+    for poly in polygons {
+        if poly.points.len() < 3 { continue }
+        let closed = Vec.with_capacity<orca.core.Point>(poly.points.len() + 1)
+        for pt in poly.points {
+            closed.push(pt)
+        }
+        closed.push(poly.points[0])
+        let simplified = orca.geom.douglas_peucker(closed, tolerance)
+        let _ = simplified.pop() ?? orca.core.Point.new(0.0, 0.0)
+        let ccw = signed_area2(simplified) > 0.0
+        let decimated: Vec<Polygon> = [Polygon.new(simplified)]
+        let united = orca.geom.union_(decimated)
+        for u in move united {
+            if !ccw {
+                let uu = u
+                uu.reverse()
+                out.push(uu)
+            } else {
+                out.push(u)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Convex hull (Geometry/ConvexHull.cpp: Andrew's monotone chain).
+// ---------------------------------------------------------------------------
+
+pub fn convex_hull(points: Vec<orca.core.Point>) -> Polygon {
+    let pts = points.clone()
+    pts.sort_by { a, b => if a.x < b.x || (a.x == b.x && a.y < b.y) { .Less } else if a.x == b.x && a.y == b.y { .Equal } else { .Greater } }
+    let unique = Vec.with_capacity<orca.core.Point>(pts.len())
+    for pt in pts {
+        if unique.len() == 0 || unique[unique.len() - 1].x != pt.x || unique[unique.len() - 1].y != pt.y {
+            unique.push(pt)
+        }
+    }
+    let hull = Vec.with_capacity<orca.core.Point>(unique.len() * 2)
+    let n = unique.len()
+    if n >= 3 {
+        let k: u64 = 0
+        for i in 0..n {
+            while k >= 2 && orient(unique[i], hull[k - 2], hull[k - 1]) != 1 {
+                k -= 1
+                let _ = hull.pop() ?? orca.core.Point.new(0.0, 0.0)
+            }
+            hull.push(unique[i])
+            k += 1
+        }
+        let t = k + 1
+        for j in 0..(n - 1) {
+            let i = n - 2 - j
+            while k >= t && orient(unique[i], hull[k - 2], hull[k - 1]) != 1 {
+                k -= 1
+                let _ = hull.pop() ?? orca.core.Point.new(0.0, 0.0)
+            }
+            hull.push(unique[i])
+            k += 1
+        }
+        let _ = hull.pop() ?? orca.core.Point.new(0.0, 0.0)
+    }
+    Polygon.new(hull)
+}
+
+pub fn convex_hull_polygons(polygons: Vec<Polygon>) -> Polygon {
+    let pp = Vec.with_capacity<orca.core.Point>(0)
+    for p in polygons {
+        for pt in p.points {
+            pp.push(pt)
+        }
+    }
+    convex_hull(pp)
+}
+
+pub fn convex_hull_expolygons(expolygons: Vec<ExPolygon>) -> Polygon {
+    let pp = Vec.with_capacity<orca.core.Point>(0)
+    for e in expolygons {
+        for pt in e.contour.points {
+            pp.push(pt)
+        }
+    }
+    convex_hull(pp)
+}
+
+pub fn convex_hull_polylines(polylines: Vec<Polyline>) -> Polygon {
+    let pp = Vec.with_capacity<orca.core.Point>(0)
+    for pl in polylines {
+        for pt in pl.points {
+            pp.push(pt)
+        }
+    }
+    convex_hull(pp)
+}
+
+// ---------------------------------------------------------------------------
+// Polygon cleanup helpers (Polygon.cpp).
+// ---------------------------------------------------------------------------
+
+pub fn Polygon.remove_same_neighbor(mut p: Polygon) -> bool {
+    let pts = p.points
+    if pts.len() == 0 { return false }
+    let out = Vec.with_capacity<orca.core.Point>(pts.len())
+    for pt in pts {
+        if out.len() == 0 || out[out.len() - 1].x != pt.x || out[out.len() - 1].y != pt.y {
+            out.push(pt)
+        }
+    }
+    while out.len() > 1 && out[out.len() - 1].x == out[0].x && out[out.len() - 1].y == out[0].y {
+        let _ = out.pop() ?? orca.core.Point.new(0.0, 0.0)
+    }
+    if out.len() == pts.len() { return false }
+    p.points = out
+    true
+}
+
+pub fn remove_degenerate(mut polys: Vec<Polygon>) -> bool {
+    let before = polys.len()
+    polys.retain { p => p.points.len() >= 3 }
+    polys.len() != before
+}
+
+pub fn remove_small(mut polys: Vec<Polygon>, min_area: f64) -> bool {
+    let before = polys.len()
+    polys.retain { p => p.area().abs() >= min_area }
+    polys.len() != before
+}
+
+pub fn Polygon.remove_collinear(mut p: Polygon) {
+    if p.points.len() <= 2 { return }
+    let n = p.points.len()
+    let pp = Vec.with_capacity<orca.core.Point>(n + 2)
+    pp.push(p.points[n - 1])
+    for pt in p.points {
+        pp.push(pt)
+    }
+    pp.push(p.points[0])
+    let out = Vec.with_capacity<orca.core.Point>(n)
+    let i = 0
+    let done = false
+    while i < pp.len() - 2 && !done {
+        let k = i + 1
+        let p1 = pp[i]
+        let advanced = false
+        while k < pp.len() - 1 {
+            let p2 = pp[k]
+            let p3 = pp[k + 1]
+            let l = Line.new(p1, p3)
+            if l.distance_to_squared(p2).sqrt() < SCALED_EPSILON {
+                k += 1
+            } else {
+                if i > 0 { out.push(p1) }
+                i = k
+                advanced = true
+                break
+            }
+        }
+        if !advanced { done = true }
+    }
+    if i < pp.len() {
+        out.push(pp[i])
+    }
+    p.points = out
+}
+
+pub fn remove_collinear_polygons(mut polys: Vec<Polygon>) {
+    for p in mut polys {
+        p.remove_collinear()
+    }
+}
+
+pub fn polygons_match(l: Polygon, r: Polygon) -> bool {
+    if l.points.len() != r.points.len() { return false }
+    if r.points.len() == 0 { return true }
+    let n = l.points.len()
+    let start = 0
+    let found = false
+    for i in 0..n {
+        if l.points[i].x == r.points[0].x && l.points[i].y == r.points[0].y {
+            start = i
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    for i in 0..n {
+        let a = l.points[(start + i) % n]
+        let b = r.points[i]
+        if a.x != b.x || a.y != b.y { return false }
+    }
+    true
+}
+
+pub fn has_duplicate_points(p: Polygon) -> bool {
+    let n = p.points.len()
+    for i in 1..n {
+        if p.points[i - 1].x == p.points[i].x && p.points[i - 1].y == p.points[i].y {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Polygon.point_projection(p: Polygon, point: orca.core.Point) -> orca.core.Point {
+    let proj = point
+    let dmin = 1.0e300
+    let n = p.points.len()
+    if n > 0 {
+        for i in 0..n {
+            let pt0 = p.points[i]
+            let pt1 = p.points[(i + 1) % n]
+            let d0 = orca.core.Point.dist2(point, pt0).sqrt()
+            if d0 < dmin {
+                dmin = d0
+                proj = pt0
+            }
+            let d1 = orca.core.Point.dist2(point, pt1).sqrt()
+            if d1 < dmin {
+                dmin = d1
+                proj = pt1
+            }
+            let v1x = pt1.x - pt0.x
+            let v1y = pt1.y - pt0.y
+            let div = v1x * v1x + v1y * v1y
+            if div > 0.0 {
+                let v2x = point.x - pt0.x
+                let v2y = point.y - pt0.y
+                let t = (v1x * v2x + v1y * v2y) / div
+                if t > 0.0 && t < 1.0 {
+                    let foot = orca.core.Point.new((pt0.x + t * v1x + 0.5).floor(), (pt0.y + t * v1y + 0.5).floor())
+                    let d = orca.core.Point.dist2(point, foot).sqrt()
+                    if d < dmin {
+                        dmin = d
+                        proj = foot
+                    }
+                }
+            }
+        }
+    }
+    proj
+}
+
+pub fn Polygon.on_boundary(p: Polygon, point: orca.core.Point, eps: f64) -> bool {
+    let proj = p.point_projection(point)
+    orca.core.Point.dist2(proj, point) < eps * eps
+}
+
+pub fn ExPolygon.point_projection(e: ExPolygon, point: orca.core.Point) -> orca.core.Point {
+    if e.holes.len() == 0 {
+        return e.contour.point_projection(point)
+    }
+    let dist_min2 = 1.0e300
+    let closest = point
+    let c = e.contour.point_projection(point)
+    let d2 = orca.core.Point.dist2(c, point)
+    if d2 < dist_min2 {
+        dist_min2 = d2
+        closest = c
+    }
+    for h in e.holes {
+        let hp = h.point_projection(point)
+        let hd2 = orca.core.Point.dist2(hp, point)
+        if hd2 < dist_min2 {
+            dist_min2 = hd2
+            closest = hp
+        }
+    }
+    closest
+}
+
+pub fn ExPolygon.on_boundary(e: ExPolygon, point: orca.core.Point, eps: f64) -> bool {
+    if e.contour.on_boundary(point, eps) { return true }
+    for h in e.holes {
+        if h.on_boundary(point, eps) { return true }
+    }
+    false
+}
+
+/// Polygon::convex_points / concave_points with optional angle threshold.
+pub fn Polygon.convex_points(p: Polygon, angle_threshold: f64 = 0.0) -> Vec<orca.core.Point> {
+    filter_convex_concave(p.points, angle_threshold, true)
+}
+
+pub fn Polygon.concave_points(p: Polygon, angle_threshold: f64 = 0.0) -> Vec<orca.core.Point> {
+    filter_convex_concave(p.points, angle_threshold, false)
+}
+
+priv fn filter_convex_concave(poly: Vec<orca.core.Point>, angle_threshold: f64, convex: bool) -> Vec<orca.core.Point> {
+    let out = Vec.with_capacity<orca.core.Point>(poly.len())
+    let n = poly.len()
+    if n < 3 { return out }
+    let cos_threshold = if angle_threshold > EPSILON { angle_threshold.cos() } else { -2.0 }
+    let p1 = poly[n - 1]
+    let v1x = p1.x - poly[n - 2].x
+    let v1y = p1.y - poly[n - 2].y
+    for i in 0..n {
+        let p2 = poly[i]
+        let v2x = p2.x - p1.x
+        let v2y = p2.y - p1.y
+        let cross = v1x * v2y - v1y * v2x
+        let ok = if convex { cross > 0.0 } else { cross < 0.0 }
+        if ok {
+            let keep = true
+            if angle_threshold > EPSILON {
+                let l1 = (v1x * v1x + v1y * v1y).sqrt()
+                let l2 = (v2x * v2x + v2y * v2y).sqrt()
+                if l1 > 0.0 && l2 > 0.0 {
+                    let dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+                    keep = dot < cos_threshold
+                }
+            }
+            if keep { out.push(p1) }
+        }
+        v1x = v2x
+        v1y = v2y
+        p1 = p2
+    }
+    out
+}
+
+/// Polygon::first_intersection with a line segment.
+pub fn Polygon.first_intersection(p: Polygon, line: Line) -> Option<orca.core.Point> {
+    let n = p.points.len()
+    if n < 2 { return .None }
+    let found = false
+    let dmin = 0.0
+    let best = orca.core.Point.new(0.0, 0.0)
+    let l = Line.new(p.points[n - 1], p.points[0])
+    for i in 0..n {
+        l.b = p.points[i]
+        let ip = orca.core.Point.new(0.0, 0.0)
+        if line_intersection(l, line, mut ip) {
+            let d = orca.core.Point.dist2(line.a, ip)
+            if !found || d < dmin {
+                found = true
+                dmin = d
+                best = ip
+            }
+        }
+        l.a = l.b
+    }
+    if found { .Some(best) } else { .None }
+}
+
+pub fn Polygon.intersections(p: Polygon, line: Line) -> Vec<orca.core.Point> {
+    let out = Vec.with_capacity<orca.core.Point>(0)
+    let n = p.points.len()
+    if n < 2 { return out }
+    let l = Line.new(p.points[n - 1], p.points[0])
+    for i in 0..n {
+        l.b = p.points[i]
+        let ip = orca.core.Point.new(0.0, 0.0)
+        if line_intersection(l, line, mut ip) {
+            out.push(ip)
+        }
+        l.a = l.b
+    }
+    out
+}
+
+pub fn make_circle_num_segments(radius: f64, num_segments: u64) -> Polygon {
+    let out = Vec.with_capacity<orca.core.Point>(num_segments)
+    if num_segments == 0 { return Polygon.new(out) }
+    let angle_inc = TAU / num_segments.to_f64()
+    for i in 0..num_segments {
+        let angle = angle_inc * i.to_f64()
+        out.push(orca.core.Point.new(angle.cos() * radius, angle.sin() * radius))
+    }
+    Polygon.new(out)
+}
+
+pub fn make_circle(radius: f64, error: f64) -> Polygon {
+    let angle = 2.0 * (1.0 - error / radius).acos()
+    let num_segments = (TAU / angle).ceil().to_u64()
+    make_circle_num_segments(radius, num_segments)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry angle helpers.
+// ---------------------------------------------------------------------------
+
+pub fn rad2deg(angle: f64) -> f64 {
+    180.0 * angle / PI
+}
+
+pub fn deg2rad(angle: f64) -> f64 {
+    PI * angle / 180.0
+}
+
+pub fn angle_to_0_2pi(angle: f64) -> f64 {
+    let a = angle
+    while a < 0.0 {
+        a += TAU
+    }
+    while TAU < a {
+        a -= TAU
+    }
+    a
+}
+
+pub fn directions_parallel(angle1: f64, angle2: f64, max_diff: f64 = 0.0) -> bool {
+    let diff = (angle1 - angle2).abs()
+    let md = max_diff + EPSILON
+    diff < md || (diff - PI).abs() < md
+}
+
+pub fn directions_perpendicular(angle1: f64, angle2: f64, max_diff: f64 = 0.0) -> bool {
+    let diff = (angle1 - angle2).abs()
+    let md = max_diff + EPSILON
+    (diff - 0.5 * PI).abs() < md || (diff - 1.5 * PI).abs() < md
+}
+
+pub fn linint(value: f64, oldmin: f64, oldmax: f64, newmin: f64, newmax: f64) -> f64 {
+    (value - oldmin) * (newmax - newmin) / (oldmax - oldmin) + newmin
+}
+
+/// Geometry::is_point_inside_polygon_corner (CuraEngine port).
+pub fn is_point_inside_polygon_corner(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point, q: orca.core.Point) -> bool {
+    let bax = a.x - b.x
+    let bay = a.y - b.y
+    let bcx = c.x - b.x
+    let bcy = c.y - b.y
+    let bqx = q.x - b.x
+    let bqy = q.y - b.y
+    let la = (bax * bax + bay * bay).sqrt()
+    let lc = (bcx * bcx + bcy * bcy).sqrt()
+    let lq = (bqx * bqx + bqy * bqy).sqrt()
+    if la == 0.0 || lc == 0.0 || lq == 0.0 { return false }
+    let bax = bax / la
+    let bay = bay / la
+    let bcx = bcx / lc
+    let bcy = bcy / lc
+    let bqx = bqx / lq
+    let bqy = bqy / lq
+    let nx = -bqy
+    let ny = bqx
+    let proj_a_n = bax * nx + bay * ny
+    let proj_c_n = bcx * nx + bcy * ny
+    if (proj_a_n > 0.0 && proj_c_n <= 0.0) || (proj_a_n <= 0.0 && proj_c_n > 0.0) {
+        return proj_a_n > 0.0
+    }
+    let proj_a = bax * bqx + bay * bqy
+    let proj_c = bcx * bqx + bcy * bqy
+    (proj_a_n > 0.0 && proj_c < proj_a) || (proj_a_n <= 0.0 && proj_c >= proj_a)
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers between Polygon / Polyline / ExPolygon.
+// ---------------------------------------------------------------------------
+
+pub fn to_lines(p: Polygon) -> Vec<Line> {
+    let out = Vec.with_capacity<Line>(p.points.len())
+    let n = p.points.len()
+    if n > 2 {
+        for i in 0..(n - 1) {
+            out.push(Line.new(p.points[i], p.points[i + 1]))
+        }
+        out.push(Line.new(p.points[n - 1], p.points[0]))
+    }
+    out
+}
+
+pub fn to_lines_polygons(ps: Vec<Polygon>) -> Vec<Line> {
+    let out = Vec.with_capacity<Line>(0)
+    for p in ps {
+        for l in to_lines(p) {
+            out.push(l)
+        }
+    }
+    out
+}
+
+pub fn to_lines_expolygon(e: ExPolygon) -> Vec<Line> {
+    let out = to_lines(e.contour)
+    for h in e.holes {
+        for l in to_lines(h) {
+            out.push(l)
+        }
+    }
+    out
+}
+
+pub fn to_lines_expolygons(es: Vec<ExPolygon>) -> Vec<Line> {
+    let out = Vec.with_capacity<Line>(0)
+    for e in es {
+        for l in to_lines_expolygon(e) {
+            out.push(l)
+        }
+    }
+    out
+}
+
+pub fn to_polyline(p: Polygon) -> Polyline {
+    let out = Vec.with_capacity<orca.core.Point>(p.points.len() + 1)
+    for pt in p.points {
+        out.push(pt)
+    }
+    if p.points.len() > 0 {
+        out.push(p.points[0])
+    }
+    Polyline.new(out)
+}
+
+pub fn to_polylines(ps: Vec<Polygon>) -> Vec<Polyline> {
+    let out = Vec.with_capacity<Polyline>(ps.len())
+    for p in ps {
+        out.push(to_polyline(p))
+    }
+    out
+}
+
+pub fn to_polygons(move pls: Vec<Polyline>) -> Vec<Polygon> {
+    let out = Vec.with_capacity<Polygon>(pls.len())
+    for pl in move pls {
+        if pl.points.len() > 0 {
+            out.push(Polygon.new(pl.points))
+        }
+    }
+    out
+}
+
+pub fn to_points(ps: Vec<Polygon>) -> Vec<orca.core.Point> {
+    let out = Vec.with_capacity<orca.core.Point>(0)
+    for p in ps {
+        for pt in p.points {
+            out.push(pt)
+        }
+    }
+    out
+}
+
+pub fn to_points_expolygons(es: Vec<ExPolygon>) -> Vec<orca.core.Point> {
+    let out = Vec.with_capacity<orca.core.Point>(0)
+    for e in es {
+        for pt in e.contour.points {
+            out.push(pt)
+        }
+        for h in e.holes {
+            for pt in h.points {
+                out.push(pt)
+            }
+        }
+    }
+    out
+}
+
+pub fn count_points(ps: Vec<Polygon>) -> u64 {
+    let n = 0
+    for p in ps {
+        n += p.points.len()
+    }
+    n
+}
+
+pub fn polygons_area(ps: Vec<Polygon>) -> f64 {
+    let s = 0.0
+    for p in ps {
+        s += p.area()
+    }
+    s
+}
+
+pub fn total_length(ps: Vec<Polygon>) -> f64 {
+    let s = 0.0
+    for p in ps {
+        s += p.length()
+    }
+    s
+}
+
+pub fn polygons_append(mut dst: Vec<Polygon>, move src: Vec<Polygon>) {
+    for p in move src {
+        dst.push(p)
+    }
+}
+
+pub fn polygons_reverse(mut ps: Vec<Polygon>) {
+    for p in mut ps {
+        p.reverse()
+    }
+}
+
+pub fn polygons_rotate(mut ps: Vec<Polygon>, angle: f64) {
+    let c = angle.cos()
+    let s = angle.sin()
+    for p in mut ps {
+        for pt in mut p.points {
+            let x = pt.x
+            let y = pt.y
+            pt.x = (c * x - s * y).round()
+            pt.y = (c * y + s * x).round()
+        }
+    }
+}
+
+pub fn Polygon.translate(mut p: Polygon, v: orca.core.Point) {
+    for pt in mut p.points {
+        pt.x += v.x
+        pt.y += v.y
+    }
+}
+
+pub fn Polygon.scale(mut p: Polygon, factor: f64) {
+    for pt in mut p.points {
+        pt.x *= factor
+        pt.y *= factor
+    }
+}
+
+pub fn ExPolygon.translate(mut e: ExPolygon, v: orca.core.Point) {
+    e.contour.translate(v)
+    for h in mut e.holes {
+        h.translate(v)
+    }
+}
+
+pub fn ExPolygon.scale(mut e: ExPolygon, factor: f64) {
+    e.contour.scale(factor)
+    for h in mut e.holes {
+        h.scale(factor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "square area and orientation" {
+    let sq: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    assert polygon_area(sq) == 100.0
+    assert is_ccw(sq)
+    let bb = bbox_of(sq)
+    assert bb.width() == 10.0 && bb.height() == 10.0
+}
+
+test "clockwise ring is not ccw" {
+    let cw: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(0.0, 10.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(10.0, 0.0),
+    ]
+    assert !is_ccw(cw)
+    assert polygon_area(cw) == 100.0
+}
+
+test "scaled round trip and area" {
+    let sq: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    let p = Polygon.new(sq)
+    let ip = to_scaled_polygon(p)
+    assert ip.points[1].x == 10_000_000
+    assert ipolygon_area(ip) == 100_000_000_000_000.0
+    let back = from_scaled_polygon(ip)
+    assert back.points[2].x == 10.0
+    assert back.points[2].y == 10.0
+}
+
+test "point in polygon inside outside boundary" {
+    let sq: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ]
+    let p = Polygon.new(sq)
+    assert p.contains_point(orca.core.Point.new(5.0, 5.0))
+    assert !p.contains_point(orca.core.Point.new(15.0, 5.0))
+    assert p.contains_point(orca.core.Point.new(0.0, 5.0), true)
+    assert !p.contains_point(orca.core.Point.new(0.0, 5.0), false)
+}
+
+test "expolygon with hole contains" {
+    let outer = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let hole = Polygon.new([
+        orca.core.Point.new(3.0, 3.0),
+        orca.core.Point.new(3.0, 7.0),
+        orca.core.Point.new(7.0, 7.0),
+        orca.core.Point.new(7.0, 3.0),
+    ])
+    let e = ExPolygon.new(outer, [hole])
+    assert e.area() == 84.0
+    assert e.is_valid()
+    assert e.contains_point(orca.core.Point.new(1.0, 1.0))
+    assert !e.contains_point(orca.core.Point.new(5.0, 5.0))
+}
+
+test "orient and exact ccw corner" {
+    let a = orca.core.Point.new(0.0, 0.0)
+    let b = orca.core.Point.new(1.0, 0.0)
+    let c = orca.core.Point.new(0.0, 1.0)
+    assert orient(a, b, c) == 1
+    assert orient(a, c, b) == -1
+    assert orient(a, b, orca.core.Point.new(2.0, 0.0)) == 0
+    let sq = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    assert is_ccw_exact(sq)
+}
+
+test "douglas peucker simplifies collinear run" {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(1.0, 0.0),
+        orca.core.Point.new(2.0, 0.0),
+        orca.core.Point.new(3.0, 0.0),
+        orca.core.Point.new(4.0, 0.0),
+        orca.core.Point.new(4.0, 4.0),
+    ]
+    let out = douglas_peucker(pts, 0.01)
+    assert out.len() == 3
+    assert out[0].x == 0.0 && out[1].x == 4.0 && out[2].y == 4.0
+}
+
+test "douglas peucker keeps corner" {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(10.0, 0.0),
+    ]
+    let out = douglas_peucker(pts, 0.1)
+    assert out.len() == 3
+}
+
+test "convex hull of square with interior points" {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(2.0, 8.0),
+    ]
+    let h = convex_hull(pts)
+    assert h.points.len() == 4
+    assert h.area() == 100.0
+    assert h.is_counter_clockwise()
+}
+
+test "convex hull of triangle" {
+    let pts: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(4.0, 0.0),
+        orca.core.Point.new(0.0, 3.0),
+    ]
+    let h = convex_hull(pts)
+    assert h.points.len() == 3
+    assert h.area() == 6.0
+}
+
+test "polygon centroid and length" {
+    let sq = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    let c = sq.centroid()
+    assert (c.x - 5.0).abs() < 1.0e-9 && (c.y - 5.0).abs() < 1.0e-9
+    assert sq.length() == 40.0
+}
+
+test "line intersection and distance" {
+    let l1 = Line.new(orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 10.0))
+    let l2 = Line.new(orca.core.Point.new(0.0, 10.0), orca.core.Point.new(10.0, 0.0))
+    let ip = orca.core.Point.new(0.0, 0.0)
+    assert line_intersection(l1, l2, mut ip)
+    assert (ip.x - 5.0).abs() < 1.0e-9 && (ip.y - 5.0).abs() < 1.0e-9
+    let d = line_distance_to_squared(orca.core.Point.new(5.0, 5.0), orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 0.0))
+    assert d == 25.0
+}
+
+test "scaled line intersection matches clipper rounding" {
+    let a = IPoint.new(0, 0)
+    let b = IPoint.new(10, 10)
+    let c = IPoint.new(0, 10)
+    let d = IPoint.new(10, 0)
+    let ip = line_intersection_i(a, b, c, d) ?? IPoint.new(-1, -1)
+    assert ip.x == 5 && ip.y == 5
+}
+
+test "winding number of square" {
+    let sq: Vec<IPoint> = [
+        IPoint.new(0, 0),
+        IPoint.new(10, 0),
+        IPoint.new(10, 10),
+        IPoint.new(0, 10),
+    ]
+    assert winding_number_i(IPoint.new(5, 5), sq) == 1
+    assert winding_number_i(IPoint.new(15, 5), sq) == 0
+}
+
+test "polygon convexity and cleanup" {
+    let sq = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    assert polygon_is_convex(sq.points)
+    let concave = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(5.0, 5.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    assert !polygon_is_convex(concave.points)
+    let dup = Polygon.new([
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(0.0, 0.0),
+        orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0),
+        orca.core.Point.new(0.0, 10.0),
+    ])
+    assert dup.remove_same_neighbor()
+    assert dup.points.len() == 4
+}
+
+test "bbox helpers" {
+    let a = orca.core.BBox { min: orca.core.Point.new(0.0, 0.0), max: orca.core.Point.new(10.0, 10.0) }
+    let b = orca.core.BBox { min: orca.core.Point.new(5.0, 5.0), max: orca.core.Point.new(15.0, 15.0) }
+    assert bbox_overlaps(a, b)
+    let m = bbox_merge(a, b)
+    assert m.min.x == 0.0 && m.max.x == 15.0
+    assert bbox_contains_point(a, orca.core.Point.new(5.0, 5.0))
+    let c = bbox_center(a)
+    assert c.x == 5.0 && c.y == 5.0
+    let inf = bbox_inflate(a, 1.0)
+    assert inf.min.x == -1.0 && inf.max.x == 11.0
+}
+
+test "liang barsky clips segment to bbox" {
+    let bb = orca.core.BBox { min: orca.core.Point.new(0.0, 0.0), max: orca.core.Point.new(10.0, 10.0) }
+    let r = liang_barsky_clip(orca.core.Point.new(-5.0, 5.0), orca.core.Point.new(15.0, 5.0), bb)
+    let ok = match r {
+        .Some(v) => {
+            let (p0, p1) = v
+            (p0.x - 0.0).abs() < 1.0e-9 && (p1.x - 10.0).abs() < 1.0e-9
+        }
+        .None => false
+    }
+    assert ok
+    assert liang_barsky_clip(orca.core.Point.new(-5.0, -5.0), orca.core.Point.new(-1.0, -1.0), bb) is .None
+}
+
+test "make circle area approximates pi r squared" {
+    let c = make_circle_num_segments(10.0, 64)
+    let a = c.area()
+    assert (a - PI * 100.0).abs() < 1.0
+}

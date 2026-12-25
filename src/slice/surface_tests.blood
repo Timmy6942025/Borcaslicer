@@ -1,0 +1,297 @@
+/// Surface classification, shell discovery and external surface tests.
+namespace orca.slice
+
+const SURF_MODEL_DIR: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models"
+
+priv fn spt(x: f64, y: f64) -> orca.core.Point {
+    orca.core.Point.new(x, y)
+}
+
+priv fn ssq(x0: f64, y0: f64, x1: f64, y1: f64) -> orca.geom.ExPolygon {
+    let pts: Vec<orca.core.Point> = [spt(x0, y0), spt(x1, y0), spt(x1, y1), spt(x0, y1)]
+    orca.geom.ExPolygon { contour: orca.geom.Polygon { points: pts }, holes: [] }
+}
+
+priv fn count_type(surfaces: [Surface], t: SurfaceType) -> u64 {
+    let n = 0u64
+    for i in 0..surfaces.len() {
+        if surfaces[i].surface_type == t { n += 1u64 }
+    }
+    n
+}
+
+priv fn layer_surfaces_from_slices(typed: Vec<Vec<Surface>>) -> Vec<LayerSurfaces> {
+    let out: Vec<LayerSurfaces> = []
+    for i in 0..typed.len() {
+        let ls = LayerSurfaces.new()
+        ls.slices = typed[i].clone()
+        ls.fill_surfaces = typed[i].clone()
+        ls.fill_expolygons = surfaces_to_expolygons(typed[i])
+        out.push(ls)
+    }
+    out
+}
+
+test "detect_surfaces_type on cube20" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$SURF_MODEL_DIR/cube20.stl")?)
+        let zs: Vec<f64> = []
+        for i in 0..100u64 { zs.push(f32_round(0.2 * i.to_f64() + 0.1)) }
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        assert layers.len() == 100
+        let typed = detect_surfaces_type(layers, 0.42)
+        assert typed.len() == 100
+        // Layer 0: single Bottom surface covering the 20x20 square.
+        assert typed[0].len() == 1
+        assert typed[0][0].surface_type is .Bottom
+        assert (typed[0][0].area() - 400.0).abs() < 0.01
+        // Layers 1..98: Internal.
+        for i in 1..99u64 {
+            assert typed[i].len() == 1
+            assert typed[i][0].surface_type is .Internal
+        }
+        // Layer 99: Top.
+        assert typed[99].len() == 1
+        assert typed[99][0].surface_type is .Top
+        assert (typed[99][0].area() - 400.0).abs() < 0.01
+    }
+}
+
+test "detect_surfaces_type on sphere30" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$SURF_MODEL_DIR/sphere30.stl")?)
+        let zs: Vec<f64> = []
+        for i in 0..150u64 { zs.push(f32_round(0.2 * i.to_f64() + 0.1)) }
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        let typed = detect_surfaces_type(layers, 0.42)
+        assert typed.len() == 150
+        // Layer 0: Bottom only.
+        assert typed[0].len() == 1
+        assert typed[0][0].surface_type is .Bottom
+        // Layer 1: BottomBridge ring + Internal core.
+        assert count_type(typed[1], .BottomBridge) == 1
+        assert count_type(typed[1], .Internal) == 1
+        let bb_area = surfaces_filter_type(typed[1], .BottomBridge)[0]
+        assert expoly_area(bb_area) > 15.0
+        // Mid layer: all internal.
+        assert count_type(typed[75], .Internal) >= 1
+        assert count_type(typed[75], .Top) == 0
+        assert count_type(typed[75], .BottomBridge) == 0
+        // Top layer: Top only.
+        assert count_type(typed[149], .Top) == 1
+        // Many layers have bottom bridges (overhang rings) and top surfaces.
+        let bridge_layers = 0u64
+        let top_layers = 0u64
+        for i in 0..150u64 {
+            if count_type(typed[i], .BottomBridge) > 0u64 { bridge_layers += 1u64 }
+            if count_type(typed[i], .Top) > 0u64 { top_layers += 1u64 }
+        }
+        // The lower half grows layer to layer (bottom bridges), the upper half shrinks (top surfaces).
+        assert bridge_layers > 30u64
+        assert top_layers > 30u64
+    }
+}
+
+test "prepare_fill_surfaces retypes shells and 100 percent infill" {
+    let fill: Vec<Surface> = [
+        Surface.new(.Top, ssq(0.0, 0.0, 10.0, 10.0)),
+        Surface.new(.Bottom, ssq(0.0, 0.0, 10.0, 10.0)),
+        Surface.new(.BottomBridge, ssq(0.0, 0.0, 10.0, 10.0)),
+        Surface.new(.Internal, ssq(0.0, 0.0, 10.0, 10.0)),
+    ]
+    // Default: unchanged.
+    let same = fill.clone()
+    prepare_fill_surfaces(mut same, 4u64, 4u64, 15.0)
+    assert count_type(same, .Top) == 1
+    assert count_type(same, .Bottom) == 1
+    assert count_type(same, .BottomBridge) == 1
+    assert count_type(same, .Internal) == 1
+    // Zero top shell layers: Top becomes Internal.
+    let no_top = fill.clone()
+    prepare_fill_surfaces(mut no_top, 0u64, 4u64, 15.0)
+    assert count_type(no_top, .Top) == 0
+    assert count_type(no_top, .Internal) == 2
+    // Zero bottom shell layers: Bottom and BottomBridge become Internal.
+    let no_bottom = fill.clone()
+    prepare_fill_surfaces(mut no_bottom, 4u64, 0u64, 15.0)
+    assert count_type(no_bottom, .Bottom) == 0
+    assert count_type(no_bottom, .BottomBridge) == 0
+    assert count_type(no_bottom, .Internal) == 3
+    // 100% sparse infill: Internal becomes InternalSolid.
+    let dense = fill.clone()
+    prepare_fill_surfaces(mut dense, 4u64, 4u64, 100.0)
+    assert count_type(dense, .Internal) == 0
+    assert count_type(dense, .InternalSolid) == 1
+}
+
+test "discover_vertical_shells on cube20 adds 4 bottom and 4 top solid layers" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$SURF_MODEL_DIR/cube20.stl")?)
+        let zs: Vec<f64> = []
+        let print_z: Vec<f64> = []
+        let bottom_z: Vec<f64> = []
+        for i in 0..100u64 {
+            zs.push(f32_round(0.2 * i.to_f64() + 0.1))
+            print_z.push(0.2 * (i.to_f64() + 1.0))
+            bottom_z.push(0.2 * i.to_f64())
+        }
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        let typed = detect_surfaces_type(layers, 0.42)
+        let ls = layer_surfaces_from_slices(typed)
+        let cfg = ShellConfig {
+            top_shell_layers: 4u64,
+            bottom_shell_layers: 4u64,
+            top_shell_thickness: 0.8,
+            bottom_shell_thickness: 0.0,
+            ext_perimeter_width: 0.42,
+            ext_perimeter_spacing: 0.3770796327,
+            solid_infill_spacing: 0.3770796327,
+        }
+        discover_vertical_shells(mut ls, print_z, bottom_z, cfg)
+        let out = ls
+        assert out.len() == 100
+        // Layer 0 stays Bottom.
+        assert count_type(out[0].fill_surfaces, .Bottom) == 1
+        assert count_type(out[0].fill_surfaces, .InternalSolid) == 0
+        // Layers 1..3 become InternalSolid.
+        for i in 1..4u64 {
+            assert count_type(out[i].fill_surfaces, .InternalSolid) == 1
+            assert count_type(out[i].fill_surfaces, .Internal) == 0
+        }
+        // Layers 4..95 stay Internal.
+        for i in 4..96u64 {
+            assert count_type(out[i].fill_surfaces, .InternalSolid) == 0
+            assert count_type(out[i].fill_surfaces, .Internal) == 1
+        }
+        // Layers 96..98 become InternalSolid.
+        for i in 96..99u64 {
+            assert count_type(out[i].fill_surfaces, .InternalSolid) == 1
+            assert count_type(out[i].fill_surfaces, .Internal) == 0
+        }
+        // Layer 99 stays Top.
+        assert count_type(out[99].fill_surfaces, .Top) == 1
+        assert count_type(out[99].fill_surfaces, .InternalSolid) == 0
+    }
+}
+
+test "process_external_surfaces keeps cube20 shells and trims sparse" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$SURF_MODEL_DIR/cube20.stl")?)
+        let zs: Vec<f64> = []
+        let print_z: Vec<f64> = []
+        let bottom_z: Vec<f64> = []
+        for i in 0..100u64 {
+            zs.push(f32_round(0.2 * i.to_f64() + 0.1))
+            print_z.push(0.2 * (i.to_f64() + 1.0))
+            bottom_z.push(0.2 * i.to_f64())
+        }
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        let typed = detect_surfaces_type(layers, 0.42)
+        let ls = layer_surfaces_from_slices(typed)
+        let scfg = ShellConfig {
+            top_shell_layers: 4u64,
+            bottom_shell_layers: 4u64,
+            top_shell_thickness: 0.8,
+            bottom_shell_thickness: 0.0,
+            ext_perimeter_width: 0.42,
+            ext_perimeter_spacing: 0.3770796327,
+            solid_infill_spacing: 0.3770796327,
+        }
+        discover_vertical_shells(mut ls, print_z, bottom_z, scfg)
+        let shells = ls
+        let ecfg = ExternalSurfaceConfig {
+            wall_loops: 2u64,
+            ext_perimeter_width: 0.42,
+            ext_perimeter_spacing: 0.3770796327,
+            perimeter_spacing: 0.4070796327,
+            solid_infill_spacing: 0.3770796327,
+            sparse_infill_density: 15.0,
+            minimum_sparse_infill_area: 15.0,
+            bridge_angle_deg: 0.0,
+        }
+        process_external_surfaces(mut shells, layers, ecfg)
+        let out = shells
+        assert out.len() == 100
+        assert count_type(out[0].fill_surfaces, .Bottom) == 1
+        for i in 1..4u64 {
+            assert count_type(out[i].fill_surfaces, .InternalSolid) == 1
+        }
+        for i in 4..96u64 {
+            assert count_type(out[i].fill_surfaces, .Internal) == 1
+        }
+        for i in 96..99u64 {
+            assert count_type(out[i].fill_surfaces, .InternalSolid) == 1
+        }
+        assert count_type(out[99].fill_surfaces, .Top) == 1
+    }
+}
+
+test "process_external_surfaces detects bridge on sphere30 layer 1" {
+    provide { std.sys.SystemFs } {
+        let mesh = load_stl_bytes(std.sys.Fs.read("$SURF_MODEL_DIR/sphere30.stl")?)
+        let zs: Vec<f64> = [0.1, 0.3, 0.5]
+        let layers = slice_mesh_ex(mesh, zs, 0.049, 0.0, .NonZero, 0.0025)
+        let typed = detect_surfaces_type(layers, 0.42)
+        let ls = layer_surfaces_from_slices(typed)
+        let print_z: Vec<f64> = [0.2, 0.4, 0.6]
+        let bottom_z: Vec<f64> = [0.0, 0.2, 0.4]
+        let scfg = ShellConfig {
+            top_shell_layers: 4u64,
+            bottom_shell_layers: 4u64,
+            top_shell_thickness: 0.8,
+            bottom_shell_thickness: 0.0,
+            ext_perimeter_width: 0.42,
+            ext_perimeter_spacing: 0.3770796327,
+            solid_infill_spacing: 0.3770796327,
+        }
+        discover_vertical_shells(mut ls, print_z, bottom_z, scfg)
+        let shells = ls
+        // Layer 1 has an InternalSolid core (bottom shell projection) + BottomBridge ring.
+        assert count_type(shells[1].fill_surfaces, .BottomBridge) == 1
+        assert count_type(shells[1].fill_surfaces, .InternalSolid) == 1
+        let ecfg = ExternalSurfaceConfig {
+            wall_loops: 2u64,
+            ext_perimeter_width: 0.42,
+            ext_perimeter_spacing: 0.3770796327,
+            perimeter_spacing: 0.4070796327,
+            solid_infill_spacing: 0.3770796327,
+            sparse_infill_density: 15.0,
+            minimum_sparse_infill_area: 15.0,
+            bridge_angle_deg: 0.0,
+        }
+        process_external_surfaces(mut shells, layers, ecfg)
+        let out = shells
+        assert count_type(out[1].fill_surfaces, .BottomBridge) == 1
+        assert count_type(out[1].fill_surfaces, .InternalSolid) == 1
+        let bridges = surfaces_filter_type(out[1].fill_surfaces, .BottomBridge)
+        assert bridges.len() == 1
+        // Bridge covers the ring plus the 0.5mm expansion into the core, leaving a small solid core.
+        let bridge_area = expoly_area(bridges[0])
+        let core = surfaces_filter_type(out[1].fill_surfaces, .InternalSolid)
+        let core_area = expoly_area(core[0])
+        assert bridge_area > 20.0
+        assert core_area > 0.01 && core_area < 8.0
+        // Bridge angle was detected (>= 0).
+        for i in 0..out[1].fill_surfaces.len() {
+            if out[1].fill_surfaces[i].surface_type is .BottomBridge {
+                assert out[1].fill_surfaces[i].bridge_angle >= 0.0
+            }
+        }
+    }
+}
+
+test "slices_to_fill_surfaces_clipped trims by fill boundary" {
+    let slices: Vec<Surface> = [
+        Surface.new(.Internal, ssq(0.0, 0.0, 10.0, 10.0)),
+        Surface.new(.Top, ssq(0.0, 0.0, 10.0, 10.0)),
+    ]
+    let clipped = slices_to_fill_surfaces_clipped(slices, [ssq(1.0, 1.0, 9.0, 9.0)])
+    assert clipped.len() == 2
+    assert count_type(clipped, .Internal) == 1
+    assert count_type(clipped, .Top) == 1
+    for i in 0..clipped.len() {
+        assert (clipped[i].area() - 64.0).abs() < 0.01
+    }
+}
+
+

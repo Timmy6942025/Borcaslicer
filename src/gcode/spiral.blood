@@ -1,0 +1,507 @@
+/// Spiral vase post-processor, ported from libslic3r/GCode/SpiralVase.cpp.
+/// Ramps Z smoothly along the extrusion path, tapers flow on the first and last
+/// spiral layers, and optionally smooths XY against the previous layer.
+namespace orca.gcode
+
+@derive(Copy)
+pub struct SpiralPoint {
+    x: f64
+    y: f64
+}
+
+pub struct SpiralG1 {
+    has_x: bool
+    x: f64
+    has_y: bool
+    y: f64
+    has_z: bool
+    z: f64
+    has_e: bool
+    e: f64
+    has_f: bool
+    f: f64
+    comment: str
+    raw: str
+    is_g1: bool
+}
+
+fn parse_spiral_line(s: str) -> SpiralG1 {
+    let line = SpiralG1 {
+        has_x: false
+        x: 0.0
+        has_y: false
+        y: 0.0
+        has_z: false
+        z: 0.0
+        has_e: false
+        e: 0.0
+        has_f: false
+        f: 0.0
+        comment: ""
+        raw: s.clone()
+        is_g1: false
+    }
+    if !std.text.starts_with(s, "G1 ") && s != "G1" {
+        return line
+    }
+    line.is_g1 = true
+    let i: u64 = 2
+    let n = s.len()
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 59u8 {
+            line.comment = s[i..n].clone()
+            break
+        }
+        if b == 32u8 || b == 9u8 {
+            i = i + 1
+            continue
+        }
+        let axis = b
+        i = i + 1
+        let start = i
+        while i < n {
+            let c = std.text.byte(s, i)
+            if c == 32u8 || c == 9u8 || c == 59u8 { break }
+            i = i + 1
+        }
+        let tok = ""
+        let k = start
+        while k < i {
+            std.text.push_byte(mut tok, std.text.byte(s, k))
+            k = k + 1
+        }
+        let v = std.num.parse_f64(tok) ?? 0.0
+        if axis == 88u8 { line.has_x = true; line.x = v }
+        else if axis == 89u8 { line.has_y = true; line.y = v }
+        else if axis == 90u8 { line.has_z = true; line.z = v }
+        else if axis == 69u8 { line.has_e = true; line.e = v }
+        else if axis == 70u8 { line.has_f = true; line.f = v }
+    }
+    line
+}
+
+fn format_spiral_g1(l: SpiralG1, high_precision: bool) -> str {
+    let xd = xyz_digits(high_precision)
+    let ed = e_digits(high_precision)
+    let s = "G1"
+    if l.has_x { std.text.push(mut s, emit_axis("X", l.x, xd)) }
+    if l.has_y { std.text.push(mut s, emit_axis("Y", l.y, xd)) }
+    if l.has_z { std.text.push(mut s, emit_axis("Z", l.z, xd)) }
+    if l.has_e { std.text.push(mut s, emit_axis("E", l.e, ed)) }
+    if l.has_f { std.text.push(mut s, emit_axis("F", l.f, F_EXPORT_DIGITS)) }
+    if l.comment.len() > 0 {
+        std.text.push(mut s, " ")
+        std.text.push(mut s, l.comment)
+    }
+    s
+}
+
+fn sp_dist(a: SpiralPoint, b: SpiralPoint) -> f64 {
+    std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))
+}
+
+fn nearest_point_on_line(c: SpiralPoint, a: SpiralPoint, b: SpiralPoint) -> (SpiralPoint, f64) {
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let cax = c.x - a.x
+    let cay = c.y - a.y
+    let denom = abx * abx + aby * aby
+    let t = 0.0
+    if denom > 0.0 { t = (cax * abx + cay * aby) / denom }
+    if t > 1.0 { t = 1.0 }
+    if t < 0.0 { t = 0.0 }
+    let q = SpiralPoint { x: a.x + abx * t, y: a.y + aby * t }
+    (q, sp_dist(c, q))
+}
+
+fn nearest_point_on_lines(p: SpiralPoint, points: Vec<SpiralPoint>) -> (SpiralPoint, bool, f64) {
+    if points.len() < 2 {
+        return (SpiralPoint { x: 0.0, y: 0.0 }, false, 0.0)
+    }
+    let best = SpiralPoint { x: 0.0, y: 0.0 }
+    let best_d = 1e300
+    let found = false
+    let i: u64 = 0
+    while i + 1 < points.len() {
+        let (q, d) = nearest_point_on_line(p, points[i], points[i + 1])
+        if d < best_d {
+            best_d = d
+            best = q
+            found = true
+        }
+        i = i + 1
+    }
+    (best, found, best_d)
+}
+
+pub struct SpiralVase {
+    cfg: GCodeConfig
+    enabled: bool
+    transition_layer: bool
+    smooth_spiral: bool
+    max_xy_smoothing: f64
+    starting_flow_ratio: f64
+    finishing_flow_ratio: f64
+    filter_short_extrusions: bool
+    previous_layer: Vec<SpiralPoint>
+    has_previous_spiral_z: bool
+    previous_spiral_z: f64
+    cur_x: f64
+    cur_y: f64
+    cur_z: f64
+    cur_e: f64
+    relative_xyz: bool
+}
+
+pub fn SpiralVase.new(cfg: GCodeConfig) -> SpiralVase {
+    SpiralVase {
+        cfg: cfg.clone()
+        enabled: false
+        transition_layer: false
+        smooth_spiral: cfg.spiral_mode_smooth
+        max_xy_smoothing: cfg.spiral_mode_max_xy_smoothing
+        starting_flow_ratio: cfg.spiral_starting_flow_ratio
+        finishing_flow_ratio: cfg.spiral_finishing_flow_ratio
+        filter_short_extrusions: cfg.spiral_mode_filter_short_extrusions
+        previous_layer: []
+        has_previous_spiral_z: false
+        previous_spiral_z: 0.0
+        cur_x: 0.0
+        cur_y: 0.0
+        cur_z: cfg.z_offset
+        cur_e: 0.0
+        relative_xyz: false
+    }
+}
+
+pub fn SpiralVase.enable(mut sv: SpiralVase, en: bool) {
+    sv.transition_layer = en && !sv.enabled
+    sv.enabled = en
+}
+
+pub fn SpiralVase.set_layer_params(mut sv: SpiralVase, smooth_spiral: bool, max_xy_smoothing: f64, starting_flow_ratio: f64, finishing_flow_ratio: f64, filter_short_extrusions: bool) {
+    sv.smooth_spiral = smooth_spiral
+    sv.max_xy_smoothing = max_xy_smoothing
+    sv.starting_flow_ratio = starting_flow_ratio
+    sv.finishing_flow_ratio = finishing_flow_ratio
+    sv.filter_short_extrusions = filter_short_extrusions
+}
+
+pub fn SpiralVase.process_layer(mut sv: SpiralVase, gcode: str, last_spiral_layer: bool) -> str {
+    if !sv.enabled {
+        // update position state from the layer
+        let lines = std.text.split(gcode, "\n")
+        for raw in lines {
+            let l = parse_spiral_line(raw)
+            if l.is_g1 {
+                if l.has_x { sv.cur_x = l.x }
+                if l.has_y { sv.cur_y = l.y }
+                if l.has_z { sv.cur_z = l.z }
+                if l.has_e { sv.cur_e = l.e }
+            }
+        }
+        sv.previous_layer = []
+        sv.has_previous_spiral_z = false
+        return gcode.clone()
+    }
+    let connect_skipped_travels = !sv.cfg.spiral_mode && sv.cfg.use_relative_e_distances
+    let declared_layer_height = 0.0
+    if std.text.contains(gcode, "; LAYER_HEIGHT:") {
+        let pos = std.text.find(gcode, "; LAYER_HEIGHT:") ?? 0
+        let rest = gcode[pos + 15..gcode.len()].clone()
+        let parts = std.text.split_whitespace(rest)
+        if parts.len() > 0 {
+            declared_layer_height = std.num.parse_f64(parts[0]) ?? 0.0
+        }
+    }
+    let lines = std.text.split(gcode, "\n")
+    // First pass: total layer length and layer height.
+    let total_layer_length = 0.0
+    let layer_height = 0.0
+    let z = 0.0
+    let set_z = false
+    let px = sv.cur_x
+    let py = sv.cur_y
+    let pz = sv.cur_z
+    let pe = sv.cur_e
+    for raw in lines {
+        let l = parse_spiral_line(raw)
+        if !l.is_g1 { continue }
+        let nx = if l.has_x { l.x } else { px }
+        let ny = if l.has_y { l.y } else { py }
+        let nz = if l.has_z { l.z } else { pz }
+        let ne = if l.has_e { l.e } else { pe }
+        let dist_xy = std.f64.sqrt((nx - px) * (nx - px) + (ny - py) * (ny - py))
+        let dist_z = nz - pz
+        let extruding = l.has_e && l.e > 0.0
+        if extruding {
+            total_layer_length = total_layer_length + dist_xy
+            if !set_z && l.has_z {
+                z = nz
+                set_z = true
+            }
+        } else if l.has_z && !l.has_x && !l.has_y {
+            layer_height = layer_height + dist_z
+            if !set_z && !sv.relative_xyz {
+                z = nz
+                set_z = true
+            }
+        } else if connect_skipped_travels && (l.has_x || l.has_y) {
+            total_layer_length = total_layer_length + dist_xy
+        }
+        px = nx
+        py = ny
+        pz = nz
+        pe = ne
+    }
+    if layer_height > EPSILON {
+        z = z - layer_height
+    } else if sv.has_previous_spiral_z && z > sv.previous_spiral_z + EPSILON {
+        layer_height = z - sv.previous_spiral_z
+        z = sv.previous_spiral_z
+    } else if declared_layer_height > EPSILON {
+        layer_height = declared_layer_height
+        z = z - layer_height
+    }
+    let current_layer: Vec<SpiralPoint> = []
+    let previous_layer = sv.previous_layer.clone()
+    let transition_in = sv.transition_layer && sv.cfg.use_relative_e_distances
+    let transition_out = last_spiral_layer && sv.cfg.use_relative_e_distances
+    let min_segment_length = std.f64.max(EPSILON, 2.0 * sv.cfg.resolution)
+    let hp = sv.cfg.high_precision_gcode
+    let xd = xyz_digits(hp)
+    let ed = e_digits(hp)
+    let new_gcode = ""
+    let transition_gcode = ""
+    let len = 0.0
+    let has_pending_travel = false
+    let pending_x = 0.0
+    let pending_y = 0.0
+    let pending_len = 0.0
+    let last_point = if previous_layer.len() > 0 { previous_layer[previous_layer.len() - 1] } else { SpiralPoint { x: 0.0, y: 0.0 } }
+    let cx = sv.cur_x
+    let cy = sv.cur_y
+    let cz = sv.cur_z
+    let ce = sv.cur_e
+    for raw in lines {
+        let l = parse_spiral_line(raw)
+        if !l.is_g1 {
+            if raw.len() > 0 {
+                std.text.push(mut new_gcode, raw)
+                std.text.push(mut new_gcode, "\n")
+                if transition_out {
+                    std.text.push(mut transition_gcode, raw)
+                    std.text.push(mut transition_gcode, "\n")
+                }
+            }
+            continue
+        }
+        let nx = if l.has_x { l.x } else { cx }
+        let ny = if l.has_y { l.y } else { cy }
+        let nz = if l.has_z { l.z } else { cz }
+        let ne = if l.has_e { l.e } else { ce }
+        let dist_xy = std.f64.sqrt((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy))
+        let retracting = l.has_e && l.e < 0.0
+        let extruding = l.has_e && l.e > 0.0
+        if retracting || (sv.filter_short_extrusions && extruding && dist_xy < min_segment_length) {
+            cx = nx
+            cy = ny
+            cz = nz
+            ce = ne
+            continue
+        }
+        if l.has_e && !(l.has_x || l.has_y || l.has_z) {
+            cx = nx
+            cy = ny
+            cz = nz
+            ce = ne
+            continue
+        }
+        if l.has_z && !(l.has_x || l.has_y) {
+            let nl = l
+            nl.z = z
+            std.text.push(mut new_gcode, format_spiral_g1(nl, hp))
+            std.text.push(mut new_gcode, "\n")
+            cx = nx
+            cy = ny
+            cz = nz
+            ce = ne
+            continue
+        }
+        if l.has_x || l.has_y {
+            if dist_xy > 0.0 && extruding {
+                if has_pending_travel && pending_len > EPSILON {
+                    let bridge_e = l.e * pending_len / std.f64.max(dist_xy, EPSILON)
+                    len = len + pending_len
+                    let bridge_factor = len / total_layer_length
+                    let bl = l
+                    bl.has_x = true
+                    bl.x = pending_x
+                    bl.has_y = true
+                    bl.y = pending_y
+                    bl.has_e = true
+                    bl.e = bridge_e
+                    bl.has_z = true
+                    bl.z = z + bridge_factor * layer_height
+                    bl.comment = ""
+                    std.text.push(mut new_gcode, format_spiral_g1(bl, hp))
+                    std.text.push(mut new_gcode, "\n")
+                    has_pending_travel = false
+                }
+                len = len + dist_xy
+                let factor = len / total_layer_length
+                let nl = l
+                if transition_in {
+                    let starting_e_factor = sv.starting_flow_ratio + factor * (1.0 - sv.starting_flow_ratio)
+                    nl.e = l.e * starting_e_factor
+                } else if transition_out {
+                    let tl = l
+                    let finishing_e_factor = sv.finishing_flow_ratio + (1.0 - factor) * (1.0 - sv.finishing_flow_ratio)
+                    tl.e = l.e * finishing_e_factor
+                    tl.z = z + factor * layer_height
+                    std.text.push(mut transition_gcode, format_spiral_g1(tl, hp))
+                    std.text.push(mut transition_gcode, "\n")
+                }
+                nl.has_z = true
+                nl.z = z + factor * layer_height
+                if sv.smooth_spiral {
+                    let p = SpiralPoint { x: nx, y: ny }
+                    current_layer.push(p)
+                    if previous_layer.len() > 0 {
+                        let (nearestp, found, dist) = nearest_point_on_lines(p, previous_layer)
+                        if found && dist < sv.max_xy_smoothing {
+                            let target = SpiralPoint {
+                                x: nearestp.x * (1.0 - factor) + p.x * factor
+                                y: nearestp.y * (1.0 - factor) + p.y * factor
+                            }
+                            let modified_dist = sp_dist(last_point, target)
+                            if modified_dist < min_segment_length {
+                                cx = nx
+                                cy = ny
+                                cz = nz
+                                ce = ne
+                                continue
+                            }
+                            nl.has_x = true
+                            nl.x = target.x
+                            nl.has_y = true
+                            nl.y = target.y
+                            nl.e = l.e * modified_dist / dist_xy
+                            last_point = target
+                        } else {
+                            last_point = p
+                        }
+                    }
+                }
+                std.text.push(mut new_gcode, format_spiral_g1(nl, hp))
+                std.text.push(mut new_gcode, "\n")
+                cx = nx
+                cy = ny
+                cz = nz
+                ce = ne
+                continue
+            }
+            // travel move
+            if connect_skipped_travels {
+                pending_x = nx
+                pending_y = ny
+                pending_len = dist_xy
+                has_pending_travel = pending_len > EPSILON
+            }
+            cx = nx
+            cy = ny
+            cz = nz
+            ce = ne
+            continue
+        }
+        std.text.push(mut new_gcode, raw)
+        std.text.push(mut new_gcode, "\n")
+        if transition_out {
+            std.text.push(mut transition_gcode, raw)
+            std.text.push(mut transition_gcode, "\n")
+        }
+        cx = nx
+        cy = ny
+        cz = nz
+        ce = ne
+    }
+    sv.previous_layer = current_layer
+    sv.previous_spiral_z = z + layer_height
+    sv.has_previous_spiral_z = true
+    sv.cur_x = cx
+    sv.cur_y = cy
+    sv.cur_z = cz
+    sv.cur_e = ce
+    let out = new_gcode
+    std.text.push(mut out, transition_gcode)
+    out
+}
+
+test "spiral vase ramps Z along a square loop" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.spiral_mode = true
+    cfg.spiral_mode_smooth = false
+    let sv = SpiralVase.new(cfg)
+    sv.enable(true)
+    let layer = ";LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\nG1 Z0.2 F9000\nG1 X0 Y0 F9000\nG1 X10 Y0 E1 ; perimeter\nG1 X10 Y10 E1 ; perimeter\nG1 X0 Y10 E1 ; perimeter\nG1 X0 Y0 E1 ; perimeter\n"
+    let out = sv.process_layer(layer, false)
+    // First spiral layer ramps Z from the previous layer Z (0) to 0.2 and tapers E from 50%.
+    assert out.contains("G1 X10 Y0 Z.05 E.625 ; perimeter\n")
+    assert out.contains("G1 X10 Y10 Z.1 E.75 ; perimeter\n")
+    assert out.contains("G1 X0 Y10 Z.15 E.875 ; perimeter\n")
+    assert out.contains("G1 X0 Y0 Z.2 E1 ; perimeter\n")
+    // travel to first point is skipped
+    assert !out.contains("G1 X0 Y0 F9000\n")
+    // initial Z move replaced with previous layer Z (0)
+    assert out.contains("G1 Z0 F9000\n")
+}
+
+test "spiral vase transition layer tapers starting flow" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.spiral_mode = true
+    cfg.spiral_starting_flow_ratio = 0.5
+    let sv = SpiralVase.new(cfg)
+    sv.enable(true)
+    let layer = "G1 Z0.2 F9000\nG1 X0 Y0 F9000\nG1 X10 Y0 E1 ; perimeter\nG1 X10 Y10 E1 ; perimeter\n"
+    let out = sv.process_layer(layer, false)
+    // first move factor 0.5 -> E = 1 * (0.5 + 0.5*0.5) = 0.75
+    assert out.contains("G1 X10 Y0 Z.1 E.75 ; perimeter\n")
+    // second move factor 1.0 -> E = 1
+    assert out.contains("G1 X10 Y10 Z.2 E1 ; perimeter\n")
+}
+
+test "spiral vase last layer appends finishing transition" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.spiral_mode = true
+    cfg.spiral_finishing_flow_ratio = 0.5
+    let sv = SpiralVase.new(cfg)
+    sv.enable(true)
+    let layer1 = "G1 Z0.2 F9000\nG1 X0 Y0 F9000\nG1 X10 Y0 E1 ; perimeter\nG1 X10 Y10 E1 ; perimeter\n"
+    let _ = sv.process_layer(layer1, false)
+    sv.enable(true)
+    let layer2 = "G1 Z0.4 F9000\nG1 X0 Y0 F9000\nG1 X10 Y0 E1 ; perimeter\nG1 X10 Y10 E1 ; perimeter\n"
+    let out = sv.process_layer(layer2, true)
+    // main layer ramps Z; transition copy keeps Z at the layer top and tapers E
+    assert out.contains("G1 X10 Y0 Z.3 E1 ; perimeter\n")
+    assert out.contains("G1 X10 Y10 Z.4 E1 ; perimeter\n")
+    assert out.contains("G1 X10 Y0 E.75 ; perimeter\n")
+    assert out.contains("G1 X10 Y10 E.5 ; perimeter\n")
+}
+
+test "smooth spiral interpolates XY toward previous layer" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.spiral_mode = true
+    cfg.spiral_mode_smooth = true
+    cfg.spiral_mode_max_xy_smoothing = 200.0
+    let sv = SpiralVase.new(cfg)
+    sv.enable(true)
+    let layer1 = "G1 Z0.2 F9000\nG1 X0 Y0 F9000\nG1 X10 Y0 E1 ; perimeter\nG1 X10 Y10 E1 ; perimeter\nG1 X0 Y10 E1 ; perimeter\nG1 X0 Y0 E1 ; perimeter\n"
+    let _ = sv.process_layer(layer1, false)
+    sv.enable(true)
+    let layer2 = "G1 Z0.4 F9000\nG1 X1 Y0 F9000\nG1 X11 Y0 E1 ; perimeter\nG1 X11 Y10 E1 ; perimeter\nG1 X1 Y10 E1 ; perimeter\nG1 X1 Y0 E1 ; perimeter\n"
+    let out = sv.process_layer(layer2, false)
+    // The first move's target (11,0) is pulled toward the previous layer's nearest point (10,0):
+    // target = 10*0.75 + 11*0.25 = 10.25, E scaled by 10.25/10 = 1.025
+    assert out.contains("G1 X10.25 Y0 Z.25 E1.025 ; perimeter\n")
+}

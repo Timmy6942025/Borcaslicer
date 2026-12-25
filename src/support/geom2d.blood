@@ -1,0 +1,1251 @@
+/// Self-contained 2D polygon kernel for the support generator (port of the
+/// Clipper2 operations used by libslic3r/Support): nonzero-winding boolean
+/// ops via vertical trapezoid decomposition, outward/inward offsets with
+/// square/miter/round joins, closing/opening, smooth_outward, simplification.
+namespace orca.support
+
+pub const EPS: f64 = 1e-9
+
+pub fn pt(x: f64, y: f64) -> orca.core.Point {
+    orca.core.Point.new(x, y)
+}
+
+pub fn ring_area(r: Vec<orca.core.Point>) -> f64 {
+    let n = r.len()
+    if n < 3 {
+        return 0.0
+    }
+    let a: f64 = 0.0
+    for i in 0..n {
+        let p = r[i]
+        let q = r[(i + 1) % n]
+        a += p.x * q.y - q.x * p.y
+    }
+    a * 0.5
+}
+
+pub fn polys_area(ps: Vec<Vec<orca.core.Point>>) -> f64 {
+    let a: f64 = 0.0
+    for r in ps {
+        a += ring_area(r)
+    }
+    a
+}
+
+pub fn polys_bbox(ps: Vec<Vec<orca.core.Point>>) -> (f64, f64, f64, f64) {
+    let minx = 1e300
+    let miny = 1e300
+    let maxx = -1e300
+    let maxy = -1e300
+    for r in ps {
+        for p in r {
+            if p.x < minx {
+                minx = p.x
+            }
+            if p.y < miny {
+                miny = p.y
+            }
+            if p.x > maxx {
+                maxx = p.x
+            }
+            if p.y > maxy {
+                maxy = p.y
+            }
+        }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+pub fn ring_length(r: Vec<orca.core.Point>) -> f64 {
+    let n = r.len()
+    if n < 2 {
+        return 0.0
+    }
+    let l: f64 = 0.0
+    for i in 0..n {
+        let p = r[i]
+        let q = r[(i + 1) % n]
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        l += std.f64.sqrt(dx * dx + dy * dy)
+    }
+    l
+}
+
+pub fn polys_length(ps: Vec<Vec<orca.core.Point>>) -> f64 {
+    let l: f64 = 0.0
+    for r in ps {
+        l += ring_length(r)
+    }
+    l
+}
+
+/// Winding number of `p` with respect to ring `r` (nonzero rule).
+pub fn ring_winding(p: orca.core.Point, r: Vec<orca.core.Point>) -> i64 {
+    let n = r.len()
+    if n < 3 {
+        return 0
+    }
+    let w: i64 = 0
+    for i in 0..n {
+        let a = r[i]
+        let b = r[(i + 1) % n]
+        if a.y <= p.y {
+            if b.y > p.y {
+                let cross = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+                if cross > 0.0 {
+                    w += 1
+                }
+            }
+        } else {
+            if b.y <= p.y {
+                let cross = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+                if cross < 0.0 {
+                    w -= 1
+                }
+            }
+        }
+    }
+    w
+}
+
+pub fn point_in_ring(p: orca.core.Point, r: Vec<orca.core.Point>) -> bool {
+    ring_winding(p, r) != 0
+}
+
+pub fn point_in_polys(p: orca.core.Point, ps: Vec<Vec<orca.core.Point>>) -> bool {
+    let w: i64 = 0
+    for r in ps {
+        w += ring_winding(p, r)
+    }
+    w != 0
+}
+
+pub fn clean_ring(r: Vec<orca.core.Point>) -> Vec<orca.core.Point> {
+    let dedup: Vec<orca.core.Point> = []
+    let n = r.len()
+    for i in 0..n {
+        let p = r[i]
+        if dedup.len() > 0 {
+            let q = dedup[dedup.len() - 1]
+            if std.f64.abs(p.x - q.x) < 1e-9 && std.f64.abs(p.y - q.y) < 1e-9 {
+                continue
+            }
+        }
+        dedup.push(p)
+    }
+    if dedup.len() > 1 {
+        let a = dedup[0]
+        let b = dedup[dedup.len() - 1]
+        if std.f64.abs(a.x - b.x) < 1e-9 && std.f64.abs(a.y - b.y) < 1e-9 {
+            let trimmed: Vec<orca.core.Point> = []
+            for i in 0..(dedup.len() - 1) {
+                trimmed.push(dedup[i])
+            }
+            dedup = trimmed
+        }
+    }
+    let m = dedup.len()
+    if m < 3 {
+        return []
+    }
+    let res: Vec<orca.core.Point> = []
+    for i in 0..m {
+        let a = dedup[(i + m - 1) % m]
+        let b = dedup[i]
+        let c = dedup[(i + 1) % m]
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+        let dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y)
+        if std.f64.abs(cross) < 1e-9 && dot > 0.0 {
+            continue
+        }
+        res.push(b)
+    }
+    if res.len() < 3 {
+        return []
+    }
+    res
+}
+
+@derive(Copy, Eq)
+pub enum BoolOp {
+    Union
+    Diff
+    Intersect
+}
+
+@derive(Copy, Eq)
+pub enum FillRule {
+    NonZero
+    Positive
+}
+
+@derive(Copy)
+struct Edge {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    d: i64
+}
+
+@derive(Copy)
+struct Interval {
+    ylo: f64
+    yhi: f64
+    eb: Edge
+    et: Edge
+}
+
+priv fn edges_from_rings(rings: Vec<Vec<orca.core.Point>>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for r in rings {
+        let n = r.len()
+        if n < 3 {
+            continue
+        }
+        for i in 0..n {
+            let a = r[i]
+            let b = r[(i + 1) % n]
+            if a.x == b.x {
+                continue
+            }
+            if a.x < b.x {
+                out.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, d: 1 })
+            } else {
+                out.push(Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, d: -1 })
+            }
+        }
+    }
+    out
+}
+
+priv fn edge_y(e: Edge, x: f64) -> f64 {
+    if e.x1 == e.x0 {
+        return e.y0
+    }
+    e.y0 + (e.y1 - e.y0) * (x - e.x0) / (e.x1 - e.x0)
+}
+
+priv fn sort_f64(move xs: Vec<f64>) -> Vec<f64> {
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    xs
+}
+
+priv fn critical_xs(edges: Vec<Edge>) -> Vec<f64> {
+    let xs: Vec<f64> = []
+    let n = edges.len()
+    for e in edges {
+        xs.push(e.x0)
+        xs.push(e.x1)
+    }
+    let idx: Vec<u64> = []
+    for i in 0..n {
+        idx.push(i)
+    }
+    idx.sort_by { a, b => if edges[a].x0 < edges[b].x0 { .Less } else if edges[a].x0 > edges[b].x0 { .Greater } else { .Equal } }
+    for ii in 0..n {
+        let ei = edges[idx[ii]]
+        for jj in (ii + 1)..n {
+            let ej = edges[idx[jj]]
+            if ej.x0 > ei.x1 {
+                break
+            }
+            let dx1 = ei.x1 - ei.x0
+            let dy1 = ei.y1 - ei.y0
+            let dx2 = ej.x1 - ej.x0
+            let dy2 = ej.y1 - ej.y0
+            let den = dx1 * dy2 - dy1 * dx2
+            if std.f64.abs(den) < 1e-15 {
+                continue
+            }
+            let t = ((ej.x0 - ei.x0) * dy2 - (ej.y0 - ei.y0) * dx2) / den
+            let u = ((ej.x0 - ei.x0) * dy1 - (ej.y0 - ei.y0) * dx1) / den
+            if t > 1e-12 && t < 1.0 - 1e-12 && u > 1e-12 && u < 1.0 - 1e-12 {
+                xs.push(ei.x0 + t * dx1)
+            }
+        }
+    }
+    let sorted = sort_f64(move xs)
+    let out: Vec<f64> = []
+    for x in sorted {
+        if out.len() == 0 || x - out[out.len() - 1] > 1e-9 {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// For each slab k = (xs[k], xs[k+1]), list the indices of edges spanning it.
+priv fn slabs_for(edges: Vec<Edge>, xs: Vec<f64>) -> Vec<Vec<u64>> {
+    let nslab = xs.len() - 1
+    let slabs: Vec<Vec<u64>> = []
+    for k in 0..nslab {
+        slabs.push([])
+    }
+    let ne = edges.len()
+    for i in 0..ne {
+        let e = edges[i]
+        // binary search for e.x0 and e.x1 in xs
+        let lo: u64 = 0
+        let hi: u64 = xs.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if xs[mid] < e.x0 - 1e-9 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let k0 = lo
+        lo = 0
+        hi = xs.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if xs[mid] < e.x1 - 1e-9 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let k1 = lo
+        let k = k0
+        while k < k1 && k < nslab {
+            slabs[k].push(i)
+            k += 1
+        }
+    }
+    slabs
+}
+
+priv fn intervals_at(edges: Vec<Edge>, idxs: Vec<u64>, xm: f64, fill: FillRule) -> Vec<Interval> {
+    let ys: Vec<f64> = []
+    let ds: Vec<i64> = []
+    let es: Vec<Edge> = []
+    for i in idxs {
+        let e = edges[i]
+        if e.x0 < xm && xm < e.x1 {
+            ys.push(edge_y(e, xm))
+            ds.push(e.d)
+            es.push(e)
+        }
+    }
+    let n = ys.len()
+    let out: Vec<Interval> = []
+    if n == 0 {
+        return out
+    }
+    let idx: Vec<u64> = []
+    for i in 0..n {
+        idx.push(i)
+    }
+    idx.sort_by { a, b => if ys[a] < ys[b] { .Less } else if ys[a] > ys[b] { .Greater } else { .Equal } }
+    let winding: i64 = 0
+    let open = false
+    let cur_ylo: f64 = 0.0
+    let cur_eb: Edge = es[idx[0]]
+    let i: u64 = 0
+    while i < n {
+        let y = ys[idx[i]]
+        let sum: i64 = 0
+        let eb: Edge = es[idx[i]]
+        let et: Edge = es[idx[i]]
+        let j = i
+        while j < n && ys[idx[j]] - y <= 1e-9 {
+            let d = ds[idx[j]]
+            sum += d
+            if d > 0 {
+                eb = es[idx[j]]
+            }
+            if d < 0 {
+                et = es[idx[j]]
+            }
+            j += 1
+        }
+        let neww = winding + sum
+        let inside_old = match fill {
+            .Positive => winding > 0
+            .NonZero => winding != 0
+        }
+        let inside_new = match fill {
+            .Positive => neww > 0
+            .NonZero => neww != 0
+        }
+        if !inside_old && inside_new {
+            open = true
+            cur_ylo = y
+            if neww > 0 {
+                cur_eb = eb
+            } else {
+                cur_eb = et
+            }
+        } else if inside_old && !inside_new {
+            open = false
+            let top_e = if winding > 0 { et } else { eb }
+            if y - cur_ylo > 1e-12 {
+                out.push(Interval { ylo: cur_ylo, yhi: y, eb: cur_eb, et: top_e })
+            }
+        }
+        winding = neww
+        i = j
+    }
+    out
+}
+
+priv fn combine_intervals(a: Vec<Interval>, b: Vec<Interval>, op: BoolOp) -> Vec<Interval> {
+    let out: Vec<Interval> = []
+    match op {
+        .Union => {
+            let i: u64 = 0
+            let j: u64 = 0
+            let have = false
+            let dummy = Edge { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, d: 0 }
+            let cur: Interval = Interval { ylo: 0.0, yhi: 0.0, eb: dummy, et: dummy }
+            while i < a.len() || j < b.len() {
+                let take_a = if i < a.len() && j < b.len() { a[i].ylo <= b[j].ylo } else { i < a.len() }
+                let nx = if take_a { a[i] } else { b[j] }
+                if take_a {
+                    i += 1
+                } else {
+                    j += 1
+                }
+                if !have {
+                    cur = nx
+                    have = true
+                } else if nx.ylo <= cur.yhi + 1e-12 {
+                    if nx.yhi > cur.yhi {
+                        cur.yhi = nx.yhi
+                        cur.et = nx.et
+                    }
+                } else {
+                    out.push(cur)
+                    cur = nx
+                }
+            }
+            if have {
+                out.push(cur)
+            }
+        }
+        .Intersect => {
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < a.len() && j < b.len() {
+                let lo = std.f64.max(a[i].ylo, b[j].ylo)
+                let hi = std.f64.min(a[i].yhi, b[j].yhi)
+                if hi - lo > 1e-12 {
+                    let eb = if a[i].ylo >= b[j].ylo { a[i].eb } else { b[j].eb }
+                    let et = if a[i].yhi <= b[j].yhi { a[i].et } else { b[j].et }
+                    out.push(Interval { ylo: lo, yhi: hi, eb: eb, et: et })
+                }
+                if a[i].yhi < b[j].yhi {
+                    i += 1
+                } else {
+                    j += 1
+                }
+            }
+        }
+        .Diff => {
+            let j: u64 = 0
+            for i in 0..a.len() {
+                let ai = a[i]
+                let cur_lo = ai.ylo
+                let cur_eb = ai.eb
+                let done = false
+                while j < b.len() && b[j].yhi <= cur_lo + 1e-12 {
+                    j += 1
+                }
+                let k = j
+                while k < b.len() && b[k].ylo < ai.yhi - 1e-12 {
+                    let bk = b[k]
+                    if bk.ylo > cur_lo + 1e-12 {
+                        let hi = std.f64.min(bk.ylo, ai.yhi)
+                        if hi - cur_lo > 1e-12 {
+                            out.push(Interval { ylo: cur_lo, yhi: hi, eb: cur_eb, et: bk.eb })
+                        }
+                    }
+                    if bk.yhi > cur_lo {
+                        cur_lo = bk.yhi
+                        cur_eb = bk.et
+                    }
+                    if cur_lo >= ai.yhi - 1e-12 {
+                        done = true
+                        break
+                    }
+                    k += 1
+                }
+                if !done && ai.yhi - cur_lo > 1e-12 {
+                    out.push(Interval { ylo: cur_lo, yhi: ai.yhi, eb: cur_eb, et: ai.et })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn emit_trapezoids(intervals: Vec<Interval>, xa: f64, xb: f64, mut traps: Vec<Vec<orca.core.Point>>) {
+    for iv in intervals {
+        let yba = edge_y(iv.eb, xa)
+        let ybb = edge_y(iv.eb, xb)
+        let yta = edge_y(iv.et, xa)
+        let ytb = edge_y(iv.et, xb)
+        if yta - yba <= 1e-12 && ytb - ybb <= 1e-12 {
+            continue
+        }
+        let quad: Vec<orca.core.Point> = []
+        quad.push(pt(xa, yba))
+        quad.push(pt(xb, ybb))
+        quad.push(pt(xb, ytb))
+        quad.push(pt(xa, yta))
+        traps.push(quad)
+    }
+}
+
+priv fn vkey(x: f64, y: f64) -> u64 {
+    let ix = std.f64.round(x * 1000000.0).to_i64() + 2147483648
+    let iy = std.f64.round(y * 1000000.0).to_i64() + 2147483648
+    (ix.to_u64() << 32) | iy.to_u64()
+}
+
+priv fn xkey(x: f64) -> u64 {
+    let ix = std.f64.round(x * 1000000.0).to_i64() + 2147483648
+    ix.to_u64()
+}
+
+priv fn merge_trapezoids(traps: Vec<Vec<orca.core.Point>>) -> Vec<Vec<orca.core.Point>> {
+    // Collect raw edges and vertices grouped by x (for vertical T-junction splitting).
+    let rax: Vec<f64> = []
+    let ray: Vec<f64> = []
+    let rbx: Vec<f64> = []
+    let rby: Vec<f64> = []
+    let xmap: Map<u64, Vec<f64>> = Map.new()
+    for q in traps {
+        for i in 0..4 {
+            let a = q[i]
+            let b = q[(i + 1) % 4]
+            if vkey(a.x, a.y) == vkey(b.x, b.y) {
+                continue
+            }
+            rax.push(a.x)
+            ray.push(a.y)
+            rbx.push(b.x)
+            rby.push(b.y)
+            let ka = xkey(a.x)
+            let la: Vec<f64> = xmap.get(ka) ?? []
+            la.push(a.y)
+            xmap.insert(ka, la)
+            let kb = xkey(b.x)
+            let lb: Vec<f64> = xmap.get(kb) ?? []
+            lb.push(b.y)
+            xmap.insert(kb, lb)
+        }
+    }
+    let nr = rax.len()
+    // Split vertical edges at T-junctions (vertices lying strictly inside the edge).
+    let sx: Vec<f64> = []
+    let sy: Vec<f64> = []
+    let ex: Vec<f64> = []
+    let ey: Vec<f64> = []
+    for i in 0..nr {
+        let ax = rax[i]
+        let ay = ray[i]
+        let bx = rbx[i]
+        let by = rby[i]
+        if std.f64.abs(ax - bx) < 1e-9 {
+            let ylo = std.f64.min(ay, by)
+            let yhi = std.f64.max(ay, by)
+            let ys: Vec<f64> = []
+            let cand = xmap.get(xkey(ax)) ?? []
+            for yv in cand {
+                if yv > ylo + 1e-9 && yv < yhi - 1e-9 {
+                    ys.push(yv)
+                }
+            }
+            ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            if by < ay {
+                let rev: Vec<f64> = []
+                for k in 0..ys.len() {
+                    rev.push(ys[ys.len() - 1 - k])
+                }
+                ys = rev
+            }
+            let py = ay
+            for yv in ys {
+                if vkey(ax, py) != vkey(ax, yv) {
+                    sx.push(ax)
+                    sy.push(py)
+                    ex.push(ax)
+                    ey.push(yv)
+                    py = yv
+                }
+            }
+            if vkey(ax, py) != vkey(bx, by) {
+                sx.push(ax)
+                sy.push(py)
+                ex.push(bx)
+                ey.push(by)
+            }
+        } else {
+            sx.push(ax)
+            sy.push(ay)
+            ex.push(bx)
+            ey.push(by)
+        }
+    }
+    let m = sx.len()
+    let sk: Vec<u64> = []
+    let ek: Vec<u64> = []
+    for i in 0..m {
+        sk.push(vkey(sx[i], sy[i]))
+        ek.push(vkey(ex[i], ey[i]))
+    }
+    let start_map: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m {
+        let k = sk[i]
+        let lst: Vec<u64> = start_map.get(k) ?? []
+        lst.push(i)
+        start_map.insert(k, lst)
+    }
+    let cancelled: Vec<bool> = []
+    for i in 0..m {
+        cancelled.push(false)
+    }
+    for i in 0..m {
+        if cancelled[i] {
+            continue
+        }
+        let cands: Vec<u64> = start_map.get(ek[i]) ?? []
+        for j in cands {
+            if !cancelled[j] && ek[j] == sk[i] {
+                cancelled[i] = true
+                cancelled[j] = true
+                break
+            }
+        }
+    }
+    let out_map: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m {
+        if cancelled[i] {
+            continue
+        }
+        let k = sk[i]
+        let lst: Vec<u64> = out_map.get(k) ?? []
+        lst.push(i)
+        out_map.insert(k, lst)
+    }
+    let used: Vec<bool> = []
+    for i in 0..m {
+        used.push(cancelled[i])
+    }
+    let rings: Vec<Vec<orca.core.Point>> = []
+    for i in 0..m {
+        if used[i] {
+            continue
+        }
+        let ring: Vec<orca.core.Point> = []
+        let cur = i
+        let prevx: f64 = sx[i]
+        let prevy: f64 = sy[i]
+        let guard: u64 = 0
+        while guard < m + 2 {
+            guard += 1
+            used[cur] = true
+            ring.push(pt(sx[cur], sy[cur]))
+            let k = ek[cur]
+            if k == sk[i] {
+                break
+            }
+            let cands: Vec<u64> = out_map.get(k) ?? []
+            // Keep the region on the left: take the first unused outgoing edge
+            // counterclockwise from the reverse of the incoming direction.
+            let rx = prevx - sx[cur]
+            let ry = prevy - sy[cur]
+            let nxt: i64 = -1
+            let best: f64 = 1e9
+            for j in cands {
+                if used[j] {
+                    continue
+                }
+                let dx = ex[j] - sx[j]
+                let dy = ey[j] - sy[j]
+                let cr = rx * dy - ry * dx
+                let dt = rx * dx + ry * dy
+                let mut_a = std.f64.atan2(cr, dt)
+                if mut_a < 0.0 {
+                    mut_a += 6.283185307179586
+                }
+                if mut_a < best {
+                    best = mut_a
+                    nxt = j.to_i64()
+                }
+            }
+            if nxt < 0 {
+                break
+            }
+            prevx = sx[cur]
+            prevy = sy[cur]
+            cur = nxt.to_u64()
+        }
+        if ring.len() >= 3 {
+            rings.push(ring)
+        }
+    }
+    rings
+}
+
+pub fn polys_boolean(a: Vec<Vec<orca.core.Point>>, b: Vec<Vec<orca.core.Point>>, op: BoolOp) -> Vec<Vec<orca.core.Point>> {
+    polys_boolean_fill(a, b, op, .NonZero)
+}
+
+pub fn polys_boolean_fill(a: Vec<Vec<orca.core.Point>>, b: Vec<Vec<orca.core.Point>>, op: BoolOp, fill: FillRule) -> Vec<Vec<orca.core.Point>> {
+    let ea = edges_from_rings(a)
+    let eb = edges_from_rings(b)
+    let all: Vec<Edge> = []
+    for e in ea {
+        all.push(e)
+    }
+    for e in eb {
+        all.push(e)
+    }
+    if all.len() == 0 {
+        return []
+    }
+    let xs = critical_xs(all)
+    if xs.len() < 2 {
+        return []
+    }
+    let sa = slabs_for(ea, xs)
+    let sb = slabs_for(eb, xs)
+    let traps: Vec<Vec<orca.core.Point>> = []
+    for k in 0..(xs.len() - 1) {
+        let xa = xs[k]
+        let xb = xs[k + 1]
+        if xb - xa <= 1e-10 {
+            continue
+        }
+        let xm = 0.5 * (xa + xb)
+        let ia = intervals_at(ea, sa[k], xm, fill)
+        let ib = intervals_at(eb, sb[k], xm, fill)
+        let res = combine_intervals(ia, ib, op)
+        emit_trapezoids(res, xa, xb, mut traps)
+    }
+    let rings = merge_trapezoids(traps)
+    let out: Vec<Vec<orca.core.Point>> = []
+    for r in rings {
+        let c = clean_ring(r)
+        if c.len() >= 3 && std.f64.abs(ring_area(c)) > 1e-6 {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn flatten_polys(groups: Vec<Vec<Vec<orca.core.Point>>>) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    for g in groups {
+        for r in g {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+pub fn union_polys(ps: Vec<Vec<orca.core.Point>>) -> Vec<Vec<orca.core.Point>> {
+    let empty: Vec<Vec<orca.core.Point>> = []
+    polys_boolean(ps, empty, .Union)
+}
+
+pub fn union_polys_positive(ps: Vec<Vec<orca.core.Point>>) -> Vec<Vec<orca.core.Point>> {
+    let empty: Vec<Vec<orca.core.Point>> = []
+    polys_boolean_fill(ps, empty, .Union, .Positive)
+}
+
+pub fn diff_polys(a: Vec<Vec<orca.core.Point>>, b: Vec<Vec<orca.core.Point>>) -> Vec<Vec<orca.core.Point>> {
+    polys_boolean(a, b, .Diff)
+}
+
+pub fn intersect_polys(a: Vec<Vec<orca.core.Point>>, b: Vec<Vec<orca.core.Point>>) -> Vec<Vec<orca.core.Point>> {
+    polys_boolean(a, b, .Intersect)
+}
+
+pub fn make_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<orca.core.Point> {
+    let r: Vec<orca.core.Point> = []
+    r.push(pt(x0, y0))
+    r.push(pt(x1, y0))
+    r.push(pt(x1, y1))
+    r.push(pt(x0, y1))
+    r
+}
+
+pub fn make_circle(cx: f64, cy: f64, radius: f64, segments: u64) -> Vec<orca.core.Point> {
+    let r: Vec<orca.core.Point> = []
+    let n = if segments < 3 { 3 } else { segments }
+    let inc = 6.283185307179586 / n.to_f64()
+    for i in 0..n {
+        let a = inc * i.to_f64()
+        r.push(pt(cx + std.f64.cos(a) * radius, cy + std.f64.sin(a) * radius))
+    }
+    r
+}
+
+pub fn translate_polys(ps: Vec<Vec<orca.core.Point>>, dx: f64, dy: f64) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    for r in ps {
+        let nr: Vec<orca.core.Point> = []
+        for p in r {
+            nr.push(pt(p.x + dx, p.y + dy))
+        }
+        out.push(nr)
+    }
+    out
+}
+
+pub fn rotate_polys(ps: Vec<Vec<orca.core.Point>>, angle: f64) -> Vec<Vec<orca.core.Point>> {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let out: Vec<Vec<orca.core.Point>> = []
+    for r in ps {
+        let nr: Vec<orca.core.Point> = []
+        for p in r {
+            nr.push(pt(p.x * c - p.y * s, p.x * s + p.y * c))
+        }
+        out.push(nr)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Join {
+    Round
+    Square
+    Miter
+}
+
+priv fn is_convex_ring(r: Vec<orca.core.Point>) -> bool {
+    let n = r.len()
+    if n < 3 {
+        return false
+    }
+    let ccw = ring_area(r.clone()) > 0.0
+    for i in 0..n {
+        let a = r[(i + n - 1) % n]
+        let b = r[i]
+        let c = r[(i + 1) % n]
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+        if ccw && cross < -1e-9 {
+            return false
+        }
+        if !ccw && cross > 1e-9 {
+            return false
+        }
+    }
+    true
+}
+
+/// Raw offset ring of one closed ring, following Clipper2's OffsetPoint:
+/// converging corners emit a 3-point loop (removed later by the positive
+/// fill union), diverging corners get the square / miter / round join.
+pub fn raw_offset_ring(r: Vec<orca.core.Point>, delta: f64, join: Join, miter_limit: f64) -> Vec<orca.core.Point> {
+    let n = r.len()
+    let out: Vec<orca.core.Point> = []
+    if n < 3 {
+        return out
+    }
+    let ml = if miter_limit <= 1.0 { 2.0 } else { 2.0 / (miter_limit * miter_limit) }
+    for j in 0..n {
+        let k = (j + n - 1) % n
+        let pj = r[j]
+        let pk = r[k]
+        let pn = r[(j + 1) % n]
+        let e1x = pj.x - pk.x
+        let e1y = pj.y - pk.y
+        let e2x = pn.x - pj.x
+        let e2y = pn.y - pj.y
+        let l1 = std.f64.sqrt(e1x * e1x + e1y * e1y)
+        let l2 = std.f64.sqrt(e2x * e2x + e2y * e2y)
+        if l1 < 1e-12 || l2 < 1e-12 {
+            continue
+        }
+        let nix = e1y / l1
+        let niy = -e1x / l1
+        let nox = e2y / l2
+        let noy = -e2x / l2
+        let sin_a = noy * nix - niy * nox
+        let cos_a = nix * nox + niy * noy
+        // Near-180-degree reversals (spikes) have cos_a ~ -1; the miter formula
+        // delta / (cos_a + 1) would divide by zero and poison the boolean union.
+        let anti_parallel = cos_a <= -0.999
+        if std.f64.abs(sin_a) < 1e-5 {
+            if anti_parallel {
+                out.push(pt(pj.x + nix * delta, pj.y + niy * delta))
+                out.push(pj)
+                out.push(pt(pj.x + nox * delta, pj.y + noy * delta))
+            } else {
+                let q = delta / (cos_a + 1.0)
+                out.push(pt(pj.x + (nix + nox) * q, pj.y + (niy + noy) * q))
+            }
+            continue
+        }
+        let concave = sin_a * delta < 0.0
+        if concave || anti_parallel {
+            out.push(pt(pj.x + nix * delta, pj.y + niy * delta))
+            out.push(pj)
+            out.push(pt(pj.x + nox * delta, pj.y + noy * delta))
+        } else if cos_a > 0.999 && join != .Round {
+            let q = delta / (cos_a + 1.0)
+            out.push(pt(pj.x + (nix + nox) * q, pj.y + (niy + noy) * q))
+        } else {
+            match join {
+                .Miter => {
+                    if cos_a > ml - 1.0 {
+                        let q = delta / (cos_a + 1.0)
+                        out.push(pt(pj.x + (nix + nox) * q, pj.y + (niy + noy) * q))
+                    } else {
+                        // miter limit exceeded: bevel
+                        out.push(pt(pj.x + nix * delta, pj.y + niy * delta))
+                        out.push(pt(pj.x + nox * delta, pj.y + noy * delta))
+                    }
+                }
+                .Square => {
+                    let vx = -niy + noy
+                    let vy = nix - nox
+                    let vl = std.f64.sqrt(vx * vx + vy * vy)
+                    if vl < 1e-12 {
+                        out.push(pt(pj.x + nix * delta, pj.y + niy * delta))
+                        out.push(pt(pj.x + nox * delta, pj.y + noy * delta))
+                    } else {
+                        let ux = vx / vl
+                        let uy = vy / vl
+                        let ad = std.f64.abs(delta)
+                        let qx = pj.x + ux * ad
+                        let qy = pj.y + uy * ad
+                        let p1x = qx + uy * delta
+                        let p1y = qy - ux * delta
+                        let p2x = qx - uy * delta
+                        let p2y = qy + ux * delta
+                        let p3x = pk.x + nix * delta
+                        let p3y = pk.y + niy * delta
+                        let p4x = pj.x + nix * delta
+                        let p4y = pj.y + niy * delta
+                        let d1x = p2x - p1x
+                        let d1y = p2y - p1y
+                        let d2x = p4x - p3x
+                        let d2y = p4y - p3y
+                        let den = d1x * d2y - d1y * d2x
+                        if std.f64.abs(den) < 1e-12 {
+                            out.push(pt(p1x, p1y))
+                            out.push(pt(p2x, p2y))
+                        } else {
+                            let t = ((p3x - p1x) * d2y - (p3y - p1y) * d2x) / den
+                            let ix = p1x + d1x * t
+                            let iy = p1y + d1y * t
+                            out.push(pt(ix, iy))
+                            out.push(pt(2.0 * qx - ix, 2.0 * qy - iy))
+                        }
+                    }
+                }
+                .Round => {
+                    let a1 = std.f64.atan2(niy, nix)
+                    let a2 = std.f64.atan2(noy, nox)
+                    let da = a2 - a1
+                    if delta > 0.0 {
+                        while da < 0.0 {
+                            da += 6.283185307179586
+                        }
+                    } else {
+                        while da > 0.0 {
+                            da -= 6.283185307179586
+                        }
+                    }
+                    let steps = std.f64.ceil(std.f64.abs(da) / 0.2617993877991494).to_u64()
+                    let ns = if steps < 1 { 1 } else { steps }
+                    for s in 0..(ns + 1) {
+                        let a = a1 + da * s.to_f64() / ns.to_f64()
+                        out.push(pt(pj.x + std.f64.cos(a) * delta, pj.y + std.f64.sin(a) * delta))
+                    }
+                }
+            }
+        }
+    }
+    clean_ring(out)
+}
+
+pub fn offset_polys(ps: Vec<Vec<orca.core.Point>>, delta: f64, join: Join, miter_limit: f64) -> Vec<Vec<orca.core.Point>> {
+    if delta == 0.0 {
+        let out: Vec<Vec<orca.core.Point>> = []
+        for r in ps {
+            out.push(r.clone())
+        }
+        return out
+    }
+    if ps.len() == 1 && delta > 0.0 && ps[0].len() >= 3 && is_convex_ring(ps[0].clone()) {
+        let r = raw_offset_ring(ps[0].clone(), delta, join, miter_limit)
+        if r.len() >= 3 {
+            let one: Vec<Vec<orca.core.Point>> = []
+            one.push(r)
+            return one
+        }
+        return []
+    }
+    let raw: Vec<Vec<orca.core.Point>> = []
+    for r in ps {
+        if r.len() < 3 {
+            continue
+        }
+        let ra = ring_area(r.clone())
+        if (ra > 0.0 && delta < 0.0) || (ra < 0.0 && delta > 0.0) {
+            // Skip rings thinner than the shrinking offset; raw_offset_ring would
+            // otherwise emit self-intersecting spikes for degenerate slivers.
+            let a = std.f64.abs(ra)
+            let per = ring_length(r.clone())
+            if a < std.f64.abs(delta) * per * 0.5 {
+                continue
+            }
+        }
+        if ra < 0.0 {
+            // Hole ring: reverse to CCW, offset with the opposite delta, reverse back.
+            let rev: Vec<orca.core.Point> = []
+            for i in 0..r.len() {
+                rev.push(r[r.len() - 1 - i].clone())
+            }
+            let c = raw_offset_ring(rev, -delta, join, miter_limit)
+            if c.len() >= 3 {
+                let back: Vec<orca.core.Point> = []
+                for i in 0..c.len() {
+                    back.push(c[c.len() - 1 - i].clone())
+                }
+                raw.push(back)
+            }
+        } else {
+            let c = raw_offset_ring(r.clone(), delta, join, miter_limit)
+            if c.len() >= 3 {
+                raw.push(c)
+            }
+        }
+    }
+    if raw.len() == 0 {
+        return []
+    }
+    union_polys_positive(raw)
+}
+
+pub fn offset_poly(r: Vec<orca.core.Point>, delta: f64, join: Join, miter_limit: f64) -> Vec<Vec<orca.core.Point>> {
+    let ps: Vec<Vec<orca.core.Point>> = []
+    ps.push(r.clone())
+    offset_polys(ps, delta, join, miter_limit)
+}
+
+pub fn closing_polys(ps: Vec<Vec<orca.core.Point>>, delta: f64, join: Join, miter_limit: f64) -> Vec<Vec<orca.core.Point>> {
+    let a = offset_polys(ps, delta, join, miter_limit)
+    offset_polys(a, -delta, join, miter_limit)
+}
+
+pub fn opening_polys(ps: Vec<Vec<orca.core.Point>>, delta1: f64, delta2: f64, join: Join, miter_limit: f64) -> Vec<Vec<orca.core.Point>> {
+    let a = offset_polys(ps, -delta1, join, miter_limit)
+    offset_polys(a, delta2, join, miter_limit)
+}
+
+/// Port of MutablePolygon.cpp smooth_outward: cuts concave corners with a
+/// clip of `smoothing_distance`; convex corners are left untouched.
+pub fn smooth_outward(ps: Vec<Vec<orca.core.Point>>, smoothing_distance: f64) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    for r in ps {
+        let n = r.len()
+        if n < 3 {
+            continue
+        }
+        let res: Vec<orca.core.Point> = []
+        for i in 0..n {
+            let p0 = r[(i + n - 1) % n]
+            let p1 = r[i]
+            let p2 = r[(i + 1) % n]
+            let v1x = p0.x - p1.x
+            let v1y = p0.y - p1.y
+            let v2x = p2.x - p1.x
+            let v2y = p2.y - p1.y
+            let cross = v1x * v2y - v1y * v2x
+            if cross <= 1e-12 {
+                res.push(p1)
+                continue
+            }
+            // concave corner: cut with clip_dist = smoothing_distance
+            let l1 = std.f64.sqrt(v1x * v1x + v1y * v1y)
+            let l2 = std.f64.sqrt(v2x * v2x + v2y * v2y)
+            if l1 < 1e-12 || l2 < 1e-12 {
+                res.push(p1)
+                continue
+            }
+            let d1 = std.f64.min(smoothing_distance, l1 * 0.5)
+            let d2 = std.f64.min(smoothing_distance, l2 * 0.5)
+            let a = pt(p1.x + v1x / l1 * d1, p1.y + v1y / l1 * d1)
+            let b = pt(p1.x + v2x / l2 * d2, p1.y + v2y / l2 * d2)
+            res.push(a)
+            res.push(b)
+        }
+        let c = clean_ring(res)
+        if c.len() >= 3 {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Douglas-Peucker simplification of a closed ring.
+pub fn simplify_ring(r: Vec<orca.core.Point>, tol: f64) -> Vec<orca.core.Point> {
+    let n = r.len()
+    if n < 4 || tol <= 0.0 {
+        return r.clone()
+    }
+    // split at index 0 and farthest point
+    let far: u64 = 0
+    let fard: f64 = 0.0
+    for i in 1..n {
+        let dx = r[i].x - r[0].x
+        let dy = r[i].y - r[0].y
+        let d = dx * dx + dy * dy
+        if d > fard {
+            fard = d
+            far = i
+        }
+    }
+    let keep: Vec<bool> = []
+    for i in 0..n {
+        keep.push(false)
+    }
+    keep[0] = true
+    keep[far] = true
+    dp_mark(r, 0, far, tol, mut keep)
+    dp_mark(r, far, n, tol, mut keep)
+    let out: Vec<orca.core.Point> = []
+    for i in 0..n {
+        if keep[i] {
+            out.push(r[i])
+        }
+    }
+    out
+}
+
+priv fn dp_mark(r: Vec<orca.core.Point>, a: u64, b: u64, tol: f64, mut keep: Vec<bool>) {
+    if b <= a + 1 {
+        return
+    }
+    let pa = r[a]
+    let pb = r[b % r.len()]
+    let dx = pb.x - pa.x
+    let dy = pb.y - pa.y
+    let l2 = dx * dx + dy * dy
+    let best: u64 = a
+    let bestd: f64 = -1.0
+    for i in (a + 1)..b {
+        let p = r[i]
+        let d = if l2 < 1e-18 {
+            let ex = p.x - pa.x
+            let ey = p.y - pa.y
+            std.f64.sqrt(ex * ex + ey * ey)
+        } else {
+            std.f64.abs(dy * (p.x - pa.x) - dx * (p.y - pa.y)) / std.f64.sqrt(l2)
+        }
+        if d > bestd {
+            bestd = d
+            best = i
+        }
+    }
+    if bestd > tol {
+        keep[best] = true
+        dp_mark(r, a, best, tol, mut keep)
+        dp_mark(r, best, b, tol, mut keep)
+    }
+}
+
+pub fn simplify_polys(ps: Vec<Vec<orca.core.Point>>, tol: f64) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    for r in ps {
+        let s = simplify_ring(r, tol)
+        if s.len() >= 3 {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Distance from point p to segment a-b.
+pub fn point_seg_dist(p: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 < 1e-18 {
+        let ex = p.x - a.x
+        let ey = p.y - a.y
+        return std.f64.sqrt(ex * ex + ey * ey)
+    }
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0)
+    let qx = a.x + dx * t
+    let qy = a.y + dy * t
+    let ex = p.x - qx
+    let ey = p.y - qy
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+pub fn point_polys_dist(p: orca.core.Point, ps: Vec<Vec<orca.core.Point>>) -> f64 {
+    let best = 1e300
+    for r in ps {
+        let n = r.len()
+        if n < 2 {
+            continue
+        }
+        for i in 0..n {
+            let d = point_seg_dist(p, r[i], r[(i + 1) % n])
+            if d < best {
+                best = d
+            }
+        }
+    }
+    best
+}
+
+test "geom2d boolean union diff intersect" {
+    let a: Vec<Vec<orca.core.Point>> = []
+    a.push(make_rect(0.0, 0.0, 10.0, 10.0))
+    let b: Vec<Vec<orca.core.Point>> = []
+    b.push(make_rect(5.0, 0.0, 15.0, 10.0))
+    let u = union_polys(a)
+    assert std.f64.abs(polys_area(u) - 100.0) < 1e-6
+    let ab = union_polys(b)
+    let un = polys_boolean(a, ab, .Union)
+    assert std.f64.abs(polys_area(un) - 150.0) < 1e-6
+    let df = polys_boolean(a, ab, .Diff)
+    assert std.f64.abs(polys_area(df) - 50.0) < 1e-6
+    let it = polys_boolean(a, ab, .Intersect)
+    assert std.f64.abs(polys_area(it) - 50.0) < 1e-6
+}
+
+
+
+
+test "geom2d offset square and circle" {
+    let a: Vec<Vec<orca.core.Point>> = []
+    a.push(make_rect(0.0, 0.0, 10.0, 10.0))
+    let o = offset_polys(a, 1.0, .Square, 0.0)
+    // Clipper2 jtSquare bevels each corner by (sqrt(2)-1)^2: 144 - 4*(3-2*sqrt(2)).
+    assert std.f64.abs(polys_area(o) - 143.31370849898477) < 1e-6
+    let oi = offset_polys(a, -1.0, .Square, 0.0)
+    assert std.f64.abs(polys_area(oi) - 64.0) < 1e-6
+    let c: Vec<Vec<orca.core.Point>> = []
+    c.push(make_circle(0.0, 0.0, 10.0, 64))
+    let co = offset_polys(c, 1.0, .Round, 0.0)
+    let expected = 3.141592653589793 * 11.0 * 11.0
+    assert std.f64.abs(polys_area(co) - expected) / expected < 0.01
+    let ci = offset_polys(c, -1.0, .Round, 0.0)
+    let expected_i = 3.141592653589793 * 9.0 * 9.0
+    assert std.f64.abs(polys_area(ci) - expected_i) / expected_i < 0.01
+}
+
+test "geom2d closing fills notch" {
+    let a: Vec<Vec<orca.core.Point>> = []
+    a.push(make_rect(0.0, 0.0, 10.0, 10.0))
+    let b: Vec<Vec<orca.core.Point>> = []
+    b.push(make_rect(4.0, 4.0, 6.0, 6.0))
+    let holed = diff_polys(a, b)
+    assert std.f64.abs(polys_area(holed) - 96.0) < 1e-6
+    let closed = closing_polys(holed, 2.0, .Square, 0.0)
+    assert std.f64.abs(polys_area(closed) - 100.0) < 1e-6
+}

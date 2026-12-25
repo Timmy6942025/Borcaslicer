@@ -1,0 +1,1492 @@
+/// G-code writer, ported from libslic3r/GCodeWriter.cpp.
+/// Emits G0/G1/G2/G3 motion, retraction, z-hop (normal/slope/spiral), fan,
+/// temperature, acceleration and jerk commands with OrcaSlicer's formatting.
+namespace orca.gcode
+
+pub struct GCodeWriter {
+    cfg: GCodeConfig
+    extruders: Vec<Extruder> = []
+    multiple_extruders: bool = false
+    curr_filament_idx: i64 = -1
+    curr_extruder_id: i64 = -1
+    cached_extruder_idx: u64 = 0
+    pos_x: f64 = 0.0
+    pos_y: f64 = 0.0
+    pos_z: f64 = 0.0
+    x_offset: f64 = 0.0
+    y_offset: f64 = 0.0
+    lifted: f64 = 0.0
+    to_lift: f64 = 0.0
+    to_lift_type: LiftType = .NormalLift
+    is_first_layer: bool = true
+    current_pos_clear: bool = false
+    current_speed: f64 = 3600.0
+    last_acceleration: u32 = 0
+    last_travel_acceleration: u32 = 0
+    max_acceleration: Vec<u32> = []
+    max_travel_acceleration: Vec<u32> = []
+    max_jerk_x: Vec<f64> = []
+    max_jerk_y: Vec<f64> = []
+    max_jerk_z: Vec<f64> = []
+    max_jerk_e: Vec<f64> = []
+    max_junction_deviation: Vec<f64> = []
+    last_jerk: f64 = 0.0
+    last_bed_temperature: i64 = 0
+    last_bed_temperature_reached: bool = true
+    resolution: f64 = 0.012
+    force_normal_lift: bool = false
+    force_standard_precision: bool = false
+    full_gcode_comment: bool = true
+    is_bbl_printers: bool = false
+    single_extruder_multi_material: bool = false
+    printable_area: Vec<f64> = []
+    gcode_label_objects_start: str = ""
+    gcode_label_objects_end: str = ""
+}
+
+fn stride_values(v: Vec<f64>, stride: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i = 0
+    while i < v.len() {
+        out.push(v[i])
+        i = i + stride
+    }
+    out
+}
+
+fn round_u32(v: Vec<f64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in v {
+        out.push(std.f64.round(x).to_u32())
+    }
+    out
+}
+
+fn round_f64(v: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in v {
+        out.push(std.f64.round(x))
+    }
+    out
+}
+
+fn is_zero_e(v: f64) -> bool {
+    std.f64.abs(v) < 1e-9
+}
+
+pub fn GCodeWriter.new(cfg: GCodeConfig) -> GCodeWriter {
+    let w = GCodeWriter { cfg: cfg.clone() }
+    w.is_bbl_printers = cfg.is_bbl_machine
+    w.apply_print_config(cfg)
+    w
+}
+
+pub fn GCodeWriter.apply_print_config(mut w: GCodeWriter, cfg: GCodeConfig) {
+    w.single_extruder_multi_material = cfg.single_extruder_multi_material
+    w.full_gcode_comment = cfg.gcode_comments
+    let use_mach_limits = cfg.gcode_flavor.uses_machine_limits()
+    if use_mach_limits {
+        let extruding = round_u32(stride_values(cfg.machine_max_acceleration_extruding, 2))
+        if cfg.gcode_flavor is .Klipper {
+            let xl = round_u32(stride_values(cfg.machine_max_acceleration_x, 2))
+            let yl = round_u32(stride_values(cfg.machine_max_acceleration_y, 2))
+            let i = 0
+            while i < extruding.len() {
+                if i < xl.len() && xl[i] > 0 && xl[i] < extruding[i] {
+                    extruding[i] = xl[i]
+                }
+                if i < yl.len() && yl[i] > 0 && yl[i] < extruding[i] {
+                    extruding[i] = yl[i]
+                }
+                i = i + 1
+            }
+        }
+        w.max_acceleration = extruding
+    } else {
+        w.max_acceleration = []
+    }
+    if use_mach_limits && cfg.gcode_flavor.supports_separate_travel_acceleration() {
+        w.max_travel_acceleration = round_u32(stride_values(cfg.machine_max_acceleration_travel, 2))
+    } else {
+        w.max_travel_acceleration = []
+    }
+    if use_mach_limits {
+        w.max_jerk_x = round_f64(stride_values(cfg.machine_max_jerk_x, 2))
+        w.max_jerk_y = round_f64(stride_values(cfg.machine_max_jerk_y, 2))
+        w.max_junction_deviation = stride_values(cfg.machine_max_junction_deviation, 2)
+    } else {
+        w.max_jerk_x = []
+        w.max_jerk_y = []
+        w.max_junction_deviation = []
+    }
+    w.max_jerk_z = stride_values(cfg.machine_max_jerk_z, 1)
+    w.max_jerk_e = stride_values(cfg.machine_max_jerk_e, 1)
+    w.resolution = cfg.resolution
+    w.printable_area = cfg.printable_area.clone()
+}
+
+pub fn GCodeWriter.set_extruders(mut w: GCodeWriter, ids: Vec<u32>) {
+    let sorted = ids.clone()
+    sorted.sort()
+    w.extruders = []
+    w.curr_filament_idx = -1
+    w.curr_extruder_id = -1
+    w.cached_extruder_idx = 0
+    let max_id: u32 = 0
+    for id in sorted {
+        w.extruders.push(Extruder.new(id, w.cfg))
+        if id > max_id { max_id = id }
+    }
+    w.multiple_extruders = !sorted.is_empty() && max_id > 0
+}
+
+pub fn GCodeWriter.has_filament(w: GCodeWriter) -> bool {
+    w.curr_filament_idx >= 0 && (w.curr_filament_idx.to_u64()) < w.extruders.len()
+}
+
+pub fn GCodeWriter.filament_id(w: GCodeWriter) -> u32 {
+    if w.has_filament() { w.extruders[w.curr_filament_idx.to_u64()].id } else { 0 }
+}
+
+pub fn GCodeWriter.high_precision(w: GCodeWriter) -> bool {
+    w.cfg.high_precision_gcode && !w.force_standard_precision
+}
+
+pub fn GCodeWriter.point_on_first_layer(w: GCodeWriter, x: f64, y: f64, z: f64) -> bool {
+    w.is_first_layer
+}
+
+pub fn GCodeWriter.must_skip_lift_now(w: GCodeWriter) -> bool {
+    false
+}
+
+fn point_in_polygon(pts: Vec<f64>, x: f64, y: f64) -> bool {
+    let n = pts.len() / 2
+    if n < 3 { return true }
+    let inside = false
+    let i = 0
+    let j = n - 1
+    while i < n {
+        let xi = pts[i * 2]
+        let yi = pts[i * 2 + 1]
+        let xj = pts[j * 2]
+        let yj = pts[j * 2 + 1]
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside
+        }
+        j = i
+        i = i + 1
+    }
+    inside
+}
+
+fn dist2_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0 {
+        let ex = px - ax
+        let ey = py - ay
+        return ex * ex + ey * ey
+    }
+    let t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    let qx = ax + t * dx
+    let qy = ay + t * dy
+    let ex = px - qx
+    let ey = py - qy
+    ex * ex + ey * ey
+}
+
+pub fn GCodeWriter.spiral_lift_fits_printable_area(w: GCodeWriter, cx: f64, cy: f64, radius: f64) -> bool {
+    let pts = w.printable_area
+    let n = pts.len() / 2
+    if n < 3 { return true }
+    if !point_in_polygon(pts, cx, cy) { return false }
+    let r2 = radius * radius
+    let i = 0
+    while i < n {
+        let j = (i + 1) % n
+        if dist2_point_segment(cx, cy, pts[i * 2], pts[i * 2 + 1], pts[j * 2], pts[j * 2 + 1]) < r2 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn GCodeWriter.preamble(mut w: GCodeWriter) -> str {
+    let g = ""
+    if !(w.cfg.gcode_flavor is .MakerWare) {
+        std.text.push(mut g, "G90\n")
+        std.text.push(mut g, "G21\n")
+    }
+    let f = w.cfg.gcode_flavor
+    if f is .RepRapSprinter || f is .RepRapFirmware || f is .MarlinLegacy || f is .MarlinFirmware || f is .Teacup || f is .Repetier || f is .Smoothie || f is .Klipper {
+        if w.cfg.use_relative_e_distances {
+            std.text.push(mut g, "M83 ; use relative distances for extrusion\n")
+        } else {
+            std.text.push(mut g, "M82 ; use absolute distances for extrusion\n")
+        }
+        std.text.push(mut g, w.reset_e(true))
+    }
+    g
+}
+
+
+/// Emit machine limits preamble (M201/M203/M204/M205) for flavors that use them.
+pub fn GCodeWriter.machine_limits(mut w: GCodeWriter) -> str {
+    if !w.cfg.emit_machine_limits_to_gcode || !w.cfg.gcode_flavor.uses_machine_limits() {
+        return ""
+    }
+    let out = ""
+    let ex = round_u32(stride_values(w.cfg.machine_max_acceleration_extruding, 2))
+    let x = round_u32(stride_values(w.cfg.machine_max_acceleration_x, 2))
+    let y = round_u32(stride_values(w.cfg.machine_max_acceleration_y, 2))
+    let z = round_u32(stride_values(w.cfg.machine_max_acceleration_z, 2))
+    let e = round_u32(stride_values(w.cfg.machine_max_acceleration_e, 2))
+    let sx = stride_values(w.cfg.machine_max_speed_x, 2)
+    let sy = stride_values(w.cfg.machine_max_speed_y, 2)
+    let sz = stride_values(w.cfg.machine_max_speed_z, 2)
+    let se = stride_values(w.cfg.machine_max_speed_e, 2)
+    let jx = stride_values(w.cfg.machine_max_jerk_x, 2)
+    let jy = stride_values(w.cfg.machine_max_jerk_y, 2)
+    let jz = stride_values(w.cfg.machine_max_jerk_z, 1)
+    let je = stride_values(w.cfg.machine_max_jerk_e, 1)
+    let jd = stride_values(w.cfg.machine_max_junction_deviation, 2)
+    let retract = round_u32(stride_values(w.cfg.machine_max_acceleration_retracting, 2))
+    let travel = round_u32(stride_values(w.cfg.machine_max_acceleration_travel, 2))
+    let ex0 = if ex.len() > 0 { ex[0] } else { 0 }
+    let x0 = if x.len() > 0 { x[0] } else { ex0 }
+    let y0 = if y.len() > 0 { y[0] } else { ex0 }
+    let z0 = if z.len() > 0 { z[0] } else { 0 }
+    let e0 = if e.len() > 0 { e[0] } else { 0 }
+    std.text.push(mut out, "M201 X")
+    std.text.push_u64(mut out, x0.to_u64())
+    std.text.push(mut out, " Y")
+    std.text.push_u64(mut out, y0.to_u64())
+    std.text.push(mut out, " Z")
+    std.text.push_u64(mut out, z0.to_u64())
+    std.text.push(mut out, " E")
+    std.text.push_u64(mut out, e0.to_u64())
+    std.text.push(mut out, "\n")
+    let sx0 = if sx.len() > 0 { sx[0] } else { 0.0 }
+    let sy0 = if sy.len() > 0 { sy[0] } else { 0.0 }
+    let sz0 = if sz.len() > 0 { sz[0] } else { 0.0 }
+    let se0 = if se.len() > 0 { se[0] } else { 0.0 }
+    std.text.push(mut out, "M203 X")
+    std.text.push(mut out, format_g(sx0))
+    std.text.push(mut out, " Y")
+    std.text.push(mut out, format_g(sy0))
+    std.text.push(mut out, " Z")
+    std.text.push(mut out, format_g(sz0))
+    std.text.push(mut out, " E")
+    std.text.push(mut out, format_g(se0))
+    std.text.push(mut out, "\n")
+    let p0 = if ex.len() > 0 { ex[0] } else { 0 }
+    let r0 = if retract.len() > 0 { retract[0] } else { 0 }
+    let t0 = if w.cfg.gcode_flavor is .MarlinLegacy { p0 } else if travel.len() > 0 { travel[0] } else { p0 }
+    std.text.push(mut out, "M204 P")
+    std.text.push_u64(mut out, p0.to_u64())
+    std.text.push(mut out, " R")
+    std.text.push_u64(mut out, r0.to_u64())
+    std.text.push(mut out, " T")
+    std.text.push_u64(mut out, t0.to_u64())
+    if w.cfg.gcode_flavor is .MarlinFirmware {
+        std.text.push(mut out, " ; sets acceleration (P, T) and retract acceleration (R), mm/sec^2")
+    }
+    std.text.push(mut out, "\n")
+    let jx0 = if jx.len() > 0 { jx[0] } else { 0.0 }
+    let jy0 = if jy.len() > 0 { jy[0] } else { 0.0 }
+    let jz0 = if jz.len() > 0 { jz[0] } else { 0.0 }
+    let je0 = if je.len() > 0 { je[0] } else { 0.0 }
+    std.text.push(mut out, "M205 X")
+    std.text.push_f64(mut out, jx0, 2)
+    std.text.push(mut out, " Y")
+    std.text.push_f64(mut out, jy0, 2)
+    std.text.push(mut out, " Z")
+    std.text.push_f64(mut out, jz0, 2)
+    std.text.push(mut out, " E")
+    std.text.push_f64(mut out, je0, 2)
+    std.text.push(mut out, " ; sets the jerk limits, mm/sec")
+    std.text.push(mut out, "\n")
+    let jd0 = if jd.len() > 0 { jd[0] } else { 0.0 }
+    if w.cfg.gcode_flavor is .MarlinFirmware && jd0 > 0.0 {
+        std.text.push(mut out, "M205 J")
+        std.text.push_f64(mut out, jd0, 3)
+        if w.full_gcode_comment {
+            std.text.push(mut out, " ; Junction Deviation")
+        }
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn GCodeWriter.postamble(w: GCodeWriter) -> str {
+    if w.cfg.gcode_flavor is .Machinekit { "M2 ; end of program\n" } else { "" }
+}
+
+pub fn GCodeWriter.set_temperature(w: GCodeWriter, temperature: u32, wait: bool, tool: i64) -> str {
+    let flavor = w.cfg.gcode_flavor
+    let t = tool
+    if !w.multiple_extruders || w.single_extruder_multi_material {
+        t = -1
+    }
+    let code = ""
+    let comment = ""
+    if wait && !(flavor is .Teacup) && !(flavor is .RepRapFirmware) {
+        code = "M109"
+        comment = "set nozzle temperature and wait for it to be reached"
+    } else {
+        if flavor is .RepRapFirmware { code = "G10" } else { code = "M104" }
+        comment = "set nozzle temperature"
+    }
+    let g = code
+    std.text.push(mut g, " ")
+    if flavor is .Mach3 || flavor is .Machinekit { std.text.push(mut g, "P") } else { std.text.push(mut g, "S") }
+    std.text.push_u64(mut g, temperature.to_u64())
+    if t != -1 {
+        if flavor is .RepRapFirmware {
+            std.text.push(mut g, " P")
+        } else {
+            std.text.push(mut g, " T")
+        }
+        std.text.push_i64(mut g, t)
+    }
+    std.text.push(mut g, " ; ")
+    std.text.push(mut g, comment)
+    std.text.push(mut g, "\n")
+    if (flavor is .Teacup || flavor is .RepRapFirmware) && wait {
+        std.text.push(mut g, "M116 ; wait for temperature to be reached\n")
+    }
+    g
+}
+
+pub fn GCodeWriter.set_bed_temperature(mut w: GCodeWriter, temperature: i64, wait: bool) -> str {
+    if temperature == w.last_bed_temperature && (!wait || w.last_bed_temperature_reached) {
+        return ""
+    }
+    w.last_bed_temperature = temperature
+    w.last_bed_temperature_reached = wait
+    let g = if wait { "M190" } else { "M140" }
+    std.text.push(mut g, " S")
+    std.text.push_i64(mut g, temperature)
+    if wait {
+        std.text.push(mut g, " ; set bed temperature and wait for it to be reached\n")
+    } else {
+        std.text.push(mut g, " ; set bed temperature\n")
+    }
+    g
+}
+
+pub fn GCodeWriter.set_chamber_temperature(w: GCodeWriter, temperature: i64, wait: bool) -> str {
+    let g = ""
+    if wait {
+        if w.cfg.auxiliary_fan { std.text.push(mut g, "M106 P2 S255 \n") }
+        std.text.push(mut g, "M191 S")
+        std.text.push_i64(mut g, temperature)
+        std.text.push(mut g, " ;set chamber_temperature and wait for it to be reached\n")
+        if w.cfg.auxiliary_fan { std.text.push(mut g, "M106 P2 S0 \n") }
+    } else {
+        std.text.push(mut g, "M141 S")
+        std.text.push_i64(mut g, temperature)
+        std.text.push(mut g, ";set chamber_temperature\n")
+    }
+    g
+}
+
+fn extruder_limit_u32(v: Vec<u32>, idx: u64) -> u32 {
+    if v.is_empty() { return 0 }
+    if idx < v.len() { v[idx] } else { 0 }
+}
+
+fn extruder_limit_f64(v: Vec<f64>, idx: u64) -> f64 {
+    if v.is_empty() { return 0.0 }
+    if idx < v.len() { v[idx] } else { 0.0 }
+}
+
+pub fn GCodeWriter.set_acceleration_internal(mut w: GCodeWriter, travel: bool, acceleration_in: u32) -> str {
+    let acceleration = acceleration_in
+    let idx = if w.has_filament() { w.extruders[w.curr_filament_idx.to_u64()].extruder_id(w.cfg).to_u64() } else { 0 }
+    if !travel {
+        let lim = extruder_limit_u32(w.max_acceleration, idx)
+        if lim > 0 && acceleration > lim { acceleration = lim }
+    } else {
+        let lim = extruder_limit_u32(w.max_travel_acceleration, idx)
+        if lim > 0 && acceleration > lim { acceleration = lim }
+    }
+    let separate_travel = travel && w.cfg.gcode_flavor.supports_separate_travel_acceleration()
+    let last = if separate_travel { w.last_travel_acceleration } else { w.last_acceleration }
+    if acceleration == 0 || acceleration == last {
+        return ""
+    }
+    if separate_travel {
+        w.last_travel_acceleration = acceleration
+    } else {
+        w.last_acceleration = acceleration
+    }
+    let g = ""
+    let flavor = w.cfg.gcode_flavor
+    if flavor is .Repetier {
+        if separate_travel { std.text.push(mut g, "M202 X") } else { std.text.push(mut g, "M201 X") }
+        std.text.push_u64(mut g, acceleration.to_u64())
+        std.text.push(mut g, " Y")
+        std.text.push_u64(mut g, acceleration.to_u64())
+    } else if flavor is .RepRapFirmware || flavor is .MarlinFirmware {
+        if separate_travel { std.text.push(mut g, "M204 T") } else { std.text.push(mut g, "M204 P") }
+        std.text.push_u64(mut g, acceleration.to_u64())
+    } else if flavor is .Klipper {
+        std.text.push(mut g, "SET_VELOCITY_LIMIT ACCEL=")
+        std.text.push_u64(mut g, acceleration.to_u64())
+        if w.cfg.accel_to_decel_enable {
+            std.text.push(mut g, " ACCEL_TO_DECEL=")
+            let a = ""
+            std.text.push_f64_trimmed(mut a, (acceleration.to_f64()) * w.cfg.accel_to_decel_factor / 100.0, 6)
+            std.text.push(mut g, a)
+            std.text.push(mut g, " MINIMUM_CRUISE_RATIO=")
+            let b = ""
+            std.text.push_f64_trimmed(mut b, 1.0 - w.cfg.accel_to_decel_factor / 100.0, 6)
+            std.text.push(mut g, b)
+            if w.full_gcode_comment { std.text.push(mut g, " ; adjust ACCEL_TO_DECEL") }
+        }
+    } else {
+        std.text.push(mut g, "M204 S")
+        std.text.push_u64(mut g, acceleration.to_u64())
+    }
+    if w.full_gcode_comment { std.text.push(mut g, " ; adjust acceleration") }
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.set_print_acceleration(mut w: GCodeWriter, acceleration: u32) -> str {
+    w.set_acceleration_internal(false, acceleration)
+}
+
+pub fn GCodeWriter.set_travel_acceleration(mut w: GCodeWriter, acceleration: u32) -> str {
+    w.set_acceleration_internal(true, acceleration)
+}
+
+pub fn GCodeWriter.set_jerk_xy(mut w: GCodeWriter, jerk_in: f64) -> str {
+    if jerk_in < 0.01 || std.f64.abs(jerk_in - w.last_jerk) < 1e-9 {
+        return ""
+    }
+    w.last_jerk = jerk_in
+    let jerk = jerk_in
+    let idx = if w.has_filament() { w.extruders[w.curr_filament_idx.to_u64()].extruder_id(w.cfg).to_u64() } else { 0 }
+    let g = ""
+    let flavor = w.cfg.gcode_flavor
+    if flavor is .Klipper {
+        let lx = extruder_limit_f64(w.max_jerk_x, idx)
+        let ly = extruder_limit_f64(w.max_jerk_y, idx)
+        if lx > 0.0 && jerk > lx { jerk = lx }
+        if ly > 0.0 && jerk > ly { jerk = ly }
+        std.text.push(mut g, "SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=")
+        std.text.push_f64_trimmed(mut g, jerk, 6)
+    } else if flavor is .Repetier {
+        let lx = extruder_limit_f64(w.max_jerk_x, idx)
+        let ly = extruder_limit_f64(w.max_jerk_y, idx)
+        if lx > 0.0 && jerk > lx { jerk = lx }
+        if ly > 0.0 && jerk > ly { jerk = ly }
+        std.text.push(mut g, "M207 X")
+        std.text.push_f64_trimmed(mut g, jerk, 6)
+    } else {
+        let jerk_x = jerk
+        let jerk_y = jerk
+        let lx = extruder_limit_f64(w.max_jerk_x, idx)
+        let ly = extruder_limit_f64(w.max_jerk_y, idx)
+        if lx > 0.0 && jerk > lx { jerk_x = lx }
+        if ly > 0.0 && jerk > ly { jerk_y = ly }
+        std.text.push(mut g, "M205 X")
+        std.text.push_f64_trimmed(mut g, jerk_x, 6)
+        std.text.push(mut g, " Y")
+        std.text.push_f64_trimmed(mut g, jerk_y, 6)
+    }
+    if w.is_bbl_printers {
+        std.text.push(mut g, " Z")
+        std.text.push_f64(mut g, extruder_limit_f64(w.max_jerk_z, idx), 2)
+        std.text.push(mut g, " E")
+        std.text.push_f64(mut g, extruder_limit_f64(w.max_jerk_e, idx), 2)
+    }
+    if w.full_gcode_comment { std.text.push(mut g, " ; adjust jerk") }
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.set_junction_deviation(w: GCodeWriter, junction_deviation: f64) -> str {
+    if w.cfg.gcode_flavor is .MarlinFirmware {
+        let idx = if w.has_filament() { w.extruders[w.curr_filament_idx.to_u64()].extruder_id(w.cfg).to_u64() } else { 0 }
+        let lim = extruder_limit_f64(w.max_junction_deviation, idx)
+        if lim > 0.0 && junction_deviation > 0.0 {
+            let v = if junction_deviation <= lim { junction_deviation } else { lim }
+            let g = "M205 J"
+            std.text.push_f64(mut g, v, 3)
+            if w.full_gcode_comment { std.text.push(mut g, " ; Junction Deviation") }
+            std.text.push(mut g, "\n")
+            return g
+        }
+    }
+    ""
+}
+
+pub fn GCodeWriter.set_pressure_advance(w: GCodeWriter, pa: f64, tool: i64) -> str {
+    if pa < 0.0 { return "" }
+    let g = ""
+    let flavor = w.cfg.gcode_flavor
+    if w.is_bbl_printers {
+        std.text.push(mut g, "M900 K")
+        std.text.push_f64(mut g, pa, 4)
+        std.text.push(mut g, " L1000 M10 ; Override pressure advance value\n")
+    } else if flavor is .Klipper {
+        std.text.push(mut g, "SET_PRESSURE_ADVANCE ADVANCE=")
+        std.text.push_f64(mut g, pa, 4)
+        if tool > 0 {
+            std.text.push(mut g, " EXTRUDER=extruder")
+            std.text.push_i64(mut g, tool)
+        } else if tool == 0 {
+            std.text.push(mut g, " EXTRUDER=extruder")
+        }
+        std.text.push(mut g, " ; Override pressure advance value\n")
+    } else if flavor is .RepRapFirmware {
+        std.text.push(mut g, "M572 D")
+        std.text.push_i64(mut g, if tool >= 0 { tool } else { 0 })
+        std.text.push(mut g, " S")
+        std.text.push_f64(mut g, pa, 4)
+        std.text.push(mut g, "; Override pressure advance value\n")
+    } else if flavor is .Repetier {
+        std.text.push(mut g, "M233 X")
+        std.text.push_f64(mut g, pa, 4)
+        std.text.push(mut g, " Y")
+        std.text.push_f64(mut g, pa, 4)
+        std.text.push(mut g, " ; Override pressure advance value\n")
+    } else if flavor is .MarlinFirmware {
+        std.text.push(mut g, "M900 K")
+        std.text.push_f64(mut g, pa, 4)
+        if tool >= 0 {
+            std.text.push(mut g, " T")
+            std.text.push_i64(mut g, tool)
+        }
+        std.text.push(mut g, "; Override pressure advance value\n")
+    } else {
+        std.text.push(mut g, "M900 K")
+        std.text.push_f64(mut g, pa, 4)
+        std.text.push(mut g, "; Override pressure advance value\n")
+    }
+    g
+}
+
+pub fn GCodeWriter.reset_e(mut w: GCodeWriter, force: bool) -> str {
+    let f = w.cfg.gcode_flavor
+    if f is .Mach3 || f is .MakerWare || f is .Sailfish {
+        return ""
+    }
+    if w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        if is_zero_e(w.extruders[idx].E(w.cfg)) && !force {
+            return ""
+        }
+        w.extruders[idx].reset_E(w.cfg)
+    }
+    if !w.cfg.use_relative_e_distances {
+        let g = "G92 E0"
+        if w.full_gcode_comment { std.text.push(mut g, " ; reset extrusion distance") }
+        std.text.push(mut g, "\n")
+        g
+    } else {
+        ""
+    }
+}
+
+pub fn GCodeWriter.toolchange_prefix(w: GCodeWriter) -> str {
+    if w.cfg.manual_filament_change {
+        " ; MANUAL_TOOL_CHANGE T"
+    } else if w.cfg.gcode_flavor is .MakerWare {
+        "M135 T"
+    } else if w.cfg.gcode_flavor is .Sailfish {
+        "M108 T"
+    } else {
+        "T"
+    }
+}
+
+pub fn GCodeWriter.toolchange(mut w: GCodeWriter, filament_id: u32, nozzle_id: i64) -> str {
+    let found: i64 = -1
+    let i = 0
+    while i < w.extruders.len() {
+        if w.extruders[i].id == filament_id {
+            found = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if found < 0 { return "" }
+    w.curr_filament_idx = found
+    w.curr_extruder_id = w.extruders[found.to_u64()].extruder_id(w.cfg).to_i64()
+    w.cached_extruder_idx = filament_id.to_u64()
+    let g = ""
+    if w.multiple_extruders || (w.cfg.filament_diameter.len() > 1 && !w.is_bbl_printers) {
+        if w.is_bbl_printers && !w.cfg.manual_filament_change {
+            std.text.push(mut g, "M1020 S")
+            std.text.push_u64(mut g, filament_id.to_u64())
+            std.text.push(mut g, " H")
+            std.text.push_i64(mut g, nozzle_id)
+        } else {
+            std.text.push(mut g, w.toolchange_prefix())
+            std.text.push_u64(mut g, filament_id.to_u64())
+        }
+        if w.full_gcode_comment { std.text.push(mut g, " ; change extruder") }
+        std.text.push(mut g, "\n")
+        std.text.push(mut g, w.reset_e(true))
+    }
+    g
+}
+
+pub fn GCodeWriter.init_extruder(mut w: GCodeWriter, filament_id: u32) {
+    if w.curr_filament_idx == -1 {
+        let i = 0
+        while i < w.extruders.len() {
+            if w.extruders[i].id == filament_id {
+                w.curr_filament_idx = i.to_i64()
+                w.curr_extruder_id = w.extruders[i].extruder_id(w.cfg).to_i64()
+                w.cached_extruder_idx = filament_id.to_u64()
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+pub fn GCodeWriter.need_toolchange(w: GCodeWriter, filament_id: u32) -> bool {
+    !w.has_filament() || w.extruders[w.curr_filament_idx.to_u64()].id != filament_id
+}
+
+pub fn GCodeWriter.set_extruder(mut w: GCodeWriter, filament_id: u32) -> str {
+    if w.need_toolchange(filament_id) {
+        let nozzle: i64 = 0
+        let i = 0
+        while i < w.extruders.len() {
+            if w.extruders[i].id == filament_id {
+                nozzle = w.extruders[i].extruder_id(w.cfg).to_i64()
+                break
+            }
+            i = i + 1
+        }
+        return w.toolchange(filament_id, nozzle)
+    }
+    ""
+}
+
+pub fn GCodeWriter.get_extruder_retracted_length(w: GCodeWriter, filament_id: i64) -> f64 {
+    let i = 0
+    while i < w.extruders.len() {
+        if (w.extruders[i].id.to_i64()) == filament_id {
+            let ex = w.extruders[i]
+            if ex.share_extruder {
+                return ex.share_retracted_at(ex.retracted_slot_id(w.cfg))
+            } else {
+                return ex.retracted
+            }
+        }
+        i = i + 1
+    }
+    0.0
+}
+
+pub fn GCodeWriter.set_speed(mut w: GCodeWriter, f: f64, comment: str, cooling_marker: str) -> str {
+    w.current_speed = f
+    let g = "G1"
+    std.text.push(mut g, emit_f(f))
+    emit_comment(mut g, w.full_gcode_comment, comment)
+    std.text.push(mut g, cooling_marker)
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.travel_to_xy(mut w: GCodeWriter, x: f64, y: f64, comment: str) -> str {
+    w.pos_x = x
+    w.pos_y = y
+    w.current_pos_clear = true
+    let px = x - w.x_offset
+    let py = y - w.y_offset
+    let g = "G1"
+    std.text.push(mut g, emit_xy(px, py, w.high_precision()))
+    let speed = if w.point_on_first_layer(px, py, w.pos_z) {
+        at_f64(w.cfg.initial_layer_travel_speed, w.cached_extruder_idx)
+    } else {
+        at_f64(w.cfg.travel_speed, w.cached_extruder_idx)
+    }
+    std.text.push(mut g, emit_f(speed * 60.0))
+    emit_comment(mut g, w.full_gcode_comment, comment)
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.lazy_lift(mut w: GCodeWriter, lift_type_in: LiftType, spiral_vase: bool) -> str {
+    let lift_type = lift_type_in
+    if w.force_normal_lift { lift_type = .NormalLift }
+    let target_lift = 0.0
+    if w.has_filament() {
+        let ci = w.extruders[w.curr_filament_idx.to_u64()].config_index.to_u64()
+        let above = w.cfg.eff_retract_lift_above(ci)
+        let below = w.cfg.eff_retract_lift_below(ci)
+        if w.pos_z >= above && (w.pos_z <= below || below == 0.0) {
+            target_lift = w.cfg.eff_z_hop(ci)
+        }
+    }
+    if w.lifted == 0.0 && w.to_lift == 0.0 && target_lift > 0.0 {
+        if spiral_vase {
+            if w.must_skip_lift_now() { return "" }
+            w.lifted = target_lift
+            return w._travel_to_z(w.pos_z + target_lift, "lift Z")
+        } else {
+            w.to_lift = target_lift
+            w.to_lift_type = lift_type
+        }
+    }
+    ""
+}
+
+pub fn GCodeWriter.eager_lift(mut w: GCodeWriter, type_in: LiftType) -> str {
+    let effective_type: LiftType = if w.force_normal_lift { LiftType.NormalLift } else { type_in }
+    let target_lift = 0.0
+    if w.has_filament() {
+        let ci = w.extruders[w.curr_filament_idx.to_u64()].config_index.to_u64()
+        let above = w.cfg.eff_retract_lift_above(ci)
+        let below = w.cfg.eff_retract_lift_below(ci)
+        if w.pos_z >= above && (w.pos_z <= below || below == 0.0) {
+            target_lift = w.cfg.eff_z_hop(ci)
+        }
+    }
+    let lift_move = ""
+    if effective_type is .SpiralLift && w.current_pos_clear {
+        let slope = w.extruders[w.curr_filament_idx.to_u64()].travel_slope(w.cfg)
+        let radius = target_lift / (2.0 * PI * std.f64.atan(slope))
+        let cx = w.pos_x - w.x_offset + radius
+        let cy = w.pos_y - w.y_offset
+        if target_lift > 0.0 && w.spiral_lift_fits_printable_area(cx, cy, radius) {
+            lift_move = w._spiral_travel_to_z(w.pos_z + target_lift, radius, 0.0, "spiral lift Z")
+        } else if target_lift > 0.0 {
+            lift_move = w._travel_to_z(w.pos_z + target_lift, "normal lift Z")
+        }
+    } else if target_lift > 0.0 {
+        if w.must_skip_lift_now() {
+            target_lift = 0.0
+        } else {
+            lift_move = w._travel_to_z(w.pos_z + target_lift, "normal lift Z")
+        }
+    }
+    w.lifted = target_lift
+    w.to_lift = 0.0
+    lift_move
+}
+
+pub fn GCodeWriter.travel_to_xyz(mut w: GCodeWriter, x: f64, y: f64, z: f64, comment: str, force_z: bool) -> str {
+    let dest_x = x
+    let dest_y = y
+    let dest_z = z
+    let travel_speed = if w.point_on_first_layer(x - w.x_offset, y - w.y_offset, z) {
+        at_f64(w.cfg.initial_layer_travel_speed, w.cached_extruder_idx)
+    } else {
+        at_f64(w.cfg.travel_speed, w.cached_extruder_idx)
+    }
+    let final_travel_speed = at_f64(w.cfg.travel_speed, w.cached_extruder_idx)
+    if std.f64.abs(w.to_lift) > EPSILON {
+        if (!w.current_pos_clear || w.pos_x != dest_x || w.pos_y != dest_y || w.pos_z != dest_z) &&
+            w.to_lift + w.pos_z > z {
+            w.lifted = w.to_lift + w.pos_z - z
+            dest_z = w.to_lift + w.pos_z
+        }
+        w.to_lift = 0.0
+        let slop_move = ""
+        let sx = w.pos_x - w.x_offset
+        let sy = w.pos_y - w.y_offset
+        let sz = w.pos_z
+        let tx = dest_x - w.x_offset
+        let ty = dest_y - w.y_offset
+        let tz = dest_z
+        let dx = tx - sx
+        let dy = ty - sy
+        let dz = tz - sz
+        let dxy = std.f64.sqrt(dx * dx + dy * dy)
+        if dz > 0.0 && dxy != 0.0 {
+            if w.to_lift_type is .SpiralLift && w.current_pos_clear {
+                let slope = w.extruders[w.curr_filament_idx.to_u64()].travel_slope(w.cfg)
+                let radius = dz / (2.0 * PI * std.f64.atan(slope))
+                let ijx = radius * dx / dxy
+                let ijy = radius * dy / dxy
+                let tmp = ijx
+                ijx = -ijy
+                ijy = tmp
+                let cx = sx + ijx
+                let cy = sy + ijy
+                if w.spiral_lift_fits_printable_area(cx, cy, radius) {
+                    slop_move = w._spiral_travel_to_z(tz, ijx, ijy, "spiral lift Z")
+                } else {
+                    slop_move = w._travel_to_z(tz, "normal lift Z")
+                }
+            } else if w.to_lift_type is .SlopeLift && w.current_pos_clear &&
+                std.f64.atan2(dz, dxy) < w.extruders[w.curr_filament_idx.to_u64()].travel_slope(w.cfg) {
+                let slope = w.extruders[w.curr_filament_idx.to_u64()].travel_slope(w.cfg)
+                let k = dz / std.f64.tan(slope)
+                let top_x = sx + dx / dxy * k
+                let top_y = sy + dy / dxy * k
+                let top_z = sz + dz
+                let g = "G1"
+                std.text.push(mut g, emit_xyz(top_x, top_y, top_z, w.high_precision()))
+                std.text.push(mut g, emit_f(travel_speed * 60.0))
+                emit_comment(mut g, w.full_gcode_comment, comment)
+                std.text.push(mut g, "\n")
+                slop_move = g
+            } else if w.to_lift_type is .NormalLift && !w.must_skip_lift_now() {
+                slop_move = w._travel_to_z(tz, "normal lift Z")
+            }
+        }
+        let xy_z_move = ""
+        if w.current_pos_clear {
+            let g = "G1"
+            std.text.push(mut g, emit_xyz(tx, ty, tz, w.high_precision()))
+            std.text.push(mut g, emit_f(travel_speed * 60.0))
+            emit_comment(mut g, w.full_gcode_comment, comment)
+            std.text.push(mut g, "\n")
+            xy_z_move = g
+        } else {
+            let g = "G1"
+            std.text.push(mut g, emit_xy(tx, ty, w.high_precision()))
+            std.text.push(mut g, emit_f(travel_speed * 60.0))
+            emit_comment(mut g, w.full_gcode_comment, comment)
+            std.text.push(mut g, "\n")
+            xy_z_move = g
+            std.text.push(mut xy_z_move, w._travel_to_z(tz, comment))
+        }
+        w.pos_x = dest_x
+        w.pos_y = dest_y
+        w.pos_z = dest_z
+        w.current_pos_clear = true
+        let out = slop_move
+        std.text.push(mut out, xy_z_move)
+        return out
+    } else if !force_z && !w.will_move_z(z) {
+        let nominal_z = w.pos_z - w.lifted
+        w.lifted = w.lifted - (z - nominal_z)
+        if std.f64.abs(w.lifted) < EPSILON { w.lifted = 0.0 }
+        w.current_pos_clear = true
+        return w.travel_to_xy(x, y, comment)
+    }
+    let descend_after_xy = w.lifted > EPSILON && z < w.pos_z - EPSILON && w.current_pos_clear &&
+        std.f64.sqrt((x - w.pos_x) * (x - w.pos_x) + (y - w.pos_y) * (y - w.pos_y)) > EPSILON
+    w.lifted = 0.0
+    let px = dest_x - w.x_offset
+    let py = dest_y - w.y_offset
+    let pz = dest_z
+    let out = ""
+    if !w.current_pos_clear || descend_after_xy {
+        let g = "G1"
+        std.text.push(mut g, emit_xy(px, py, w.high_precision()))
+        std.text.push(mut g, emit_f(final_travel_speed * 60.0))
+        emit_comment(mut g, w.full_gcode_comment, comment)
+        std.text.push(mut g, "\n")
+        w.pos_x = dest_x
+        w.pos_y = dest_y
+        out = g
+        std.text.push(mut out, w._travel_to_z(pz, comment))
+    } else {
+        let g = "G1"
+        std.text.push(mut g, emit_xyz(px, py, pz, w.high_precision()))
+        std.text.push(mut g, emit_f(final_travel_speed * 60.0))
+        emit_comment(mut g, w.full_gcode_comment, comment)
+        std.text.push(mut g, "\n")
+        out = g
+    }
+    w.pos_x = dest_x
+    w.pos_y = dest_y
+    w.pos_z = dest_z
+    w.current_pos_clear = true
+    out
+}
+
+pub fn GCodeWriter.travel_to_z(mut w: GCodeWriter, z: f64, comment: str, force: bool) -> str {
+    if !force && !w.will_move_z(z) {
+        let nominal_z = w.pos_z - w.lifted
+        w.lifted = w.lifted - (z - nominal_z)
+        if std.f64.abs(w.lifted) < EPSILON { w.lifted = 0.0 }
+        return ""
+    }
+    w.lifted = 0.0
+    w._travel_to_z(z, comment)
+}
+
+pub fn GCodeWriter._travel_to_z(mut w: GCodeWriter, z: f64, comment: str) -> str {
+    w.pos_z = z
+    let speed = at_f64(w.cfg.travel_speed_z, w.cached_extruder_idx)
+    if speed == 0.0 {
+        speed = if w.point_on_first_layer(w.pos_x - w.x_offset, w.pos_y - w.y_offset, z) {
+            at_f64(w.cfg.initial_layer_travel_speed, w.cached_extruder_idx)
+        } else {
+            at_f64(w.cfg.travel_speed, w.cached_extruder_idx)
+        }
+    }
+    let g = "G1"
+    std.text.push(mut g, emit_z(z, w.high_precision()))
+    std.text.push(mut g, emit_f(speed * 60.0))
+    emit_comment(mut g, w.full_gcode_comment, comment)
+    std.text.push(mut g, "\n")
+    g
+}
+
+fn arc_discretization_steps(radius: f64, angle: f64, tolerance: f64) -> u64 {
+    if radius <= 0.0 || tolerance <= 0.0 { return 128 }
+    let ratio = 1.0 - tolerance / radius
+    if ratio <= -1.0 { return 128 }
+    let dmax = 2.0 * std.f64.atan2(std.f64.sqrt(1.0 - ratio * ratio), ratio)
+    if dmax <= 1e-9 { return 128 }
+    let n = std.f64.ceil(angle / dmax)
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+pub fn GCodeWriter._spiral_travel_to_z(mut w: GCodeWriter, z: f64, ij_x: f64, ij_y: f64, comment: str) -> str {
+    let speed = at_f64(w.cfg.travel_speed_z, w.cached_extruder_idx)
+    if speed == 0.0 {
+        speed = if w.is_first_layer {
+            at_f64(w.cfg.initial_layer_travel_speed, w.cached_extruder_idx)
+        } else {
+            at_f64(w.cfg.travel_speed, w.cached_extruder_idx)
+        }
+    }
+    let output = ""
+    if w.cfg.enable_arc_fitting {
+        let g = "G17"
+        if w.full_gcode_comment { std.text.push(mut g, " ; XY plane for arc") }
+        std.text.push(mut g, "\n")
+        let w2 = "G3"
+        std.text.push(mut w2, emit_z(z, w.high_precision()))
+        std.text.push(mut w2, emit_ij(ij_x, ij_y, w.high_precision()))
+        std.text.push(mut w2, " P1 ")
+        std.text.push(mut w2, emit_f(speed * 60.0))
+        emit_comment(mut w2, w.full_gcode_comment, comment)
+        std.text.push(mut w2, "\n")
+        std.text.push(mut g, w2)
+        output = g
+    } else {
+        let z_start = w.pos_z
+        let px = w.pos_x - w.x_offset
+        let py = w.pos_y - w.y_offset
+        let cx = px + ij_x
+        let cy = py + ij_y
+        let radius = std.f64.sqrt(ij_x * ij_x + ij_y * ij_y)
+        let segments: u64 = 128
+        if w.resolution > 0.0 {
+            segments = arc_discretization_steps(radius, 2.0 * PI, w.resolution)
+            if segments < 8 { segments = 8 }
+            if segments > 128 { segments = 128 }
+        }
+        let a0 = std.f64.atan2(py - cy, px - cx)
+        let g = "G1"
+        std.text.push(mut g, emit_f(speed * 60.0))
+        emit_comment(mut g, w.full_gcode_comment, comment)
+        std.text.push(mut g, "\n")
+        let i: u64 = 1
+        while i < segments {
+            let t = (i.to_f64()) / (segments.to_f64())
+            let a = a0 + 2.0 * PI * t
+            let x = cx + radius * std.f64.cos(a)
+            let y = cy + radius * std.f64.sin(a)
+            let zz = z_start + (z - z_start) * t
+            std.text.push(mut g, "G1")
+            std.text.push(mut g, emit_xyz(x, y, zz, w.high_precision()))
+            std.text.push(mut g, "\n")
+            i = i + 1
+        }
+        std.text.push(mut g, "G1")
+        std.text.push(mut g, emit_xyz(px, py, z, w.high_precision()))
+        std.text.push(mut g, "\n")
+        output = g
+    }
+    w.pos_z = z
+    output
+}
+
+pub fn GCodeWriter.will_move_z(w: GCodeWriter, z: f64) -> bool {
+    if w.lifted > 0.0 {
+        let nominal_z = w.pos_z - w.lifted
+        if z >= nominal_z && z <= w.pos_z {
+            return false
+        }
+    } else if std.f64.abs(w.pos_z - z) < EPSILON {
+        return false
+    }
+    true
+}
+
+pub fn GCodeWriter.extrude_to_xy(mut w: GCodeWriter, x: f64, y: f64, d_e: f64, comment: str, force_no_extrusion: bool) -> str {
+    w.pos_x = x
+    w.pos_y = y
+    let no_ext = force_no_extrusion
+    if std.f64.abs(d_e) <= 2.220446049250313e-16 {
+        no_ext = true
+    }
+    if !no_ext && w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        w.extruders[idx].extrude(d_e, w.cfg)
+    }
+    let hp = w.high_precision()
+    let g = "G1"
+    std.text.push(mut g, emit_xy(x - w.x_offset, y - w.y_offset, hp))
+    if !no_ext && w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        let e = w.extruders[idx].E_to_emit(hp, 0.0, w.cfg)
+        std.text.push(mut g, emit_e(e, hp))
+    }
+    emit_comment(mut g, w.full_gcode_comment, comment)
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.extrude_arc_to_xy(mut w: GCodeWriter, x: f64, y: f64, i: f64, j: f64, d_e: f64, is_ccw: bool, comment: str, force_no_extrusion: bool) -> str {
+    w.pos_x = x
+    w.pos_y = y
+    if !force_no_extrusion && w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        w.extruders[idx].extrude(d_e, w.cfg)
+    }
+    let hp = w.high_precision()
+    let words = emit_xy(x - w.x_offset, y - w.y_offset, hp)
+    std.text.push(mut words, emit_ij(i, j, hp))
+    if !force_no_extrusion && w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        let e = w.extruders[idx].E_to_emit(hp, 0.0, w.cfg)
+        std.text.push(mut words, emit_e(e, hp))
+    }
+    g23_line(is_ccw, words, w.full_gcode_comment, comment)
+}
+
+pub fn GCodeWriter.extrude_to_xyz(mut w: GCodeWriter, x: f64, y: f64, z: f64, d_e: f64, comment: str, force_no_extrusion: bool) -> str {
+    let hp = w.high_precision()
+    let z_changed = quantize_xyz(z, hp) != quantize_xyz(w.pos_z, hp)
+    w.pos_x = x
+    w.pos_y = y
+    w.pos_z = z
+    w.lifted = 0.0
+    if !force_no_extrusion && w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        w.extruders[idx].extrude(d_e, w.cfg)
+    }
+    let g = "G1"
+    if z_changed {
+        std.text.push(mut g, emit_xyz(x - w.x_offset, y - w.y_offset, z, hp))
+    } else {
+        std.text.push(mut g, emit_xy(x - w.x_offset, y - w.y_offset, hp))
+    }
+    if !force_no_extrusion && w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        let e = w.extruders[idx].E_to_emit(hp, 0.0, w.cfg)
+        std.text.push(mut g, emit_e(e, hp))
+    }
+    emit_comment(mut g, w.full_gcode_comment, comment)
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.retract(mut w: GCodeWriter, before_wipe: bool, retract_length: f64) -> str {
+    if !w.has_filament() { return "" }
+    let idx = w.curr_filament_idx.to_u64()
+    let factor = if before_wipe { w.extruders[idx].retract_before_wipe(w.cfg) } else { 1.0 }
+    let length = if retract_length > EPSILON { retract_length } else { factor * w.extruders[idx].retraction_length(w.cfg) }
+    let extra = factor * w.extruders[idx].retract_restart_extra(w.cfg)
+    w._retract(length, extra, "retract")
+}
+
+pub fn GCodeWriter.retract_for_toolchange(mut w: GCodeWriter, before_wipe: bool, retract_length: f64) -> str {
+    if !w.has_filament() { return "" }
+    let idx = w.curr_filament_idx.to_u64()
+    let factor = if before_wipe { w.extruders[idx].retract_before_wipe(w.cfg) } else { 1.0 }
+    let length = if retract_length > EPSILON { retract_length } else { factor * w.extruders[idx].retract_length_toolchange(w.cfg) }
+    let extra = factor * w.extruders[idx].retract_restart_extra_toolchange(w.cfg)
+    w._retract(length, extra, "retract for toolchange")
+}
+
+pub fn GCodeWriter._retract(mut w: GCodeWriter, length_in: f64, restart_extra: f64, comment: str) -> str {
+    let length = length_in
+    if w.cfg.use_firmware_retraction { length = 1.0 }
+    let g = ""
+    if w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        let d_e = w.extruders[idx].retract(length, restart_extra, w.cfg)
+        if !is_zero_e(d_e) {
+            if w.cfg.use_firmware_retraction {
+                if w.cfg.gcode_flavor is .Machinekit {
+                    g = "G22 ; retract\n"
+                } else {
+                    g = "G10 ; retract\n"
+                }
+            } else {
+                let hp = w.high_precision()
+                let e = w.extruders[idx].E_to_emit(hp, 0.0, w.cfg)
+                let speed = w.extruders[idx].retract_speed(w.cfg).to_f64()
+                let line = "G1"
+                std.text.push(mut line, emit_e(e, hp))
+                std.text.push(mut line, emit_f(speed * 60.0))
+                emit_comment(mut line, w.full_gcode_comment, comment)
+                std.text.push(mut line, "\n")
+                g = line
+            }
+        }
+    }
+    if w.cfg.gcode_flavor is .MakerWare {
+        std.text.push(mut g, "M103 ; extruder off\n")
+    }
+    g
+}
+
+pub fn GCodeWriter.unretract(mut w: GCodeWriter, extra_retract: f64) -> str {
+    let g = ""
+    if w.cfg.gcode_flavor is .MakerWare {
+        g = "M101 ; extruder on\n"
+    }
+    if w.has_filament() {
+        let idx = w.curr_filament_idx.to_u64()
+        let d_e = w.extruders[idx].unretract(w.cfg)
+        if !is_zero_e(d_e) {
+            if w.cfg.use_firmware_retraction {
+                if w.cfg.gcode_flavor is .Machinekit {
+                    std.text.push(mut g, "G23 ; unretract\n")
+                } else {
+                    std.text.push(mut g, "G11 ; unretract\n")
+                }
+                std.text.push(mut g, w.reset_e(false))
+            } else {
+                let hp = w.high_precision()
+                let e = w.extruders[idx].E_to_emit(hp, extra_retract, w.cfg)
+                let speed = w.extruders[idx].deretract_speed(w.cfg).to_f64()
+                let line = "G1"
+                std.text.push(mut line, emit_e(e, hp))
+                std.text.push(mut line, emit_f(speed * 60.0))
+                emit_comment(mut line, w.full_gcode_comment, " ; unretract")
+                std.text.push(mut line, "\n")
+                std.text.push(mut g, line)
+            }
+        }
+    }
+    g
+}
+
+pub fn GCodeWriter.unlift(mut w: GCodeWriter) -> str {
+    let g = ""
+    if w.lifted > 0.0 {
+        g = w._travel_to_z(w.pos_z - w.lifted, "restore layer Z")
+        w.lifted = 0.0
+    }
+    w.to_lift = 0.0
+    g
+}
+
+pub fn set_fan_static(flavor: GCodeFlavor, speed_in: u32, min_pwm: u32, allow_comments: bool) -> str {
+    let speed = speed_in
+    if speed > 0 && min_pwm > 0 && speed < min_pwm {
+        speed = min_pwm
+    }
+    let g = ""
+    if speed == 0 {
+        if flavor is .MakerWare || flavor is .Sailfish {
+            std.text.push(mut g, "M127")
+        } else {
+            std.text.push(mut g, "M106 S0")
+        }
+        if allow_comments { std.text.push(mut g, " ; disable fan") }
+        std.text.push(mut g, "\n")
+    } else {
+        if flavor is .MakerWare || flavor is .Sailfish {
+            std.text.push(mut g, "M126")
+        } else if flavor is .Mach3 || flavor is .Machinekit {
+            std.text.push(mut g, "M106 P")
+            std.text.push_u64(mut g, (255.5 * (speed.to_f64()) / 100.0).to_u64())
+        } else {
+            std.text.push(mut g, "M106 S")
+            std.text.push_u64(mut g, (255.5 * (speed.to_f64()) / 100.0).to_u64())
+        }
+        if allow_comments { std.text.push(mut g, " ; enable fan") }
+        std.text.push(mut g, "\n")
+    }
+    g
+}
+
+pub fn GCodeWriter.set_fan(w: GCodeWriter, speed: u32) -> str {
+    let min_pwm = if w.cfg.part_cooling_fan_min_pwm > 0 { w.cfg.part_cooling_fan_min_pwm } else { 0 }
+    set_fan_static(w.cfg.gcode_flavor, speed, min_pwm, w.full_gcode_comment)
+}
+
+pub fn set_additional_fan_static(speed: u32, allow_comments: bool) -> str {
+    let g = "M106 P2 S"
+    std.text.push_i64(mut g, (255.0 * (speed.to_f64()) / 100.0).to_i64())
+    if allow_comments {
+        if speed == 0 {
+            std.text.push(mut g, " ; disable additional fan ")
+        } else {
+            std.text.push(mut g, " ; enable additional fan ")
+        }
+    }
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn set_exhaust_fan_static(speed: i64, allow_comments: bool) -> str {
+    let g = "M106 P3 S"
+    std.text.push_i64(mut g, ((speed.to_f64()) / 100.0 * 255.0).to_i64())
+    if allow_comments {
+        if speed == 0 {
+            std.text.push(mut g, " ; disable exhaust fan ")
+        } else {
+            std.text.push(mut g, " ; enable exhaust fan ")
+        }
+    }
+    std.text.push(mut g, "\n")
+    g
+}
+
+pub fn GCodeWriter.set_object_start_str(mut w: GCodeWriter, s: str) {
+    w.gcode_label_objects_start = s.clone()
+}
+
+pub fn GCodeWriter.set_object_end_str(mut w: GCodeWriter, s: str) {
+    w.gcode_label_objects_end = s.clone()
+}
+
+pub fn GCodeWriter.add_object_start_labels(mut w: GCodeWriter, mut g: str) {
+    if w.gcode_label_objects_start.len() > 0 {
+        std.text.push(mut g, w.gcode_label_objects_start)
+        w.gcode_label_objects_start = ""
+    }
+}
+
+pub fn GCodeWriter.add_object_end_labels(mut w: GCodeWriter, mut g: str) {
+    if w.gcode_label_objects_end.len() > 0 {
+        std.text.push(mut g, w.gcode_label_objects_end)
+        w.gcode_label_objects_end = ""
+        if !w.cfg.use_relative_e_distances {
+            std.text.push(mut g, w.reset_e(true))
+        }
+    }
+}
+
+pub fn GCodeWriter.set_position(mut w: GCodeWriter, x: f64, y: f64, z: f64) {
+    w.pos_x = x
+    w.pos_y = y
+    w.pos_z = z
+}
+
+pub fn GCodeWriter.set_current_position_clear(mut w: GCodeWriter, clear: bool) {
+    w.current_pos_clear = clear
+}
+
+pub fn GCodeWriter.set_is_first_layer(mut w: GCodeWriter, v: bool) {
+    w.is_first_layer = v
+}
+
+pub fn GCodeWriter.set_xy_offset(mut w: GCodeWriter, x: f64, y: f64) {
+    w.x_offset = x
+    w.y_offset = y
+}
+
+pub fn GCodeWriter.get_xy_offset_x(w: GCodeWriter) -> f64 {
+    w.x_offset
+}
+
+pub fn GCodeWriter.get_xy_offset_y(w: GCodeWriter) -> f64 {
+    w.y_offset
+}
+
+pub fn GCodeWriter.set_is_bbl_machine(mut w: GCodeWriter, v: bool) {
+    w.is_bbl_printers = v
+}
+
+/// GCodeWriter::set_input_shaping (GCodeWriter.cpp:643).
+pub fn GCodeWriter.set_input_shaping(w: GCodeWriter, axis: u8, damp: f64, freq: f64, shaper_type: str) -> str {
+    let disable = shaper_type == "Disable"
+    let ax = axis
+    let f = freq
+    let d = damp
+    let ty = shaper_type
+    if disable {
+        f = 0.0
+        d = 0.0
+        ax = 65u8
+        ty = "Default"
+    } else if f < 0.0 || d < 0.0 || d > 1.0 || (ax != 88u8 && ax != 89u8 && ax != 90u8 && ax != 65u8) {
+        return ""
+    }
+    let g = ""
+    let params = ""
+    let flavor = w.cfg.gcode_flavor
+    if flavor is .Klipper {
+        if ty.len() > 0 && ty != "Default" {
+            std.text.push(mut params, " SHAPER_TYPE=")
+            std.text.push(mut params, ty)
+        }
+        if ax != 65u8 {
+            if f > 0.0 {
+                std.text.push(mut params, " SHAPER_FREQ_")
+                std.text.push(mut params, axis_char(ax))
+                std.text.push(mut params, "=")
+                std.text.push_f64(mut params, f, 2)
+            }
+            if d > 0.0 {
+                std.text.push(mut params, " DAMPING_RATIO_")
+                std.text.push(mut params, axis_char(ax))
+                std.text.push(mut params, "=")
+                std.text.push_f64(mut params, d, 3)
+            }
+        } else {
+            if f > 0.0 || disable {
+                std.text.push(mut params, " SHAPER_FREQ_X=")
+                std.text.push_f64(mut params, f, 2)
+                std.text.push(mut params, " SHAPER_FREQ_Y=")
+                std.text.push_f64(mut params, f, 2)
+            }
+            if d > 0.0 || disable {
+                std.text.push(mut params, " DAMPING_RATIO_X=")
+                std.text.push_f64(mut params, d, 3)
+                std.text.push(mut params, " DAMPING_RATIO_Y=")
+                std.text.push_f64(mut params, d, 3)
+            }
+        }
+        if params.len() > 0 {
+            std.text.push(mut g, "SET_INPUT_SHAPER")
+            std.text.push(mut g, params)
+        }
+    } else if flavor is .RepRapFirmware {
+        if ty.len() > 0 && ty != "Default" && ty != "DAA" {
+            std.text.push(mut params, " P\"")
+            std.text.push(mut params, ty)
+            std.text.push(mut params, "\"")
+        }
+        if f > 0.0 || disable {
+            std.text.push(mut params, " F")
+            std.text.push_f64(mut params, f, 2)
+        }
+        if d > 0.0 || disable {
+            std.text.push(mut params, " S")
+            std.text.push_f64(mut params, d, 3)
+        }
+        if params.len() > 0 {
+            std.text.push(mut g, "M593")
+            std.text.push(mut g, params)
+        }
+    } else if flavor is .MarlinFirmware {
+        if ax != 65u8 {
+            std.text.push(mut params, " ")
+            std.text.push(mut params, axis_char(ax))
+        }
+        if f > 0.0 || disable {
+            std.text.push(mut params, " F")
+            std.text.push_f64(mut params, f, 2)
+        }
+        if d > 0.0 || disable {
+            std.text.push(mut params, " D")
+            std.text.push_f64(mut params, d, 3)
+        }
+        if params.len() > 0 {
+            std.text.push(mut g, "M593")
+            std.text.push(mut g, params)
+        }
+    } else {
+        return ""
+    }
+    if g.len() > 0 {
+        if w.full_gcode_comment {
+            std.text.push(mut g, " ; Override input shaping")
+        }
+        std.text.push(mut g, "\n")
+    }
+    g
+}
+
+fn axis_char(ax: u8) -> str {
+    if ax == 88u8 { return "X" }
+    if ax == 89u8 { return "Y" }
+    if ax == 90u8 { return "Z" }
+    "A"
+}
+
+pub fn GCodeWriter.invalidate_acceleration(mut w: GCodeWriter) {
+    w.last_acceleration = 0
+    w.last_travel_acceleration = 0
+}
+
+pub fn GCodeWriter.invalidate_jerk(mut w: GCodeWriter) {
+    w.last_jerk = 0.0
+}
+
+test "preamble and machine limits" {
+    let cfg = GCodeConfig.cube20_standard()
+    let w = GCodeWriter.new(cfg)
+    w.set_extruders([0])
+    w.init_extruder(0)
+    assert w.preamble() == "G90\nG21\nM83 ; use relative distances for extrusion\n"
+    assert w.set_print_acceleration(500) == "M204 P500 ; adjust acceleration\n"
+    assert w.set_travel_acceleration(2500) == "M204 T2500 ; adjust acceleration\n"
+    assert w.set_print_acceleration(2000) == "M204 P2000 ; adjust acceleration\n"
+    assert w.set_travel_acceleration(1000) == "M204 T1000 ; adjust acceleration\n"
+    assert w.set_print_acceleration(1000) == "M204 P1000 ; adjust acceleration\n"
+    assert w.set_travel_acceleration(2500) == "M204 T2500 ; adjust acceleration\n"
+    assert w.set_print_acceleration(2500) == "M204 P2500 ; adjust acceleration\n"
+    // clamping to machine limit
+    assert w.set_print_acceleration(9999) == ""
+    assert w.set_junction_deviation(0.1) == "M205 J0.100 ; Junction Deviation\n"
+    assert w.set_junction_deviation(0.5) == "M205 J0.100 ; Junction Deviation\n"
+    assert w.set_fan(0) == "M106 S0 ; disable fan\n"
+    assert w.set_fan(100) == "M106 S255 ; enable fan\n"
+    assert w.set_fan(50) == "M106 S127 ; enable fan\n"
+}
+
+test "travel, extrude, retract, unretract match golden lines" {
+    let cfg = GCodeConfig.cube20_standard()
+    let w = GCodeWriter.new(cfg)
+    w.set_extruders([0])
+    w.init_extruder(0)
+    w.set_position(0.0, 0.0, 0.2)
+    w.set_current_position_clear(true)
+    assert w.retract(false, 0.0) == "G1 E-1 F2400 ; retract\n"
+    assert w.travel_to_xy(39.31, 39.31, "move to first perimeter point") == "G1 X39.31 Y39.31 F9000 ; move to first perimeter point\n"
+    assert w.lazy_lift(.SlopeLift, false) == ""
+    assert w.travel_to_z(0.4, "move to first perimeter point", false) == "G1 Z.4 F9000 ; move to first perimeter point\n"
+    assert w.travel_to_z(0.2, "ensure Z matches planned layer height", true) == "G1 Z.2 F9000 ; ensure Z matches planned layer height\n"
+    assert w.unretract(0.0) == "G1 E1 F1800 ;  ; unretract\n"
+    let e1 = w.extrude_to_xy(20.69, 39.31, 0.61346, "perimeter", false)
+    assert e1 == "G1 X20.69 Y39.31 E.61346 ; perimeter\n"
+    let r = w.retract(true, 0.0)
+    assert r == "G1 E-.7 F2400 ; retract\n"
+    let r2 = w.retract(false, 0.0)
+    assert r2 == "G1 E-.3 F2400 ; retract\n"
+    let u = w.unretract(0.0)
+    assert u == "G1 E1 F1800 ;  ; unretract\n"
+}
+
+test "slope lift matches golden layer 2 travel" {
+    let cfg = GCodeConfig.cube20_standard()
+    let w = GCodeWriter.new(cfg)
+    w.set_extruders([0])
+    w.init_extruder(0)
+    w.set_is_first_layer(false)
+    w.set_position(21.0028, 38.4588, 0.4)
+    w.set_current_position_clear(true)
+    w.lazy_lift(.SlopeLift, false)
+    let t = w.travel_to_xyz(39.355, 39.355, 0.4, "move to first perimeter point", false)
+    assert t == "G1 X24.814 Y38.645 Z.6 F9000 ; move to first perimeter point\nG1 X39.355 Y39.355 Z.6 F9000 ; move to first perimeter point\n"
+    assert w.travel_to_z(0.4, "reset Z after contouring", true) == "G1 Z.4 F9000 ; reset Z after contouring\n"
+}
+
+test "spiral lift emits segmented circle" {
+    let cfg = GCodeConfig.cube20_standard()
+    cfg.filament_z_hop_types = [.Spiral]
+    let w = GCodeWriter.new(cfg)
+    w.set_extruders([0])
+    w.init_extruder(0)
+    w.set_is_first_layer(false)
+    w.set_position(100.0, 100.0, 0.2)
+    w.set_current_position_clear(true)
+    w.lazy_lift(.SpiralLift, false)
+    let t = w.travel_to_xyz(120.0, 100.0, 0.2, "move", false)
+    assert t.contains("G1 F9000 ; spiral lift Z\n")
+    assert t.contains("G1 X100.233 Y100.046 Z.213\n")
+    assert t.contains("G1 X100 Y100 Z.4\n")
+    assert t.ends_with("G1 X120 Y100 Z.4 F9000 ; move\n")
+}

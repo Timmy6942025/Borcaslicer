@@ -1,0 +1,73 @@
+/// Fuzzy skin for Arachne extrusion lines (OrcaSlicer FuzzySkin.cpp
+/// fuzzy_extrusion_line): displaces junctions and/or widens them.
+namespace orca.arachne
+
+pub fn fuzzy_extrusion_line(junctions: Vec<ArachneJunction>, slice_z: f64, layer_height: f64, cfg: orca.slice.FuzzySkinConfig, closed: bool) -> Vec<ArachneJunction> {
+    if junctions.len() == 0u64 { return junctions.clone() }
+    if junctions.len() < 2u64 { return junctions.clone() }
+    let first = junctions[0]
+    let random = orca.slice.OutlineRandom.new(slice_z, orca.geom.scale_coord(first.x), orca.geom.scale_coord(first.y), junctions.len())
+    let pd_scaled = cfg.point_distance * 1000000.0
+    let min_dist = pd_scaled * 0.75
+    let range = pd_scaled * 0.5
+    let thickness_scaled = cfg.thickness * 1000000.0
+    let min_ext_scaled = layer_height * (1.0 - 0.25 * 3.141592653589793238) * 1.05 * 1000000.0
+    let dist_left_over = random.next() * (min_dist * 0.5)
+    let out: Vec<ArachneJunction> = []
+    let p0 = first
+    for i in 0..junctions.len() {
+        let p1 = junctions[i]
+        if closed && p0.x == p1.x && p0.y == p1.y {
+            out.push(p1)
+            continue
+        }
+        let p0x = orca.geom.scale_coord(p0.x)
+        let p0y = orca.geom.scale_coord(p0.y)
+        let p1x = orca.geom.scale_coord(p1.x)
+        let p1y = orca.geom.scale_coord(p1.y)
+        let dx = (p1x - p0x).to_f64()
+        let dy = (p1y - p0y).to_f64()
+        let size = std.f64.sqrt(dx * dx + dy * dy)
+        let p0pa_dist = dist_left_over
+        while p0pa_dist < size {
+            let t = p0pa_dist / size
+            let pa_x = p0x + (dx * t).to_i64()
+            let pa_y = p0y + (dy * t).to_i64()
+            let noise = random.next() * 2.0 - 1.0
+            let r = noise * thickness_scaled
+            let nx = -dy / size
+            let ny = dx / size
+            let w_scaled = orca.geom.scale_coord(p1.width)
+            if cfg.mode == "extrusion" {
+                let rad = std.f64.max(w_scaled.to_f64() + r + min_ext_scaled, min_ext_scaled)
+                out.push(ArachneJunction { x: orca.geom.unscale_coord(pa_x), y: orca.geom.unscale_coord(pa_y), width: orca.geom.unscale_coord(rad.to_i64()), perimeter_index: p1.perimeter_index })
+            } else if cfg.mode == "combined" {
+                let rad = std.f64.max(w_scaled.to_f64() + r + min_ext_scaled, min_ext_scaled)
+                let disp = (rad - w_scaled.to_f64()) * 0.5
+                let disp_x = (nx * disp).to_i64()
+                let disp_y = (ny * disp).to_i64()
+                out.push(ArachneJunction { x: orca.geom.unscale_coord(pa_x + disp_x), y: orca.geom.unscale_coord(pa_y + disp_y), width: orca.geom.unscale_coord(rad.to_i64()), perimeter_index: p1.perimeter_index })
+            } else {
+                let disp_x = (nx * r).to_i64()
+                let disp_y = (ny * r).to_i64()
+                out.push(ArachneJunction { x: orca.geom.unscale_coord(pa_x + disp_x), y: orca.geom.unscale_coord(pa_y + disp_y), width: p1.width, perimeter_index: p1.perimeter_index })
+            }
+            p0pa_dist = p0pa_dist + min_dist + random.next() * range
+        }
+        dist_left_over = p0pa_dist - size
+        p0 = p1
+    }
+    while out.len() < 3u64 {
+        let point_idx = junctions.len() - 2u64
+        out.push(junctions[point_idx].clone())
+        if point_idx == 0u64 { break }
+    }
+    if junctions[junctions.len() - 1u64].x == junctions[0].x && junctions[junctions.len() - 1u64].y == junctions[0].y && out.len() > 0u64 {
+        let last = out[out.len() - 1u64]
+        out[0].x = last.x
+        out[0].y = last.y
+        out[0].width = last.width
+    }
+    if out.len() >= 3u64 { return out }
+    junctions.clone()
+}

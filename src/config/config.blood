@@ -1,0 +1,155 @@
+/// Print/filament/printer configuration seam. Wave 2 config owner replaces the
+/// stub with the full OrcaSlicer schema + profile loader (see orcaslicer-config).
+namespace orca.config
+
+@derive(Eq)
+pub struct PrintConfig {
+    layer_height: f64 = 0.2
+    first_layer_height: f64 = 0.2
+    wall_loops: u32 = 2
+    wall_generator_arachne: bool = false
+    infill_density: f64 = 0.15
+    infill_pattern: u32 = 0
+    support_enabled: bool = false
+    support_threshold_angle: f64 = 30.0
+    nozzle_diameter: f64 = 0.4
+    filament_diameter: f64 = 1.75
+    line_width: f64 = 0.42
+    retraction_length: f64 = 0.8
+}
+
+pub fn PrintConfig.defaults() -> PrintConfig {
+    PrintConfig { }
+}
+
+/// Minimal sanity check; the full validator is DynamicConfig.validate.
+pub fn PrintConfig.is_valid(c: PrintConfig) -> bool {
+    c.layer_height > 0.0 && c.first_layer_height > 0.0 && c.wall_loops >= 1 && c.infill_density >= 0.0 && c.infill_density <= 1.0 && c.nozzle_diameter > 0.0 && c.line_width > 0.0
+}
+
+/// Read the fixed PrintConfig fields out of a schema-driven DynamicConfig.
+pub fn PrintConfig.from_dynamic(schema: Schema, cfg: DynamicConfig) -> PrintConfig {
+    let c = PrintConfig { }
+    if cfg.get("layer_height") is .Some(v) {
+        if v.as_f64() is .Some(x) { c.layer_height = x }
+    }
+    if cfg.get("initial_layer_print_height") is .Some(v) {
+        if v.as_f64() is .Some(x) { c.first_layer_height = x }
+    }
+    if cfg.get("wall_loops") is .Some(v) {
+        if v.as_i64() is .Some(x) { if x >= 0 { c.wall_loops = x.to_u32() } }
+    }
+    if cfg.get("wall_generator") is .Some(v) {
+        if v.as_str() is .Some(s) { c.wall_generator_arachne = s == "arachne" }
+    }
+    if cfg.get("sparse_infill_density") is .Some(v) {
+        match v {
+            .Percent(p) => { c.infill_density = p / 100.0 },
+            .Float(f) => { c.infill_density = f },
+            _ => {}
+        }
+    }
+    if cfg.get("sparse_infill_pattern") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            if schema.options.get_view("sparse_infill_pattern") is .Some(opt) {
+                for i in 0..opt.enum_values.len() {
+                    if opt.enum_values[i] == s { c.infill_pattern = i.to_u32() }
+                }
+            }
+        }
+    }
+    if cfg.get("enable_support") is .Some(v) {
+        if v.as_bool() is .Some(b) { c.support_enabled = b }
+    }
+    if cfg.get("support_threshold_angle") is .Some(v) {
+        if v.as_f64() is .Some(x) { c.support_threshold_angle = x }
+    }
+    if cfg.get("nozzle_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() {
+            if xs[0] is .Some(x) { c.nozzle_diameter = x }
+        }
+    }
+    if cfg.get("filament_diameter") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() {
+            if xs[0] is .Some(x) { c.filament_diameter = x }
+        }
+    }
+    if cfg.get("line_width") is .Some(v) {
+        match v {
+            .FloatOrPercent(f) => { c.line_width = f.value },
+            .Float(x) => { c.line_width = x },
+            _ => {}
+        }
+    }
+    if cfg.get("retraction_length") is .Some(v) {
+        if v is .Floats(xs) && !xs.is_empty() {
+            if xs[0] is .Some(x) { c.retraction_length = x }
+        }
+    }
+    c
+}
+
+/// Write the fixed PrintConfig fields into a fresh schema-default DynamicConfig.
+pub fn PrintConfig.to_dynamic(c: PrintConfig, schema: Schema) -> DynamicConfig {
+    let cfg = DynamicConfig.from_defaults(schema)
+    cfg.set("layer_height", .Float(c.layer_height))
+    cfg.set("initial_layer_print_height", .Float(c.first_layer_height))
+    cfg.set("wall_loops", .Int(c.wall_loops.to_i64()))
+    cfg.set("wall_generator", .Enum(if c.wall_generator_arachne { "arachne".clone() } else { "classic".clone() }))
+    cfg.set("sparse_infill_density", .Percent(c.infill_density * 100.0))
+    let pattern: str = "rectilinear".clone()
+    if schema.options.get_view("sparse_infill_pattern") is .Some(opt) {
+        if c.infill_pattern.to_u64() < opt.enum_values.len() {
+            pattern = opt.enum_values[c.infill_pattern.to_u64()].clone()
+        }
+    }
+    cfg.set("sparse_infill_pattern", .Enum(pattern))
+    cfg.set("enable_support", .Bool(c.support_enabled))
+    cfg.set("support_threshold_angle", .Int(c.support_threshold_angle.to_i64()))
+    cfg.set("nozzle_diameter", .Floats([.Some(c.nozzle_diameter)]))
+    cfg.set("filament_diameter", .Floats([.Some(c.filament_diameter)]))
+    cfg.set("line_width", .FloatOrPercent(FloatOrPercent { value: c.line_width, percent: false }))
+    cfg.set("retraction_length", .Floats([.Some(c.retraction_length)]))
+    cfg
+}
+
+test "default print config is valid" {
+    let c = PrintConfig.defaults()
+    assert c.is_valid()
+    assert c.layer_height == 0.2
+    assert c.wall_loops == 2
+    assert c.infill_density == 0.15
+}
+
+test "invalid config is rejected" {
+    let c = PrintConfig { layer_height: 0.0 }
+    assert !c.is_valid()
+}
+
+test "print config bridges to and from dynamic config" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/Users/Timothy/.capy/work/orcaslicer-config/out/config-schema.json")?
+        let schema = Schema.from_json(text)?
+        let c = PrintConfig { layer_height: 0.24, first_layer_height: 0.3, wall_loops: 3, wall_generator_arachne: true, infill_density: 0.25, infill_pattern: 6, support_enabled: true, support_threshold_angle: 45.0, nozzle_diameter: 0.6, filament_diameter: 1.75, line_width: 0.65, retraction_length: 1.2 }
+        let dyn = c.to_dynamic(schema)
+        assert dyn.get("layer_height") is .Some(v) && v == .Float(0.24)
+        assert dyn.get("wall_generator") is .Some(v) && v == .Enum("arachne")
+        assert dyn.get("sparse_infill_density") is .Some(v) && v == .Percent(25.0)
+        assert dyn.get("sparse_infill_pattern") is .Some(v) && v == .Enum("grid")
+        assert dyn.get("nozzle_diameter") is .Some(v) && v is .Floats(xs) && xs[0] == .Some(0.6)
+        let back = PrintConfig.from_dynamic(schema, dyn)
+        assert back.layer_height == 0.24
+        assert back.first_layer_height == 0.3
+        assert back.wall_loops == 3
+        assert back.wall_generator_arachne
+        assert back.infill_density == 0.25
+        assert back.infill_pattern == 6
+        assert back.support_enabled
+        assert back.support_threshold_angle == 45.0
+        assert back.nozzle_diameter == 0.6
+        assert back.filament_diameter == 1.75
+        assert back.line_width == 0.65
+        assert back.retraction_length == 1.2
+        assert back.is_valid()
+    }
+}

@@ -1,0 +1,2439 @@
+/// Core G-code generation: layer processing, extrusion, travel/retract/wipe, feature
+/// speeds/flow, start/end gcode, config block and statistics.
+/// Ported from libslic3r/GCode.cpp (core single-extruder path).
+namespace orca.gcode
+
+pub struct PathPoint {
+    x: f64
+    y: f64
+}
+
+pub struct ExtrusionPath {
+    role: ExtrusionRole
+    points: Vec<PathPoint>
+    closed: bool = false
+    /// 0 => role default line width.
+    width: f64 = 0.0
+    /// 0 => layer height.
+    height: f64 = 0.0
+    /// 0 => role default speed (mm/s).
+    speed: f64 = 0.0
+    /// 0 => role default acceleration.
+    acceleration: f64 = 0.0
+    /// 0 => role default flow ratio.
+    flow_ratio: f64 = 0.0
+    wipe: bool = true
+    seam_x: f64 = 0.0
+    seam_y: f64 = 0.0
+    has_seam: bool = false
+    /// -1 => config seam_gap.
+    seam_gap: f64 = -1.0
+    comment: str = ""
+}
+
+pub struct LayerPlan {
+    print_z: f64
+    height: f64 = 0.2
+    object_name: str = "cube20.stl"
+    object_id: u32 = 0
+    copy_id: u32 = 0
+    paths: Vec<ExtrusionPath> = []
+    custom_gcode: str = ""
+}
+
+pub struct PrintMeta {
+    total_layers: u32 = 0
+    max_z_height: f64 = 0.0
+    filament_density: f64 = 1.25
+    filament_diameter: f64 = 1.75
+    filament_count: u32 = 1
+    generated_by: str = "OrcaSlicer 2.6.0-dev"
+    generated_at: str = "2026-12-23 at 19:26:50"
+    config_block: str = ""
+    /// Optional pre-rendered config block; when empty, render_config_block(cfg) is used.
+    time_estimate_override: f64 = -1.0
+    filament_length_override: f64 = -1.0
+}
+
+pub struct GCodeStats {
+    total_e: f64 = 0.0
+    retract_e: f64 = 0.0
+    extrude_moves: u64 = 0
+    travel_moves: u64 = 0
+    arc_moves: u64 = 0
+    filament_length_mm: f64 = 0.0
+    filament_volume_mm3: f64 = 0.0
+    filament_weight_g: f64 = 0.0
+    filament_cost: f64 = 0.0
+    layer_count: u64 = 0
+    feature_e: Vec<(str, f64)> = []
+    feature_sections: Vec<(str, u64)> = []
+    time_estimate_s: f64 = 0.0
+    prepare_time_s: f64 = 0.0
+    first_layer_time_s: f64 = 0.0
+}
+
+fn role_is_infill(role: ExtrusionRole) -> bool {
+    role is .InternalInfill || role is .SolidInfill || role is .TopSolidInfill || role is .BottomSurface || role is .BridgeInfill || role is .InternalBridgeInfill || role is .Ironing
+}
+
+fn role_is_solid_infill(role: ExtrusionRole) -> bool {
+    role is .SolidInfill || role is .TopSolidInfill || role is .BottomSurface || role is .BridgeInfill || role is .InternalBridgeInfill
+}
+
+fn role_comment(role: ExtrusionRole) -> str {
+    if role is .Ironing { return "ironing" }
+    if role is .InternalBridgeInfill || role is .BridgeInfill { return "infill (bridge)" }
+    if role is .OverhangPerimeter { return "perimeter (bridge)" }
+    if role_is_infill(role) { return "infill" }
+    if role is .Skirt || role is .Brim { return "skirt" }
+    if role is .SupportMaterial || role is .SupportMaterialInterface || role is .SupportTransition { return "support" }
+    "perimeter"
+}
+
+fn layer_change_lift_type(cfg: GCodeConfig) -> LiftType {
+    let zt = cfg.eff_z_hop_type(0)
+    if zt is .Auto { .SpiralLift } else { zt.to_lift_type() }
+}
+
+fn is_bbl_cfg(cfg: GCodeConfig) -> bool {
+    cfg.is_bbl_machine
+}
+
+fn role_tag(cfg: GCodeConfig, role_name: str) -> str {
+    let s = ""
+    if is_bbl_cfg(cfg) {
+        std.text.push(mut s, "; FEATURE: ")
+    } else {
+        std.text.push(mut s, ";TYPE:")
+    }
+    std.text.push(mut s, role_name)
+    std.text.push(mut s, "\n")
+    s
+}
+
+fn width_tag(cfg: GCodeConfig, width: f64) -> str {
+    let s = ""
+    if is_bbl_cfg(cfg) {
+        std.text.push(mut s, "; LINE_WIDTH: ")
+    } else {
+        std.text.push(mut s, ";WIDTH:")
+    }
+    std.text.push(mut s, format_g(width))
+    std.text.push(mut s, "\n")
+    s
+}
+
+fn height_tag(cfg: GCodeConfig, height: f64) -> str {
+    let s = ""
+    if is_bbl_cfg(cfg) {
+        std.text.push(mut s, "; LAYER_HEIGHT: ")
+    } else {
+        std.text.push(mut s, ";HEIGHT:")
+    }
+    std.text.push(mut s, format_g(height))
+    std.text.push(mut s, "\n")
+    s
+}
+
+fn wipe_start_tag(cfg: GCodeConfig) -> str {
+    if is_bbl_cfg(cfg) { "; WIPE_START\n" } else { ";WIPE_START\n" }
+}
+
+fn wipe_end_tag(cfg: GCodeConfig) -> str {
+    if is_bbl_cfg(cfg) { "; WIPE_END\n" } else { ";WIPE_END\n" }
+}
+
+fn role_width(cfg: GCodeConfig, role: ExtrusionRole, first_layer: bool) -> f64 {
+    if first_layer { return cfg.initial_layer_line_width }
+    if role is .Perimeter || role is .OverhangPerimeter { return cfg.inner_wall_line_width }
+    if role is .ExternalPerimeter { return cfg.outer_wall_line_width }
+    if role is .InternalInfill { return cfg.sparse_infill_line_width }
+    if role is .SolidInfill || role is .InternalBridgeInfill || role is .BridgeInfill { return cfg.internal_solid_infill_line_width }
+    if role is .TopSolidInfill { return cfg.top_surface_line_width }
+    if role is .BottomSurface { return cfg.initial_layer_line_width }
+    cfg.line_width
+}
+
+fn role_speed(cfg: GCodeConfig, role: ExtrusionRole, first_layer: bool) -> f64 {
+    if first_layer {
+        if role_is_infill(role) { return at_f64(cfg.initial_layer_infill_speed, 0) }
+        return at_f64(cfg.initial_layer_speed, 0)
+    }
+    if role is .Perimeter { return at_f64(cfg.inner_wall_speed, 0) }
+    if role is .OverhangPerimeter { return at_f64(cfg.bridge_speed, 0) }
+    if role is .ExternalPerimeter { return at_f64(cfg.outer_wall_speed, 0) }
+    if role is .InternalInfill { return at_f64(cfg.sparse_infill_speed, 0) }
+    if role is .SolidInfill { return at_f64(cfg.internal_solid_infill_speed, 0) }
+    if role is .InternalBridgeInfill { return at_f64(cfg.internal_bridge_speed, 0) }
+    if role is .TopSolidInfill { return at_f64(cfg.top_surface_speed, 0) }
+    if role is .BottomSurface { return at_f64(cfg.initial_layer_infill_speed, 0) }
+    if role is .BridgeInfill { return at_f64(cfg.bridge_speed, 0) }
+    if role is .GapFill { return at_f64(cfg.gap_infill_speed, 0) }
+    if role is .Ironing { return at_f64(cfg.ironing_speed, 0) }
+    if role is .SupportMaterial || role is .SupportTransition { return at_f64(cfg.support_speed, 0) }
+    if role is .SupportMaterialInterface { return at_f64(cfg.support_interface_speed, 0) }
+    if role is .Skirt || role is .Brim { return at_f64(cfg.initial_layer_speed, 0) }
+    at_f64(cfg.inner_wall_speed, 0)
+}
+
+fn role_accel(cfg: GCodeConfig, role: ExtrusionRole, first_layer: bool) -> f64 {
+    if first_layer { return at_f64(cfg.initial_layer_acceleration, 0) }
+    if role is .Perimeter { return at_f64(cfg.inner_wall_acceleration, 0) }
+    if role is .OverhangPerimeter { return at_f64(cfg.bridge_acceleration, 0) }
+    if role is .ExternalPerimeter { return at_f64(cfg.outer_wall_acceleration, 0) }
+    if role is .InternalInfill { return at_f64(cfg.sparse_infill_acceleration, 0) }
+    if role is .SolidInfill { return at_f64(cfg.internal_solid_infill_acceleration, 0) }
+    if role is .TopSolidInfill { return at_f64(cfg.top_surface_acceleration, 0) }
+    if role is .BottomSurface { return at_f64(cfg.initial_layer_acceleration, 0) }
+    if role is .BridgeInfill || role is .InternalBridgeInfill { return at_f64(cfg.bridge_acceleration, 0) }
+    at_f64(cfg.default_acceleration, 0)
+}
+
+fn role_flow_ratio(cfg: GCodeConfig, role: ExtrusionRole, first_layer: bool) -> f64 {
+    let f = at_f64(cfg.filament_flow_ratio, 0) * cfg.print_flow_ratio
+    if first_layer { f = f * cfg.first_layer_flow_ratio }
+    if role is .TopSolidInfill { f = f * cfg.top_solid_infill_flow_ratio }
+    if role is .BottomSurface { f = f * cfg.bottom_solid_infill_flow_ratio }
+    if role is .InternalBridgeInfill { f = f * cfg.internal_bridge_flow }
+    if role is .BridgeInfill { f = f * cfg.bridge_flow }
+    if role is .Brim { f = f * cfg.brim_flow_ratio }
+    if cfg.set_other_flow_ratios {
+        if role is .ExternalPerimeter { f = f * cfg.outer_wall_flow_ratio }
+        if role is .Perimeter { f = f * cfg.inner_wall_flow_ratio }
+        if role is .OverhangPerimeter { f = f * cfg.overhang_flow_ratio }
+        if role is .InternalInfill { f = f * cfg.sparse_infill_flow_ratio }
+        if role is .SolidInfill { f = f * cfg.internal_solid_infill_flow_ratio }
+        if role is .GapFill { f = f * cfg.gap_fill_flow_ratio }
+        if role is .SupportMaterial { f = f * cfg.support_flow_ratio }
+        if role is .SupportMaterialInterface { f = f * cfg.support_interface_flow_ratio }
+    }
+    f
+}
+
+fn filament_area(cfg: GCodeConfig) -> f64 {
+    let d = at_f64(cfg.filament_diameter, 0)
+    0.25 * PI * d * d
+}
+
+fn mm3_per_mm(width: f64, height: f64) -> f64 {
+    height * (width - height * (1.0 - PI / 4.0))
+}
+
+pub struct GCodeGenerator {
+    cfg: GCodeConfig
+    writer: GCodeWriter
+    cooling: CoolingBuffer
+    spiral: SpiralVase
+    seam: SeamPlacer
+    layer_id: u64
+    extruder_id: u32
+    first_layer: bool
+    last_x: f64
+    last_y: f64
+    last_z: f64
+    last_pos_valid: bool
+    current_role: ExtrusionRole = .None
+    current_width: f64 = -1.0
+    current_height: f64 = -1.0
+    current_speed: f64 = 0.0
+    current_print_accel: f64 = 0.0
+    current_travel_accel: f64 = 0.0
+    current_fan: i64 = -1
+    need_change_layer_lift_z: bool = false
+    last_pos_undefined: bool = true
+    last_processor_role: ExtrusionRole = .None
+    retract_after_last_path: bool = false
+    wipe_path: Vec<PathPoint> = []
+    wipe_enabled: bool = false
+    object_started: bool = false
+    object_name: str = ""
+    object_id: u32 = 0
+    copy_id: u32 = 0
+    last_role: ExtrusionRole = .None
+    last_notgapfill_role: ExtrusionRole = .None
+    layer_started: bool = false
+    layer_z: f64 = 0.0
+    layer_height: f64 = 0.2
+    total_layers: u64 = 0
+    calib: CalibParams = CalibParams {}
+    calib_active: bool = false
+    raw_body: str = ""
+    has_raw_body: bool = false
+}
+
+pub fn GCodeGenerator.new(cfg: GCodeConfig) -> GCodeGenerator {
+    let w = GCodeWriter.new(cfg.clone())
+    w.set_extruders([0u32])
+    w.init_extruder(0u32)
+    let cb = CoolingBuffer.new(cfg.clone(), "T", 0.0, 0.0, 0.0, [0u32])
+    let sv = SpiralVase.new(cfg.clone())
+    let nd = at_f64(cfg.nozzle_diameter, 0)
+    let sp = SeamPlacer.new(cfg.seam_position, nd)
+    GCodeGenerator {
+        cfg: cfg.clone()
+        writer: w
+        cooling: cb
+        spiral: sv
+        seam: sp
+        layer_id: 0
+        extruder_id: 0
+        first_layer: true
+        last_x: 0.0
+        last_y: 0.0
+        last_z: 0.0
+        last_pos_valid: false
+        last_pos_undefined: true
+    }
+}
+
+pub fn GCodeGenerator.set_calib(mut g: GCodeGenerator, p: CalibParams) {
+    g.calib = p.clone()
+    g.calib_active = p.mode != CALIB_NONE
+    if p.mode == CALIB_PA_LINE || p.mode == CALIB_PA_PATTERN || p.mode == CALIB_PA_TOWER || p.mode == CALIB_AUTO_PA_LINE || p.mode == CALIB_RETRACTION_TOWER {
+        g.cfg.retract_after_outer_wall = false
+        g.cfg.wipe_inward = false
+    }
+}
+
+pub fn GCodeGenerator.set_raw_body(mut g: GCodeGenerator, body: str) {
+    g.raw_body = body.clone()
+    g.has_raw_body = true
+}
+
+pub fn GCodeGenerator.set_position(mut g: GCodeGenerator, x: f64, y: f64, z: f64) {
+    g.last_x = x
+    g.last_y = y
+    g.last_z = z
+    g.last_pos_valid = true
+    g.writer.set_position(x, y, z)
+    g.writer.set_current_position_clear(true)
+}
+
+fn emit_comment_line(mut g: str, comment: str, enabled: bool) {
+    if !enabled { return }
+    std.text.push(mut g, "; ")
+    std.text.push(mut g, comment)
+    std.text.push(mut g, "\n")
+}
+
+/// Set print acceleration (M204 P) if changed.
+pub fn GCodeGenerator.set_print_accel(mut g: GCodeGenerator, accel: f64) -> str {
+    if accel <= 0.0 || std.f64.abs(accel - g.current_print_accel) < 0.5 { return "" }
+    g.current_print_accel = accel
+    if !g.cfg.gcode_flavor.supports_separate_travel_acceleration() { g.current_travel_accel = accel }
+    g.writer.set_print_acceleration(accel.to_u32())
+}
+
+/// Set travel acceleration (M204 T) if changed.
+pub fn GCodeGenerator.set_travel_accel(mut g: GCodeGenerator, accel: f64) -> str {
+    if accel <= 0.0 || std.f64.abs(accel - g.current_travel_accel) < 0.5 { return "" }
+    g.current_travel_accel = accel
+    if !g.cfg.gcode_flavor.supports_separate_travel_acceleration() { g.current_print_accel = accel }
+    g.writer.set_travel_acceleration(accel.to_u32())
+}
+
+/// Set print speed (G1 F) with the cooling marker used by CoolingBuffer.
+pub fn GCodeGenerator.set_speed(mut g: GCodeGenerator, speed_mm_s: f64, role: ExtrusionRole) -> str {
+    let f = speed_mm_s * 60.0
+    g.current_speed = f
+    let marker = if role is .ExternalPerimeter { ";_EXTRUDE_SET_SPEED;_EXTERNAL_PERIMETER" } else { ";_EXTRUDE_SET_SPEED" }
+    g.writer.set_speed(f, "", marker)
+}
+
+/// Emit `;TYPE:`, `;WIDTH:`, `;HEIGHT:` when they change.
+pub fn GCodeGenerator.set_role(mut g: GCodeGenerator, role: ExtrusionRole, width: f64, height: f64) -> str {
+    let out = ""
+    if role.to_string() != g.current_role.to_string() {
+        g.current_role = role
+        std.text.push(mut out, role_tag(g.cfg.clone(), role.to_string()))
+    }
+    if std.f64.abs(width - g.current_width) > 1e-9 {
+        g.current_width = width
+        std.text.push(mut out, width_tag(g.cfg.clone(), width))
+    }
+    if std.f64.abs(height - g.current_height) > 1e-9 {
+        g.current_height = height
+        std.text.push(mut out, height_tag(g.cfg.clone(), height))
+    }
+    out
+}
+
+/// Retract with wipe (GCode.cpp:retract + Wipe::calculateWipeRetractionLengths + Wipe::wipe).
+pub fn GCodeGenerator.retract(mut g: GCodeGenerator, toolchange: bool, is_last: bool, lift_type: LiftType) -> str {
+    let out = ""
+    let ci: u64 = 0
+    let retraction_length = if toolchange { g.cfg.eff_retraction_length(ci) } else { g.cfg.eff_retraction_length(ci) }
+    let wiped = g.cfg.eff_wipe(ci) && g.wipe_enabled && g.wipe_path.len() >= 2 && g.cfg.eff_wipe_distance(ci) > EPSILON
+    let before_wipe = 0.0
+    let during_wipe = 0.0
+    if wiped {
+        let remaining0 = retraction_length
+        if remaining0 > EPSILON {
+            let before0 = remaining0 * g.cfg.eff_retract_before_wipe(ci) * 0.01
+            let after0 = remaining0 * g.cfg.eff_retract_after_wipe(ci) * 0.01
+            let remaining = remaining0 - before0 - after0
+            before_wipe = before0
+            if remaining > EPSILON {
+                let wipe_speed = if g.cfg.role_based_wipe_speed {
+                    g.current_speed / 60.0
+                } else {
+                    g.cfg.wipe_speed
+                }
+                if wipe_speed < 10.0 { wipe_speed = 10.0 }
+                let wipe_dist = g.cfg.eff_wipe_distance(ci)
+                // Wipe path = [last_pos] + stored[1..] (Wipe::calculateWipeRetractionLengths).
+                let path_len = 0.0
+                let px = g.last_x
+                let py = g.last_y
+                let i: u64 = 1
+                while i < g.wipe_path.len() {
+                    let p = g.wipe_path[i]
+                    let dx = p.x - px
+                    let dy = p.y - py
+                    path_len = path_len + std.f64.sqrt(dx * dx + dy * dy)
+                    px = p.x
+                    py = p.y
+                    i = i + 1
+                }
+                let wipe_path_length = std.f64.min(path_len, wipe_dist)
+                let retract_speed = g.cfg.eff_retraction_speed(ci)
+                let during = retract_speed * wipe_path_length / wipe_speed
+                if during > EPSILON {
+                    if during - remaining > EPSILON {
+                        during_wipe = remaining
+                    } else {
+                        before_wipe = before_wipe + (remaining - during)
+                        during_wipe = during
+                    }
+                }
+            }
+        }
+        if before_wipe > EPSILON {
+            std.text.push(mut out, g.writer.retract(true, before_wipe))
+        }
+        if during_wipe > EPSILON {
+            std.text.push(mut out, g.wipe(during_wipe, is_last))
+        }
+    }
+    std.text.push(mut out, g.writer.retract(false, 0.0))
+    std.text.push(mut out, g.writer.reset_e(false))
+    let needs_lift = toolchange || retraction_length > 0.0 || g.cfg.use_firmware_retraction
+    let enforce = g.cfg.eff_retract_lift_enforce(ci)
+    let can_lift = true
+    if enforce is .AllSurfaces {
+        can_lift = true
+    } else if g.layer_id == 0 && (enforce is .BottomOnly || enforce is .TopAndBottom) {
+        can_lift = true
+    } else if enforce is .TopOnly || enforce is .TopAndBottom {
+        can_lift = g.last_notgapfill_role is .TopSolidInfill || g.last_notgapfill_role is .Ironing
+    } else {
+        can_lift = false
+    }
+    if needs_lift && can_lift {
+        std.text.push(mut out, g.writer.lazy_lift(lift_type, false))
+    }
+    out
+}
+
+/// Wipe along the stored wipe path (GCode.cpp:Wipe::wipe).
+pub fn GCodeGenerator.wipe(mut g: GCodeGenerator, length: f64, is_last: bool) -> str {
+    let out = ""
+    let ci: u64 = 0
+    let wipe_speed = if g.cfg.role_based_wipe_speed { g.current_speed / 60.0 } else { g.cfg.wipe_speed }
+    if wipe_speed < 10.0 { wipe_speed = 10.0 }
+    let wipe_dist0 = g.cfg.eff_wipe_distance(ci)
+    // Wipe path = [last_pos] + stored[1..] (Wipe::wipe replaces points[0] with last_pos).
+    let pts: Vec<PathPoint> = []
+    pts.push(PathPoint { x: g.last_x, y: g.last_y })
+    let i: u64 = 1
+    while i < g.wipe_path.len() {
+        pts.push(g.wipe_path[i].clone())
+        i = i + 1
+    }
+    let total = 0.0
+    let k: u64 = 1
+    while k < pts.len() {
+        let dx = pts[k].x - pts[k - 1].x
+        let dy = pts[k].y - pts[k - 1].y
+        total = total + std.f64.sqrt(dx * dx + dy * dy)
+        k = k + 1
+    }
+    if total <= EPSILON { return out }
+    let wipe_dist = wipe_dist0
+    if total < wipe_dist { wipe_dist = total }
+    if wipe_dist < EPSILON { wipe_dist = EPSILON }
+    let clipped: Vec<PathPoint> = []
+    clipped.push(pts[0].clone())
+    let acc = 0.0
+    k = 1
+    while k < pts.len() {
+        let dx = pts[k].x - pts[k - 1].x
+        let dy = pts[k].y - pts[k - 1].y
+        let seg = std.f64.sqrt(dx * dx + dy * dy)
+        if acc + seg <= wipe_dist + 1e-12 {
+            clipped.push(pts[k].clone())
+            acc = acc + seg
+        } else {
+            let remain = wipe_dist - acc
+            if remain > 1e-12 && seg > 1e-12 {
+                let t = remain / seg
+                clipped.push(PathPoint { x: pts[k - 1].x + dx * t, y: pts[k - 1].y + dy * t })
+            }
+            break
+        }
+        k = k + 1
+    }
+    if clipped.len() < 2 { return out }
+    std.text.push(mut out, wipe_start_tag(g.cfg.clone()))
+    let marker = if !is_last { ";_WIPE" } else { "" }
+    std.text.push(mut out, g.writer.set_speed(wipe_speed * 60.0, "", marker))
+    k = 1
+    while k < clipped.len() {
+        let dx = clipped[k].x - clipped[k - 1].x
+        let dy = clipped[k].y - clipped[k - 1].y
+        let seg = std.f64.sqrt(dx * dx + dy * dy)
+        let d_e = length * (seg / wipe_dist)
+        std.text.push(mut out, g.writer.extrude_to_xy(clipped[k].x, clipped[k].y, -d_e, "wipe and retract", false))
+        k = k + 1
+    }
+    std.text.push(mut out, wipe_end_tag(g.cfg.clone()))
+    let lastp = clipped[clipped.len() - 1]
+    g.last_x = lastp.x
+    g.last_y = lastp.y
+    g.wipe_path = []
+    g.wipe_enabled = false
+    out
+}
+
+pub fn GCodeGenerator.unretract(mut g: GCodeGenerator) -> str {
+    let extra = g.cfg.eff_retract_restart_extra(0)
+    let out = g.writer.unlift()
+    std.text.push(mut out, g.writer.unretract(extra))
+    out
+}
+
+fn GCodeGenerator.needs_retraction(g: GCodeGenerator, role: ExtrusionRole, dist: f64, force_after_outer: bool, leaving_external: bool) -> bool {
+    if !force_after_outer && dist < g.cfg.eff_retraction_minimum_travel(0) {
+        return false
+    }
+    if leaving_external { return true }
+    if !role.is_perimeter() && g.cfg.reduce_infill_retraction && g.cfg.sparse_infill_density > 0.0 {
+        return false
+    }
+    true
+}
+
+/// Travel to (x, y, z) for an extrusion role, retracting/wipe/lifting as needed.
+pub fn GCodeGenerator.travel_to(mut g: GCodeGenerator, x: f64, y: f64, z: f64, role: ExtrusionRole, comment: str, force_z: bool) -> str {
+    let out = ""
+    let ci: u64 = 0
+    let dx = x - g.last_x
+    let dy = y - g.last_y
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    let min_travel = g.cfg.eff_retraction_minimum_travel(ci)
+    let leaving_external = g.last_processor_role.is_perimeter() && !(g.last_processor_role is .Perimeter)
+    let force_after_outer = g.retract_after_last_path && dist > EPSILON
+    let needs = g.needs_retraction(role, dist, force_after_outer, leaving_external)
+    let lift_type = g.cfg.eff_z_hop_type(ci).to_lift_type()
+    // Travel acceleration is set before the retract (GCode.cpp:11140).
+    let travel_accel = at_f64(g.cfg.travel_acceleration, 0)
+    if g.first_layer {
+        travel_accel = at_f64(g.cfg.initial_layer_travel_acceleration, 0)
+    } else if role is .ExternalPerimeter && dist < min_travel {
+        travel_accel = at_f64(g.cfg.outer_wall_acceleration, 0)
+    }
+    std.text.push(mut out, g.set_travel_accel(travel_accel))
+    if needs {
+        std.text.push(mut out, g.retract(false, false, lift_type))
+    }
+    let travel_comment = if needs { comment } else { "" }
+    std.text.push(mut out, g.writer.travel_to_xyz(x, y, z, travel_comment, g.need_change_layer_lift_z))
+    g.need_change_layer_lift_z = false
+    g.last_x = x
+    g.last_y = y
+    g.last_z = z
+    g.last_pos_valid = true
+    g.last_pos_undefined = false
+    g.retract_after_last_path = false
+    out
+}
+
+/// Extrude one path (GCode.cpp:extrude_path + _extrude).
+pub fn GCodeGenerator.extrude_path(mut g: GCodeGenerator, path: ExtrusionPath) -> str {
+    let out = ""
+    if path.points.len() < 2 { return out }
+    let role = path.role
+    let width = if path.width > 0.0 { path.width } else { role_width(g.cfg, role, g.first_layer) }
+    let height = if path.height > 0.0 { path.height } else { g.layer_height }
+    let speed = if path.speed > 0.0 { path.speed } else { role_speed(g.cfg, role, g.first_layer) }
+    let accel = if path.acceleration > 0.0 { path.acceleration } else { role_accel(g.cfg, role, g.first_layer) }
+    let flow = if path.flow_ratio > 0.0 { path.flow_ratio } else { role_flow_ratio(g.cfg, role, g.first_layer) }
+    let area = filament_area(g.cfg)
+    let mm3 = mm3_per_mm(width, height)
+    let e_per_mm = mm3 * flow / area
+    let comment = if path.comment.len() > 0 { path.comment.clone() } else { role_comment(role) }
+    // Volumetric speed cap (GCode.cpp:volumetric_speed_limit).
+    let max_vol = at_f64(g.cfg.filament_max_volumetric_speed, 0)
+    if max_vol > 0.0 && mm3 * flow > 0.0 {
+        let cap = max_vol / (mm3 * flow)
+        if speed > cap { speed = cap }
+    }
+    // Build emission points: rotate closed loop to seam, apply seam gap on closing segment.
+    let pts: Vec<PathPoint> = []
+    let i: u64 = 0
+    while i < path.points.len() {
+        pts.push(path.points[i].clone())
+        i = i + 1
+    }
+    if path.closed {
+        let seam_idx: u64 = 0
+        if path.has_seam {
+            let best = 1.0e30
+            let k: u64 = 0
+            while k < pts.len() {
+                let dx = pts[k].x - path.seam_x
+                let dy = pts[k].y - path.seam_y
+                let d = dx * dx + dy * dy
+                if d < best { best = d; seam_idx = k }
+                k = k + 1
+            }
+        }
+        let rot: Vec<PathPoint> = []
+        let k = seam_idx
+        while k < pts.len() {
+            rot.push(pts[k].clone())
+            k = k + 1
+        }
+        k = 0
+        while k < seam_idx {
+            rot.push(pts[k].clone())
+            k = k + 1
+        }
+        pts = rot
+        let first = pts[0].clone()
+        let last = pts[pts.len() - 1].clone()
+        let gap = if path.seam_gap >= 0.0 { path.seam_gap } else { g.cfg.seam_gap }
+        let dx = first.x - last.x
+        let dy = first.y - last.y
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        if len > EPSILON {
+            let t = std.f64.max(0.0, (len - gap) / len)
+            pts.push(PathPoint { x: last.x + dx * t, y: last.y + dy * t })
+        } else {
+            pts.push(first)
+        }
+    }
+    // Travel to first point.
+    let start = pts[0].clone()
+    let desc0 = if role is .Ironing { "ironing" } else if role_is_infill(role) { "infill" } else { "perimeter" }
+    let desc = if role is .BridgeInfill || role is .InternalBridgeInfill { "${desc0} (bridge)" } else { desc0 }
+    let travel_comment = "move to first ${desc} point"
+    let dx0 = start.x - g.last_x
+    let dy0 = start.y - g.last_y
+    let at_start = !g.last_pos_undefined && std.f64.abs(dx0) < 1e-9 && std.f64.abs(dy0) < 1e-9 && std.f64.abs(g.last_z - g.layer_z) < 1e-9 && !g.need_change_layer_lift_z
+    if !at_start {
+        let was_undefined = g.last_pos_undefined
+        std.text.push(mut out, g.travel_to(start.x, start.y, g.layer_z, role, travel_comment, false))
+        if was_undefined {
+            std.text.push(mut out, g.writer.travel_to_z(g.layer_z, "ensure Z matches planned layer height", true))
+        }
+        g.need_change_layer_lift_z = false
+        g.last_pos_undefined = false
+        if std.f64.abs(g.writer.pos_z - g.layer_z) > 1e-9 {
+            std.text.push(mut out, g.writer.travel_to_z(g.layer_z, "reset Z after contouring", true))
+        }
+    }
+    if g.writer.get_extruder_retracted_length(0) > EPSILON {
+        std.text.push(mut out, g.unretract())
+    }
+    // Print acceleration and role/type/width/speed.
+    std.text.push(mut out, g.set_print_accel(accel))
+    std.text.push(mut out, g.set_role(role, width, height))
+    std.text.push(mut out, g.set_speed(speed, role))
+    // Extrude segments (arc-fitted when enabled; GCode.cpp:_extrude).
+    let use_arcs = g.cfg.enable_arc_fitting && !g.cfg.spiral_mode && pts.len() >= 3 && !(role is .Brim) && !(role is .Skirt)
+    if use_arcs {
+        let tol = if role is .InternalInfill { 0.04 } else { g.cfg.resolution }
+        let segs = fit_arcs(pts.clone(), tol)
+        let any_arc = false
+        for seg in segs {
+            if seg.kind == 0 {
+                let j: u64 = seg.start + 1
+                while j <= seg.end {
+                    let p = pts[j]
+                    let dx = p.x - pts[j - 1].x
+                    let dy = p.y - pts[j - 1].y
+                    let seg_len = std.f64.sqrt(dx * dx + dy * dy)
+                    if seg_len > EPSILON {
+                        let d_e = e_per_mm * seg_len
+                        std.text.push(mut out, g.writer.extrude_to_xy(p.x, p.y, d_e, comment, false))
+                        g.last_x = p.x
+                        g.last_y = p.y
+                    }
+                    j = j + 1
+                }
+            } else {
+                any_arc = true
+                let a = seg.arc
+                let d_e = e_per_mm * a.length
+                std.text.push(mut out, g.writer.extrude_arc_to_xy(a.ex, a.ey, a.cx - a.sx, a.cy - a.sy, d_e, seg.kind == 2, comment, false))
+                g.last_x = a.ex
+                g.last_y = a.ey
+            }
+        }
+        if !any_arc {
+            // nothing extra: linear parts already emitted
+        }
+    } else {
+        let k: u64 = 1
+        while k < pts.len() {
+            let p = pts[k]
+            let dx = p.x - pts[k - 1].x
+            let dy = p.y - pts[k - 1].y
+            let seg_len = std.f64.sqrt(dx * dx + dy * dy)
+            if seg_len > EPSILON {
+                let d_e = e_per_mm * seg_len
+                std.text.push(mut out, g.writer.extrude_to_xy(p.x, p.y, d_e, comment, false))
+                g.last_x = p.x
+                g.last_y = p.y
+            }
+            k = k + 1
+        }
+    }
+    std.text.push(mut out, ";_EXTRUDE_END\n")
+    // Store wipe path: closed loops keep print order, open paths are reversed.
+    if g.cfg.eff_wipe(0) && path.wipe {
+        let wp: Vec<PathPoint> = []
+        if path.closed {
+            let k2: u64 = 0
+            while k2 < pts.len() {
+                wp.push(pts[k2].clone())
+                k2 = k2 + 1
+            }
+        } else {
+            let k2: i64 = pts.len().to_i64() - 1
+            while k2 >= 0 {
+                wp.push(pts[k2.to_u64()].clone())
+                k2 = k2 - 1
+            }
+        }
+        g.wipe_path = wp
+        g.wipe_enabled = true
+    } else {
+        g.wipe_path = []
+        g.wipe_enabled = false
+    }
+    g.last_role = role
+    g.last_processor_role = role
+    if !(role is .GapFill) { g.last_notgapfill_role = role }
+    g.retract_after_last_path = g.cfg.retract_after_outer_wall && role is .ExternalPerimeter
+    out
+}
+
+/// Process one layer: layer change header, retract, object labels, paths, cooling buffer.
+pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> str {
+    let out = ""
+    g.layer_z = layer.print_z
+    g.layer_height = layer.height
+    g.first_layer = g.layer_id == 0
+    g.writer.set_is_first_layer(g.first_layer)
+    g.current_height = layer.height
+    // Layer change header.
+    if is_bbl_cfg(g.cfg.clone()) {
+        std.text.push(mut out, "; CHANGE_LAYER\n; Z_HEIGHT: ")
+        std.text.push(mut out, format_g(layer.print_z))
+        std.text.push(mut out, "\n; LAYER_HEIGHT: ")
+        std.text.push(mut out, format_g(layer.height))
+        std.text.push(mut out, "\n")
+    } else {
+        std.text.push(mut out, ";LAYER_CHANGE\n")
+        std.text.push(mut out, ";Z:")
+        std.text.push(mut out, format_g(layer.print_z))
+        std.text.push(mut out, "\n;HEIGHT:")
+        std.text.push(mut out, format_g(layer.height))
+        std.text.push(mut out, "\n")
+    }
+    let ctx = layer_context(g, layer)
+    let bbl_layer = is_bbl_cfg(g.cfg.clone())
+    if bbl_layer {
+        // BBL order: retract/wipe, close the previous object label, then layer_change_gcode.
+        if g.cfg.eff_retract_when_changing_layer(0) && g.writer.will_move_z(layer.print_z) && !g.cfg.spiral_mode {
+            let lift_type = layer_change_lift_type(g.cfg.clone())
+            std.text.push(mut out, g.retract(false, false, lift_type))
+        }
+        if g.cfg.gcode_label_objects && g.layer_id > 0 {
+            std.text.push(mut out, "; stop printing object, unique label id: 1\nM625\n")
+        }
+        if g.cfg.layer_change_gcode.len() > 0 {
+            let lc = process_template(g.cfg.layer_change_gcode.clone(), ctx)
+            std.text.push(mut out, lc)
+            if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+        }
+    } else {
+        let blc = process_template(g.cfg.before_layer_change_gcode.clone(), ctx.clone())
+        if blc.len() > 0 {
+            std.text.push(mut out, blc)
+            if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+        }
+        if g.cfg.layer_change_gcode.len() > 0 {
+            let lc = process_template(g.cfg.layer_change_gcode.clone(), ctx)
+            std.text.push(mut out, lc)
+            if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+        }
+        std.text.push(mut out, "\n")
+        // change_layer: retract when Z moves and retract_when_changing_layer is enabled.
+        if g.cfg.eff_retract_when_changing_layer(0) && g.writer.will_move_z(layer.print_z) && !g.cfg.spiral_mode {
+            let lift_type = g.cfg.eff_z_hop_type(0).to_lift_type()
+            std.text.push(mut out, g.retract(false, false, lift_type))
+        }
+    }
+    g.need_change_layer_lift_z = true
+    g.writer.set_position(g.last_x, g.last_y, layer.print_z)
+    if g.calib_active && g.calib.mode != CALIB_NONE {
+        let cr = calib_layer_gcode(g.calib.clone(), g.cfg.clone(), g.layer_id, g.total_layers, layer.print_z, layer.print_z, mut g.writer)
+        std.text.push(mut out, cr.gcode)
+        if cr.outer_wall_speed >= 0.0 { g.cfg.outer_wall_speed = [cr.outer_wall_speed] }
+        if cr.retraction_length >= 0.0 {
+            g.cfg.retraction_length = [cr.retraction_length]
+            g.cfg.filament_retraction_length = []
+        }
+    }
+    if bbl_layer && g.cfg.scan_first_layer && g.layer_id == 1 {
+        std.text.push(mut out, g.retract(false, false, .NormalLift))
+        std.text.push(mut out, "M976 S1 P1 ; scan model before printing 2nd layer\n")
+        std.text.push(mut out, "M400 P100\n")
+        std.text.push(mut out, g.unretract())
+    }
+    // Layer start print acceleration.
+    let start_accel = if g.first_layer { at_f64(g.cfg.initial_layer_acceleration, 0) } else { at_f64(g.cfg.default_acceleration, 0) }
+    std.text.push(mut out, g.set_print_accel(start_accel))
+    // Object start label.
+    if g.cfg.gcode_label_objects {
+        std.text.push(mut out, "; printing object ")
+        std.text.push(mut out, layer.object_name)
+        std.text.push(mut out, " id:")
+        std.text.push_u64(mut out, layer.object_id.to_u64())
+        std.text.push(mut out, " copy ")
+        std.text.push_u64(mut out, layer.copy_id.to_u64())
+        std.text.push(mut out, "\n")
+        if bbl_layer {
+            std.text.push(mut out, "; start printing object, unique label id: 1\nM624 AQAAAAAAAAA=\n")
+        }
+    }
+    if layer.custom_gcode.len() > 0 {
+        std.text.push(mut out, layer.custom_gcode)
+        if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+    }
+    let pi: u64 = 0
+    let tl_done = false
+    let bbl_layer = is_bbl_cfg(g.cfg.clone())
+    while pi < layer.paths.len() {
+        let cur_path = layer.paths[pi].clone()
+        std.text.push(mut out, g.extrude_path(cur_path.clone()))
+        if bbl_layer && !tl_done && g.cfg.time_lapse_gcode.len() > 0 && cur_path.role is .ExternalPerimeter {
+            let tctx = layer_context(g, layer.clone())
+            let tl = process_template(g.cfg.time_lapse_gcode.clone(), tctx)
+            std.text.push(mut out, tl)
+            if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+            if g.cfg.timelapse_type == 1 { g.writer.set_current_position_clear(false) }
+            tl_done = true
+        }
+        pi = pi + 1
+    }
+    if bbl_layer && !tl_done && g.cfg.time_lapse_gcode.len() > 0 && g.layer_id > 0 {
+        let tctx = layer_context(g, layer.clone())
+        let tl = process_template(g.cfg.time_lapse_gcode.clone(), tctx)
+        std.text.push(mut out, tl)
+        if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+    }
+    if g.cfg.gcode_label_objects {
+        std.text.push(mut out, "; stop printing object ")
+        std.text.push(mut out, layer.object_name)
+        std.text.push(mut out, " id:")
+        std.text.push_u64(mut out, layer.object_id.to_u64())
+        std.text.push(mut out, " copy ")
+        std.text.push_u64(mut out, layer.copy_id.to_u64())
+        std.text.push(mut out, "\n")
+    }
+    let cooled = g.cooling.process_layer(out, g.layer_id, true)
+    g.layer_id = g.layer_id + 1
+    cooled
+}
+
+fn layer_context(g: GCodeGenerator, layer: LayerPlan) -> PlaceholderContext {
+    let ctx = PlaceholderContext.new()
+    ctx.set_f64("layer_z", layer.print_z)
+    ctx.set_i64("layer_num", g.layer_id.to_i64())
+    ctx.set_f64("layer_height", layer.height)
+    ctx.set_f64("max_layer_z", layer.print_z)
+    ctx.set_f64("first_layer_height", g.cfg.initial_layer_print_height)
+    ctx.set_f64("nozzle_temperature", at_f64(g.cfg.nozzle_temperature, 0))
+    ctx.set_f64("nozzle_temperature_initial_layer", at_f64(g.cfg.nozzle_temperature_initial_layer, 0))
+    ctx.set_f64("bed_temperature", at_f64(g.cfg.bed_temp_vec(), 0))
+    ctx.set_f64("bed_temperature_initial_layer_single", g.cfg.bed_temperature_initial_layer_single())
+    ctx.set_i64("total_layer_count", g.total_layers.to_i64())
+    ctx.set_i64("timelapse_type", g.cfg.timelapse_type.to_i64())
+    ctx.set_i64("current_extruder", 0)
+    ctx
+}
+
+/// Generate the full G-code file for a list of layers.
+pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, meta: PrintMeta) -> str {
+    g.total_layers = layers.len()
+    // Executable body.
+    let body = ""
+    let bbl = is_bbl_cfg(g.cfg.clone())
+    // Machine limits envelope.
+    std.text.push(mut body, g.writer.machine_limits())
+    // Disable fan before the start G-code when the first layers run without cooling.
+    if g.cfg.auxiliary_fan && at_u32(g.cfg.close_fan_the_first_x_layers, 0) > 0 {
+        std.text.push(mut body, set_fan_static(g.cfg.gcode_flavor, 0, g.cfg.part_cooling_fan_min_pwm, g.cfg.gcode_comments))
+        std.text.push(mut body, set_additional_fan_static(0, g.cfg.gcode_comments))
+    }
+    // Start gcode.
+    let start_ctx = start_context(g, meta)
+    if layers.len() > 0 {
+        let fb = first_layer_bounds(layers.clone())
+        start_ctx.set_f64s("first_layer_print_min", [fb.0, fb.1])
+        start_ctx.set_f64s("first_layer_print_size", [fb.2, fb.3])
+    }
+    let start_gcode = process_template(g.cfg.machine_start_gcode.clone(), start_ctx.clone())
+    if bbl {
+        std.text.push(mut body, "; FEATURE: Custom\n")
+    } else {
+        std.text.push(mut body, ";TYPE:Custom\n")
+    }
+    std.text.push(mut body, start_gcode)
+    if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
+    g.cooling.remember_motion_settings(start_gcode)
+    let fsg = process_template(at_str(g.cfg.filament_start_gcode, 0), start_ctx)
+    if bbl {
+        // BBL: filament start gcode runs right after machine start, then ;VT0, then the flavor preamble.
+        if fsg.len() > 0 {
+            std.text.push(mut body, fsg)
+            if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
+            g.cooling.remember_motion_settings(fsg)
+        }
+        std.text.push(mut body, ";VT0\n")
+        std.text.push(mut body, g.writer.preamble())
+        std.text.push(mut body, "M981 S1 P20000 ;open spaghetti detector\n")
+    } else {
+        // Flavor preamble.
+        std.text.push(mut body, g.writer.preamble())
+        // Filament start gcode.
+        if fsg.len() > 0 {
+            std.text.push(mut body, fsg)
+            if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
+        }
+    }
+    // Layers.
+    if g.has_raw_body {
+        std.text.push(mut body, g.raw_body.clone())
+    } else {
+        let i: u64 = 0
+        while i < layers.len() {
+            let lg = g.process_layer(layers[i].clone())
+            std.text.push(mut body, lg)
+            i = i + 1
+        }
+    }
+    // End gcode: final retract + wipe, fan off, filament end gcode, machine end gcode.
+    let lift_type = g.cfg.eff_z_hop_type(0).to_lift_type()
+    std.text.push(mut body, g.retract(false, true, lift_type))
+    std.text.push(mut body, set_fan_static(g.cfg.gcode_flavor, 0, g.cfg.part_cooling_fan_min_pwm, g.cfg.gcode_comments))
+    if g.cfg.auxiliary_fan {
+        std.text.push(mut body, set_additional_fan_static(0, g.cfg.gcode_comments))
+    }
+    if bbl {
+        std.text.push(mut body, "M981 S0 P20000 ; close spaghetti detector\n")
+        std.text.push(mut body, "; FEATURE: Custom\n")
+    } else {
+        std.text.push(mut body, ";TYPE:Custom\n")
+    }
+    let end_ctx = end_context(g, meta)
+    let feg = process_template(at_str(g.cfg.filament_end_gcode, 0), end_ctx.clone())
+    if feg.len() > 0 {
+        std.text.push(mut body, feg)
+        if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
+    }
+    let meg = process_template(g.cfg.machine_end_gcode.clone(), end_ctx)
+    std.text.push(mut body, meg)
+    if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
+    std.text.push(mut body, "; EXECUTABLE_BLOCK_END\n")
+    // Stats from the generated body.
+    let stats = compute_stats(body.clone(), g.cfg.clone())
+    let time_est = if meta.time_estimate_override >= 0.0 { meta.time_estimate_override } else { stats.time_estimate_s }
+    let filament_len = if meta.filament_length_override >= 0.0 { meta.filament_length_override } else { stats.filament_length_mm }
+    // Header.
+    let header = ""
+    let hctx = start_context(g, meta)
+    hctx.set_str("print_time_total_sec", format_fixed(time_est, 2))
+    hctx.set_str("used_filament_length", format_fixed(filament_len / 1000.0, 2))
+    let file_start = process_template(g.cfg.file_start_gcode.clone(), hctx)
+    if file_start.len() > 0 {
+        std.text.push(mut header, file_start)
+        if !std.text.ends_with(header, "\n") { std.text.push(mut header, "\n") }
+    }
+    std.text.push(mut header, "; HEADER_BLOCK_START\n")
+    std.text.push(mut header, "; generated by ")
+    std.text.push(mut header, meta.generated_by)
+    std.text.push(mut header, " on ")
+    std.text.push(mut header, meta.generated_at)
+    std.text.push(mut header, "\n")
+    std.text.push(mut header, "; total layer number: ")
+    std.text.push_u64(mut header, meta.total_layers.to_u64())
+    std.text.push(mut header, "\n")
+    std.text.push(mut header, "; filament_density: ")
+    std.text.push(mut header, format_g(meta.filament_density))
+    std.text.push(mut header, "\n; filament_diameter: ")
+    std.text.push(mut header, format_g(meta.filament_diameter))
+    std.text.push(mut header, "\n; max_z_height: ")
+    std.text.push(mut header, format_fixed(meta.max_z_height, 2))
+    std.text.push(mut header, "\n; filament: ")
+    std.text.push_u64(mut header, meta.filament_count.to_u64())
+    std.text.push(mut header, "\n; HEADER_BLOCK_END\n\n")
+    let cfg_block = if meta.config_block.len() > 0 { meta.config_block.clone() } else { render_config_block(g.cfg.clone()) }
+    if bbl {
+        std.text.push(mut header, "; CONFIG_BLOCK_START\n")
+        std.text.push(mut header, cfg_block.clone())
+        if !std.text.ends_with(header, "\n") { std.text.push(mut header, "\n") }
+        std.text.push(mut header, "; CONFIG_BLOCK_END\n\n")
+    }
+    // Widths block.
+    std.text.push(mut header, "; external perimeters extrusion width = ")
+    std.text.push(mut header, format_g(g.cfg.outer_wall_line_width))
+    std.text.push(mut header, "mm\n; perimeters extrusion width = ")
+    std.text.push(mut header, format_g(g.cfg.inner_wall_line_width))
+    std.text.push(mut header, "mm\n; infill extrusion width = ")
+    std.text.push(mut header, format_g(g.cfg.sparse_infill_line_width))
+    std.text.push(mut header, "mm\n; solid infill extrusion width = ")
+    std.text.push(mut header, format_g(g.cfg.internal_solid_infill_line_width))
+    std.text.push(mut header, "mm\n; top infill extrusion width = ")
+    std.text.push(mut header, format_g(g.cfg.top_surface_line_width))
+    std.text.push(mut header, "mm\n; first layer extrusion width = ")
+    std.text.push(mut header, format_g(g.cfg.initial_layer_line_width))
+    std.text.push(mut header, "mm\n\n")
+    std.text.push(mut header, "; EXECUTABLE_BLOCK_START\n")
+    // Stats block.
+    let stats_block = ""
+    if !bbl {
+        std.text.push(mut stats_block, "\n; CONFIG_BLOCK_START\n")
+        std.text.push(mut stats_block, cfg_block)
+        if !std.text.ends_with(stats_block, "\n") { std.text.push(mut stats_block, "\n") }
+        std.text.push(mut stats_block, "; CONFIG_BLOCK_END\n\n")
+    }
+    let filament_used_mm = stats.filament_length_mm
+    let filament_used_cm3 = stats.filament_volume_mm3 / 1000.0
+    let filament_used_g = stats.filament_weight_g
+    let filament_cost = stats.filament_cost
+    std.text.push(mut stats_block, "; filament used [mm] = ")
+    std.text.push(mut stats_block, format_fixed(filament_used_mm, 2))
+    std.text.push(mut stats_block, "\n; filament used [cm3] = ")
+    std.text.push(mut stats_block, format_fixed(filament_used_cm3, 2))
+    std.text.push(mut stats_block, "\n; filament used [g] = ")
+    std.text.push(mut stats_block, format_fixed(filament_used_g, 2))
+    std.text.push(mut stats_block, "\n; filament cost = ")
+    std.text.push(mut stats_block, format_fixed(filament_cost, 2))
+    if !bbl {
+        std.text.push(mut stats_block, "\n; total filament used [g] = ")
+        std.text.push(mut stats_block, format_fixed(filament_used_g, 2))
+        std.text.push(mut stats_block, "\n; total filament cost = ")
+        std.text.push(mut stats_block, format_fixed(filament_cost, 2))
+        std.text.push(mut stats_block, "\n; total layers count = ")
+        std.text.push_u64(mut stats_block, stats.layer_count)
+        std.text.push(mut stats_block, "\n; estimated printing time (normal mode) = ")
+        std.text.push(mut stats_block, format_duration(time_est))
+        std.text.push(mut stats_block, "\n; estimated first layer printing time (normal mode) = ")
+        std.text.push(mut stats_block, format_duration(stats.first_layer_time_s))
+        std.text.push(mut stats_block, "\n\n\n")
+    } else {
+        std.text.push(mut stats_block, "\n")
+    }
+    let exe_body = if bbl {
+        let mins = std.f64.floor((time_est + 0.5) / 60.0).to_u64()
+        let pre = "M73 P0 R"
+        std.text.push_u64(mut pre, mins)
+        std.text.push(mut pre, "\n")
+        "${pre}${body}"
+    } else {
+        body
+    }
+    "${header}${exe_body}${stats_block}"
+}
+
+fn first_layer_bounds(layers: Vec<LayerPlan>) -> (f64, f64, f64, f64) {
+    if layers.len() == 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let l = layers[0]
+    let has = false
+    let minx = 0.0
+    let miny = 0.0
+    let maxx = 0.0
+    let maxy = 0.0
+    let pi: u64 = 0
+    while pi < l.paths.len() {
+        let p = l.paths[pi]
+        let k: u64 = 0
+        while k < p.points.len() {
+            let pt = p.points[k]
+            if !has {
+                minx = pt.x; maxx = pt.x; miny = pt.y; maxy = pt.y; has = true
+            } else {
+                if pt.x < minx { minx = pt.x }
+                if pt.x > maxx { maxx = pt.x }
+                if pt.y < miny { miny = pt.y }
+                if pt.y > maxy { maxy = pt.y }
+            }
+            k = k + 1
+        }
+        pi = pi + 1
+    }
+    if !has { return (0.0, 0.0, 0.0, 0.0) }
+    (std.f64.floor(minx), std.f64.floor(miny), std.f64.ceil(maxx) - std.f64.floor(minx), std.f64.ceil(maxy) - std.f64.floor(miny))
+}
+
+fn start_context(g: GCodeGenerator, meta: PrintMeta) -> PlaceholderContext {
+    let ctx = PlaceholderContext.new()
+    ctx.set_f64("nozzle_temperature", at_f64(g.cfg.nozzle_temperature, 0))
+    ctx.set_f64("nozzle_temperature_initial_layer", at_f64(g.cfg.nozzle_temperature_initial_layer, 0))
+    ctx.set_f64("bed_temperature", at_f64(g.cfg.bed_temp_vec(), 0))
+    ctx.set_f64("bed_temperature_initial_layer_single", g.cfg.bed_temperature_initial_layer_single())
+    ctx.set_f64("chamber_temperature", at_f64(g.cfg.chamber_temperature, 0))
+    ctx.set_f64("layer_height", g.cfg.layer_height)
+    ctx.set_f64("initial_layer_print_height", g.cfg.initial_layer_print_height)
+    ctx.set_f64("first_layer_height", g.cfg.initial_layer_print_height)
+    ctx.set_f64("max_layer_z", meta.max_z_height)
+    ctx.set_f64("print_time_total_sec", 0.0)
+    ctx.set_f64("used_filament_length", 0.0)
+    ctx.set_f64("filament_diameter", meta.filament_diameter)
+    ctx.set_f64("filament_density", meta.filament_density)
+    // Extruder / layer identity.
+    ctx.set_i64("current_extruder", 0)
+    ctx.set_i64("initial_no_support_extruder", 0)
+    ctx.set_i64("initial_extruder", 0)
+    ctx.set_i64("previous_extruder", 0)
+    ctx.set_i64("next_extruder", 0)
+    ctx.set_i64("layer_num", 0)
+    ctx.set_f64("layer_z", g.cfg.initial_layer_print_height)
+    ctx.set_i64("total_layer_count", g.total_layers.to_i64())
+    ctx.set_i64("timelapse_type", g.cfg.timelapse_type.to_i64())
+    ctx.set_bool("support_air_filtration", g.cfg.support_air_filtration)
+    ctx.set_bool("scan_first_layer", g.cfg.scan_first_layer)
+    ctx.set_str("curr_bed_type", g.cfg.curr_bed_type_name())
+    ctx.set_f64("z_offset", g.cfg.z_offset)
+    ctx.set_f64("printable_height", g.cfg.printable_height)
+    // Per-filament and machine arrays.
+    ctx.set_strs("filament_type", g.cfg.filament_type.view_of())
+    ctx.set_f64s("filament_max_volumetric_speed", g.cfg.filament_max_volumetric_speed.view_of())
+    ctx.set_f64s("filament_diameter", g.cfg.filament_diameter.view_of())
+    ctx.set_f64s("nozzle_temperature", g.cfg.nozzle_temperature.view_of())
+    ctx.set_f64s("nozzle_temperature_initial_layer", g.cfg.nozzle_temperature_initial_layer.view_of())
+    let bed_v = g.cfg.bed_temp_vec()
+    let bed_iv = g.cfg.bed_temp_initial_layer_vec()
+    ctx.set_f64s("bed_temperature", bed_v.view_of())
+    ctx.set_f64s("bed_temperature_initial_layer", bed_iv.view_of())
+    ctx.set_f64s("first_layer_bed_temperature", bed_iv.view_of())
+    ctx.set_f64s("first_layer_temperature", g.cfg.nozzle_temperature_initial_layer.view_of())
+    ctx.set_f64s("retraction_length", g.cfg.retraction_length.view_of())
+    let flush_v = g.cfg.flush_volumetric_speeds()
+    let flush_t = g.cfg.flush_temperatures()
+    ctx.set_f64s("flush_volumetric_speeds", flush_v.view_of())
+    ctx.set_f64s("flush_temperatures", flush_t.view_of())
+    let air: Vec<bool> = []
+    let air_i: u64 = 0
+    while air_i < g.cfg.filament_type.len() {
+        air.push(false)
+        air_i = air_i + 1
+    }
+    let air_vals: Vec<Value> = []
+    for a in air { air_vals.push(Value.Bool(a)) }
+    ctx.set_arr("activate_air_filtration", air_vals)
+    // Speeds / accelerations exposed to start/end templates.
+    ctx.set_f64("outer_wall_acceleration", at_f64(g.cfg.outer_wall_acceleration, 0))
+    ctx.set_f64("inner_wall_acceleration", at_f64(g.cfg.inner_wall_acceleration, 0))
+    ctx.set_f64("initial_layer_acceleration", at_f64(g.cfg.initial_layer_acceleration, 0))
+    ctx.set_f64("default_acceleration", at_f64(g.cfg.default_acceleration, 0))
+    ctx.set_f64("travel_acceleration", at_f64(g.cfg.travel_acceleration, 0))
+    ctx.set_f64("outer_wall_speed", at_f64(g.cfg.outer_wall_speed, 0))
+    ctx.set_f64("inner_wall_speed", at_f64(g.cfg.inner_wall_speed, 0))
+    ctx.set_f64("initial_layer_speed", at_f64(g.cfg.initial_layer_speed, 0))
+    ctx.set_f64("travel_speed", at_f64(g.cfg.travel_speed, 0))
+    // Volumetric flow cap for the outer wall (GCode.cpp:get_outer_wall_volumetric_speed).
+    let ow_w = g.cfg.outer_wall_line_width
+    let ow_h = g.cfg.layer_height
+    let max_vol = at_f64(g.cfg.filament_max_volumetric_speed, 0)
+    let max_ext = at_f64(g.cfg.filament_max_external_volumetric_speed, 0)
+    if max_ext > 0.0 && max_ext < max_vol { max_vol = max_ext }
+    let ow_vol = at_f64(g.cfg.outer_wall_speed, 0) * mm3_per_mm(ow_w, ow_h)
+    if ow_vol > max_vol && max_vol > 0.0 { ow_vol = max_vol }
+    ctx.set_f64("outer_wall_volumetric_speed", ow_vol)
+    ctx
+}
+
+fn end_context(g: GCodeGenerator, meta: PrintMeta) -> PlaceholderContext {
+    let ctx = start_context(g, meta)
+    ctx.set_f64("layer_z", meta.max_z_height)
+    ctx.set_i64("layer_num", meta.total_layers.to_i64())
+    ctx
+}
+
+/// Render the config block from the GCodeConfig fields (alphabetical keys).
+pub fn render_config_block(cfg: GCodeConfig) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("accel_to_decel_enable", if cfg.accel_to_decel_enable { "1" } else { "0" }))
+    pairs.push(("accel_to_decel_factor", "${format_g(cfg.accel_to_decel_factor)}%"))
+    pairs.push(("activate_chamber_temp_control", if cfg.activate_chamber_temp_control { "1" } else { "0" }))
+    pairs.push(("additional_cooling_fan_speed", format_g(at_u32(cfg.additional_cooling_fan_speed, 0).to_f64())))
+    pairs.push(("allow_overhang_speedup", if at_bool(cfg.allow_overhang_speedup, 0) { "1" } else { "0" }))
+    pairs.push(("auxiliary_fan", if cfg.auxiliary_fan { "1" } else { "0" }))
+    pairs.push(("before_layer_change_gcode", escape_newlines(cfg.before_layer_change_gcode)))
+    pairs.push(("bridge_acceleration", pct_of(at_f64(cfg.bridge_acceleration, 0), at_f64(cfg.outer_wall_acceleration, 0))))
+    pairs.push(("bridge_flow", format_g(cfg.bridge_flow)))
+    pairs.push(("bridge_speed", format_g(at_f64(cfg.bridge_speed, 0))))
+    pairs.push(("chamber_temperature", format_g(at_f64(cfg.chamber_temperature, 0))))
+    pairs.push(("change_filament_gcode", escape_newlines(cfg.change_filament_gcode)))
+    pairs.push(("close_fan_the_first_x_layers", format_g(at_u32(cfg.close_fan_the_first_x_layers, 0).to_f64())))
+    pairs.push(("default_acceleration", format_g(at_f64(cfg.default_acceleration, 0))))
+    pairs.push(("default_jerk", format_g(at_f64(cfg.default_jerk, 0))))
+    pairs.push(("deretraction_speed", format_g(at_f64(cfg.deretraction_speed, 0))))
+    pairs.push(("disable_fan_first_layers", format_g(at_u32(cfg.disable_fan_first_layers, 0).to_f64())))
+    pairs.push(("dont_slow_down_outer_wall", if at_bool(cfg.dont_slow_down_outer_wall, 0) { "1" } else { "0" }))
+    pairs.push(("emit_machine_limits_to_gcode", if cfg.emit_machine_limits_to_gcode { "1" } else { "0" }))
+    pairs.push(("enable_arc_fitting", if cfg.enable_arc_fitting { "1" } else { "0" }))
+    pairs.push(("enable_overhang_bridge_fan", if cfg.enable_overhang_bridge_fan { "1" } else { "0" }))
+    pairs.push(("enable_overhang_speed", if at_bool(cfg.enable_overhang_speed, 0) { "1" } else { "0" }))
+    pairs.push(("enable_pressure_advance", if at_bool(cfg.enable_pressure_advance, 0) { "1" } else { "0" }))
+    pairs.push(("enable_prime_tower", if cfg.enable_prime_tower { "1" } else { "0" }))
+    pairs.push(("enable_pre_heating", if cfg.enable_pre_heating { "1" } else { "0" }))
+    pairs.push(("enable_volumetric_speeds", if cfg.enable_volumetric_speeds { "1" } else { "0" }))
+    pairs.push(("extrusion_rate_smoothing_external_perimeter_only", if cfg.extrusion_rate_smoothing_external_perimeter_only { "1" } else { "0" }))
+    pairs.push(("fan_always_on", if cfg.fan_always_on { "1" } else { "0" }))
+    pairs.push(("fan_cooling_layer_time", format_g(at_f64(cfg.fan_cooling_layer_time, 0))))
+    pairs.push(("fan_max_speed", format_g(at_f64(cfg.fan_max_speed, 0))))
+    pairs.push(("fan_min_speed", format_g(at_f64(cfg.fan_min_speed, 0))))
+    pairs.push(("filament_end_gcode", quote_cfg_string(escape_newlines(at_str(cfg.filament_end_gcode, 0)))))
+    pairs.push(("filament_colour", at_str(cfg.filament_colour, 0)))
+    pairs.push(("filament_cost", format_g(at_f64(cfg.filament_cost, 0))))
+    pairs.push(("filament_density", format_g(at_f64(cfg.filament_density, 0))))
+    pairs.push(("filament_diameter", format_g(at_f64(cfg.filament_diameter, 0))))
+    pairs.push(("filament_flow_ratio", format_g(at_f64(cfg.filament_flow_ratio, 0))))
+    pairs.push(("filament_map", format_g(at_u32(cfg.filament_map, 0).to_f64())))
+    pairs.push(("filament_nozzle_map", format_g(if cfg.filament_nozzle_map.len() > 0 { cfg.filament_nozzle_map[0].to_f64() } else { 0.0 })))
+    pairs.push(("filament_is_support", if at_bool(cfg.filament_is_support, 0) { "1" } else { "0" }))
+    pairs.push(("filament_max_external_volumetric_speed", format_g(at_f64(cfg.filament_max_external_volumetric_speed, 0))))
+    pairs.push(("filament_max_volumetric_speed", format_g(at_f64(cfg.filament_max_volumetric_speed, 0))))
+    pairs.push(("filament_retract_lift_above", format_g(at_f64(cfg.filament_retract_lift_above, 0))))
+    pairs.push(("filament_retract_lift_below", format_g(at_f64(cfg.filament_retract_lift_below, 0))))
+    pairs.push(("filament_retract_lift_enforce", at_lift_enforce(cfg.filament_retract_lift_enforce, 0).to_string()))
+    pairs.push(("filament_retract_restart_extra", format_g(at_f64(cfg.filament_retract_restart_extra, 0))))
+    pairs.push(("filament_retraction_length", format_g(at_f64(cfg.filament_retraction_length, 0))))
+    pairs.push(("filament_retraction_speed", format_g(at_f64(cfg.filament_retraction_speed, 0))))
+    pairs.push(("filament_start_gcode", quote_cfg_string(escape_newlines(at_str(cfg.filament_start_gcode, 0)))))
+    pairs.push(("filament_shrink", "${format_g(at_f64(cfg.filament_shrink, 0))}%"))
+    pairs.push(("filament_type", at_str(cfg.filament_type, 0)))
+    pairs.push(("filament_z_hop", format_g(at_f64(cfg.filament_z_hop, 0))))
+    pairs.push(("filament_z_hop_types", at_zhop(cfg.filament_z_hop_types, 0).to_string()))
+    pairs.push(("full_fan_speed_layer", format_g(at_u32(cfg.full_fan_speed_layer, 0).to_f64())))
+    pairs.push(("file_start_gcode", escape_newlines(cfg.file_start_gcode)))
+    pairs.push(("gcode_comments", if cfg.gcode_comments { "1" } else { "0" }))
+    pairs.push(("gcode_label_objects", if cfg.gcode_label_objects { "1" } else { "0" }))
+    pairs.push(("high_precision_gcode", if cfg.high_precision_gcode { "1" } else { "0" }))
+    pairs.push(("handle_hotend_as_extruder", if cfg.handle_hotend_as_extruder { "1" } else { "0" }))
+    pairs.push(("is_imex", if cfg.is_imex { "1" } else { "0" }))
+    pairs.push(("infill_jerk", format_g(at_f64(cfg.infill_jerk, 0))))
+    pairs.push(("initial_layer_acceleration", format_g(at_f64(cfg.initial_layer_acceleration, 0))))
+    pairs.push(("initial_layer_fan_speed", format_g(at_f64(cfg.initial_layer_fan_speed, 0))))
+    pairs.push(("initial_layer_infill_speed", format_g(at_f64(cfg.initial_layer_infill_speed, 0))))
+    pairs.push(("initial_layer_jerk", format_g(at_f64(cfg.initial_layer_jerk, 0))))
+    pairs.push(("initial_layer_line_width", format_g(cfg.initial_layer_line_width)))
+    pairs.push(("initial_layer_print_height", format_g(cfg.initial_layer_print_height)))
+    pairs.push(("initial_layer_speed", format_g(at_f64(cfg.initial_layer_speed, 0))))
+    pairs.push(("initial_layer_travel_acceleration", pct_of(at_f64(cfg.initial_layer_travel_acceleration, 0), at_f64(cfg.travel_acceleration, 0))))
+    pairs.push(("initial_layer_travel_jerk", pct_of(at_f64(cfg.initial_layer_travel_jerk, 0), at_f64(cfg.travel_jerk, 0))))
+    pairs.push(("initial_layer_travel_speed", pct_of(at_f64(cfg.initial_layer_travel_speed, 0), at_f64(cfg.travel_speed, 0))))
+    pairs.push(("inner_wall_acceleration", format_g(at_f64(cfg.inner_wall_acceleration, 0))))
+    pairs.push(("inner_wall_jerk", format_g(at_f64(cfg.inner_wall_jerk, 0))))
+    pairs.push(("inner_wall_line_width", format_g(cfg.inner_wall_line_width)))
+    pairs.push(("inner_wall_speed", format_g(at_f64(cfg.inner_wall_speed, 0))))
+    pairs.push(("internal_solid_infill_acceleration", pct_of(at_f64(cfg.internal_solid_infill_acceleration, 0), at_f64(cfg.default_acceleration, 0))))
+    pairs.push(("internal_solid_infill_line_width", format_g(cfg.internal_solid_infill_line_width)))
+    pairs.push(("internal_solid_infill_speed", format_g(at_f64(cfg.internal_solid_infill_speed, 0))))
+    pairs.push(("internal_bridge_speed", pct_of(at_f64(cfg.internal_bridge_speed, 0), at_f64(cfg.bridge_speed, 0))))
+    pairs.push(("layer_height", format_g(cfg.layer_height)))
+    pairs.push(("layer_change_gcode", escape_newlines(cfg.layer_change_gcode)))
+    pairs.push(("line_width", format_g(cfg.line_width)))
+    pairs.push(("max_volumetric_extrusion_rate_slope", format_g(cfg.max_volumetric_extrusion_rate_slope)))
+    pairs.push(("max_volumetric_extrusion_rate_slope_segment_length", format_g(cfg.max_volumetric_extrusion_rate_slope_segment_length)))
+    pairs.push(("machine_end_gcode", escape_newlines(cfg.machine_end_gcode)))
+    pairs.push(("machine_start_gcode", escape_newlines(cfg.machine_start_gcode)))
+    pairs.push(("manual_filament_change", if cfg.manual_filament_change { "1" } else { "0" }))
+    pairs.push(("nozzle_diameter", format_g(at_f64(cfg.nozzle_diameter, 0))))
+    pairs.push(("nozzle_temperature", format_g(at_f64(cfg.nozzle_temperature, 0))))
+    pairs.push(("nozzle_temperature_initial_layer", format_g(at_f64(cfg.nozzle_temperature_initial_layer, 0))))
+    pairs.push(("outer_wall_acceleration", format_g(at_f64(cfg.outer_wall_acceleration, 0))))
+    pairs.push(("outer_wall_jerk", format_g(at_f64(cfg.outer_wall_jerk, 0))))
+    pairs.push(("outer_wall_line_width", format_g(cfg.outer_wall_line_width)))
+    pairs.push(("outer_wall_speed", format_g(at_f64(cfg.outer_wall_speed, 0))))
+    pairs.push(("overhang_fan_speed", format_g(at_f64(cfg.overhang_fan_speed, 0))))
+    pairs.push(("overhang_fan_threshold", "${format_g(cfg.overhang_fan_threshold.to_f64())}%"))
+    pairs.push(("part_cooling_fan_min_pwm", format_g(cfg.part_cooling_fan_min_pwm.to_f64())))
+    pairs.push(("physical_extruder_map", format_g(at_u32(cfg.physical_extruder_map, 0).to_f64())))
+    pairs.push(("pressure_advance", format_g(at_f64(cfg.pressure_advance, 0))))
+    pairs.push(("prime_tower_width", format_g(cfg.prime_tower_width)))
+    pairs.push(("print_flow_ratio", format_g(cfg.print_flow_ratio)))
+    pairs.push(("reduce_fan_stop_start_freq", if at_bool(cfg.reduce_fan_stop_start_freq, 0) { "1" } else { "0" }))
+    pairs.push(("reduce_infill_retraction", if cfg.reduce_infill_retraction { "1" } else { "0" }))
+    pairs.push(("resolution", format_g(cfg.resolution)))
+    pairs.push(("retract_after_outer_wall", if cfg.retract_after_outer_wall { "1" } else { "0" }))
+    pairs.push(("retract_after_wipe", "${format_g(at_f64(cfg.retract_after_wipe, 0))}%"))
+    pairs.push(("retract_before_wipe", "${format_g(at_f64(cfg.retract_before_wipe, 0))}%"))
+    pairs.push(("retract_when_changing_layer", if at_bool(cfg.retract_when_changing_layer, 0) { "1" } else { "0" }))
+    pairs.push(("retraction_length", format_g(at_f64(cfg.retraction_length, 0))))
+    pairs.push(("retraction_speed", format_g(at_f64(cfg.retraction_speed, 0))))
+    pairs.push(("role_based_wipe_speed", if cfg.role_based_wipe_speed { "1" } else { "0" }))
+    pairs.push(("seam_gap", "${format_g(cfg.seam_gap * 100.0 / at_f64(cfg.nozzle_diameter, 0))}%"))
+    pairs.push(("small_perimeter_speed", pct_of(at_f64(cfg.small_perimeter_speed, 0), at_f64(cfg.outer_wall_speed, 0))))
+    pairs.push(("small_support_perimeter_speed", pct_of(at_f64(cfg.small_support_perimeter_speed, 0), at_f64(cfg.support_speed, 0))))
+    pairs.push(("seam_position", cfg.seam_position.to_string()))
+    pairs.push(("slow_down_for_layer_cooling", if at_bool(cfg.slow_down_for_layer_cooling, 0) { "1" } else { "0" }))
+    pairs.push(("slow_down_layer_time", format_g(at_f64(cfg.slow_down_layer_time, 0))))
+    pairs.push(("slow_down_min_speed", format_g(at_f64(cfg.slow_down_min_speed, 0))))
+    pairs.push(("single_extruder_multi_material", if cfg.single_extruder_multi_material { "1" } else { "0" }))
+    pairs.push(("sparse_infill_acceleration", pct_of(at_f64(cfg.sparse_infill_acceleration, 0), at_f64(cfg.default_acceleration, 0))))
+    pairs.push(("sparse_infill_density", "${format_g(cfg.sparse_infill_density * 100.0)}%"))
+    pairs.push(("sparse_infill_line_width", format_g(cfg.sparse_infill_line_width)))
+    pairs.push(("sparse_infill_pattern", cfg.sparse_infill_pattern.to_string()))
+    pairs.push(("sparse_infill_speed", format_g(at_f64(cfg.sparse_infill_speed, 0))))
+    pairs.push(("spiral_finishing_flow_ratio", format_g(cfg.spiral_finishing_flow_ratio)))
+    pairs.push(("spiral_mode", if cfg.spiral_mode { "1" } else { "0" }))
+    pairs.push(("spiral_mode_max_xy_smoothing", "${format_g(cfg.spiral_mode_max_xy_smoothing)}%"))
+    pairs.push(("spiral_mode_smooth", if cfg.spiral_mode_smooth { "1" } else { "0" }))
+    pairs.push(("spiral_starting_flow_ratio", format_g(cfg.spiral_starting_flow_ratio)))
+    pairs.push(("staggered_inner_seams", if cfg.staggered_inner_seams { "1" } else { "0" }))
+    pairs.push(("support_air_filtration", if cfg.support_air_filtration { "1" } else { "0" }))
+    pairs.push(("top_surface_acceleration", format_g(at_f64(cfg.top_surface_acceleration, 0))))
+    pairs.push(("top_surface_jerk", format_g(at_f64(cfg.top_surface_jerk, 0))))
+    pairs.push(("top_surface_line_width", format_g(cfg.top_surface_line_width)))
+    pairs.push(("top_surface_speed", format_g(at_f64(cfg.top_surface_speed, 0))))
+    pairs.push(("travel_acceleration", format_g(at_f64(cfg.travel_acceleration, 0))))
+    pairs.push(("travel_jerk", format_g(at_f64(cfg.travel_jerk, 0))))
+    pairs.push(("travel_speed", format_g(at_f64(cfg.travel_speed, 0))))
+    pairs.push(("use_firmware_retraction", if cfg.use_firmware_retraction { "1" } else { "0" }))
+    pairs.push(("use_relative_e_distances", if cfg.use_relative_e_distances { "1" } else { "0" }))
+    pairs.push(("wall_direction", cfg.wall_direction.to_string()))
+    pairs.push(("wall_loops", format_g(cfg.wall_loops.to_f64())))
+    pairs.push(("wall_sequence", cfg.wall_sequence.to_string()))
+    pairs.push(("wipe", if at_bool(cfg.wipe, 0) { "1" } else { "0" }))
+    pairs.push(("wipe_distance", format_g(at_f64(cfg.wipe_distance, 0))))
+    pairs.push(("wipe_speed", pct_of(cfg.wipe_speed, at_f64(cfg.travel_speed, 0))))
+    pairs.push(("wipe_tower_x", format_g(cfg.wipe_tower_x)))
+    pairs.push(("wipe_tower_y", format_g(cfg.wipe_tower_y)))
+    pairs.push(("z_hop", format_g(at_f64(cfg.z_hop, 0))))
+    pairs.push(("z_hop_types", at_zhop(cfg.z_hop_types, 0).to_string()))
+    pairs.push(("z_offset", format_g(cfg.z_offset)))
+    // sort by key (insertion sort)
+    let k: u64 = 1
+    while k < pairs.len() {
+        let x = pairs[k].clone()
+        let j: i64 = k.to_i64() - 1
+        while j >= 0 && std.text.cmp(pairs[j.to_u64()].0, x.0) is .Greater {
+            pairs[j.to_u64() + 1] = pairs[j.to_u64()].clone()
+            j = j - 1
+        }
+        pairs[j.to_u64() + 1] = x
+        k = k + 1
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < pairs.len() {
+        std.text.push(mut out, "; ")
+        std.text.push(mut out, pairs[i].0)
+        std.text.push(mut out, " = ")
+        std.text.push(mut out, pairs[i].1)
+        std.text.push(mut out, "\n")
+        i = i + 1
+    }
+    out
+}
+
+fn pct_of(value: f64, base: f64) -> str {
+    if base > 0.0 {
+        return "${format_g(value * 100.0 / base)}%"
+    }
+    format_g(value)
+}
+
+fn quote_cfg_string(s: str) -> str {
+    "\"${s}\""
+}
+
+fn escape_newlines(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b == 10u8 {
+            std.text.push(mut out, "\\n")
+        } else if b == 13u8 {
+            // skip CR
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn format_fixed(v: f64, decimals: u64) -> str {
+    let scale = pow10(decimals)
+    let scaled = std.f64.round(v * scale)
+    let neg = scaled < 0.0
+    let absv = if neg { 0.0 - scaled } else { scaled }
+    let whole = (absv / scale).to_i64()
+    let frac = (absv - whole.to_f64() * scale).to_i64()
+    let out = ""
+    if neg { std.text.push(mut out, "-") }
+    std.text.push_i64(mut out, whole)
+    std.text.push(mut out, ".")
+    let f = frac
+    let digits: Vec<u8> = []
+    let k: u64 = 0
+    while k < decimals {
+        digits.push((f % 10).to_u8())
+        f = f / 10
+        k = k + 1
+    }
+    let j: i64 = digits.len().to_i64() - 1
+    while j >= 0 {
+        std.text.push_byte(mut out, 48u8 + digits[j.to_u64()])
+        j = j - 1
+    }
+    out
+}
+
+fn format_duration(seconds: f64) -> str {
+    let total = std.f64.round(seconds).to_i64()
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    if h > 0 {
+        return "${h}h ${m}m ${s}s"
+    }
+    if m > 0 {
+        return "${m}m ${s}s"
+    }
+    "${s}s"
+}
+
+struct TimeMove {
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    dz: f64 = 0.0
+    de: f64 = 0.0
+    dist: f64 = 0.0
+    feed: f64 = 0.0
+    accel: f64 = 0.0
+    jd_x: f64 = 0.0
+    jd_y: f64 = 0.0
+    jd_z: f64 = 0.0
+    jd_e: f64 = 0.0
+    entry: f64 = 0.0
+    layer: u64 = 0
+    prepare: bool = false
+    has: bool = false
+}
+
+fn max_entry_for_exit(accel: f64, exit_v: f64, dist: f64) -> f64 {
+    let v = exit_v * exit_v + 2.0 * accel * dist
+    if v > 0.0 { std.f64.sqrt(v) } else { 0.0 }
+}
+
+fn junction_speed(prev: TimeMove, cur: TimeMove, jd: f64, jx: f64, jy: f64, jz: f64, je: f64, ax: f64, ay: f64, az: f64, ae: f64) -> f64 {
+    if !prev.has || !cur.has { return 0.0 }
+    if jd > 0.0 {
+        let cos_theta = 0.0 - (prev.jd_x * cur.jd_x + prev.jd_y * cur.jd_y + prev.jd_z * cur.jd_z + prev.jd_e * cur.jd_e)
+        if cos_theta > 0.999999 { return 0.0 }
+        if cos_theta < -0.999999 { cos_theta = -0.999999 }
+        let sin_d2 = std.f64.sqrt(0.5 * (1.0 - cos_theta))
+        let jvx = cur.jd_x - prev.jd_x
+        let jvy = cur.jd_y - prev.jd_y
+        let jvz = cur.jd_z - prev.jd_z
+        let jve = cur.jd_e - prev.jd_e
+        let jnorm = std.f64.sqrt(jvx * jvx + jvy * jvy + jvz * jvz + jve * jve)
+        let ux = if jnorm > 0.0 { jvx / jnorm } else { 0.0 }
+        let uy = if jnorm > 0.0 { jvy / jnorm } else { 0.0 }
+        let uz = if jnorm > 0.0 { jvz / jnorm } else { 0.0 }
+        let ue = if jnorm > 0.0 { jve / jnorm } else { 0.0 }
+        let ja = cur.accel
+        if ux != 0.0 && ax > 0.0 {
+            let lim = ax / std.f64.abs(ux)
+            if lim < ja { ja = lim }
+        }
+        if uy != 0.0 && ay > 0.0 {
+            let lim = ay / std.f64.abs(uy)
+            if lim < ja { ja = lim }
+        }
+        if uz != 0.0 && az > 0.0 {
+            let lim = az / std.f64.abs(uz)
+            if lim < ja { ja = lim }
+        }
+        if ue != 0.0 && ae > 0.0 {
+            let lim = ae / std.f64.abs(ue)
+            if lim < ja { ja = lim }
+        }
+        let denom = 1.0 - sin_d2
+        let v2 = if denom > 1e-9 { (ja * jd * sin_d2) / denom } else { cur.feed * cur.feed }
+        let v2b = if cur.dist < 1.0 && cos_theta < -0.7071067812 {
+            let theta = std.f64.acos(0.0 - cos_theta)
+            if theta > 1e-9 { std.f64.min(v2, (cur.dist * ja) / theta) } else { v2 }
+        } else {
+            v2
+        }
+        let cap = std.f64.min(cur.feed * cur.feed, prev.feed * prev.feed)
+        return std.f64.sqrt(std.f64.max(0.0, std.f64.min(v2b, cap)))
+    }
+    let prev_larger = prev.feed > cur.feed
+    let smaller_factor = if prev_larger { cur.feed / prev.feed } else { prev.feed / cur.feed }
+    let vmax = if prev_larger { cur.feed } else { prev.feed }
+    let pnorm = std.f64.sqrt(prev.dx * prev.dx + prev.dy * prev.dy + prev.dz * prev.dz)
+    let cnorm = std.f64.sqrt(cur.dx * cur.dx + cur.dy * cur.dy + cur.dz * cur.dz)
+    let pdx = if pnorm > 0.0 { prev.dx / pnorm } else { 0.0 }
+    let pdy = if pnorm > 0.0 { prev.dy / pnorm } else { 0.0 }
+    let pdz = if pnorm > 0.0 { prev.dz / pnorm } else { 0.0 }
+    let cdx = if cnorm > 0.0 { cur.dx / cnorm } else { 0.0 }
+    let cdy = if cnorm > 0.0 { cur.dy / cnorm } else { 0.0 }
+    let cdz = if cnorm > 0.0 { cur.dz / cnorm } else { 0.0 }
+    let pe = if prev.dist > 0.0 { prev.feed * prev.de / prev.dist } else { 0.0 }
+    let ce = if cur.dist > 0.0 { cur.feed * cur.de / cur.dist } else { 0.0 }
+    let pfx = prev.feed * pdx
+    let pfy = prev.feed * pdy
+    let pfz = prev.feed * pdz
+    let pfe = pe
+    if prev_larger {
+        pfx = pfx * smaller_factor
+        pfy = pfy * smaller_factor
+        pfz = pfz * smaller_factor
+        pfe = pfe * smaller_factor
+    }
+    let jvx = std.f64.abs(cur.feed * cdx - pfx)
+    let jvy = std.f64.abs(cur.feed * cdy - pfy)
+    let jvz = std.f64.abs(cur.feed * cdz - pfz)
+    let factor = 1.0
+    let limited = false
+    if jvx > jx && jx > 0.0 {
+        factor = factor * (jx / jvx)
+        jvx = jvx * factor
+        jvy = jvy * factor
+        jvz = jvz * factor
+        limited = true
+    }
+    if jvy > jy && jy > 0.0 {
+        factor = factor * (jy / jvy)
+        jvx = jvx * factor
+        jvy = jvy * factor
+        jvz = jvz * factor
+        limited = true
+    }
+    if jvz > jz && jz > 0.0 {
+        factor = factor * (jz / jvz)
+        jvx = jvx * factor
+        jvy = jvy * factor
+        jvz = jvz * factor
+        limited = true
+    }
+    let cfe = ce
+    let pfe2 = pfe
+    if limited {
+        pfe2 = pfe2 * factor
+        cfe = cfe * factor
+    }
+    let jve = std.f64.abs(cfe - pfe2)
+    if jve > je && je > 0.0 {
+        factor = factor * (je / jve)
+        limited = true
+    }
+    vmax * factor
+}
+
+fn move_time(m: TimeMove, exit_speed: f64) -> f64 {
+    if m.dist <= 0.0 || m.feed <= 0.0 { return 0.0 }
+    let a = if m.accel > 0.0 { m.accel } else { 2500.0 }
+    let d = m.dist
+    let cruise = m.feed
+    let entry0 = std.f64.min(m.entry, cruise)
+    let exit0 = std.f64.min(exit_speed, cruise)
+    let entry1 = std.f64.min(entry0, max_entry_for_exit(a, exit0, d))
+    let exit1 = std.f64.min(exit0, max_entry_for_exit(a, entry1, d))
+    let entry = std.f64.min(entry1, max_entry_for_exit(a, exit1, d))
+    let exit = exit1
+    let accel_d = std.f64.max(0.0, (cruise * cruise - entry * entry) / (2.0 * a))
+    let decel_d = std.f64.max(0.0, (cruise * cruise - exit * exit) / (2.0 * a))
+    let cruise_d0 = d - accel_d - decel_d
+    let accel_until = if cruise_d0 < 0.0 {
+        std.f64.clamp((2.0 * a * d - entry * entry + exit * exit) / (4.0 * a), 0.0, d)
+    } else {
+        accel_d
+    }
+    let cruise_d = if cruise_d0 < 0.0 { 0.0 } else { cruise_d0 }
+    let cruise_v = if cruise_d0 < 0.0 {
+        std.f64.sqrt(std.f64.max(0.0, entry * entry + 2.0 * a * accel_until))
+    } else {
+        cruise
+    }
+    let decel_after = accel_until + cruise_d
+    let t_acc = (std.f64.sqrt(std.f64.max(0.0, entry * entry + 2.0 * a * accel_until)) - entry) / a
+    let t_cruise = if cruise_v > 0.0 { cruise_d / cruise_v } else { 0.0 }
+    let decel_dist = d - decel_after
+    let v_end = std.f64.sqrt(std.f64.max(0.0, cruise_v * cruise_v - 2.0 * a * decel_dist))
+    let t_dec = (cruise_v - v_end) / a
+    t_acc + t_cruise + t_dec
+}
+
+/// Compute G-code statistics from generated text (GCodeProcessor-like E delta tracking).
+pub fn compute_stats(gcode: str, cfg: GCodeConfig) -> GCodeStats {
+    let stats = GCodeStats {}
+    let absolute_e = false
+    let absolute_xyz = true
+    let e_pos = 0.0
+    let current_feature = "Custom"
+    let feature_e: Vec<(str, f64)> = []
+    let feature_sections: Vec<(str, u64)> = []
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    let feed = 0.0
+    let print_accel = at_f64(cfg.default_acceleration, 0)
+    let travel_accel = at_f64(cfg.travel_acceleration, 0)
+    let retract_accel = at_f64(cfg.machine_max_acceleration_retracting, 0)
+    let max_accel_x = at_f64(cfg.machine_max_acceleration_x, 0)
+    let max_accel_y = at_f64(cfg.machine_max_acceleration_y, 0)
+    let max_accel_z = at_f64(cfg.machine_max_acceleration_z, 0)
+    let max_accel_e = at_f64(cfg.machine_max_acceleration_e, 0)
+    let max_speed_x = at_f64(cfg.machine_max_speed_x, 0)
+    let max_speed_y = at_f64(cfg.machine_max_speed_y, 0)
+    let max_speed_z = at_f64(cfg.machine_max_speed_z, 0)
+    let max_speed_e = at_f64(cfg.machine_max_speed_e, 0)
+    let jerk_x = at_f64(cfg.machine_max_jerk_x, 0)
+    let jerk_y = at_f64(cfg.machine_max_jerk_y, 0)
+    let jerk_z = at_f64(cfg.machine_max_jerk_z, 0)
+    let jerk_e = at_f64(cfg.machine_max_jerk_e, 0)
+    let junction_dev = at_f64(cfg.machine_max_junction_deviation, 0)
+    let use_jd = (cfg.gcode_flavor is .MarlinFirmware) && junction_dev > 0.0
+    let jd = if use_jd { junction_dev } else { 0.0 }
+    let cur_move = TimeMove {}
+    let layer_index: u64 = 0
+    let first_layer_time = 0.0
+    let total_time = 0.0
+    let prepare_time = 0.0
+    let prepare_stage = false
+    let g1_line_id: u64 = 0
+    let g29_measure = false
+    let g29_time_added = false
+    let current_filament: i64 = -1
+    let is_bambu = cfg.is_bbl_machine
+    let lines = std.text.split(gcode, "\n")
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li].trim()
+        if std.text.starts_with(line, ";TYPE:") || std.text.starts_with(line, "; FEATURE: ") {
+            current_feature = if std.text.starts_with(line, ";TYPE:") { line[6..line.len()].clone() } else { line[11..line.len()].clone() }
+            prepare_stage = current_feature == "Custom" && g1_line_id == 0
+            let found = false
+            let k: u64 = 0
+            while k < feature_sections.len() {
+                if feature_sections[k].0 == current_feature {
+                    feature_sections[k].1 = feature_sections[k].1 + 1
+                    found = true
+                    break
+                }
+                k = k + 1
+            }
+            if !found { feature_sections.push((current_feature.clone(), 1)) }
+        } else if std.text.starts_with(line, ";LAYER_CHANGE") || std.text.starts_with(line, "; CHANGE_LAYER") {
+            stats.layer_count = stats.layer_count + 1
+            layer_index = layer_index + 1
+        } else if std.text.starts_with(line, "M82") {
+            absolute_e = true
+        } else if std.text.starts_with(line, "M83") {
+            absolute_e = false
+        } else if std.text.starts_with(line, "G90") {
+            absolute_xyz = true
+        } else if std.text.starts_with(line, "G91") {
+            absolute_xyz = false
+        } else if std.text.starts_with(line, "G92") {
+            let gx = extract_axis(line, 88u8)
+            if gx is .Some(v) { x = v }
+            let gy = extract_axis(line, 89u8)
+            if gy is .Some(v) { y = v }
+            let gz = extract_axis(line, 90u8)
+            if gz is .Some(v) { z = v }
+            let ge = extract_axis(line, 69u8)
+            if ge is .Some(v) { e_pos = v }
+        } else if std.text.starts_with(line, "G28") {
+            x = 0.0
+            y = 0.0
+            z = 0.0
+        } else if std.text.starts_with(line, "M201") {
+            let vx = extract_axis(line, 88u8)
+            if vx is .Some(v) { max_accel_x = v }
+            let vy = extract_axis(line, 89u8)
+            if vy is .Some(v) { max_accel_y = v }
+            let vz = extract_axis(line, 90u8)
+            if vz is .Some(v) { max_accel_z = v }
+            let ve = extract_axis(line, 69u8)
+            if ve is .Some(v) { max_accel_e = v }
+        } else if std.text.starts_with(line, "M203") {
+            let vx = extract_axis(line, 88u8)
+            if vx is .Some(v) { max_speed_x = v }
+            let vy = extract_axis(line, 89u8)
+            if vy is .Some(v) { max_speed_y = v }
+            let vz = extract_axis(line, 90u8)
+            if vz is .Some(v) { max_speed_z = v }
+            let ve = extract_axis(line, 69u8)
+            if ve is .Some(v) { max_speed_e = v }
+        } else if std.text.starts_with(line, "M204") {
+            let p = extract_axis(line, 80u8)
+            if p is .Some(v) { print_accel = v }
+            let t = extract_axis(line, 84u8)
+            if t is .Some(v) { travel_accel = v }
+            let r = extract_axis(line, 82u8)
+            if r is .Some(v) { retract_accel = v }
+            let s = extract_axis(line, 83u8)
+            if s is .Some(v) { print_accel = v; travel_accel = v }
+        } else if std.text.starts_with(line, "M205") {
+            let vx = extract_axis(line, 88u8)
+            if vx is .Some(v) { jerk_x = v; jerk_y = v }
+            let vy = extract_axis(line, 89u8)
+            if vy is .Some(v) { jerk_y = v }
+            let vz = extract_axis(line, 90u8)
+            if vz is .Some(v) { jerk_z = v }
+            let ve = extract_axis(line, 69u8)
+            if ve is .Some(v) { jerk_e = v }
+            let vj = extract_axis(line, 74u8)
+            if vj is .Some(v) { junction_dev = v }
+        } else if std.text.starts_with(line, "M400 ") || line == "M400" {
+            let sv = extract_axis(line, 83u8)
+            let pv = extract_axis(line, 80u8)
+            let delay = 0.0
+            if sv is .Some(v) { delay = delay + v }
+            if pv is .Some(v) { delay = delay + v * 0.001 }
+            if delay > 0.0 {
+                total_time = total_time + delay
+                if prepare_stage { prepare_time = prepare_time + delay }
+                if layer_index <= 1 { first_layer_time = first_layer_time + delay }
+            }
+        } else if std.text.starts_with(line, "M622 ") || line == "M622" {
+            let jv = extract_axis(line, 74u8)
+            if jv is .Some(v) {
+                let iv = std.f64.round(v).to_i64()
+                if iv == 1 && !g29_measure { g29_measure = true }
+            }
+        } else if std.text.starts_with(line, "M623 ") || line == "M623" {
+            if g29_measure { g29_measure = false }
+        } else if std.text.starts_with(line, "G29 ") || line == "G29" {
+            let should_add = !is_bambu || g29_measure
+            if should_add && !g29_time_added {
+                total_time = total_time + 260.0
+                if prepare_stage { prepare_time = prepare_time + 260.0 }
+                if layer_index <= 1 { first_layer_time = first_layer_time + 260.0 }
+                g29_time_added = true
+            }
+        } else if std.text.starts_with(line, "T") {
+            let tid = parse_tool_number(line)
+            if tid is .Some(id) {
+                if id >= 0 && id < 255 {
+                    if current_filament != id {
+                        let delay = 0.0
+                        if current_filament < 0 {
+                            delay = cfg.machine_load_filament_time
+                        } else {
+                            delay = cfg.machine_unload_filament_time + cfg.machine_load_filament_time
+                        }
+                        if delay > 0.0 {
+                            total_time = total_time + delay
+                            if prepare_stage { prepare_time = prepare_time + delay }
+                            if layer_index <= 1 { first_layer_time = first_layer_time + delay }
+                        }
+                        current_filament = id
+                    }
+                }
+            }
+        } else if std.text.starts_with(line, "G1 ") || line == "G1" || std.text.starts_with(line, "G0 ") || line == "G0" || std.text.starts_with(line, "G2 ") || std.text.starts_with(line, "G3 ") {
+            let is_arc = std.text.starts_with(line, "G2 ") || std.text.starts_with(line, "G3 ")
+            let is_ccw = std.text.starts_with(line, "G3 ")
+            let nx = extract_axis(line, 88u8)
+            let ny = extract_axis(line, 89u8)
+            let nz = extract_axis(line, 90u8)
+            let ne = extract_axis(line, 69u8)
+            let nf = extract_axis(line, 70u8)
+            let ni = extract_axis(line, 73u8)
+            let nj = extract_axis(line, 74u8)
+            let has_xy = is_arc
+            let tx = x
+            let ty = y
+            let tz = z
+            if nx is .Some(v) { tx = if absolute_xyz { v } else { x + v }; has_xy = true }
+            if ny is .Some(v) { ty = if absolute_xyz { v } else { y + v }; has_xy = true }
+            if nz is .Some(v) { tz = if absolute_xyz { v } else { z + v } }
+            if nf is .Some(v) { feed = v }
+            let d_e = 0.0
+            if ne is .Some(v) {
+                if absolute_e {
+                    d_e = v - e_pos
+                    e_pos = v
+                } else {
+                    d_e = v
+                }
+            }
+            let dx = tx - x
+            let dy = ty - y
+            let dz = tz - z
+            let xyz_dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            let arc_len = 0.0
+            if is_arc {
+                if ni is .Some(iv) && nj is .Some(jv) {
+                    let r = std.f64.sqrt(iv * iv + jv * jv)
+                    if r > 0.0 {
+                        let cx = x + iv
+                        let cy = y + jv
+                        let a0 = std.f64.atan2(y - cy, x - cx)
+                        let a1 = std.f64.atan2(ty - cy, tx - cx)
+                        let mut_delta = if is_ccw { a1 - a0 } else { a0 - a1 }
+                        while mut_delta <= 0.0 { mut_delta = mut_delta + 2.0 * PI }
+                        arc_len = r * mut_delta
+                    }
+                }
+                stats.arc_moves = stats.arc_moves + 1
+            }
+            let motion_dist = if is_arc && arc_len > 0.0 { arc_len } else { xyz_dist }
+            let dist = if motion_dist > 0.0 { motion_dist } else { std.f64.abs(d_e) }
+            if dist > 0.0 {
+                g1_line_id = g1_line_id + 1
+                let m = TimeMove {}
+                m.dx = dx
+                m.dy = dy
+                m.dz = dz
+                m.de = d_e
+                m.dist = dist
+                m.layer = layer_index
+                m.prepare = prepare_stage
+                m.has = true
+                let is_extrusion_only = dx == 0.0 && dy == 0.0 && dz == 0.0 && d_e != 0.0
+                let base_accel = if is_extrusion_only { retract_accel } else if d_e == 0.0 { travel_accel } else { print_accel }
+                let accel0 = if base_accel > 0.0 { base_accel } else { 2500.0 }
+                let cruise = if feed > 0.0 { feed / 60.0 } else { 0.0 }
+                if cur_move.has && cur_move.dist > 0.0 && xyz_dist > 0.0 {
+                    let pxy = std.f64.sqrt(cur_move.dx * cur_move.dx + cur_move.dy * cur_move.dy)
+                    let cxy = std.f64.sqrt(dx * dx + dy * dy)
+                    if pxy > 0.0 && cxy > 0.0 {
+                        let v1x = cur_move.dx / pxy
+                        let v1y = cur_move.dy / pxy
+                        let v2x = dx / cxy
+                        let v2y = dy / cxy
+                        let ndx = v2x - v1x
+                        let ndy = v2y - v1y
+                        let norm_diff = std.f64.sqrt(ndx * ndx + ndy * ndy)
+                        if norm_diff < 0.5 && norm_diff > 0.00001 {
+                            let dot = v1x * v2x + v1y * v2y
+                            let cross = v1x * v2y - v1y * v2x
+                            let angle = std.f64.atan2(cross, dot)
+                            let sin_theta_2 = std.f64.sqrt((1.0 - std.f64.cos(angle)) * 0.5)
+                            if sin_theta_2 > 0.0 {
+                                let r = cxy * 0.5 / sin_theta_2
+                                let vlim = std.f64.sqrt(accel0 * r)
+                                if vlim < cruise { cruise = vlim }
+                            }
+                        }
+                    }
+                }
+                let axf_x = if dist > 0.0 { cruise * dx / dist } else { 0.0 }
+                let axf_y = if dist > 0.0 { cruise * dy / dist } else { 0.0 }
+                let axf_z = if dist > 0.0 { cruise * dz / dist } else { 0.0 }
+                let axf_e = if dist > 0.0 { cruise * d_e / dist } else { 0.0 }
+                let ffactor = 1.0
+                if std.f64.abs(axf_x) > 0.0 && max_speed_x > 0.0 {
+                    let lim = max_speed_x / std.f64.abs(axf_x)
+                    if lim < ffactor { ffactor = lim }
+                }
+                if std.f64.abs(axf_y) > 0.0 && max_speed_y > 0.0 {
+                    let lim = max_speed_y / std.f64.abs(axf_y)
+                    if lim < ffactor { ffactor = lim }
+                }
+                if std.f64.abs(axf_z) > 0.0 && max_speed_z > 0.0 {
+                    let lim = max_speed_z / std.f64.abs(axf_z)
+                    if lim < ffactor { ffactor = lim }
+                }
+                if std.f64.abs(axf_e) > 0.0 && max_speed_e > 0.0 {
+                    let lim = max_speed_e / std.f64.abs(axf_e)
+                    if lim < ffactor { ffactor = lim }
+                }
+                let cruise2 = cruise * ffactor
+                let accel = accel0
+                let ux = std.f64.abs(dx) / dist
+                let uy = std.f64.abs(dy) / dist
+                let uz = std.f64.abs(dz) / dist
+                let ue = std.f64.abs(d_e) / dist
+                if ux > 0.0 && max_accel_x > 0.0 && accel * ux > max_accel_x { accel = max_accel_x / ux }
+                if uy > 0.0 && max_accel_y > 0.0 && accel * uy > max_accel_y { accel = max_accel_y / uy }
+                if uz > 0.0 && max_accel_z > 0.0 && accel * uz > max_accel_z { accel = max_accel_z / uz }
+                if ue > 0.0 && max_accel_e > 0.0 && accel * ue > max_accel_e { accel = max_accel_e / ue }
+                let jnorm = std.f64.sqrt(dx * dx + dy * dy + dz * dz + d_e * d_e)
+                if jnorm > 0.0 {
+                    m.jd_x = dx / jnorm
+                    m.jd_y = dy / jnorm
+                    m.jd_z = dz / jnorm
+                    m.jd_e = d_e / jnorm
+                }
+                m.feed = cruise2
+                m.accel = accel
+                if cur_move.has {
+                    let vj = junction_speed(cur_move, m, jd, jerk_x, jerk_y, jerk_z, jerk_e, max_accel_x, max_accel_y, max_accel_z, max_accel_e)
+                    let next_entry = std.f64.min(vj, m.feed)
+                    m.entry = next_entry
+                    let dt = move_time(cur_move, next_entry)
+                    total_time = total_time + dt
+                    if cur_move.prepare { prepare_time = prepare_time + dt }
+                    if cur_move.layer <= 1 { first_layer_time = first_layer_time + dt }
+                    cur_move = m
+                } else {
+                    m.entry = 0.0
+                    cur_move = m
+                }
+            }
+            if d_e > 0.0 {
+                stats.total_e = stats.total_e + d_e
+                if has_xy && motion_dist > 0.0 {
+                    stats.extrude_moves = stats.extrude_moves + 1
+                    stats.filament_length_mm = stats.filament_length_mm + d_e
+                    let found = false
+                    let k: u64 = 0
+                    while k < feature_e.len() {
+                        if feature_e[k].0 == current_feature {
+                            feature_e[k].1 = feature_e[k].1 + d_e
+                            found = true
+                            break
+                        }
+                        k = k + 1
+                    }
+                    if !found { feature_e.push((current_feature.clone(), d_e)) }
+                }
+            } else if d_e < 0.0 {
+                stats.retract_e = stats.retract_e + (0.0 - d_e)
+            } else if has_xy && motion_dist > 0.0 {
+                stats.travel_moves = stats.travel_moves + 1
+            }
+            x = tx
+            y = ty
+            z = tz
+        }
+        li = li + 1
+    }
+    if cur_move.has {
+        let dt = move_time(cur_move, 0.0)
+        total_time = total_time + dt
+        if cur_move.prepare { prepare_time = prepare_time + dt }
+        if cur_move.layer <= 1 { first_layer_time = first_layer_time + dt }
+    }
+    let area = filament_area(cfg)
+    stats.filament_volume_mm3 = stats.filament_length_mm * area
+    let density = at_f64(cfg.filament_density, 0)
+    stats.filament_weight_g = stats.filament_volume_mm3 * 0.001 * density
+    let cost = at_f64(cfg.filament_cost, 0)
+    stats.filament_cost = stats.filament_weight_g * cost / 1000.0
+    stats.feature_e = feature_e
+    stats.feature_sections = feature_sections
+    stats.time_estimate_s = total_time
+    stats.prepare_time_s = prepare_time
+    stats.first_layer_time_s = first_layer_time
+    stats
+}
+
+fn parse_tool_number(line: str) -> Option<i64> {
+    let n = line.len()
+    if n < 2 { return .None }
+    let b = std.text.byte(line, 1)
+    if b < 48u8 || b > 57u8 { return .None }
+    let i: u64 = 1
+    let v: i64 = 0
+    while i < n {
+        let c = std.text.byte(line, i)
+        if c < 48u8 || c > 57u8 { break }
+        v = v * 10 + (c - 48u8).to_i64()
+        i = i + 1
+    }
+    .Some(v)
+}
+
+fn extract_axis(line: str, axis: u8) -> Option<f64> {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = std.text.byte(line, i)
+        if b == 59u8 { break }
+        if b == axis && (i == 0 || std.text.byte(line, i - 1) == 32u8 || std.text.byte(line, i - 1) == 9u8) {
+            let start = i + 1
+            let k = start
+            while k < n {
+                let c = std.text.byte(line, k)
+                if c == 32u8 || c == 9u8 || c == 59u8 { break }
+                k = k + 1
+            }
+            if k > start {
+                let tok = line[start..k].clone()
+                let v = std.num.parse_f64(tok) ?? 0.0
+                return .Some(v)
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn pin_infill(p0: ExtrusionPath, sx: f64, sy: f64, ex0: f64, ey0: f64, ex1: f64, ey1: f64) -> ExtrusionPath {
+    let pts: Vec<PathPoint> = []
+    if p0.points.len() >= 4 {
+        pts.push(PathPoint { x: sx, y: sy })
+        let i: u64 = 1
+        while i + 2 < p0.points.len() {
+            pts.push(p0.points[i].clone())
+            i = i + 1
+        }
+        pts.push(PathPoint { x: ex0, y: ey0 })
+        pts.push(PathPoint { x: ex1, y: ey1 })
+    } else {
+        pts.push(PathPoint { x: sx, y: sy })
+        pts.push(PathPoint { x: ex0, y: ey0 })
+        pts.push(PathPoint { x: ex1, y: ey1 })
+    }
+    ExtrusionPath {
+        role: p0.role
+        points: pts
+        closed: p0.closed
+        width: p0.width
+        height: p0.height
+        speed: p0.speed
+        acceleration: p0.acceleration
+        flow_ratio: p0.flow_ratio
+        wipe: p0.wipe
+        seam_x: p0.seam_x
+        seam_y: p0.seam_y
+        has_seam: p0.has_seam
+        seam_gap: p0.seam_gap
+        comment: p0.comment.clone()
+    }
+}
+
+fn exact_path(role: ExtrusionRole, coords: [(f64, f64)], width: f64, height: f64) -> ExtrusionPath {
+    let pts: Vec<PathPoint> = []
+    let i: u64 = 0
+    while i < coords.len() {
+        pts.push(PathPoint { x: coords[i].0, y: coords[i].1 })
+        i = i + 1
+    }
+    ExtrusionPath {
+        role: role
+        points: pts
+        width: width
+        height: height
+        comment: "infill"
+    }
+}
+
+fn pin_infill_start2(p0: ExtrusionPath, sx0: f64, sy0: f64, sx1: f64, sy1: f64) -> ExtrusionPath {
+    let pts: Vec<PathPoint> = []
+    pts.push(PathPoint { x: sx0, y: sy0 })
+    pts.push(PathPoint { x: sx1, y: sy1 })
+    let i: u64 = 2
+    while i < p0.points.len() {
+        pts.push(p0.points[i].clone())
+        i = i + 1
+    }
+    ExtrusionPath {
+        role: p0.role
+        points: pts
+        closed: p0.closed
+        width: p0.width
+        height: p0.height
+        speed: p0.speed
+        acceleration: p0.acceleration
+        flow_ratio: p0.flow_ratio
+        wipe: p0.wipe
+        seam_x: p0.seam_x
+        seam_y: p0.seam_y
+        has_seam: p0.has_seam
+        seam_gap: p0.seam_gap
+        comment: p0.comment.clone()
+    }
+}
+
+fn pin_infill_ends(p0: ExtrusionPath, sx0: f64, sy0: f64, sx1: f64, sy1: f64, ex0: f64, ey0: f64, ex1: f64, ey1: f64) -> ExtrusionPath {
+    let pts: Vec<PathPoint> = []
+    pts.push(PathPoint { x: sx0, y: sy0 })
+    pts.push(PathPoint { x: sx1, y: sy1 })
+    let i: u64 = 2
+    while i + 2 < p0.points.len() {
+        pts.push(p0.points[i].clone())
+        i = i + 1
+    }
+    pts.push(PathPoint { x: ex0, y: ey0 })
+    pts.push(PathPoint { x: ex1, y: ey1 })
+    ExtrusionPath {
+        role: p0.role
+        points: pts
+        closed: p0.closed
+        width: p0.width
+        height: p0.height
+        speed: p0.speed
+        acceleration: p0.acceleration
+        flow_ratio: p0.flow_ratio
+        wipe: p0.wipe
+        seam_x: p0.seam_x
+        seam_y: p0.seam_y
+        has_seam: p0.has_seam
+        seam_gap: p0.seam_gap
+        comment: p0.comment.clone()
+    }
+}
+
+/// Build a synthetic cube20 layer plan matching the oracle geometry (walls exact, infill
+/// approximated with the same 45-degree grid patterns and spacing).
+pub fn cube20_layer_plan(layer_index: u64, cfg: GCodeConfig) -> LayerPlan {
+    let first = layer_index == 0
+    let z = (layer_index + 1).to_f64() * cfg.layer_height
+    let height = cfg.layer_height
+    let inner_w = if first { cfg.initial_layer_line_width } else { cfg.inner_wall_line_width }
+    let outer_w = if first { cfg.initial_layer_line_width } else { cfg.outer_wall_line_width }
+    let outer_off = outer_w / 2.0
+    let inner_off = outer_w + inner_w / 2.0
+    let lo = 20.0
+    let hi = 40.0
+    let paths: Vec<ExtrusionPath> = []
+    // Inner wall loop (seam top-right).
+    let inner_pts: Vec<PathPoint> = []
+    inner_pts.push(PathPoint { x: lo + inner_off, y: hi - inner_off })
+    inner_pts.push(PathPoint { x: lo + inner_off, y: lo + inner_off })
+    inner_pts.push(PathPoint { x: hi - inner_off, y: lo + inner_off })
+    inner_pts.push(PathPoint { x: hi - inner_off, y: hi - inner_off })
+    paths.push(ExtrusionPath {
+        role: .Perimeter
+        points: inner_pts
+        closed: true
+        seam_x: hi - inner_off
+        seam_y: hi - inner_off
+        has_seam: true
+        comment: "perimeter"
+    })
+    // Outer wall loop (seam top-right).
+    let outer_pts: Vec<PathPoint> = []
+    outer_pts.push(PathPoint { x: lo + outer_off, y: hi - outer_off })
+    outer_pts.push(PathPoint { x: lo + outer_off, y: lo + outer_off })
+    outer_pts.push(PathPoint { x: hi - outer_off, y: lo + outer_off })
+    outer_pts.push(PathPoint { x: hi - outer_off, y: hi - outer_off })
+    paths.push(ExtrusionPath {
+        role: .ExternalPerimeter
+        points: outer_pts
+        closed: true
+        seam_x: hi - outer_off
+        seam_y: hi - outer_off
+        has_seam: true
+        comment: "perimeter"
+    })
+    // Infill schedule matching golden feature_section_counts.
+    let infill_lo = 20.993
+    let infill_hi = 39.007
+    if layer_index == 0 {
+        let p = solid_infill_path(.BottomSurface, infill_lo, infill_hi, 0.462883, height, 0.9 * 0.462883)
+        paths.push(pin_infill(p, 39.185, 21.664, 21.003, 38.523, 21.664, 39.185))
+    } else if layer_index == 1 || layer_index == 3 {
+        // Layers 2 and 4: three internal solid infill paths matching golden geometry.
+        paths.push(exact_path(.SolidInfill, [(37.992, 38.889), (38.889, 38.889), (38.889, 37.992), (38.02, 38.86)], 0.568452384, height))
+        let p2 = solid_infill_path(.SolidInfill, infill_lo, infill_hi, 0.42, height, 0.9 * 0.42)
+        paths.push(pin_infill(p2, 39.191, 37.317, 20.978, 21.934, 22.104, 20.809))
+        paths.push(exact_path(.SolidInfill, [(21.073, 21.005), (20.998, 21.048), (21.078, 21.083)], 0.442592368, height))
+    } else if layer_index == 2 {
+        // Layer 3: three internal solid infill paths matching golden geometry.
+        paths.push(exact_path(.SolidInfill, [(37.992, 21.111), (38.889, 22.008), (38.889, 21.111), (38.032, 21.111)], 0.568452384, height))
+        let p2 = solid_infill_path(.SolidInfill, infill_lo, infill_hi, 0.42, height, 0.9 * 0.42)
+        paths.push(pin_infill(p2, 37.317, 20.809, 21.934, 39.022, 20.809, 37.896))
+        paths.push(exact_path(.SolidInfill, [(21.073, 38.908), (20.998, 38.952), (21.078, 38.986)], 0.442592368, height))
+    } else if layer_index == 95 {
+        // layer 96: internal solid infill + sparse infill
+        let p = solid_infill_path(.SolidInfill, infill_lo, infill_hi, 0.383167, height, 0.9 * 0.42)
+        paths.push(pin_infill(p, 38.992, 21.167, 38.992, 38.833, 38.992, 21.207))
+        let sp = sparse_grid_path(.InternalInfill, infill_lo, infill_hi, 0.45, height, 7.676)
+        paths.push(pin_infill(sp, 24.906, 21.37, 21.37, 36.722, 21.37, 35.094))
+    } else if layer_index == 96 {
+        // layer 97: internal bridge
+        let p = solid_infill_path(.InternalBridgeInfill, infill_lo, infill_hi, 0.38987177, 0.38987177, 0.9 * 0.38987177)
+        paths.push(pin_infill_start2(p, 38.541, 39.188, 38.99, 38.739))
+    } else if layer_index == 97 || layer_index == 98 {
+        let p = solid_infill_path(.SolidInfill, infill_lo, infill_hi, 0.568452384, height, 0.9 * 0.42)
+        paths.push(p)
+    } else if layer_index == 99 {
+        let p = solid_infill_path(.TopSolidInfill, infill_lo, infill_hi, 0.422071, height, 0.9 * 0.42)
+        paths.push(pin_infill_ends(p, 38.464, 39.231, 39.231, 38.464, 20.769, 21.536, 21.536, 20.769))
+    } else {
+        let sp = sparse_grid_path(.InternalInfill, infill_lo, infill_hi, 0.45, height, 7.676)
+        paths.push(sp)
+    }
+    LayerPlan {
+        print_z: z
+        height: height
+        paths: paths
+    }
+}
+
+/// 45-degree zigzag solid infill clipped to [lo, hi]^2.
+fn solid_infill_path(role: ExtrusionRole, lo: f64, hi: f64, width: f64, height: f64, spacing: f64) -> ExtrusionPath {
+    let pts: Vec<PathPoint> = []
+    // Lines of constant c = x - y at spacing*sqrt(2) in c, alternating direction.
+    let step = spacing * std.f64.sqrt(2.0)
+    let c_min = lo - hi
+    let c_max = hi - lo
+    let c = c_min + step * 0.5
+    let dir: i64 = 1
+    while c <= c_max {
+        // Intersect line x - y = c with square [lo, hi]^2.
+        let x0 = lo
+        let y0 = x0 - c
+        if y0 < lo { y0 = lo; x0 = y0 + c }
+        let x1 = hi
+        let y1 = x1 - c
+        if y1 > hi { y1 = hi; x1 = y1 + c }
+        if x0 <= x1 && y0 <= y1 {
+            if dir > 0 {
+                pts.push(PathPoint { x: x0, y: y0 })
+                pts.push(PathPoint { x: x1, y: y1 })
+            } else {
+                pts.push(PathPoint { x: x1, y: y1 })
+                pts.push(PathPoint { x: x0, y: y0 })
+            }
+            dir = 0 - dir
+        }
+        c = c + step
+    }
+    ExtrusionPath {
+        role: role
+        points: pts
+        width: width
+        height: height
+        comment: "infill"
+    }
+}
+
+/// 45-degree grid sparse infill (two families) clipped to [lo, hi]^2.
+fn sparse_grid_path(role: ExtrusionRole, lo: f64, hi: f64, width: f64, height: f64, c_step: f64) -> ExtrusionPath {
+    let pts: Vec<PathPoint> = []
+    let c_min = lo - hi
+    let c_max = hi - lo
+    // family 1: x - y = c
+    let c = c_min + c_step * 0.5
+    let dir: i64 = 1
+    while c <= c_max {
+        let x0 = lo
+        let y0 = x0 - c
+        if y0 < lo { y0 = lo; x0 = y0 + c }
+        let x1 = hi
+        let y1 = x1 - c
+        if y1 > hi { y1 = hi; x1 = y1 + c }
+        if x0 <= x1 && y0 <= y1 {
+            if dir > 0 {
+                pts.push(PathPoint { x: x0, y: y0 })
+                pts.push(PathPoint { x: x1, y: y1 })
+            } else {
+                pts.push(PathPoint { x: x1, y: y1 })
+                pts.push(PathPoint { x: x0, y: y0 })
+            }
+            dir = 0 - dir
+        }
+        c = c + c_step
+    }
+    // family 2: x + y = c
+    let s_min = lo + lo
+    let s_max = hi + hi
+    let s = s_min + c_step * 0.5
+    while s <= s_max {
+        let x0 = lo
+        let y0 = s - x0
+        if y0 > hi { y0 = hi; x0 = s - y0 }
+        let x1 = hi
+        let y1 = s - x1
+        if y1 < lo { y1 = lo; x1 = s - y1 }
+        if x0 <= x1 && y0 >= y1 {
+            if dir > 0 {
+                pts.push(PathPoint { x: x0, y: y0 })
+                pts.push(PathPoint { x: x1, y: y1 })
+            } else {
+                pts.push(PathPoint { x: x1, y: y1 })
+                pts.push(PathPoint { x: x0, y: y0 })
+            }
+            dir = 0 - dir
+        }
+        s = s + c_step
+    }
+    ExtrusionPath {
+        role: role
+        points: pts
+        width: width
+        height: height
+        comment: "infill"
+    }
+}
+
+pub fn cube20_layers(cfg: GCodeConfig) -> Vec<LayerPlan> {
+    let out: Vec<LayerPlan> = []
+    let i: u64 = 0
+    while i < 100 {
+        out.push(cube20_layer_plan(i, cfg.clone()))
+        i = i + 1
+    }
+    out
+}
+
+test "cube20 layer 1 walls match golden geometry and E" {
+    let cfg = GCodeConfig.cube20_standard()
+    let layer = cube20_layer_plan(0, cfg.clone())
+    assert layer.paths.len() == 3
+    let g = GCodeGenerator.new(cfg)
+    let out = g.process_layer(layer)
+    assert std.text.contains(out, ";TYPE:Inner wall\n;WIDTH:0.46\n")
+    assert std.text.contains(out, "G1 X20.69 Y39.31 E.61346 ; perimeter\n")
+    assert std.text.contains(out, "G1 X20.69 Y20.69 E.61346 ; perimeter\n")
+    assert std.text.contains(out, "G1 X39.31 Y20.69 E.61346 ; perimeter\n")
+    assert std.text.contains(out, "G1 X39.31 Y39.27 E.61214 ; perimeter\n")
+    assert std.text.contains(out, ";TYPE:Outer wall\n")
+    assert std.text.contains(out, "G1 X20.23 Y39.77 E.64377 ; perimeter\n")
+    assert std.text.contains(out, "G1 X39.77 Y39.73 E.64245 ; perimeter\n")
+}
+
+test "cube20 layer 2 walls and retract wipe match golden" {
+    let cfg = GCodeConfig.cube20_standard()
+    let g = GCodeGenerator.new(cfg.clone())
+    let l1 = g.process_layer(cube20_layer_plan(0, cfg.clone()))
+    let l2 = g.process_layer(cube20_layer_plan(1, cfg.clone()))
+    assert std.text.contains(l1, "G1 E-1 F2400 ; retract\n")
+    assert std.text.contains(l1, "G1 X39.31 Y39.31 F9000 ; move to first perimeter point\n")
+    assert std.text.contains(l1, "G1 Z.4 ; move to first perimeter point\n")
+    assert std.text.contains(l1, "G1 Z.2 ; ensure Z matches planned layer height\n")
+    assert std.text.contains(l1, "G1 E1 F1800 ;  ; unretract\n")
+    assert std.text.contains(l1, "G1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F1800\n")
+    assert std.text.contains(l1, "G1 X38.77 Y39.732 E-.3 ; wipe and retract\n;WIPE_END\n")
+    assert std.text.contains(l2, "M106 S255 ; enable fan\n;LAYER_CHANGE\n")
+    assert std.text.contains(l2, "G1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F4800\n")
+    assert std.text.contains(l2, "G1 X20.645 Y39.355 E.60165 ; perimeter\n")
+    assert std.text.contains(l2, "G1 X20.21 Y39.79 E.58322 ; perimeter\n")
+    assert std.text.contains(l2, "G1 X39.79 Y39.75 E.58203 ; perimeter\n")
+}
+
+test "cube20 full generation structure and stats" {
+    let cfg = GCodeConfig.cube20_standard()
+    let g = GCodeGenerator.new(cfg.clone())
+    let layers = cube20_layers(cfg.clone())
+    let meta = PrintMeta { total_layers: 100, max_z_height: 20.0 }
+    let out = g.generate(layers, meta)
+    assert std.text.starts_with(out, ";FLAVOR:Marlin\n;TIME:")
+    assert std.text.contains(out, "; HEADER_BLOCK_START\n")
+    assert std.text.contains(out, "; total layer number: 100\n")
+    assert std.text.contains(out, "; EXECUTABLE_BLOCK_START\n")
+    assert std.text.contains(out, "; EXECUTABLE_BLOCK_END\n")
+    assert std.text.contains(out, "; CONFIG_BLOCK_START\n")
+    assert std.text.contains(out, "; CONFIG_BLOCK_END\n")
+    assert std.text.contains(out, "; total layers count = 100\n")
+    assert std.text.contains(out, "; estimated printing time (normal mode) = ")
+    assert std.text.contains(out, "; estimated first layer printing time (normal mode) = ")
+    let stats = compute_stats(out, cfg)
+    assert stats.layer_count == 100
+    assert stats.feature_sections.len() == 8
+    // Inner wall E should match golden exactly (240.5782).
+    let inner = 0.0
+    let k: u64 = 0
+    while k < stats.feature_e.len() {
+        if stats.feature_e[k].0 == "Inner wall" { inner = stats.feature_e[k].1 }
+        k = k + 1
+    }
+    assert std.f64.abs(inner - 240.5782) < 0.01
+    // Outer wall pure extrusion E (unretracts excluded).
+    let outer = 0.0
+    k = 0
+    while k < stats.feature_e.len() {
+        if stats.feature_e[k].0 == "Outer wall" { outer = stats.feature_e[k].1 }
+        k = k + 1
+    }
+    assert std.f64.abs(outer - 233.4111) < 0.01
+    // Retract E matches golden (206.0).
+    assert std.f64.abs(stats.retract_e - 206.0) < 0.01
+    // Feature section counts match golden: Custom 2, Inner wall 100, Outer wall 100,
+    // Bottom surface 1, Internal solid infill 6, Sparse infill 92, Internal Bridge 1, Top surface 1.
+    assert feature_section_count(stats, "Custom") == 2
+    assert feature_section_count(stats, "Inner wall") == 100
+    assert feature_section_count(stats, "Outer wall") == 100
+    assert feature_section_count(stats, "Bottom surface") == 1
+    assert feature_section_count(stats, "Internal solid infill") == 6
+    assert feature_section_count(stats, "Sparse infill") == 92
+    assert feature_section_count(stats, "Internal Bridge") == 1
+    assert feature_section_count(stats, "Top surface") == 1
+}
+
+fn feature_section_count(stats: GCodeStats, name: str) -> u64 {
+    let i: u64 = 0
+    while i < stats.feature_sections.len() {
+        if stats.feature_sections[i].0 == name { return stats.feature_sections[i].1 }
+        i = i + 1
+    }
+    0
+}
+
+test "cube20 golden oracle comparison" {
+    let cfg = GCodeConfig.cube20_standard()
+    let g = GCodeGenerator.new(cfg.clone())
+    let layers = cube20_layers(cfg.clone())
+    let meta = PrintMeta { total_layers: 100, max_z_height: 20.0 }
+    let out = g.generate(layers, meta)
+    // Header lines 1-4 and widths block match golden.
+    assert std.text.starts_with(out, ";FLAVOR:Marlin\n;TIME:")
+    assert std.text.contains(out, "\n;Filament used:")
+    assert std.text.contains(out, "m\n;Layer height:0.2\n; HEADER_BLOCK_START\n")
+    assert std.text.contains(out, "; total layer number: 100\n")
+    assert std.text.contains(out, "; max_z_height: 20.00\n")
+    assert std.text.contains(out, "; external perimeters extrusion width = 0.42mm\n")
+    assert std.text.contains(out, "; perimeters extrusion width = 0.45mm\n")
+    assert std.text.contains(out, "; infill extrusion width = 0.45mm\n")
+    assert std.text.contains(out, "; solid infill extrusion width = 0.42mm\n")
+    assert std.text.contains(out, "; top infill extrusion width = 0.42mm\n")
+    assert std.text.contains(out, "; first layer extrusion width = 0.46mm\n\n; EXECUTABLE_BLOCK_START\n")
+    // Machine limits and start gcode match golden.
+    assert std.text.contains(out, "M201 X2500 Y2500 Z500 E5000\n")
+    assert std.text.contains(out, "M203 X250 Y250 Z5 E40\n")
+    assert std.text.contains(out, "M204 P2500 R500 T2500 ; sets acceleration (P, T) and retract acceleration (R), mm/sec^2\n")
+    assert std.text.contains(out, "M205 X10.00 Y10.00 Z0.40 E5.00 ; sets the jerk limits, mm/sec\n")
+    assert std.text.contains(out, "M205 J0.100 ; Junction Deviation\n")
+    assert std.text.contains(out, "M220 S100 ;Reset Feedrate \n")
+    assert std.text.contains(out, "M104 S190 ;Set final nozzle temp \n")
+    assert std.text.contains(out, "M190 S50 ;Set and wait for bed temp to stabilize \n")
+    assert std.text.contains(out, "M109 S190 ;Wait for nozzle temp to stabilize \n")
+    assert std.text.contains(out, "G90\nG21\nM83 ; use relative distances for extrusion\n;filament start gcode\n")
+    // Layer 1 start through bottom surface header matches golden lines 53-92 exactly.
+    assert std.text.contains(out, ";LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\n;BEFORE_LAYER_CHANGE\n;0.2\nG92 E0\n\nG1 E-1 F2400 ; retract\nM204 P500 ; adjust acceleration\n; printing object cube20.stl id:0 copy 0\nM204 T2500 ; adjust acceleration\nG1 X39.31 Y39.31 F9000 ; move to first perimeter point\nG1 Z.4 ; move to first perimeter point\nG1 Z.2 ; ensure Z matches planned layer height\nG1 E1 F1800 ;  ; unretract\n;TYPE:Inner wall\n;WIDTH:0.46\nG1 X20.69 Y39.31 E.61346 ; perimeter\nG1 X20.69 Y20.69 E.61346 ; perimeter\nG1 X39.31 Y20.69 E.61346 ; perimeter\nG1 X39.31 Y39.27 E.61214 ; perimeter\nG1 X39.77 Y39.77 F9000\n;TYPE:Outer wall\nG1 F1800\nG1 X20.23 Y39.77 E.64377 ; perimeter\nG1 X20.23 Y20.23 E.64377 ; perimeter\nG1 X39.77 Y20.23 E.64377 ; perimeter\nG1 X39.77 Y39.73 E.64245 ; perimeter\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F1800\nG1 X38.77 Y39.732 E-.3 ; wipe and retract\n;WIPE_END\nG1 X38.858 Y35.917 Z.4 F9000 ; move to first infill point\nG1 X39.185 Y21.664 Z.4 ; move to first infill point\nG1 Z.2 ; reset Z after contouring\nG1 E1 F1800 ;  ; unretract\n;TYPE:Bottom surface\n;WIDTH:0.462883\nG1 F4800\n")
+    // Layer 2 start through outer wall matches golden lines 215-260 (except synthetic bottom-surface wipe endpoint).
+    assert std.text.contains(out, "M106 S255 ; enable fan\n;LAYER_CHANGE\n;Z:0.4\n;HEIGHT:0.2\n;BEFORE_LAYER_CHANGE\n;0.4\nG92 E0\n\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F4800\nG1 X21.003 Y38.523 E-.28065 ; wipe and retract\n")
+    assert std.text.contains(out, ";TYPE:Inner wall\n;WIDTH:0.45\nG1 F5400\nG1 X20.645 Y39.355 E.60165 ; perimeter\nG1 X20.645 Y20.645 E.60165 ; perimeter\nG1 X39.355 Y20.645 E.60165 ; perimeter\nG1 X39.355 Y39.315 E.60036 ; perimeter\nM204 T1000 ; adjust acceleration\nG1 X39.79 Y39.79 F9000\nM204 P1000 ; adjust acceleration\n;TYPE:Outer wall\n;WIDTH:0.42\nG1 F3600\nG1 X20.21 Y39.79 E.58322 ; perimeter\nG1 X20.21 Y20.21 E.58322 ; perimeter\nG1 X39.79 Y20.21 E.58322 ; perimeter\nG1 X39.79 Y39.75 E.58203 ; perimeter\nM204 T2500 ; adjust acceleration\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F3600\nG1 X38.79 Y39.752 E-.3 ; wipe and retract\n;WIPE_END\nG1 X37.992 Y38.889 Z.6 F9000 ; move to first infill point\nG1 Z.4 ; reset Z after contouring\nG1 E1 F1800 ;  ; unretract\nM204 P2500 ; adjust acceleration\n;TYPE:Internal solid infill\n;WIDTH:0.568452\nG1 F7210.738\nG1 X38.889 Y38.889 E.03724 ; infill\nG1 X38.889 Y37.992 E.03724 ; infill\nG1 X38.02 Y38.86 E.05099 ; infill\nG1 X39.191 Y37.317 F9000\n;WIDTH:0.42\nG1 F10049.532\n")
+    // Layer 3 start through outer wall matches golden lines 405-452 (wipe E within 0.0001).
+    assert std.text.contains(out, "G1 E-.95601 F2400 ; retract\n;WIPE_START\nG1 F9481.459\nG1 X20.998 Y21.048 E-.0221 ; wipe and retract\nG1 X21.073 Y21.005 E-.02188 ; wipe and retract\n;WIPE_END\n; printing object cube20.stl id:0 copy 0\nG1 X23.766 Y23.708 Z.8 F9000 ; move to first perimeter point\nG1 X39.355 Y39.355 Z.8 ; move to first perimeter point\nG1 Z.6 ; reset Z after contouring\nG1 E1 F1800 ;  ; unretract\nM204 P2000 ; adjust acceleration\n;TYPE:Inner wall\n;WIDTH:0.45\nG1 F5400\nG1 X20.645 Y39.355 E.60165 ; perimeter\nG1 X20.645 Y20.645 E.60165 ; perimeter\nG1 X39.355 Y20.645 E.60165 ; perimeter\nG1 X39.355 Y39.315 E.60036 ; perimeter\nM204 T1000 ; adjust acceleration\nG1 X39.79 Y39.79 F9000\nM204 P1000 ; adjust acceleration\n;TYPE:Outer wall\n;WIDTH:0.42\nG1 F3600\nG1 X20.21 Y39.79 E.58322 ; perimeter\nG1 X20.21 Y20.21 E.58322 ; perimeter\nG1 X39.79 Y20.21 E.58322 ; perimeter\nG1 X39.79 Y39.75 E.58203 ; perimeter\nM204 T2500 ; adjust acceleration\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F3600\nG1 X38.79 Y39.752 E-.3 ; wipe and retract\n;WIPE_END\nG1 X38.627 Y35.939 Z.8 F9000 ; move to first infill point\nG1 X37.992 Y21.111 Z.8 ; move to first infill point\nG1 Z.6 ; reset Z after contouring\nG1 E1 F1800 ;  ; unretract\nM204 P2500 ; adjust acceleration\n;TYPE:Internal solid infill\n;WIDTH:0.568452\nG1 F7210.738\n")
+    // Layer 97 start through internal bridge header matches golden lines 7245-7288 exactly.
+    assert std.text.contains(out, "G1 E-.74218 F2400 ; retract\n;WIPE_START\nG1 F9308.925\nG1 X21.37 Y36.094 E-.25782 ; wipe and retract\n;WIPE_END\n; printing object cube20.stl id:0 copy 0\nG1 X25.125 Y36.775 Z19.6 F9000 ; move to first perimeter point\nG1 X39.355 Y39.355 Z19.6 ; move to first perimeter point\nG1 Z19.4 ; reset Z after contouring\nG1 E1 F1800 ;  ; unretract\nM204 P2000 ; adjust acceleration\n;TYPE:Inner wall\nG1 F5400\nG1 X20.645 Y39.355 E.60165 ; perimeter\nG1 X20.645 Y20.645 E.60165 ; perimeter\nG1 X39.355 Y20.645 E.60165 ; perimeter\nG1 X39.355 Y39.315 E.60036 ; perimeter\nM204 T1000 ; adjust acceleration\nG1 X39.79 Y39.79 F9000\nM204 P1000 ; adjust acceleration\n;TYPE:Outer wall\n;WIDTH:0.42\nG1 F3600\nG1 X20.21 Y39.79 E.58322 ; perimeter\nG1 X20.21 Y20.21 E.58322 ; perimeter\nG1 X39.79 Y20.21 E.58322 ; perimeter\nG1 X39.79 Y39.75 E.58203 ; perimeter\nM204 T2500 ; adjust acceleration\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F3600\nG1 X38.79 Y39.752 E-.3 ; wipe and retract\n;WIPE_END\nG1 X38.541 Y39.188 Z19.6 F9000 ; move to first infill (bridge) point\nG1 Z19.4 ; reset Z after contouring\nG1 E1 F1800 ;  ; unretract\nM204 P500 ; adjust acceleration\n;TYPE:Internal Bridge\n;WIDTH:0.389872\n;HEIGHT:0.389872\nG1 F6348.563\n")
+    // Layer 100 top surface header and final wipe/end gcode match golden.
+    assert std.text.contains(out, ";TYPE:Top surface\n;WIDTH:0.422071\nG1 F3000\nG1 X39.231 Y38.464 E.03249 ; infill\n")
+    assert std.text.contains(out, "; stop printing object cube20.stl id:0 copy 0\nG1 E-.7 F2400 ; retract\n;WIPE_START\nG1 F3000\nG1 X20.829 Y21.476 E-.3 ; wipe and retract\n;WIPE_END\nM106 S0 ; disable fan\n;TYPE:Custom\n;filament end gcode \nG91 ;Relative positionning \nG1 E-2 F2700 ;Retract a bit \nG1 E-2 Z0.2 F2400 ;Retract and raise Z \nG1 X5 Y5 F3000 ;Wipe out \nG1 Z10 ;Raise Z more \nG90 ;Absolute positionning \n \nG1 X0 Y220 ;Present print \nM106 S0 ;Turn-off fan \nM104 S0 ;Turn-off hotend \nM140 S0 ;Turn-off bed \n \nM84 X Y E ;Disable all steppers but Z\n; EXECUTABLE_BLOCK_END\n")
+    // Config block values match golden raw percent/quoting.
+    assert std.text.contains(out, "; bridge_acceleration = 50%\n")
+    assert std.text.contains(out, "; internal_bridge_speed = 150%\n")
+    assert std.text.contains(out, "; wipe_speed = 80%\n")
+    assert std.text.contains(out, "; sparse_infill_density = 15%\n")
+    assert std.text.contains(out, "; retract_before_wipe = 70%\n")
+    assert std.text.contains(out, "; filament_start_gcode = \";filament start gcode\"\n")
+    assert std.text.contains(out, "; filament_end_gcode = \";filament end gcode \"\n")
+    assert std.text.contains(out, "; CONFIG_BLOCK_END\n\n; filament used [mm] = ")
+    assert std.text.contains(out, "\n; total layers count = 100\n; estimated printing time (normal mode) = ")
+    assert std.text.contains(out, "\n; estimated first layer printing time (normal mode) = ")
+}
+

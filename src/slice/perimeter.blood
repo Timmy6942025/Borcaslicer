@@ -1,0 +1,748 @@
+/// Classic perimeter generator: port of libslic3r PerimeterGenerator.cpp
+/// process_classic / traverse_loops, gap fill (medial axis + variable width)
+/// and thin wall basics.
+namespace orca.slice
+
+priv const PG_PI: f64 = 3.141592653589793238
+priv const INSET_OVERLAP_TOLERANCE: f64 = 0.4
+priv const SMALLER_EXT_INSET_OVERLAP_TOLERANCE: f64 = 0.22
+priv const NARROW_LOOP_LENGTH_THRESHOLD: f64 = 10.0
+
+@derive(Copy, Eq)
+pub enum FlowRole {
+    ExternalPerimeter
+    Perimeter
+    Infill
+    SolidInfill
+    TopSolidInfill
+}
+
+pub struct PerimeterConfig {
+    pub wall_loops: u64
+    pub layer_height: f64
+    pub layer_id: u64
+    pub nozzle_diameter: f64
+    pub first_layer: bool
+    pub initial_layer_line_width: f64
+    pub outer_wall_line_width: f64
+    pub inner_wall_line_width: f64
+    pub internal_solid_infill_line_width: f64
+    pub top_surface_line_width: f64
+    pub line_width: f64
+    pub precise_outer_wall: bool
+    pub wall_sequence_inner_outer: bool
+    pub detect_overhang_wall: bool
+    pub detect_thin_wall: bool
+    pub gap_fill_enabled: bool
+    pub filter_out_gap_fill: f64
+    pub infill_wall_overlap_percent: f64
+    pub top_bottom_infill_wall_overlap_percent: f64
+    pub wall_direction_ccw: bool
+    pub resolution: f64
+    pub sparse_infill_density: f64
+    pub raft_layers: u64
+    pub only_one_wall_top: bool
+    pub only_one_wall_first_layer: bool
+    pub spiral_mode: bool
+    pub alternate_extra_wall: bool
+    pub overhang_reverse: bool
+    pub bridge_line_width: f64
+    pub bridge_flow: f64
+    pub slice_z: f64 = 0.0
+    pub fuzzy: FuzzySkinConfig = FuzzySkinConfig { }
+}
+
+/// PrintRegion::flow: first layer uses initial_layer_line_width for every role.
+pub fn region_flow(cfg: PerimeterConfig, role: FlowRole) -> Flow {
+    let width = 0.0
+    if cfg.first_layer && cfg.initial_layer_line_width > 0.0 {
+        width = cfg.initial_layer_line_width
+    } else {
+        match role {
+            .ExternalPerimeter => { width = cfg.outer_wall_line_width }
+            .Perimeter => { width = cfg.inner_wall_line_width }
+            .Infill => { width = cfg.inner_wall_line_width }
+            .SolidInfill => { width = cfg.internal_solid_infill_line_width }
+            .TopSolidInfill => { width = cfg.top_surface_line_width }
+        }
+    }
+    if width == 0.0 { width = cfg.line_width }
+    Flow.new(width, cfg.layer_height, cfg.nozzle_diameter)
+}
+
+/// LayerRegion::bridging_flow: bridge flow for a role. thick_bridge selects
+/// the rounded-thread model (Flow::bridging_flow), otherwise the normal
+/// extrusion model with bridge_line_width and bridge_flow applied.
+pub fn region_bridging_flow(cfg: PerimeterConfig, role: FlowRole, thick_bridge: bool) -> Flow {
+    let nozzle = cfg.nozzle_diameter
+    let bridge_width = cfg.bridge_line_width
+    let has_bridge_width = bridge_width > 0.0
+    let ratio = cfg.bridge_flow
+    if thick_bridge {
+        let thread = if has_bridge_width { bridge_width } else { nozzle }
+        let d = if ratio > 0.0 { thread * ratio.sqrt() } else { thread }
+        return Flow.bridging_flow(d, nozzle)
+    }
+    let base = region_flow(cfg, role)
+    let b = if has_bridge_width { Flow.new(bridge_width, base.height, nozzle) } else { base }
+    b.with_flow_ratio(ratio)
+}
+
+/// PerimeterGeneratorLoop: a contour or hole at a nesting depth.
+pub struct PerimeterLoop {
+    pub polygon: Vec<orca.core.Point>
+    pub is_contour: bool
+    pub is_smaller_width: bool
+    pub depth: u64
+    pub children: Vec<PerimeterLoop>
+}
+
+pub fn PerimeterLoop.is_external(l: PerimeterLoop) -> bool {
+    l.depth == 0u64
+}
+
+pub fn PerimeterLoop.is_internal_contour(l: PerimeterLoop) -> bool {
+    if !l.is_contour { return false }
+    for i in 0..l.children.len() {
+        if l.children[i].is_contour { return false }
+    }
+    true
+}
+
+pub struct PerimeterOutput {
+    pub loops: ExtrusionEntityCollection
+    pub gap_fill: ExtrusionEntityCollection
+    pub fill_surfaces: Vec<orca.geom.ExPolygon>
+    pub fill_no_overlap: Vec<orca.geom.ExPolygon>
+}
+
+// ---------------------------------------------------------------------------
+// Polyline clipping against polygons (intersection_pl / diff_pl)
+// ---------------------------------------------------------------------------
+
+priv fn seg_intersection_t(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point, d: orca.core.Point) -> Option<f64> {
+    let r_x = b.x - a.x
+    let r_y = b.y - a.y
+    let s_x = d.x - c.x
+    let s_y = d.y - c.y
+    let denom = r_x * s_y - r_y * s_x
+    if denom.abs() < 1.0e-15 { return .None }
+    let qpx = c.x - a.x
+    let qpy = c.y - a.y
+    let t = (qpx * s_y - qpy * s_x) / denom
+    let u = (qpx * r_y - qpy * r_x) / denom
+    if t > 1.0e-9 && t < 1.0 - 1.0e-9 && u >= -1.0e-9 && u <= 1.0 + 1.0e-9 {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+/// Clip a polyline against expolygons, keeping the inside (intersection_pl)
+/// or outside (diff_pl) pieces.
+pub fn clip_polyline_pl(pts: [orca.core.Point], clip: Vec<orca.geom.ExPolygon>, keep_inside: bool) -> Vec<Vec<orca.core.Point>> {
+    let out: Vec<Vec<orca.core.Point>> = []
+    let n = pts.len()
+    if n < 2u64 { return out }
+    let cur: Vec<orca.core.Point> = []
+    for si in 0..(n - 1u64) {
+        let a = pts[si]
+        let b = pts[si + 1u64]
+        if a.x == b.x && a.y == b.y { continue }
+        let ts: Vec<f64> = [0.0, 1.0]
+        for ci in 0..clip.len() {
+            let e = clip[ci]
+            let rings: Vec<Vec<orca.core.Point>> = []
+            rings.push(e.contour.points.clone())
+            for hi in 0..e.holes.len() { rings.push(e.holes[hi].points.clone()) }
+            for ri in 0..rings.len() {
+                let r = rings[ri]
+                let rn = r.len()
+                for k in 0..rn {
+                    let c = r[k]
+                    let d = r[(k + 1u64) % rn]
+                    match seg_intersection_t(a, b, c, d) {
+                        .Some(t) => ts.push(t)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        ts.sort_by { x, y => x.cmp(y) }
+        for ti in 0..(ts.len() - 1u64) {
+            if ts[ti + 1u64] - ts[ti] <= 1.0e-9 { continue }
+            let t0 = ts[ti]
+            let t1 = ts[ti + 1u64]
+            let tm = (t0 + t1) * 0.5
+            let mid = orca.core.Point.new(a.x + (b.x - a.x) * tm, a.y + (b.y - a.y) * tm)
+            let inside = false
+            for ci in 0..clip.len() {
+                if expoly_contains(clip[ci], mid) {
+                    inside = true
+                    break
+                }
+            }
+            let keep = if keep_inside { inside } else { !inside }
+            if keep {
+                let p0 = orca.core.Point.new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0)
+                let p1 = orca.core.Point.new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1)
+                if cur.len() == 0u64 {
+                    cur.push(p0)
+                    cur.push(p1)
+                } else {
+                    let last = cur[cur.len() - 1u64]
+                    if (last.x - p0.x).abs() < 1.0e-9 && (last.y - p0.y).abs() < 1.0e-9 {
+                        cur.push(p1)
+                    } else {
+                        if cur.len() >= 2u64 { out.push(cur.clone()) }
+                        cur.clear()
+                        cur.push(p0)
+                        cur.push(p1)
+                    }
+                }
+            } else {
+                if cur.len() >= 2u64 { out.push(cur.clone()) }
+                cur.clear()
+            }
+        }
+    }
+    if cur.len() >= 2u64 { out.push(cur) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// traverse_loops (PerimeterGenerator.cpp:130)
+// ---------------------------------------------------------------------------
+
+priv struct TraverseFlows {
+    perimeter_flow: Flow
+    ext_perimeter_flow: Flow
+    smaller_ext_perimeter_flow: Flow
+    overhang_flow: Flow
+    mm3_per_mm: f64
+    ext_mm3_per_mm: f64
+    smaller_ext_mm3_per_mm: f64
+    mm3_per_mm_overhang: f64
+    layer_height: f64
+}
+
+priv fn traverse_loops(loops: Vec<PerimeterLoop>, thin_walls: Vec<ThickPolyline>, cfg: PerimeterConfig, flows: TraverseFlows, lower_slices_polygons: Vec<orca.geom.ExPolygon>, has_lower_polygons: bool, fuzzy_supported: Vec<orca.geom.ExPolygon>, has_fuzzy_supported: bool) -> ExtrusionEntityCollection {
+    let coll: Vec<ExtrusionEntity> = []
+    for li in 0..loops.len() {
+        let lp = loops[li].clone()
+        let is_external = lp.is_external()
+        let is_small_width = lp.is_smaller_width
+        let role: ExtrusionRole = if is_external { .ExternalPerimeter } else { .Perimeter }
+        let loop_role: ExtrusionLoopRole = if lp.is_internal_contour() {
+            .Internal
+        } else if lp.is_contour {
+            .Default
+        } else {
+            .Hole
+        }
+        let extrusion_mm3_per_mm = flows.mm3_per_mm
+        let extrusion_width = flows.perimeter_flow.width
+        if is_external {
+            if is_small_width {
+                extrusion_mm3_per_mm = flows.smaller_ext_mm3_per_mm
+                extrusion_width = flows.smaller_ext_perimeter_flow.width
+            } else {
+                extrusion_mm3_per_mm = flows.ext_mm3_per_mm
+                extrusion_width = flows.ext_perimeter_flow.width
+            }
+        }
+        let polygon = lp.polygon.clone()
+        if should_fuzzify(cfg.fuzzy, cfg.layer_id.to_i64(), lp.depth, lp.is_contour) {
+            let allow = true
+            if has_fuzzy_supported {
+                let ex = orca.geom.ExPolygon { contour: orca.geom.Polygon { points: polygon.clone() }, holes: [] }
+                let d = diff_ex([ex], fuzzy_supported.clone())
+                for di in 0..d.len() {
+                    if expoly_area(d[di]) > 1.0e-9 { allow = false }
+                }
+            }
+            if allow {
+                polygon = fuzzy_polyline(polygon, true, cfg.slice_z, cfg.fuzzy)
+            }
+        }
+        let paths: Vec<ExtrusionPath> = []
+        if cfg.detect_overhang_wall && cfg.layer_id > cfg.raft_layers && has_lower_polygons {
+            let ring: Vec<orca.core.Point> = []
+            for k in 0..polygon.len() { ring.push(polygon[k].clone()) }
+            ring.push(polygon[0])
+            let inside_polylines = clip_polyline_pl(ring, lower_slices_polygons.clone(), true)
+            let remain_polylines = clip_polyline_pl(ring, lower_slices_polygons.clone(), false)
+            for pi in 0..inside_polylines.len() {
+                let p = ExtrusionPath.new(role)
+                p.points = inside_polylines[pi].clone()
+                p.mm3_per_mm = extrusion_mm3_per_mm
+                p.width = extrusion_width
+                p.height = flows.layer_height
+                paths.push(p)
+            }
+            for pi in 0..remain_polylines.len() {
+                let p = ExtrusionPath.new(.OverhangPerimeter)
+                p.points = remain_polylines[pi].clone()
+                p.mm3_per_mm = flows.mm3_per_mm_overhang
+                p.width = flows.overhang_flow.width
+                p.height = flows.overhang_flow.height
+                paths.push(p)
+            }
+            if paths.len() == 0u64 { continue }
+            let start_pt = paths[0].first_point()
+            let reordered = chain_and_reorder_extrusion_paths(paths, start_pt, true)
+            let el = ExtrusionLoop.new(reordered, loop_role)
+            coll.push(.Loop(el))
+        } else {
+            let p = ExtrusionPath.new(role)
+            let pts: Vec<orca.core.Point> = []
+            for k in 0..polygon.len() { pts.push(polygon[k].clone()) }
+            pts.push(polygon[0])
+            p.points = pts
+            p.mm3_per_mm = extrusion_mm3_per_mm
+            p.width = extrusion_width
+            p.height = flows.layer_height
+            paths.push(p)
+            let el = ExtrusionLoop.new(paths, loop_role)
+            coll.push(.Loop(el))
+        }
+    }
+    // Thin walls are appended to the nearest-neighbor search.
+    if thin_walls.len() > 0u64 {
+        let fuzzed_tw: Vec<ThickPolyline> = []
+        for ti in 0..thin_walls.len() {
+            let tw = thin_walls[ti].clone()
+            let do_fuzzy = should_fuzzify(cfg.fuzzy, cfg.layer_id.to_i64(), 0u64, true)
+            if do_fuzzy {
+                let allow = true
+                if has_fuzzy_supported {
+                    let ex = orca.geom.ExPolygon { contour: orca.geom.Polygon { points: tw.points.clone() }, holes: [] }
+                    let d = diff_ex([ex], fuzzy_supported.clone())
+                    for di in 0..d.len() {
+                        if expoly_area(d[di]) > 1.0e-9 { allow = false }
+                    }
+                }
+                if allow {
+                    let closed = tw.points.len() >= 2u64 && tw.points[0].x == tw.points[tw.points.len() - 1u64].x && tw.points[0].y == tw.points[tw.points.len() - 1u64].y
+                    fuzzed_tw.push(fuzzy_thick_polyline(tw, cfg.slice_z, cfg.layer_height, cfg.fuzzy, closed))
+                } else {
+                    fuzzed_tw.push(tw)
+                }
+            } else {
+                fuzzed_tw.push(tw)
+            }
+        }
+        let tw_entities = variable_width(fuzzed_tw, .ExternalPerimeter, flows.ext_perimeter_flow)
+        for i in 0..tw_entities.len() {
+            coll.push(tw_entities[i].clone())
+        }
+    }
+    let zero = orca.core.Point.new(0.0, 0.0)
+    let chain = chain_extrusion_entities(coll.clone(), zero, true)
+    let out = ExtrusionEntityCollection.new()
+    for ci in 0..chain.len() {
+        let idx = chain[ci].0
+        let reversed = chain[ci].1
+        if idx >= loops.len() {
+            let e = coll[idx].clone()
+            if reversed { e.reverse() }
+            out.append_entity(e)
+        } else {
+            let lp = loops[idx].clone()
+            let children = traverse_loops(lp.children.clone(), [], cfg, flows.clone(), lower_slices_polygons.clone(), has_lower_polygons, fuzzy_supported.clone(), has_fuzzy_supported)
+            let eloop = match coll[idx].clone() {
+                .Loop(l) => l
+                .Path(_) => ExtrusionLoop.new([], .Default)
+            }
+            let want_ccw = cfg.wall_direction_ccw == (lp.is_contour || false)
+            if want_ccw {
+                eloop.make_counter_clockwise()
+            } else {
+                eloop.make_clockwise()
+            }
+            eloop.inset_idx = lp.depth.to_i64()
+            if lp.is_contour {
+                out.append(children)
+                out.append_entity(.Loop(eloop))
+            } else {
+                out.append_entity(.Loop(eloop))
+                out.append(children)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// process_classic (PerimeterGenerator.cpp:1499)
+// ---------------------------------------------------------------------------
+
+pub fn process_classic(slices: Vec<orca.geom.ExPolygon>, lower_slices: Vec<orca.geom.ExPolygon>, has_lower: bool, upper_slices: Vec<orca.geom.ExPolygon>, has_upper: bool, cfg: PerimeterConfig) -> PerimeterOutput {
+    let perimeter_flow = region_flow(cfg, .Perimeter)
+    let ext_perimeter_flow = region_flow(cfg, .ExternalPerimeter)
+    let solid_infill_flow = region_flow(cfg, .SolidInfill)
+    let overhang_flow = region_bridging_flow(cfg, .Perimeter, false)
+    let perimeter_width = perimeter_flow.width
+    let perimeter_spacing = perimeter_flow.spacing
+    let ext_perimeter_width = ext_perimeter_flow.width
+    let ext_perimeter_spacing = ext_perimeter_flow.spacing
+    let ext_perimeter_spacing2 = if cfg.precise_outer_wall && cfg.wall_sequence_inner_outer {
+        0.5 * (ext_perimeter_flow.width + perimeter_flow.width)
+    } else {
+        0.5 * (ext_perimeter_flow.spacing + perimeter_flow.spacing)
+    }
+    let solid_infill_spacing = solid_infill_flow.spacing
+    let min_spacing = perimeter_spacing * (1.0 - INSET_OVERLAP_TOLERANCE)
+    let ext_min_spacing = ext_perimeter_spacing * (1.0 - INSET_OVERLAP_TOLERANCE)
+    let gap_fill_min_width = 0.2 * perimeter_width.min(ext_perimeter_width) * (1.0 - INSET_OVERLAP_TOLERANCE)
+    let ext_min_spacing_smaller = ext_perimeter_spacing * (1.0 - SMALLER_EXT_INSET_OVERLAP_TOLERANCE)
+    let smaller_ext_perimeter_flow = ext_perimeter_flow.with_width(ext_perimeter_width - 0.5 * SMALLER_EXT_INSET_OVERLAP_TOLERANCE * ext_perimeter_spacing)
+    let flows = TraverseFlows {
+        perimeter_flow: perimeter_flow,
+        ext_perimeter_flow: ext_perimeter_flow,
+        smaller_ext_perimeter_flow: smaller_ext_perimeter_flow,
+        overhang_flow: overhang_flow,
+        mm3_per_mm: perimeter_flow.mm3_per_mm(),
+        ext_mm3_per_mm: ext_perimeter_flow.mm3_per_mm(),
+        smaller_ext_mm3_per_mm: smaller_ext_perimeter_flow.mm3_per_mm(),
+        mm3_per_mm_overhang: overhang_flow.mm3_per_mm(),
+        layer_height: cfg.layer_height,
+    }
+    // Grown lower slices for overhang detection.
+    let lower_slices_polygons: Vec<orca.geom.ExPolygon> = []
+    let has_lower_polygons = false
+    if has_lower && cfg.detect_overhang_wall {
+        lower_slices_polygons = offset_ex(lower_slices.clone(), cfg.nozzle_diameter * 0.5)
+        has_lower_polygons = true
+    }
+    let fuzzy_supported: Vec<orca.geom.ExPolygon> = []
+    let has_fuzzy_supported = false
+    if has_lower && (should_fuzzify(cfg.fuzzy, cfg.layer_id.to_i64(), 0u64, true) || should_fuzzify(cfg.fuzzy, cfg.layer_id.to_i64(), 0u64, false)) {
+        fuzzy_supported = offset_ex(lower_slices.clone(), ext_perimeter_width + cfg.fuzzy.thickness)
+        has_fuzzy_supported = true
+    }
+    let loops_out = ExtrusionEntityCollection.new()
+    let gap_fill_out = ExtrusionEntityCollection.new()
+    let fill_surfaces: Vec<orca.geom.ExPolygon> = []
+    let fill_no_overlap: Vec<orca.geom.ExPolygon> = []
+    let resolution = cfg.resolution
+    // Order islands by chained bbox centers (chain_expolygons).
+    let surface_order: Vec<u64> = []
+    for i in 0..slices.len() { surface_order.push(i) }
+    if slices.len() > 1u64 {
+        let centers: Vec<orca.core.Point> = []
+        for i in 0..slices.len() {
+            let bb = expoly_bbox(slices[i])
+            centers.push(orca.core.Point.new((bb.min.x + bb.max.x) * 0.5, (bb.min.y + bb.max.y) * 0.5))
+        }
+        let ordered = chain_points_order(centers)
+        surface_order.clear()
+        for i in 0..ordered.len() { surface_order.push(ordered[i]) }
+    }
+    for oi in 0..surface_order.len() {
+        let surface = slices[surface_order[oi]].clone()
+        let loop_number: i64 = cfg.wall_loops.to_i64() - 1i64
+        if cfg.alternate_extra_wall && cfg.layer_id % 2u64 == 1u64 && !cfg.spiral_mode && cfg.sparse_infill_density > 0.0 {
+            loop_number += 1i64
+        }
+        if cfg.layer_id == cfg.raft_layers && cfg.only_one_wall_first_layer {
+            loop_number = 0i64
+        }
+        if loop_number > 0i64 && cfg.only_one_wall_top && !has_upper {
+            loop_number = 0i64
+        }
+        let last = expoly_simplify(surface, resolution)
+        let gaps: Vec<orca.geom.ExPolygon> = []
+        let contours: Vec<Vec<PerimeterLoop>> = []
+        let holes: Vec<Vec<PerimeterLoop>> = []
+        let thin_walls: Vec<ThickPolyline> = []
+        if loop_number >= 0i64 {
+            let nslots = (loop_number + 1i64).to_u64()
+            for _ in 0..nslots {
+                contours.push([])
+                holes.push([])
+            }
+            let i: i64 = 0i64
+            loop {
+                let offsets: Vec<orca.geom.ExPolygon> = []
+                let offsets_smaller: Vec<orca.geom.ExPolygon> = []
+                if i == 0i64 {
+                    if cfg.detect_thin_wall {
+                        offsets = offset2_ex(last.clone(), -(ext_perimeter_width * 0.5 + ext_min_spacing * 0.5 - 1.0e-6), ext_min_spacing * 0.5 - 1.0e-6)
+                        let min_width = cfg.nozzle_diameter / 3.0
+                        let diff = diff_ex(last.clone(), offset_ex(offsets.clone(), ext_perimeter_width * 0.5 + CLIPPER_SAFETY_OFFSET))
+                        let expp = opening_ex(diff, min_width * 0.5)
+                        for ei in 0..expp.len() {
+                            let tw = medial_axis_approx(expp[ei].clone(), min_width, ext_perimeter_width + ext_perimeter_spacing2)
+                            for ti in 0..tw.len() { thin_walls.push(tw[ti].clone()) }
+                        }
+                    } else {
+                        let ext_perimeter_smaller_width = smaller_ext_perimeter_flow.width
+                        for ei in 0..last.len() {
+                            let expolygon = last[ei].clone()
+                            let offset_result = offset2_ex([expolygon.clone()], -(ext_perimeter_width * 0.5 + ext_min_spacing_smaller * 0.5), ext_min_spacing_smaller * 0.5)
+                            if offset_result.len() == 0u64 && expoly_area(expolygon) < (ext_perimeter_width + ext_min_spacing_smaller) * NARROW_LOOP_LENGTH_THRESHOLD {
+                                let temp = offset_ex([expolygon], -ext_perimeter_smaller_width * 0.5)
+                                for qi in 0..temp.len() { offsets_smaller.push(temp[qi].clone()) }
+                            } else {
+                                let temp = offset_ex([expolygon], -ext_perimeter_width * 0.5)
+                                for qi in 0..temp.len() { offsets.push(temp[qi].clone()) }
+                            }
+                        }
+                    }
+                    if cfg.spiral_mode && (offsets.len() > 1u64 || offsets_smaller.len() > 1u64) {
+                        offsets = keep_largest_contour_only(offsets)
+                        if offsets.len() == 0u64 {
+                            offsets_smaller = keep_largest_contour_only(offsets_smaller)
+                        } else {
+                            offsets_smaller.clear()
+                        }
+                    }
+                } else {
+                    let distance = if i == 1i64 { ext_perimeter_spacing2 } else { perimeter_spacing }
+                    offsets = offset2_ex(last.clone(), -(distance + min_spacing * 0.5 - 1.0e-6), min_spacing * 0.5 - 1.0e-6)
+                    if cfg.gap_fill_enabled {
+                        let a = offset_ex(last.clone(), -0.5 * distance)
+                        let b = offset_ex(offsets.clone(), 0.5 * distance + 10.0 * CLIPPER_SAFETY_OFFSET)
+                        let d = diff_ex(a, b)
+                        for qi in 0..d.len() { gaps.push(d[qi].clone()) }
+                    }
+                }
+                if offsets.len() == 0u64 && offsets_smaller.len() == 0u64 {
+                    loop_number = i - 1i64
+                    last.clear()
+                    break
+                } else if i > loop_number {
+                    break
+                }
+                let slot = i.to_u64()
+                for ei in 0..offsets.len() {
+                    let e = offsets[ei].clone()
+                    contours[slot].push(PerimeterLoop { polygon: e.contour.points.clone(), is_contour: true, is_smaller_width: false, depth: slot, children: [] })
+                    for hi in 0..e.holes.len() {
+                        holes[slot].push(PerimeterLoop { polygon: e.holes[hi].points.clone(), is_contour: false, is_smaller_width: false, depth: slot, children: [] })
+                    }
+                }
+                if i == 0i64 {
+                    for ei in 0..offsets_smaller.len() {
+                        let e = offsets_smaller[ei].clone()
+                        contours[0].push(PerimeterLoop { polygon: e.contour.points.clone(), is_contour: true, is_smaller_width: true, depth: 0u64, children: [] })
+                        for hi in 0..e.holes.len() {
+                            holes[0].push(PerimeterLoop { polygon: e.holes[hi].points.clone(), is_contour: false, is_smaller_width: true, depth: 0u64, children: [] })
+                        }
+                    }
+                }
+                last = offsets
+                if i == loop_number && (!cfg.gap_fill_enabled || cfg.sparse_infill_density == 0.0) {
+                    break
+                }
+                i += 1i64
+            }
+            // nest loops: holes first
+            let ln = loop_number;
+            if ln >= 0i64 {
+                let ln_u = ln.to_u64()
+                for d in 0..(ln_u + 1u64) {
+                    let hi: i64 = 0i64
+                    while hi < holes[d].len().to_i64() {
+                        let hui = hi.to_u64()
+                        let lp = holes[d][hui].clone()
+                        let first_pt = lp.polygon[0]
+                        let placed = false
+                        // find a hole parent at depth > d
+                        let t = d + 1u64
+                        while t <= ln_u && !placed {
+                            let j: i64 = 0i64
+                            while j < holes[t].len().to_i64() {
+                                let ju = j.to_u64()
+                                if point_in_ring(first_pt, holes[t][ju].polygon) {
+                                    holes[t][ju].children.push(lp.clone())
+                                    holes[d].remove(hui) ?? lp.clone()
+                                    placed = true
+                                    break
+                                }
+                                j += 1i64
+                            }
+                            t += 1u64
+                        }
+                        if !placed {
+                            // find a contour parent from deepest to outermost
+                            let tt: i64 = ln;
+                            while tt >= 0i64 && !placed {
+                                let tu = tt.to_u64()
+                                let j: i64 = 0i64
+                                while j < contours[tu].len().to_i64() {
+                                    let ju = j.to_u64()
+                                    if point_in_ring(first_pt, contours[tu][ju].polygon) {
+                                        contours[tu][ju].children.push(lp.clone())
+                                        holes[d].remove(hui) ?? lp.clone()
+                                        placed = true
+                                        break
+                                    }
+                                    j += 1i64
+                                }
+                                tt -= 1i64
+                            }
+                        }
+                        if placed {
+                            // element removed at hi, do not advance
+                        } else {
+                            hi += 1i64
+                        }
+                    }
+                }
+                // nest contour loops
+                let d: i64 = ln;
+                while d >= 1i64 {
+                    let du = d.to_u64()
+                    let ci: i64 = 0i64
+                    while ci < contours[du].len().to_i64() {
+                        let cui = ci.to_u64()
+                        let lp = contours[du][cui].clone()
+                        let first_pt = lp.polygon[0]
+                        let placed = false
+                        let t: i64 = d - 1i64
+                        while t >= 0i64 && !placed {
+                            let tu = t.to_u64()
+                            let j: i64 = 0i64
+                            while j < contours[tu].len().to_i64() {
+                                let ju = j.to_u64()
+                                if point_in_ring(first_pt, contours[tu][ju].polygon) {
+                                    contours[tu][ju].children.push(lp.clone())
+                                    contours[du].remove(cui) ?? lp.clone()
+                                    placed = true
+                                    break
+                                }
+                                j += 1i64
+                            }
+                            t -= 1i64
+                        }
+                        if placed {
+                            // removed
+                        } else {
+                            ci += 1i64
+                        }
+                    }
+                    d -= 1i64
+                }
+            }
+            // traverse loops of contours[0]
+            let root_loops = if contours.len() > 0u64 { contours[0].clone() } else { [] }
+            let entities = traverse_loops(root_loops, thin_walls.clone(), cfg.clone(), flows.clone(), lower_slices_polygons.clone(), has_lower_polygons, fuzzy_supported.clone(), has_fuzzy_supported)
+            // wall_sequence OuterInner reverses the order (outer wall first).
+            if !cfg.wall_sequence_inner_outer {
+                entities.reverse()
+            }
+            if entities.entities.len() > 0u64 {
+                loops_out.append(entities)
+            }
+        }
+        // fill gaps
+        if gaps.len() > 0u64 {
+            let min = gap_fill_min_width
+            let max = 2.0 * perimeter_spacing
+            let gaps_ex = diff_ex(opening_ex(gaps.clone(), min * 0.5), offset2_ex(gaps.clone(), -max * 0.5, max * 0.5 + CLIPPER_SAFETY_OFFSET))
+            let polylines: Vec<ThickPolyline> = []
+            for gi in 0..gaps_ex.len() {
+                let simplified = expoly_simplify(gaps_ex[gi].clone(), resolution)
+                for si in 0..simplified.len() {
+                    let tw = medial_axis_approx(simplified[si].clone(), min, max)
+                    for ti in 0..tw.len() {
+                        if polyline_length(tw[ti].points) >= cfg.filter_out_gap_fill {
+                            polylines.push(tw[ti].clone())
+                        }
+                    }
+                }
+            }
+            if polylines.len() > 0u64 {
+                let gap_entities = variable_width(polylines, .GapFill, solid_infill_flow)
+                let gfc = ExtrusionEntityCollection.new()
+                for gi in 0..gap_entities.len() {
+                    gfc.append_entity(gap_entities[gi].clone())
+                }
+                let gap_fill_covered = gfc.polygons_covered_by_width(CLIPPER_SAFETY_OFFSET)
+                last = diff_ex(last, gap_fill_covered)
+                for gi in 0..gap_entities.len() {
+                    gap_fill_out.append_entity(gap_entities[gi].clone())
+                }
+            }
+        }
+        // infill boundary
+        let inset = if loop_number < 0i64 {
+            0.0
+        } else if loop_number == 0i64 {
+            ext_perimeter_spacing * 0.5
+        } else {
+            perimeter_spacing * 0.5
+        }
+        let infill_peri_overlap = 0.0
+        if inset > 0.0 {
+            if cfg.layer_id == 0u64 || !has_upper {
+                infill_peri_overlap = cfg.top_bottom_infill_wall_overlap_percent / 100.0 * (inset + solid_infill_spacing * 0.5)
+            } else {
+                infill_peri_overlap = cfg.infill_wall_overlap_percent / 100.0 * (inset + solid_infill_spacing * 0.5)
+            }
+            inset -= infill_peri_overlap
+        }
+        // simplify infill contours
+        let not_filled: Vec<orca.geom.ExPolygon> = []
+        for ei in 0..last.len() {
+            let simp = expoly_simplify(last[ei].clone(), resolution)
+            for si in 0..simp.len() { not_filled.push(simp[si].clone()) }
+        }
+        let not_filled_exp = union_ex(not_filled)
+        let min_perimeter_infill_spacing = solid_infill_spacing * (1.0 - INSET_OVERLAP_TOLERANCE)
+        let infill_exp = offset2_ex(not_filled_exp.clone(), -inset - min_perimeter_infill_spacing * 0.5, min_perimeter_infill_spacing * 0.5)
+        for qi in 0..infill_exp.len() { fill_surfaces.push(infill_exp[qi].clone()) }
+        // no-overlap infill
+        let poly_without_overlap = if min_perimeter_infill_spacing * 0.5 > infill_peri_overlap {
+            offset2_ex(not_filled_exp.clone(), -inset - min_perimeter_infill_spacing * 0.5, min_perimeter_infill_spacing * 0.5 - infill_peri_overlap)
+        } else {
+            offset_ex(not_filled_exp.clone(), -inset - infill_peri_overlap)
+        }
+        for qi in 0..poly_without_overlap.len() { fill_no_overlap.push(poly_without_overlap[qi].clone()) }
+    }
+    PerimeterOutput { loops: loops_out, gap_fill: gap_fill_out, fill_surfaces: fill_surfaces, fill_no_overlap: fill_no_overlap }
+}
+
+priv fn keep_largest_contour_only(es: Vec<orca.geom.ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    if es.len() <= 1u64 { return es.clone() }
+    let best: u64 = 0u64
+    let best_area = -1.0
+    for i in 0..es.len() {
+        let a = expoly_area(es[i]).abs()
+        if a > best_area {
+            best_area = a
+            best = i
+        }
+    }
+    [es[best].clone()]
+}
+
+/// chain_points: greedy nearest-neighbor order of points starting at (0,0).
+pub fn chain_points_order(points: Vec<orca.core.Point>) -> Vec<u64> {
+    let n = points.len()
+    let out: Vec<u64> = []
+    if n == 0u64 { return out }
+    let taken: Vec<bool> = []
+    for _ in 0..n { taken.push(false) }
+    let at = orca.core.Point.new(0.0, 0.0)
+    for _ in 0..n {
+        let best: i64 = -1i64
+        let best_d = 1.0e300
+        for i in 0..n {
+            if taken[i] { continue }
+            let d = points[i].dist2(at)
+            if d < best_d {
+                best_d = d
+                best = i.to_i64()
+            }
+        }
+        if best < 0 { break }
+        let bi = best.to_u64()
+        taken[bi] = true
+        out.push(bi)
+        at = points[bi]
+    }
+    out
+}

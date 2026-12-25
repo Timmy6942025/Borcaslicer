@@ -1,0 +1,2417 @@
+/// Segment Voronoi diagram / medial axis of polygon boundaries, built by a
+/// wavefront (inward offset) event simulation. This replaces the Boost.Polygon
+/// `voronoi_diagram` dependency of libslic3r/Arachne: it produces the interior
+/// medial-axis graph (vertices with distance-to-boundary, edges between two
+/// sites) and the ordered cell boundary chains that SkeletalTrapezoidation
+/// consumes in constructFromPolygons().
+namespace orca.arachne
+
+@derive(Copy)
+pub struct FPoint {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn FPoint.new(x: f64, y: f64) -> FPoint {
+    FPoint { x: x, y: y }
+}
+
+fn valid_pos(p: FPoint) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+fn pos_close(a: FPoint, b: FPoint, tol: f64) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+}
+
+/// Clockwise angular distance from `from` to `to`, in [0, 2*pi).
+fn cw_angle(from: f64, to: f64) -> f64 {
+    let d = from - to
+    let two_pi: f64 = 6.283185307179586
+    let r = d - (d / two_pi).floor() * two_pi
+    if r < 0.0 { r + two_pi } else if r >= two_pi { r - two_pi } else { r }
+}
+
+fn ccw_angle(from: f64, to: f64) -> f64 {
+    cw_angle(to, from)
+}
+
+pub struct Sites {
+    pub seg_a: Vec<FPoint>
+    pub seg_b: Vec<FPoint>
+    pub seg_u: Vec<FPoint>
+    pub seg_n: Vec<FPoint>
+    pub seg_c: Vec<f64>
+    pub pt: Vec<FPoint>
+    pub n_segs: u32
+    pub n_pts: u32
+    pub seg_start_pt: Vec<u32>
+    pub seg_end_pt: Vec<u32>
+    pub pt_in_seg: Vec<u32>
+    pub pt_out_seg: Vec<u32>
+    pub ring_segs: Vec<Vec<u32>>
+    pub ring_pts: Vec<Vec<u32>>
+    pub seg_ring: Vec<u32>
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+}
+
+fn site_is_point(sites: Sites, site: u32) -> bool {
+    site >= sites.n_segs
+}
+
+fn site_point_index(sites: Sites, site: u32) -> u32 {
+    site - sites.n_segs
+}
+
+fn site_is_incident(sites: Sites, pt_idx: u32, seg_site: u32) -> bool {
+    sites.seg_start_pt[seg_site.to_u64()] == pt_idx || sites.seg_end_pt[seg_site.to_u64()] == pt_idx
+}
+
+fn site_of_elem(sites: Sites, e: Elem) -> u32 {
+    if e.kind == 0 { e.site } else { sites.n_segs + e.site }
+}
+
+/// Normalize ring orientation: outer rings CCW (positive area), holes CW.
+pub fn normalize_rings(rings: Vec<Vec<IPoint>>) -> Vec<Vec<IPoint>> {
+    let n = rings.len()
+    let depth: Vec<u32> = Vec.new()
+    for i in 0..n {
+        let d: u32 = 0
+        if rings[i].len() > 0 {
+            let p = rings[i][0]
+            for j in 0..n {
+                if i == j { continue }
+                if point_in_ring(p, rings[j]) {
+                    d += 1
+                }
+            }
+        }
+        depth.push(d)
+    }
+    let out: Vec<Vec<IPoint>> = Vec.new()
+    for i in 0..n {
+        let ring = rings[i].clone()
+        let area = ring_signed_area2(ring)
+        let want_ccw = depth[i] % 2 == 0
+        if (area > 0.0) != want_ccw {
+            ring.reverse()
+        }
+        out.push(ring)
+    }
+    out
+}
+
+fn build_sites(rings: Vec<Vec<IPoint>>) -> Sites {
+    let sites = Sites {
+        seg_a: Vec.new()
+        seg_b: Vec.new()
+        seg_u: Vec.new()
+        seg_n: Vec.new()
+        seg_c: Vec.new()
+        pt: Vec.new()
+        n_segs: 0
+        n_pts: 0
+        seg_start_pt: Vec.new()
+        seg_end_pt: Vec.new()
+        pt_in_seg: Vec.new()
+        pt_out_seg: Vec.new()
+        ring_segs: Vec.new()
+        ring_pts: Vec.new()
+        seg_ring: Vec.new()
+        min_x: 1.0e30
+        max_x: -1.0e30
+        min_y: 1.0e30
+        max_y: -1.0e30
+    }
+    let ring_idx: u32 = 0
+    for ring in rings {
+        let rn = ring.len()
+        if rn < 3 { continue }
+        let rsegs: Vec<u32> = Vec.new()
+        let rpts: Vec<u32> = Vec.new()
+        let base_pt = sites.n_pts
+        for i in 0..rn {
+            let p = ring[i]
+            sites.pt.push(FPoint { x: p.x.to_f64(), y: p.y.to_f64() })
+            rpts.push(base_pt + i.to_u32())
+        }
+        let base_seg = sites.n_segs
+        for i in 0..rn {
+            let a = ring[i]
+            let b = ring[(i + 1) % rn]
+            let ax = a.x.to_f64()
+            let ay = a.y.to_f64()
+            let bx = b.x.to_f64()
+            let by = b.y.to_f64()
+            let dx = bx - ax
+            let dy = by - ay
+            let len = (dx * dx + dy * dy).sqrt()
+            if len < 1e-9 { continue }
+            let ux = dx / len
+            let uy = dy / len
+            let nx = -uy
+            let ny = ux
+            sites.seg_a.push(FPoint { x: ax, y: ay })
+            sites.seg_b.push(FPoint { x: bx, y: by })
+            sites.seg_u.push(FPoint { x: ux, y: uy })
+            sites.seg_n.push(FPoint { x: nx, y: ny })
+            sites.seg_c.push(nx * ax + ny * ay)
+            sites.seg_start_pt.push(base_pt + i.to_u32())
+            sites.seg_end_pt.push(base_pt + ((i + 1) % rn).to_u32())
+            sites.seg_ring.push(ring_idx)
+            rsegs.push(base_seg + i.to_u32())
+        }
+        let ns = rsegs.len()
+        if ns < 3 { continue }
+        for i in 0..ns {
+            let s_in = rsegs[(i + ns - 1) % ns]
+            let s_out = rsegs[i]
+            sites.pt_in_seg.push(s_in)
+            sites.pt_out_seg.push(s_out)
+        }
+        sites.n_segs += ns.to_u32()
+        sites.n_pts += rn.to_u32()
+        sites.ring_segs.push(rsegs)
+        sites.ring_pts.push(rpts)
+        ring_idx += 1
+    }
+    for i in 0..sites.pt.len() {
+        let p = sites.pt[i]
+        if p.x < sites.min_x { sites.min_x = p.x }
+        if p.x > sites.max_x { sites.max_x = p.x }
+        if p.y < sites.min_y { sites.min_y = p.y }
+        if p.y > sites.max_y { sites.max_y = p.y }
+    }
+    sites
+}
+
+@derive(Copy)
+struct Elem {
+    kind: u8
+    site: u32
+    alive: bool
+    corner_start: u32
+    corner_end: u32
+    prev: u32
+    next: u32
+    gen: u32
+    sign: i8
+}
+
+@derive(Copy)
+struct Corner {
+    alive: bool
+    elem_before: u32
+    elem_after: u32
+    site_a: u32
+    site_b: u32
+    birth_v: u32
+    birth_t: f64
+    edge: u32
+    branch: i32
+    gen: u32
+    bx: f64
+    by: f64
+}
+
+@derive(Copy)
+pub struct MedialVertex {
+    pub x: i64
+    pub y: i64
+    pub t: i64
+    pub fx: f64
+    pub fy: f64
+    pub ft: f64
+}
+
+@derive(Copy)
+pub struct MedialEdge {
+    pub site_a: u32
+    pub site_b: u32
+    pub v0: u32
+    pub v1: u32
+    pub alive: bool
+}
+
+@derive(Copy)
+struct Event {
+    t: f64
+    kind: u8
+    a: u32
+    b: u32
+    gen_a: u32
+    gen_b: u32
+    qx: f64
+    qy: f64
+}
+
+@derive(Copy)
+struct Solutions {
+    n: u32
+    qx0: f64
+    qy0: f64
+    t0: f64
+    qx1: f64
+    qy1: f64
+    t1: f64
+}
+
+fn Solutions.empty() -> Solutions {
+    Solutions { n: 0, qx0: 0.0, qy0: 0.0, t0: 0.0, qx1: 0.0, qy1: 0.0, t1: 0.0 }
+}
+
+fn Solutions.add(mut s: Solutions, x: f64, y: f64, t: f64) {
+    if s.n == 0 {
+        s.qx0 = x
+        s.qy0 = y
+        s.t0 = t
+        s.n = 1
+    } else if s.n == 1 {
+        s.qx1 = x
+        s.qy1 = y
+        s.t1 = t
+        s.n = 2
+    }
+}
+
+fn Solutions.get(s: Solutions, i: u32) -> (f64, f64, f64) {
+    if i == 0 { (s.qx0, s.qy0, s.t0) } else { (s.qx1, s.qy1, s.t1) }
+}
+
+fn solve3_parallel_pair(sites: Sites, sa: u32, sb: u32, sc: u32) -> Solutions {
+    let sol = Solutions.empty()
+    let na = sites.seg_n[sa.to_u64()]
+    let nb = sites.seg_n[sb.to_u64()]
+    let ca = sites.seg_c[sa.to_u64()]
+    let cb = sites.seg_c[sb.to_u64()]
+    let dot = na.x * nb.x + na.y * nb.y
+    if dot > 0.0 {
+        return sol
+    }
+    let t = -(ca + cb) / 2.0
+    if t < -1e-9 { return sol }
+    let nc = sites.seg_n[sc.to_u64()]
+    let cc = sites.seg_c[sc.to_u64()]
+    let det = na.x * nc.y - na.y * nc.x
+    if det.abs() < 1e-12 { return sol }
+    let r1 = ca + t
+    let r2 = cc + t
+    let x = (r1 * nc.y - r2 * na.y) / det
+    let y = (na.x * r2 - nc.x * r1) / det
+    sol.add(x, y, t)
+    sol
+}
+
+fn solve3_sss(sites: Sites, s1: u32, s2: u32, s3: u32) -> Solutions {
+    let sol = Solutions.empty()
+    let n1 = sites.seg_n[s1.to_u64()]
+    let n2 = sites.seg_n[s2.to_u64()]
+    let n3 = sites.seg_n[s3.to_u64()]
+    let c1 = sites.seg_c[s1.to_u64()]
+    let c2 = sites.seg_c[s2.to_u64()]
+    let c3 = sites.seg_c[s3.to_u64()]
+    let d12 = n1.x * n2.y - n1.y * n2.x
+    let d13 = n1.x * n3.y - n1.y * n3.x
+    let d23 = n2.x * n3.y - n2.y * n3.x
+    let eps = 1e-12
+    if d12.abs() < eps {
+        return solve3_parallel_pair(sites, s1, s2, s3)
+    }
+    if d13.abs() < eps {
+        return solve3_parallel_pair(sites, s1, s3, s2)
+    }
+    if d23.abs() < eps {
+        return solve3_parallel_pair(sites, s2, s3, s1)
+    }
+    let a11 = n2.x - n1.x
+    let a12 = n2.y - n1.y
+    let b1 = c2 - c1
+    let a21 = n3.x - n1.x
+    let a22 = n3.y - n1.y
+    let b2 = c3 - c1
+    let det = a11 * a22 - a12 * a21
+    if det.abs() < eps { return sol }
+    let x = (b1 * a22 - b2 * a12) / det
+    let y = (a11 * b2 - a21 * b1) / det
+    let t = n1.x * x + n1.y * y - c1
+    if t >= -1e-9 {
+        sol.add(x, y, t)
+    }
+    sol
+}
+
+fn solve3_ssp(sites: Sites, s1: u32, s2: u32, sp: u32) -> Solutions {
+    let sol = Solutions.empty()
+    let n1 = sites.seg_n[s1.to_u64()]
+    let n2 = sites.seg_n[s2.to_u64()]
+    let c1 = sites.seg_c[s1.to_u64()]
+    let c2 = sites.seg_c[s2.to_u64()]
+    let p = sites.pt[site_point_index(sites, sp).to_u64()]
+    let det = n1.x * n2.y - n1.y * n2.x
+    if det.abs() < 1e-12 {
+        let dot = n1.x * n2.x + n1.y * n2.y
+        if dot < 0.0 {
+            let t = -(c1 + c2) / 2.0
+            if t < -1e-9 { return sol }
+            let d = n1.x * p.x + n1.y * p.y - c1
+            let h2 = t * t - (t - d) * (t - d)
+            if h2 < -1e-6 { return sol }
+            let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+            let u = sites.seg_u[s1.to_u64()]
+            let fx = p.x + (t - d) * n1.x
+            let fy = p.y + (t - d) * n1.y
+            sol.add(fx + h * u.x, fy + h * u.y, t)
+            sol.add(fx - h * u.x, fy - h * u.y, t)
+        }
+        return sol
+    }
+    let q0x = (c1 * n2.y - c2 * n1.y) / det
+    let q0y = (n1.x * c2 - n2.x * c1) / det
+    let dx = (n2.y - n1.y) / det
+    let dy = (n1.x - n2.x) / det
+    let wx = q0x - p.x
+    let wy = q0y - p.y
+    let a = dx * dx + dy * dy - 1.0
+    let b = 2.0 * (dx * wx + dy * wy)
+    let c = wx * wx + wy * wy
+    if a.abs() < 1e-12 {
+        if b.abs() < 1e-12 { return sol }
+        let t = -c / b
+        if t >= -1e-9 {
+            sol.add(q0x + t * dx, q0y + t * dy, t)
+        }
+        return sol
+    }
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return sol }
+    let sq = disc.sqrt()
+    let t1 = (-b + sq) / (2.0 * a)
+    let t2 = (-b - sq) / (2.0 * a)
+    if t1 >= -1e-9 { sol.add(q0x + t1 * dx, q0y + t1 * dy, t1) }
+    if t2 >= -1e-9 && (t2 - t1).abs() > 1e-9 { sol.add(q0x + t2 * dx, q0y + t2 * dy, t2) }
+    sol
+}
+
+fn solve3_spp(sites: Sites, s1: u32, sp2: u32, sp3: u32) -> Solutions {
+    let sol = Solutions.empty()
+    let n = sites.seg_n[s1.to_u64()]
+    let c = sites.seg_c[s1.to_u64()]
+    let p1 = sites.pt[site_point_index(sites, sp2).to_u64()]
+    let p2 = sites.pt[site_point_index(sites, sp3).to_u64()]
+    let dx = p2.x - p1.x
+    let dy = p2.y - p1.y
+    let dist = (dx * dx + dy * dy).sqrt()
+    if dist < 1e-9 { return sol }
+    let mx = (p1.x + p2.x) / 2.0
+    let my = (p1.y + p2.y) / 2.0
+    let ux = -dy / dist
+    let uy = dx / dist
+    let half = dist / 2.0
+    let k = n.x * mx + n.y * my - c
+    let m = n.x * ux + n.y * uy
+    let a = 1.0 - m * m
+    let b = -2.0 * k * m
+    let cc = half * half - k * k
+    if a.abs() < 1e-12 {
+        if b.abs() < 1e-12 { return sol }
+        let s = -cc / b
+        let t = k + s * m
+        if t >= -1e-9 { sol.add(mx + s * ux, my + s * uy, t) }
+        return sol
+    }
+    let disc = b * b - 4.0 * a * cc
+    if disc < 0.0 { return sol }
+    let sq = disc.sqrt()
+    let s1v = (-b + sq) / (2.0 * a)
+    let s2v = (-b - sq) / (2.0 * a)
+    let t1 = k + s1v * m
+    let t2 = k + s2v * m
+    if t1 >= -1e-9 { sol.add(mx + s1v * ux, my + s1v * uy, t1) }
+    if t2 >= -1e-9 && (t2 - t1).abs() > 1e-9 { sol.add(mx + s2v * ux, my + s2v * uy, t2) }
+    sol
+}
+
+fn solve3_ppp(sites: Sites, sp1: u32, sp2: u32, sp3: u32) -> Solutions {
+    let sol = Solutions.empty()
+    let p1 = sites.pt[site_point_index(sites, sp1).to_u64()]
+    let p2 = sites.pt[site_point_index(sites, sp2).to_u64()]
+    let p3 = sites.pt[site_point_index(sites, sp3).to_u64()]
+    let a11 = 2.0 * (p2.x - p1.x)
+    let a12 = 2.0 * (p2.y - p1.y)
+    let b1 = p2.x * p2.x + p2.y * p2.y - p1.x * p1.x - p1.y * p1.y
+    let a21 = 2.0 * (p3.x - p1.x)
+    let a22 = 2.0 * (p3.y - p1.y)
+    let b2 = p3.x * p3.x + p3.y * p3.y - p1.x * p1.x - p1.y * p1.y
+    let det = a11 * a22 - a12 * a21
+    let scale = a11 * a11 + a12 * a12 + a21 * a21 + a22 * a22
+    if det.abs() < 1e-9 * scale { return sol }
+    let x = (b1 * a22 - b2 * a12) / det
+    let y = (a11 * b2 - a21 * b1) / det
+    let t = ((x - p1.x) * (x - p1.x) + (y - p1.y) * (y - p1.y)).sqrt()
+    sol.add(x, y, t)
+    sol
+}
+
+fn solve3(sites: Sites, s1: u32, s2: u32, s3: u32) -> Solutions {
+    let p1 = site_is_point(sites, s1)
+    let p2 = site_is_point(sites, s2)
+    let p3 = site_is_point(sites, s3)
+    let np: u32 = (if p1 { 1 } else { 0 }) + (if p2 { 1 } else { 0 }) + (if p3 { 1 } else { 0 })
+    if np == 0 { return solve3_sss(sites, s1, s2, s3) }
+    if np == 1 {
+        if p1 { return solve3_ssp(sites, s2, s3, s1) }
+        if p2 { return solve3_ssp(sites, s1, s3, s2) }
+        return solve3_ssp(sites, s1, s2, s3)
+    }
+    if np == 2 {
+        if !p1 { return solve3_spp(sites, s1, s2, s3) }
+        if !p2 { return solve3_spp(sites, s2, s1, s3) }
+        return solve3_spp(sites, s3, s1, s2)
+    }
+    solve3_ppp(sites, s1, s2, s3)
+}
+
+fn choose_branch(sites: Sites, site_a: u32, site_b: u32, t: f64, bx: f64, by: f64) -> i32 {
+    let a_pt = site_is_point(sites, site_a)
+    let b_pt = site_is_point(sites, site_b)
+    if !a_pt && !b_pt { return 0 }
+    if a_pt && b_pt { return 1 }
+    let pt_site = if a_pt { site_a } else { site_b }
+    let seg_site = if a_pt { site_b } else { site_a }
+    let pidx = site_point_index(sites, pt_site)
+    if site_is_incident(sites, pidx, seg_site) { return 0 }
+    let default_branch = if a_pt { 1 } else { -1 }
+    let p = sites.pt[pidx.to_u64()]
+    let n = sites.seg_n[seg_site.to_u64()]
+    let u = sites.seg_u[seg_site.to_u64()]
+    let cs = sites.seg_c[seg_site.to_u64()]
+    let d = n.x * p.x + n.y * p.y - cs
+    let h2 = d * (2.0 * t - d)
+    if h2 <= 1e-6 { return default_branch }
+    let h = h2.sqrt()
+    let fx = p.x + (t - d) * n.x
+    let fy = p.y + (t - d) * n.y
+    let s_birth = (bx - fx) * u.x + (by - fy) * u.y
+    if s_birth.abs() <= 1.0 { return default_branch }
+    let qx1 = fx + h * u.x
+    let qy1 = fy + h * u.y
+    let qx2 = fx - h * u.x
+    let qy2 = fy - h * u.y
+    let d1 = (qx1 - bx) * (qx1 - bx) + (qy1 - by) * (qy1 - by)
+    let d2 = (qx2 - bx) * (qx2 - bx) + (qy2 - by) * (qy2 - by)
+    if d1 <= d2 { 1 } else { -1 }
+}
+
+fn corner_in_bbox(sites: Sites, x: f64, y: f64) -> bool {
+    x >= sites.min_x - 1.0 && x <= sites.max_x + 1.0 && y >= sites.min_y - 1.0 && y <= sites.max_y + 1.0
+}
+
+fn corner_pos(sites: Sites, c: Corner, t: f64) -> FPoint {
+    let bad = FPoint { x: 0.0 / 0.0, y: 0.0 / 0.0 }
+    let a_pt = site_is_point(sites, c.site_a)
+    let b_pt = site_is_point(sites, c.site_b)
+    if !a_pt && !b_pt {
+        let n1 = sites.seg_n[c.site_a.to_u64()]
+        let n2 = sites.seg_n[c.site_b.to_u64()]
+        let c1 = sites.seg_c[c.site_a.to_u64()] + t
+        let c2 = sites.seg_c[c.site_b.to_u64()] + t
+        let det = n1.x * n2.y - n1.y * n2.x
+        if det.abs() < 1e-12 {
+            return bad
+        }
+        let x = (c1 * n2.y - c2 * n1.y) / det
+        let y = (n1.x * c2 - n2.x * c1) / det
+        if !corner_in_bbox(sites, x, y) { return bad }
+        return FPoint { x: x, y: y }
+    }
+    if a_pt && b_pt {
+        let pa = sites.pt[site_point_index(sites, c.site_a).to_u64()]
+        let pb = sites.pt[site_point_index(sites, c.site_b).to_u64()]
+        let dx = pb.x - pa.x
+        let dy = pb.y - pa.y
+        let dist = (dx * dx + dy * dy).sqrt()
+        if dist < 1e-9 {
+            return bad
+        }
+        let half = dist / 2.0
+        let h2 = t * t - half * half
+        let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+        let ux = -dy / dist
+        let uy = dx / dist
+        let mx = (pa.x + pb.x) / 2.0
+        let my = (pa.y + pb.y) / 2.0
+        let s = c.branch.to_f64() * h
+        let x = mx + s * ux
+        let y = my + s * uy
+        if !corner_in_bbox(sites, x, y) { return bad }
+        return FPoint { x: x, y: y }
+    }
+    let pt_site = if a_pt { c.site_a } else { c.site_b }
+    let seg_site = if a_pt { c.site_b } else { c.site_a }
+    let pidx = site_point_index(sites, pt_site)
+    let p = sites.pt[pidx.to_u64()]
+    let n = sites.seg_n[seg_site.to_u64()]
+    let u = sites.seg_u[seg_site.to_u64()]
+    let cs = sites.seg_c[seg_site.to_u64()]
+    if site_is_incident(sites, pidx, seg_site) {
+        let x = p.x + t * n.x
+        let y = p.y + t * n.y
+        if !corner_in_bbox(sites, x, y) { return bad }
+        return FPoint { x: x, y: y }
+    }
+    let d = n.x * p.x + n.y * p.y - cs
+    if d <= 0.0 {
+        return bad
+    }
+    let h2 = d * (2.0 * t - d)
+    let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+    let fx = p.x + (t - d) * n.x
+    let fy = p.y + (t - d) * n.y
+    let s = c.branch.to_f64() * h
+    let x = fx + s * u.x
+    let y = fy + s * u.y
+    if !corner_in_bbox(sites, x, y) { return bad }
+    FPoint { x: x, y: y }
+}
+
+fn corner_pos_at(wf: Wavefront, c: u32, t: f64) -> FPoint {
+    let co = wf.corners[c.to_u64()]
+    let p = corner_pos(wf.sites, co, t)
+    if valid_pos(p) { p } else { FPoint { x: co.bx, y: co.by } }
+}
+
+pub struct Wavefront {
+    sites: Sites
+    elems: Vec<Elem>
+    corners: Vec<Corner>
+    vertices: Vec<MedialVertex>
+    edges: Vec<MedialEdge>
+    heap: Vec<Event>
+    t_now: f64
+    pt_v: Vec<u32>
+    is_convex: bool
+}
+
+fn make_vertex(mut wf: Wavefront, x: f64, y: f64, t: f64) -> u32 {
+    let xi = x.round().to_i64()
+    let yi = y.round().to_i64()
+    let ti = t.round().to_i64()
+    for i in 0..wf.vertices.len() {
+        let v = wf.vertices[i]
+        if (ti > 0) != (v.t > 0) { continue }
+        if (v.x - xi).abs() <= 2 && (v.y - yi).abs() <= 2 {
+            if ti > v.t {
+                wf.vertices[i] = MedialVertex { x: xi, y: yi, t: ti, fx: x, fy: y, ft: t }
+            }
+            return i.to_u32()
+        }
+    }
+    let idx = wf.vertices.len().to_u32()
+    wf.vertices.push(MedialVertex { x: xi, y: yi, t: ti, fx: x, fy: y, ft: t })
+    idx
+}
+
+fn new_edge(mut wf: Wavefront, site_a: u32, site_b: u32, v0: u32) -> u32 {
+    let idx = wf.edges.len().to_u32()
+    wf.edges.push(MedialEdge { site_a: site_a, site_b: site_b, v0: v0, v1: NONE, alive: true })
+    idx
+}
+
+fn finalize_corner(mut wf: Wavefront, c: u32, v: u32) {
+    let e = wf.corners[c.to_u64()].edge
+    wf.edges[e.to_u64()].v1 = v
+    if wf.edges[e.to_u64()].v0 == v {
+        wf.edges[e.to_u64()].alive = false
+    }
+}
+
+fn new_elem(mut wf: Wavefront, kind: u8, site: u32, sign: i8) -> u32 {
+    let idx = wf.elems.len().to_u32()
+    wf.elems.push(Elem { kind: kind, site: site, alive: true, corner_start: NONE, corner_end: NONE, prev: NONE, next: NONE, gen: 0, sign: sign })
+    idx
+}
+
+fn new_corner(mut wf: Wavefront, elem_before: u32, elem_after: u32, site_a: u32, site_b: u32, v: u32, t: f64, bx: f64, by: f64) -> u32 {
+    let branch = choose_branch(wf.sites, site_a, site_b, t, bx, by)
+    let edge = new_edge(mut wf, site_a, site_b, v)
+    let idx = wf.corners.len().to_u32()
+    wf.corners.push(Corner {
+        alive: true
+        elem_before: elem_before
+        elem_after: elem_after
+        site_a: site_a
+        site_b: site_b
+        birth_v: v
+        birth_t: t
+        edge: edge
+        branch: branch
+        gen: 0
+        bx: bx
+        by: by
+    })
+    idx
+}
+
+fn heap_push(mut h: Vec<Event>, ev: Event) {
+    h.push(ev)
+    let i = h.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if h[i].t < h[parent].t {
+            let tmp = h[i]
+            h[i] = h[parent]
+            h[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+fn heap_pop(mut h: Vec<Event>) -> Option<Event> {
+    let n = h.len()
+    if n == 0 { return .None }
+    let top = h[0]
+    let last = h[n - 1]
+    h.truncate(n - 1)
+    if n > 1 {
+        h[0] = last
+        let i = 0
+        let m = n - 1
+        while true {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let smallest = i
+            if l < m && h[l].t < h[smallest].t { smallest = l }
+            if r < m && h[r].t < h[smallest].t { smallest = r }
+            if smallest == i { break }
+            let tmp = h[i]
+            h[i] = h[smallest]
+            h[smallest] = tmp
+            i = smallest
+        }
+    }
+    .Some(top)
+}
+
+fn point_inside_elem(wf: Wavefront, f: u32, qx: f64, qy: f64, t: f64, tol: f64) -> bool {
+    let el = wf.elems[f.to_u64()]
+    let p1 = corner_pos_at(wf, el.corner_start, t)
+    let p2 = corner_pos_at(wf, el.corner_end, t)
+    if !valid_pos(p1) || !valid_pos(p2) { return false }
+    if el.kind == 0 {
+        let s = el.site
+        let a = wf.sites.seg_a[s.to_u64()]
+        let u = wf.sites.seg_u[s.to_u64()]
+        let s1 = (p1.x - a.x) * u.x + (p1.y - a.y) * u.y
+        let s2 = (p2.x - a.x) * u.x + (p2.y - a.y) * u.y
+        let sq = (qx - a.x) * u.x + (qy - a.y) * u.y
+        let lo = if s1 < s2 { s1 } else { s2 }
+        let hi = if s1 > s2 { s1 } else { s2 }
+        sq > lo + tol && sq < hi - tol
+    } else {
+        let p = wf.sites.pt[el.site.to_u64()]
+        let a1 = (p1.y - p.y).atan2(p1.x - p.x)
+        let a2 = (p2.y - p.y).atan2(p2.x - p.x)
+        let aq = (qy - p.y).atan2(qx - p.x)
+        let span = cw_angle(a1, a2)
+        let cwq = cw_angle(a1, aq)
+        let tol_angle = tol / (if t > 1.0 { t } else { 1.0 })
+        cwq > tol_angle && cwq < span - tol_angle
+    }
+}
+
+fn compute_edge_event(wf: Wavefront, e: u32) -> Option<(f64, f64, f64)> {
+    let el = wf.elems[e.to_u64()]
+    let a = wf.elems[el.prev.to_u64()]
+    let b = wf.elems[el.next.to_u64()]
+    let s_a = site_of_elem(wf.sites, a)
+    let s_e = site_of_elem(wf.sites, el)
+    let s_b = site_of_elem(wf.sites, b)
+    let c1 = wf.corners[el.corner_start.to_u64()]
+    let c2 = wf.corners[el.corner_end.to_u64()]
+    let sols = solve3(wf.sites, s_a, s_e, s_b)
+    let best_t = 0.0
+    let best_x = 0.0
+    let best_y = 0.0
+    let found = false
+    for i in 0..sols.n {
+        let (qx, qy, t) = sols.get(i)
+        if t <= 1e-6 || t < wf.t_now - 1e-6 { continue }
+        let p1 = corner_pos(wf.sites, c1, t)
+        let p2 = corner_pos(wf.sites, c2, t)
+        if !valid_pos(p1) || !valid_pos(p2) { continue }
+        let q = FPoint { x: qx, y: qy }
+        if pos_close(p1, q, 1.0) && pos_close(p2, q, 1.0) {
+            if !found || t < best_t {
+                found = true
+                best_t = t
+                best_x = qx
+                best_y = qy
+            }
+        }
+    }
+    if found { .Some((best_t, best_x, best_y)) } else { .None }
+}
+
+fn compute_corner_elem_event(wf: Wavefront, c: u32, f: u32) -> Option<(f64, f64, f64, u32)> {
+    let co = wf.corners[c.to_u64()]
+    let fe = wf.elems[f.to_u64()]
+    let s_f = site_of_elem(wf.sites, fe)
+    let sols = solve3(wf.sites, co.site_a, co.site_b, s_f)
+    let best_t = 0.0
+    let best_x = 0.0
+    let best_y = 0.0
+    let best_other: u32 = NONE
+    let found = false
+    for i in 0..sols.n {
+        let (qx, qy, t) = sols.get(i)
+        if t <= 1e-6 || t < wf.t_now - 1e-6 { continue }
+        let p = corner_pos(wf.sites, co, t)
+        if !valid_pos(p) { continue }
+        if !pos_close(p, FPoint { x: qx, y: qy }, 1.0) { continue }
+        let p1 = corner_pos_at(wf, fe.corner_start, t)
+        let p2 = corner_pos_at(wf, fe.corner_end, t)
+        if !valid_pos(p1) || !valid_pos(p2) { continue }
+        if pos_close(p1, p2, 1.0) { continue }
+        let q = FPoint { x: qx, y: qy }
+        let mut_other: u32 = NONE
+        if pos_close(p1, q, 1.0) {
+            mut_other = fe.corner_start
+        } else if pos_close(p2, q, 1.0) {
+            mut_other = fe.corner_end
+        } else if !point_inside_elem(wf, f, qx, qy, t, 1.0) {
+            continue
+        }
+        if mut_other == c { continue }
+        if mut_other != NONE && t <= wf.t_now + 1e-6 { continue }
+        if !found || t < best_t {
+            found = true
+            best_t = t
+            best_x = qx
+            best_y = qy
+            best_other = mut_other
+        }
+    }
+    if found { .Some((best_t, best_x, best_y, best_other)) } else { .None }
+}
+
+fn schedule_corner_event(mut wf: Wavefront, c: u32, f: u32) {
+    let co = wf.corners[c.to_u64()]
+    let ef = wf.elems[f.to_u64()]
+    match compute_corner_elem_event(wf, c, f) {
+        .Some(v) => {
+            if v.3 != NONE {
+                let co2 = wf.corners[v.3.to_u64()]
+                if !co2.alive { return }
+                heap_push(mut wf.heap, Event { t: v.0, kind: 3, a: c, b: v.3, gen_a: co.gen, gen_b: co2.gen, qx: v.1, qy: v.2 })
+            } else {
+                heap_push(mut wf.heap, Event { t: v.0, kind: 1, a: c, b: f, gen_a: co.gen, gen_b: ef.gen, qx: v.1, qy: v.2 })
+            }
+        }
+        .None => {}
+    }
+}
+
+fn compute_elem_elem_event(wf: Wavefront, e_arc: u32, f: u32) -> Option<(f64, f64, f64)> {
+    let ea = wf.elems[e_arc.to_u64()]
+    let ef = wf.elems[f.to_u64()]
+    if ea.kind != 1 { return .None }
+    let p = wf.sites.pt[ea.site.to_u64()]
+    let sf = site_of_elem(wf.sites, ef)
+    let t = 0.0
+    let qx = 0.0
+    let qy = 0.0
+    if !site_is_point(wf.sites, sf) {
+        let n = wf.sites.seg_n[sf.to_u64()]
+        let c = wf.sites.seg_c[sf.to_u64()]
+        let d = n.x * p.x + n.y * p.y - c
+        if d <= 1e-9 { return .None }
+        t = d / 2.0
+        qx = p.x - t * n.x
+        qy = p.y - t * n.y
+    } else {
+        let q = wf.sites.pt[site_point_index(wf.sites, sf).to_u64()]
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let dist = (dx * dx + dy * dy).sqrt()
+        if dist <= 1e-9 { return .None }
+        t = dist / 2.0
+        qx = (p.x + q.x) / 2.0
+        qy = (p.y + q.y) / 2.0
+    }
+    if t <= 1e-6 || t < wf.t_now - 1e-6 { return .None }
+    if !point_inside_elem(wf, e_arc, qx, qy, t, 1.0) { return .None }
+    if !point_inside_elem(wf, f, qx, qy, t, 1.0) { return .None }
+    .Some((t, qx, qy))
+}
+
+fn schedule_edge(mut wf: Wavefront, e: u32) {
+    let el = wf.elems[e.to_u64()]
+    if !el.alive { return }
+    if el.prev == el.next { return }
+    match compute_edge_event(wf, e) {
+        .Some(v) => heap_push(mut wf.heap, Event { t: v.0, kind: 0, a: e, b: 0, gen_a: el.gen, gen_b: 0, qx: v.1, qy: v.2 }),
+        .None => {}
+    }
+}
+
+fn schedule_corner_splits(mut wf: Wavefront, c: u32) {
+    let co = wf.corners[c.to_u64()]
+    if !co.alive { return }
+    for f in 0..wf.elems.len() {
+        let ef = wf.elems[f]
+        if !ef.alive { continue }
+        let fu = f.to_u32()
+        if fu == co.elem_before || fu == co.elem_after { continue }
+        let sf = site_of_elem(wf.sites, ef)
+        if co.site_a == sf || co.site_b == sf { continue }
+        schedule_corner_event(mut wf, c, fu)
+    }
+}
+
+fn schedule_elem_splits(mut wf: Wavefront, e: u32) {
+    let el = wf.elems[e.to_u64()]
+    if !el.alive { return }
+    for f in 0..wf.elems.len() {
+        let ef = wf.elems[f]
+        if !ef.alive { continue }
+        let fu = f.to_u32()
+        if fu == e || fu == el.prev || fu == el.next { continue }
+        if el.kind == 1 {
+            match compute_elem_elem_event(wf, e, fu) {
+                .Some(v) => heap_push(mut wf.heap, Event { t: v.0, kind: 2, a: e, b: fu, gen_a: el.gen, gen_b: ef.gen, qx: v.1, qy: v.2 }),
+                .None => {}
+            }
+        }
+        if ef.kind == 1 {
+            match compute_elem_elem_event(wf, fu, e) {
+                .Some(v) => heap_push(mut wf.heap, Event { t: v.0, kind: 2, a: fu, b: e, gen_a: ef.gen, gen_b: el.gen, qx: v.1, qy: v.2 }),
+                .None => {}
+            }
+        }
+    }
+}
+
+fn bump_elem(mut wf: Wavefront, e: u32) {
+    let el0 = wf.elems[e.to_u64()]
+    if !el0.alive { return }
+    wf.elems[e.to_u64()].gen += 1
+    let el = wf.elems[e.to_u64()]
+    schedule_edge(mut wf, e)
+    schedule_elem_splits(mut wf, e)
+    if el.kind == 0 {
+        schedule_parallel_overlaps(mut wf, e)
+    }
+    let se = site_of_elem(wf.sites, el)
+    for c in 0..wf.corners.len() {
+        let co = wf.corners[c]
+        if !co.alive { continue }
+        let cu = c.to_u32()
+        if cu == el.corner_start || cu == el.corner_end { continue }
+        if co.site_a == se || co.site_b == se { continue }
+        schedule_corner_event(mut wf, cu, e)
+    }
+}
+
+fn corner_pos_at_birth_or(wf: Wavefront, c: u32, t: f64) -> FPoint {
+    let co = wf.corners[c.to_u64()]
+    if (t - co.birth_t).abs() < 1e-3 {
+        return FPoint { x: co.bx, y: co.by }
+    }
+    let p = corner_pos(wf.sites, co, t)
+    if valid_pos(p) { p } else { FPoint { x: co.bx, y: co.by } }
+}
+
+fn resolve_2elem(mut wf: Wavefront, a: u32, b: u32, t_now: f64) {
+    let ea = wf.elems[a.to_u64()]
+    let eb = wf.elems[b.to_u64()]
+    if !ea.alive || !eb.alive { return }
+    let c_ab = ea.corner_end
+    let c_ba = eb.corner_end
+    let sa = site_of_elem(wf.sites, ea)
+    let sb = site_of_elem(wf.sites, eb)
+    let a_pt = site_is_point(wf.sites, sa)
+    let b_pt = site_is_point(wf.sites, sb)
+    let t = t_now
+    if !a_pt && !b_pt {
+        let na = wf.sites.seg_n[sa.to_u64()]
+        let nb = wf.sites.seg_n[sb.to_u64()]
+        let dot = na.x * nb.x + na.y * nb.y
+        if dot < -0.9999 {
+            let ca = wf.sites.seg_c[sa.to_u64()]
+            let cb = wf.sites.seg_c[sb.to_u64()]
+            let tstar = -(ca + cb) / 2.0
+            if tstar > t {
+                heap_push(mut wf.heap, Event { t: tstar, kind: 4, a: a, b: b, gen_a: ea.gen, gen_b: eb.gen, qx: 0.0, qy: 0.0 })
+                return
+            }
+            let p1 = corner_pos_at_birth_or(wf, c_ab, t)
+            let p2 = corner_pos_at_birth_or(wf, c_ba, t)
+            let v1 = make_vertex(mut wf, p1.x, p1.y, t)
+            let v2 = make_vertex(mut wf, p2.x, p2.y, t)
+            finalize_corner(mut wf, c_ab, v1)
+            finalize_corner(mut wf, c_ba, v2)
+            if v1 != v2 {
+                let eidx = new_edge(mut wf, sa, sb, v1)
+                wf.edges[eidx.to_u64()].v1 = v2
+            }
+            wf.corners[c_ab.to_u64()].alive = false
+            wf.corners[c_ba.to_u64()].alive = false
+            wf.elems[a.to_u64()].alive = false
+            wf.elems[b.to_u64()].alive = false
+            wf.t_now = t
+            return
+        }
+    }
+    let tstar = t
+    if a_pt && b_pt {
+        let pa = wf.sites.pt[site_point_index(wf.sites, sa).to_u64()]
+        let pb = wf.sites.pt[site_point_index(wf.sites, sb).to_u64()]
+        let d = ((pb.x - pa.x) * (pb.x - pa.x) + (pb.y - pa.y) * (pb.y - pa.y)).sqrt()
+        let ts = d / 2.0
+        if ts > tstar { tstar = ts }
+    } else if a_pt || b_pt {
+        let pt_site = if a_pt { sa } else { sb }
+        let seg_site = if a_pt { sb } else { sa }
+        let pidx = site_point_index(wf.sites, pt_site)
+        if !site_is_incident(wf.sites, pidx, seg_site) {
+            let p = wf.sites.pt[pidx.to_u64()]
+            let n = wf.sites.seg_n[seg_site.to_u64()]
+            let c = wf.sites.seg_c[seg_site.to_u64()]
+            let d = n.x * p.x + n.y * p.y - c
+            let ts = d / 2.0
+            if ts > tstar { tstar = ts }
+        }
+    }
+    let p1 = corner_pos(wf.sites, wf.corners[c_ab.to_u64()], tstar)
+    let p2 = corner_pos(wf.sites, wf.corners[c_ba.to_u64()], tstar)
+    let co1 = wf.corners[c_ab.to_u64()]
+    let co2 = wf.corners[c_ba.to_u64()]
+    let q = if valid_pos(p1) && valid_pos(p2) {
+        FPoint { x: (p1.x + p2.x) / 2.0, y: (p1.y + p2.y) / 2.0 }
+    } else if valid_pos(p1) {
+        p1
+    } else if valid_pos(p2) {
+        p2
+    } else {
+        FPoint { x: (co1.bx + co2.bx) / 2.0, y: (co1.by + co2.by) / 2.0 }
+    }
+    let v = make_vertex(mut wf, q.x, q.y, tstar)
+    finalize_corner(mut wf, c_ab, v)
+    finalize_corner(mut wf, c_ba, v)
+    wf.corners[c_ab.to_u64()].alive = false
+    wf.corners[c_ba.to_u64()].alive = false
+    wf.elems[a.to_u64()].alive = false
+    wf.elems[b.to_u64()].alive = false
+    wf.t_now = tstar
+}
+
+fn merge_elements(mut wf: Wavefront, a: u32, b: u32) {
+    let eb = wf.elems[b.to_u64()]
+    wf.elems[a.to_u64()].next = eb.next
+    wf.elems[a.to_u64()].corner_end = eb.corner_end
+    wf.elems[eb.next.to_u64()].prev = a
+    wf.corners[eb.corner_end.to_u64()].elem_before = a
+    wf.elems[b.to_u64()].alive = false
+    bump_elem(mut wf, a)
+}
+
+fn process_edge_event(mut wf: Wavefront, ev: Event) {
+    let e = ev.a
+    let el = wf.elems[e.to_u64()]
+    let a = el.prev
+    let b = el.next
+    let t = if ev.t > wf.t_now { ev.t } else { wf.t_now }
+    wf.t_now = t
+    if a == b {
+        resolve_2elem(mut wf, a, e, t)
+        return
+    }
+    let v = make_vertex(mut wf, ev.qx, ev.qy, t)
+    let c1 = el.corner_start
+    let c2 = el.corner_end
+    finalize_corner(mut wf, c1, v)
+    finalize_corner(mut wf, c2, v)
+    wf.corners[c1.to_u64()].alive = false
+    wf.corners[c2.to_u64()].alive = false
+    wf.elems[e.to_u64()].alive = false
+    let sa = site_of_elem(wf.sites, wf.elems[a.to_u64()])
+    let sb = site_of_elem(wf.sites, wf.elems[b.to_u64()])
+    if sa == sb {
+        merge_elements(mut wf, a, b)
+        return
+    }
+    let c_new = new_corner(mut wf, a, b, sa, sb, v, t, ev.qx, ev.qy)
+    wf.elems[a.to_u64()].next = b
+    wf.elems[b.to_u64()].prev = a
+    wf.elems[a.to_u64()].corner_end = c_new
+    wf.elems[b.to_u64()].corner_start = c_new
+    bump_elem(mut wf, a)
+    bump_elem(mut wf, b)
+    schedule_corner_splits(mut wf, c_new)
+    if wf.elems[b.to_u64()].next == a {
+        resolve_2elem(mut wf, a, b, t)
+    }
+}
+
+fn process_corner_elem_event(mut wf: Wavefront, ev: Event) {
+    let c = ev.a
+    let f = ev.b
+    let co = wf.corners[c.to_u64()]
+    let ef = wf.elems[f.to_u64()]
+    let a = co.elem_before
+    let b = co.elem_after
+    let t = if ev.t > wf.t_now { ev.t } else { wf.t_now }
+    wf.t_now = t
+    let v = make_vertex(mut wf, ev.qx, ev.qy, t)
+    finalize_corner(mut wf, c, v)
+    wf.corners[c.to_u64()].alive = false
+    let old_cs = ef.corner_start
+    let old_ce = ef.corner_end
+    let old_prev = ef.prev
+    let old_next = ef.next
+    let sign_a = wf.elems[a.to_u64()].sign
+    let sf = site_of_elem(wf.sites, ef)
+    let sa = site_of_elem(wf.sites, wf.elems[a.to_u64()])
+    let sb = site_of_elem(wf.sites, wf.elems[b.to_u64()])
+    let merged_sign: i8 = if sign_a > ef.sign { sign_a } else { ef.sign }
+    let f1 = new_elem(mut wf, ef.kind, ef.site, merged_sign)
+    let f2 = new_elem(mut wf, ef.kind, ef.site, merged_sign)
+    let c1 = new_corner(mut wf, a, f1, sa, sf, v, t, ev.qx, ev.qy)
+    let c2 = new_corner(mut wf, f2, b, sf, sb, v, t, ev.qx, ev.qy)
+    wf.elems[f1.to_u64()].prev = a
+    wf.elems[f1.to_u64()].next = old_next
+    wf.elems[f1.to_u64()].corner_start = c1
+    wf.elems[f1.to_u64()].corner_end = old_ce
+    wf.elems[f2.to_u64()].prev = old_prev
+    wf.elems[f2.to_u64()].next = b
+    wf.elems[f2.to_u64()].corner_start = old_cs
+    wf.elems[f2.to_u64()].corner_end = c2
+    wf.elems[a.to_u64()].next = f1
+    wf.elems[a.to_u64()].corner_end = c1
+    wf.elems[old_next.to_u64()].prev = f1
+    wf.corners[old_ce.to_u64()].elem_before = f1
+    wf.elems[old_prev.to_u64()].next = f2
+    wf.elems[b.to_u64()].prev = f2
+    wf.elems[b.to_u64()].corner_start = c2
+    wf.corners[old_cs.to_u64()].elem_after = f2
+    wf.elems[f.to_u64()].alive = false
+    if merged_sign != sign_a || merged_sign != ef.sign {
+        let mut_se: u32 = a
+        let sign_guard: u64 = 0
+        while true {
+            sign_guard += 1
+            if sign_guard > 100000u64 { break }
+            wf.elems[mut_se.to_u64()].sign = merged_sign
+            let nx = wf.elems[mut_se.to_u64()].next
+            if nx == NONE || nx == a { break }
+            mut_se = nx
+        }
+    }
+    bump_elem(mut wf, a)
+    bump_elem(mut wf, b)
+    bump_elem(mut wf, f1)
+    bump_elem(mut wf, f2)
+    schedule_corner_splits(mut wf, c1)
+    schedule_corner_splits(mut wf, c2)
+    if wf.elems[f1.to_u64()].next == a {
+        resolve_2elem(mut wf, a, f1, t)
+    }
+    if wf.elems[b.to_u64()].next == f2 {
+        resolve_2elem(mut wf, f2, b, t)
+    }
+}
+
+fn process_corner_corner_event(mut wf: Wavefront, c1: u32, c2: u32, t: f64, qx: f64, qy: f64) {
+    let co1 = wf.corners[c1.to_u64()]
+    let co2 = wf.corners[c2.to_u64()]
+    if !co1.alive || !co2.alive { return }
+    if co1.elem_before == co2.elem_before || co1.elem_before == co2.elem_after || co1.elem_after == co2.elem_before || co1.elem_after == co2.elem_after { return }
+    let a1 = co1.elem_before
+    let b1 = co1.elem_after
+    let a2 = co2.elem_before
+    let b2 = co2.elem_after
+    if t > wf.t_now { wf.t_now = t }
+    let v = make_vertex(mut wf, qx, qy, t)
+    finalize_corner(mut wf, c1, v)
+    finalize_corner(mut wf, c2, v)
+    wf.corners[c1.to_u64()].alive = false
+    wf.corners[c2.to_u64()].alive = false
+    let s_a1 = site_of_elem(wf.sites, wf.elems[a1.to_u64()])
+    let s_b1 = site_of_elem(wf.sites, wf.elems[b1.to_u64()])
+    let s_a2 = site_of_elem(wf.sites, wf.elems[a2.to_u64()])
+    let s_b2 = site_of_elem(wf.sites, wf.elems[b2.to_u64()])
+    let cn1 = new_corner(mut wf, a2, b1, s_a2, s_b1, v, t, qx, qy)
+    let cn2 = new_corner(mut wf, a1, b2, s_a1, s_b2, v, t, qx, qy)
+    wf.elems[a2.to_u64()].next = b1
+    wf.elems[b1.to_u64()].prev = a2
+    wf.elems[a2.to_u64()].corner_end = cn1
+    wf.elems[b1.to_u64()].corner_start = cn1
+    wf.elems[a1.to_u64()].next = b2
+    wf.elems[b2.to_u64()].prev = a1
+    wf.elems[a1.to_u64()].corner_end = cn2
+    wf.elems[b2.to_u64()].corner_start = cn2
+    bump_elem(mut wf, a2)
+    bump_elem(mut wf, b1)
+    bump_elem(mut wf, a1)
+    bump_elem(mut wf, b2)
+    schedule_corner_splits(mut wf, cn1)
+    schedule_corner_splits(mut wf, cn2)
+    if wf.elems[b1.to_u64()].next == a2 {
+        resolve_2elem(mut wf, a2, b1, t)
+    }
+    if wf.elems[b2.to_u64()].next == a1 {
+        resolve_2elem(mut wf, a1, b2, t)
+    }
+}
+
+fn process_elem_elem_event(mut wf: Wavefront, ev: Event) {
+    let e = ev.a
+    let f = ev.b
+    let ea = wf.elems[e.to_u64()]
+    let ef = wf.elems[f.to_u64()]
+    let t = if ev.t > wf.t_now { ev.t } else { wf.t_now }
+    wf.t_now = t
+    let v = make_vertex(mut wf, ev.qx, ev.qy, t)
+    let e_prev = ea.prev
+    let e_next = ea.next
+    let e_cs = ea.corner_start
+    let e_ce = ea.corner_end
+    let f_prev = ef.prev
+    let f_next = ef.next
+    let f_cs = ef.corner_start
+    let f_ce = ef.corner_end
+    let se = site_of_elem(wf.sites, ea)
+    let sf = site_of_elem(wf.sites, ef)
+    let e1 = new_elem(mut wf, ea.kind, ea.site, ea.sign)
+    let e2 = new_elem(mut wf, ea.kind, ea.site, ea.sign)
+    let f1 = new_elem(mut wf, ef.kind, ef.site, ef.sign)
+    let f2 = new_elem(mut wf, ef.kind, ef.site, ef.sign)
+    let c1 = new_corner(mut wf, e1, f2, se, sf, v, t, ev.qx, ev.qy)
+    let c3 = new_corner(mut wf, f1, e2, sf, se, v, t, ev.qx, ev.qy)
+    wf.elems[e1.to_u64()].prev = e_prev
+    wf.elems[e1.to_u64()].next = f2
+    wf.elems[e1.to_u64()].corner_start = e_cs
+    wf.elems[e1.to_u64()].corner_end = c1
+    wf.elems[f2.to_u64()].prev = e1
+    wf.elems[f2.to_u64()].next = f_next
+    wf.elems[f2.to_u64()].corner_start = c1
+    wf.elems[f2.to_u64()].corner_end = f_ce
+    wf.elems[f1.to_u64()].prev = f_prev
+    wf.elems[f1.to_u64()].next = e2
+    wf.elems[f1.to_u64()].corner_start = f_cs
+    wf.elems[f1.to_u64()].corner_end = c3
+    wf.elems[e2.to_u64()].prev = f1
+    wf.elems[e2.to_u64()].next = e_next
+    wf.elems[e2.to_u64()].corner_start = c3
+    wf.elems[e2.to_u64()].corner_end = e_ce
+    wf.elems[e_prev.to_u64()].next = e1
+    wf.elems[e_next.to_u64()].prev = e2
+    wf.elems[f_prev.to_u64()].next = f1
+    wf.elems[f_next.to_u64()].prev = f2
+    wf.corners[e_cs.to_u64()].elem_after = e1
+    wf.corners[e_ce.to_u64()].elem_before = e2
+    wf.corners[f_cs.to_u64()].elem_after = f1
+    wf.corners[f_ce.to_u64()].elem_before = f2
+    wf.elems[e.to_u64()].alive = false
+    wf.elems[f.to_u64()].alive = false
+    bump_elem(mut wf, e1)
+    bump_elem(mut wf, e2)
+    bump_elem(mut wf, f1)
+    bump_elem(mut wf, f2)
+    schedule_corner_splits(mut wf, c1)
+    schedule_corner_splits(mut wf, c3)
+    if wf.elems[f2.to_u64()].next == e1 {
+        resolve_2elem(mut wf, e1, f2, t)
+    }
+    if wf.elems[e2.to_u64()].next == f1 {
+        resolve_2elem(mut wf, f1, e2, t)
+    }
+}
+
+fn schedule_parallel_overlaps(mut wf: Wavefront, e: u32) {
+    let el = wf.elems[e.to_u64()]
+    if !el.alive || el.kind != 0 { return }
+    let se = el.site
+    let ne = wf.sites.seg_n[se.to_u64()]
+    for f in 0..wf.elems.len() {
+        let ef = wf.elems[f]
+        if !ef.alive || ef.kind != 0 { continue }
+        let fu = f.to_u32()
+        if fu == e { continue }
+        let sf = ef.site
+        if wf.sites.seg_ring[se.to_u64()] == wf.sites.seg_ring[sf.to_u64()] { continue }
+        let nf = wf.sites.seg_n[sf.to_u64()]
+        let dot = ne.x * nf.x + ne.y * nf.y
+        if dot > -0.9999 { continue }
+        match compute_parallel_overlap(wf, e, fu) {
+            .Some(v) => heap_push(mut wf.heap, Event { t: v.0, kind: 4, a: e, b: fu, gen_a: el.gen, gen_b: ef.gen, qx: v.1, qy: v.2 }),
+            .None => {}
+        }
+    }
+}
+
+fn compute_parallel_overlap(wf: Wavefront, e: u32, f: u32) -> Option<(f64, f64, f64)> {
+    if e == f { return .None }
+    let ea = wf.elems[e.to_u64()]
+    let ef = wf.elems[f.to_u64()]
+    if !ea.alive || !ef.alive { return .None }
+    if ea.kind != 0 || ef.kind != 0 { return .None }
+    let sa = ea.site
+    let sb = ef.site
+    if wf.sites.seg_ring[sa.to_u64()] == wf.sites.seg_ring[sb.to_u64()] { return .None }
+    let na = wf.sites.seg_n[sa.to_u64()]
+    let nb = wf.sites.seg_n[sb.to_u64()]
+    let dot = na.x * nb.x + na.y * nb.y
+    if dot > -0.9999 { return .None }
+    let aa = wf.sites.seg_a[sa.to_u64()]
+    let ab = wf.sites.seg_b[sa.to_u64()]
+    let ba = wf.sites.seg_a[sb.to_u64()]
+    let bb = wf.sites.seg_b[sb.to_u64()]
+    let x0 = (aa.x + ab.x + ba.x + bb.x) / 4.0
+    let y0 = (aa.y + ab.y + ba.y + bb.y) / 4.0
+    let de = na.x * (x0 - aa.x) + na.y * (x0 - aa.y)
+    let df = nb.x * (x0 - ba.x) + nb.y * (x0 - ba.y)
+    let shift = if dot > -0.999999999999999 { 50.0 } else { 0.0 }
+    let tstar = (de + df) / 2.0 - shift
+    if tstar <= 1e-6 { return .None }
+    let t = if tstar > wf.t_now { tstar } else { wf.t_now }
+    let ua = wf.sites.seg_u[sa.to_u64()]
+    let p_es = corner_pos_at(wf, ea.corner_start, t)
+    let p_ee = corner_pos_at(wf, ea.corner_end, t)
+    let p_fs = corner_pos_at(wf, ef.corner_start, t)
+    let p_fe = corner_pos_at(wf, ef.corner_end, t)
+    if !valid_pos(p_es) || !valid_pos(p_ee) || !valid_pos(p_fs) || !valid_pos(p_fe) { return .None }
+    let s_es = (p_es.x - aa.x) * ua.x + (p_es.y - aa.y) * ua.y
+    let s_ee = (p_ee.x - aa.x) * ua.x + (p_ee.y - aa.y) * ua.y
+    let s_fs = (p_fs.x - aa.x) * ua.x + (p_fs.y - aa.y) * ua.y
+    let s_fe = (p_fe.x - aa.x) * ua.x + (p_fe.y - aa.y) * ua.y
+    let lo_e = if s_es < s_ee { s_es } else { s_ee }
+    let hi_e = if s_es > s_ee { s_es } else { s_ee }
+    let lo_f = if s_fs < s_fe { s_fs } else { s_fe }
+    let hi_f = if s_fs > s_fe { s_fs } else { s_fe }
+    let lo = if lo_e > lo_f { lo_e } else { lo_f }
+    let hi = if hi_e < hi_f { hi_e } else { hi_f }
+    if hi - lo <= 1.0 { return .None }
+    .Some((t, lo, hi))
+}
+
+fn consume_elem_at(mut wf: Wavefront, n: u32, v: u32) {
+    let el = wf.elems[n.to_u64()]
+    if !el.alive { return }
+    let cs = el.corner_start
+    let ce = el.corner_end
+    if cs != NONE && wf.corners[cs.to_u64()].alive {
+        finalize_corner(mut wf, cs, v)
+        wf.corners[cs.to_u64()].alive = false
+    }
+    if ce != NONE && ce != cs && wf.corners[ce.to_u64()].alive {
+        finalize_corner(mut wf, ce, v)
+        wf.corners[ce.to_u64()].alive = false
+    }
+    wf.elems[n.to_u64()].alive = false
+}
+
+fn propagate_sign(mut wf: Wavefront, start: u32, sign: i8) {
+    if start == NONE { return }
+    if !wf.elems[start.to_u64()].alive { return }
+    let mut_e = start
+    let guard: u64 = 0
+    while true {
+        guard += 1
+        if guard > 100000u64 { break }
+        wf.elems[mut_e.to_u64()].sign = sign
+        let nx = wf.elems[mut_e.to_u64()].next
+        if nx == NONE || nx == start { break }
+        mut_e = nx
+    }
+}
+
+fn process_parallel_overlap(mut wf: Wavefront, ev: Event) {
+    let e = ev.a
+    let f = ev.b
+    let ea = wf.elems[e.to_u64()]
+    let ef = wf.elems[f.to_u64()]
+    if !ea.alive || !ef.alive { return }
+    if ea.kind != 0 || ef.kind != 0 { return }
+    let t = if ev.t > wf.t_now { ev.t } else { wf.t_now }
+    let sa = ea.site
+    let sb = ef.site
+    let na = wf.sites.seg_n[sa.to_u64()]
+    let nb = wf.sites.seg_n[sb.to_u64()]
+    let dot = na.x * nb.x + na.y * nb.y
+    if dot > -0.9999 { return }
+    let aa = wf.sites.seg_a[sa.to_u64()]
+    let ua = wf.sites.seg_u[sa.to_u64()]
+    let p_es = corner_pos(wf.sites, wf.corners[ea.corner_start.to_u64()], t)
+    let p_ee = corner_pos(wf.sites, wf.corners[ea.corner_end.to_u64()], t)
+    let p_fs = corner_pos(wf.sites, wf.corners[ef.corner_start.to_u64()], t)
+    let p_fe = corner_pos(wf.sites, wf.corners[ef.corner_end.to_u64()], t)
+    if !valid_pos(p_es) || !valid_pos(p_ee) || !valid_pos(p_fs) || !valid_pos(p_fe) { return }
+    let s_es = (p_es.x - aa.x) * ua.x + (p_es.y - aa.y) * ua.y
+    let s_ee = (p_ee.x - aa.x) * ua.x + (p_ee.y - aa.y) * ua.y
+    let s_fs = (p_fs.x - aa.x) * ua.x + (p_fs.y - aa.y) * ua.y
+    let s_fe = (p_fe.x - aa.x) * ua.x + (p_fe.y - aa.y) * ua.y
+    let lo_e = if s_es < s_ee { s_es } else { s_ee }
+    let hi_e = if s_es > s_ee { s_es } else { s_ee }
+    let lo_f = if s_fs < s_fe { s_fs } else { s_fe }
+    let hi_f = if s_fs > s_fe { s_fs } else { s_fe }
+    let lo = if lo_e > lo_f { lo_e } else { lo_f }
+    let hi = if hi_e < hi_f { hi_e } else { hi_f }
+    if hi - lo <= 1.0 { return }
+    wf.t_now = t
+    let ax = aa.x + t * na.x + lo * ua.x
+    let ay = aa.y + t * na.y + lo * ua.y
+    let bx = aa.x + t * na.x + hi * ua.x
+    let by = aa.y + t * na.y + hi * ua.y
+    let vA = make_vertex(mut wf, ax, ay, t)
+    let vB = make_vertex(mut wf, bx, by, t)
+    if vA != vB {
+        let eidx = new_edge(mut wf, sa, sb, vA)
+        wf.edges[eidx.to_u64()].v1 = vB
+    }
+    let cut_tol = 1.0
+    let has_lo = lo > lo_e + cut_tol
+    let has_hi = hi < hi_e - cut_tol
+    let has_lo_f = lo > lo_f + cut_tol
+    let has_hi_f = hi < hi_f - cut_tol
+    let e_prev = ea.prev
+    let e_next = ea.next
+    let f_prev = ef.prev
+    let f_next = ef.next
+    let e_cs = ea.corner_start
+    let e_ce = ea.corner_end
+    let f_cs = ef.corner_start
+    let f_ce = ef.corner_end
+    let merged_sign: i8 = if ea.sign > ef.sign { ea.sign } else { ef.sign }
+    if e_next == f && f_next == e {
+        if wf.corners[e_cs.to_u64()].alive {
+            finalize_corner(mut wf, e_cs, vA)
+            wf.corners[e_cs.to_u64()].alive = false
+        }
+        if wf.corners[e_ce.to_u64()].alive {
+            finalize_corner(mut wf, e_ce, vB)
+            wf.corners[e_ce.to_u64()].alive = false
+        }
+        wf.elems[e.to_u64()].alive = false
+        wf.elems[f.to_u64()].alive = false
+        return
+    }
+    if f_next == e {
+        if wf.corners[e_cs.to_u64()].alive {
+            finalize_corner(mut wf, e_cs, vA)
+            wf.corners[e_cs.to_u64()].alive = false
+        }
+        if has_hi && !has_hi_f {
+            let e_hi = new_elem(mut wf, 0, sa, ea.sign)
+            let cB = new_corner(mut wf, f_prev, e_hi, site_of_elem(wf.sites, wf.elems[f_prev.to_u64()]), sa, vB, t, bx, by)
+            wf.elems[e_hi.to_u64()].prev = f_prev
+            wf.elems[e_hi.to_u64()].next = e_next
+            wf.elems[e_hi.to_u64()].corner_start = cB
+            wf.elems[e_hi.to_u64()].corner_end = e_ce
+            wf.elems[f_prev.to_u64()].next = e_hi
+            wf.elems[f_prev.to_u64()].corner_end = cB
+            wf.elems[e_next.to_u64()].prev = e_hi
+            wf.corners[e_ce.to_u64()].elem_before = e_hi
+            if wf.corners[f_cs.to_u64()].alive {
+                finalize_corner(mut wf, f_cs, vB)
+                wf.corners[f_cs.to_u64()].alive = false
+            }
+            wf.elems[e.to_u64()].alive = false
+            wf.elems[f.to_u64()].alive = false
+            propagate_sign(mut wf, e_hi, merged_sign)
+            bump_elem(mut wf, f_prev)
+            bump_elem(mut wf, e_hi)
+            bump_elem(mut wf, e_next)
+            schedule_corner_splits(mut wf, cB)
+            if wf.elems[e_hi.to_u64()].next == f_prev {
+                resolve_2elem(mut wf, f_prev, e_hi, t)
+            }
+            return
+        }
+        if !has_hi && has_hi_f {
+            let f_hi = new_elem(mut wf, 0, sb, ef.sign)
+            let cB = new_corner(mut wf, f_hi, e_next, sb, site_of_elem(wf.sites, wf.elems[e_next.to_u64()]), vB, t, bx, by)
+            wf.elems[f_hi.to_u64()].prev = f_prev
+            wf.elems[f_hi.to_u64()].next = e_next
+            wf.elems[f_hi.to_u64()].corner_start = f_cs
+            wf.elems[f_hi.to_u64()].corner_end = cB
+            wf.elems[f_prev.to_u64()].next = f_hi
+            wf.corners[f_cs.to_u64()].elem_after = f_hi
+            wf.elems[e_next.to_u64()].prev = f_hi
+            wf.elems[e_next.to_u64()].corner_start = cB
+            if wf.corners[e_ce.to_u64()].alive {
+                finalize_corner(mut wf, e_ce, vB)
+                wf.corners[e_ce.to_u64()].alive = false
+            }
+            wf.elems[e.to_u64()].alive = false
+            wf.elems[f.to_u64()].alive = false
+            propagate_sign(mut wf, f_hi, merged_sign)
+            bump_elem(mut wf, f_prev)
+            bump_elem(mut wf, f_hi)
+            bump_elem(mut wf, e_next)
+            schedule_corner_splits(mut wf, cB)
+            if wf.elems[e_next.to_u64()].next == f_hi {
+                resolve_2elem(mut wf, f_hi, e_next, t)
+            }
+            return
+        }
+        if f_prev == e_next {
+            consume_elem_at(mut wf, f_prev, vB)
+            if wf.corners[e_ce.to_u64()].alive {
+                finalize_corner(mut wf, e_ce, vB)
+                wf.corners[e_ce.to_u64()].alive = false
+            }
+            if wf.corners[f_cs.to_u64()].alive {
+                finalize_corner(mut wf, f_cs, vB)
+                wf.corners[f_cs.to_u64()].alive = false
+            }
+            wf.elems[e.to_u64()].alive = false
+            wf.elems[f.to_u64()].alive = false
+            return
+        }
+        let cB = new_corner(mut wf, f_prev, e_next, site_of_elem(wf.sites, wf.elems[f_prev.to_u64()]), site_of_elem(wf.sites, wf.elems[e_next.to_u64()]), vB, t, bx, by)
+        wf.elems[f_prev.to_u64()].next = e_next
+        wf.elems[f_prev.to_u64()].corner_end = cB
+        wf.elems[e_next.to_u64()].prev = f_prev
+        wf.elems[e_next.to_u64()].corner_start = cB
+        if wf.corners[e_ce.to_u64()].alive {
+            finalize_corner(mut wf, e_ce, vB)
+            wf.corners[e_ce.to_u64()].alive = false
+        }
+        if wf.corners[f_cs.to_u64()].alive {
+            finalize_corner(mut wf, f_cs, vB)
+            wf.corners[f_cs.to_u64()].alive = false
+        }
+        wf.elems[e.to_u64()].alive = false
+        wf.elems[f.to_u64()].alive = false
+        propagate_sign(mut wf, f_prev, merged_sign)
+        bump_elem(mut wf, f_prev)
+        bump_elem(mut wf, e_next)
+        schedule_corner_splits(mut wf, cB)
+        if wf.elems[e_next.to_u64()].next == f_prev {
+            resolve_2elem(mut wf, f_prev, e_next, t)
+        }
+        return
+    }
+    if e_next == f {
+        if wf.corners[e_ce.to_u64()].alive {
+            finalize_corner(mut wf, e_ce, vB)
+            wf.corners[e_ce.to_u64()].alive = false
+        }
+        if has_lo && !has_lo_f {
+            let e_lo = new_elem(mut wf, 0, sa, ea.sign)
+            let cA = new_corner(mut wf, e_prev, e_lo, site_of_elem(wf.sites, wf.elems[e_prev.to_u64()]), sa, vA, t, ax, ay)
+            wf.elems[e_lo.to_u64()].prev = e_prev
+            wf.elems[e_lo.to_u64()].next = f_next
+            wf.elems[e_lo.to_u64()].corner_start = cA
+            wf.elems[e_lo.to_u64()].corner_end = e_cs
+            wf.elems[e_prev.to_u64()].next = e_lo
+            wf.elems[e_prev.to_u64()].corner_end = cA
+            wf.elems[f_next.to_u64()].prev = e_lo
+            wf.elems[f_next.to_u64()].corner_start = cA
+            wf.corners[e_cs.to_u64()].elem_after = e_lo
+            if wf.corners[f_ce.to_u64()].alive {
+                finalize_corner(mut wf, f_ce, vA)
+                wf.corners[f_ce.to_u64()].alive = false
+            }
+            wf.elems[e.to_u64()].alive = false
+            wf.elems[f.to_u64()].alive = false
+            propagate_sign(mut wf, e_lo, merged_sign)
+            bump_elem(mut wf, e_prev)
+            bump_elem(mut wf, e_lo)
+            bump_elem(mut wf, f_next)
+            schedule_corner_splits(mut wf, cA)
+            if wf.elems[e_lo.to_u64()].next == e_prev {
+                resolve_2elem(mut wf, e_prev, e_lo, t)
+            }
+            return
+        }
+        if !has_lo && has_lo_f {
+            let f_lo = new_elem(mut wf, 0, sb, ef.sign)
+            let cA = new_corner(mut wf, e_prev, f_lo, site_of_elem(wf.sites, wf.elems[e_prev.to_u64()]), sb, vA, t, ax, ay)
+            wf.elems[f_lo.to_u64()].prev = e_prev
+            wf.elems[f_lo.to_u64()].next = f_next
+            wf.elems[f_lo.to_u64()].corner_start = cA
+            wf.elems[f_lo.to_u64()].corner_end = f_ce
+            wf.elems[e_prev.to_u64()].next = f_lo
+            wf.elems[e_prev.to_u64()].corner_end = cA
+            wf.elems[f_next.to_u64()].prev = f_lo
+            wf.corners[f_ce.to_u64()].elem_before = f_lo
+            if wf.corners[e_cs.to_u64()].alive {
+                finalize_corner(mut wf, e_cs, vA)
+                wf.corners[e_cs.to_u64()].alive = false
+            }
+            wf.elems[e.to_u64()].alive = false
+            wf.elems[f.to_u64()].alive = false
+            propagate_sign(mut wf, f_lo, merged_sign)
+            bump_elem(mut wf, e_prev)
+            bump_elem(mut wf, f_lo)
+            bump_elem(mut wf, f_next)
+            schedule_corner_splits(mut wf, cA)
+            if wf.elems[f_lo.to_u64()].next == e_prev {
+                resolve_2elem(mut wf, e_prev, f_lo, t)
+            }
+            return
+        }
+        if e_prev == f_next {
+            consume_elem_at(mut wf, e_prev, vA)
+            if wf.corners[e_cs.to_u64()].alive {
+                finalize_corner(mut wf, e_cs, vA)
+                wf.corners[e_cs.to_u64()].alive = false
+            }
+            if wf.corners[f_ce.to_u64()].alive {
+                finalize_corner(mut wf, f_ce, vA)
+                wf.corners[f_ce.to_u64()].alive = false
+            }
+            wf.elems[e.to_u64()].alive = false
+            wf.elems[f.to_u64()].alive = false
+            return
+        }
+        let cA = new_corner(mut wf, e_prev, f_next, site_of_elem(wf.sites, wf.elems[e_prev.to_u64()]), site_of_elem(wf.sites, wf.elems[f_next.to_u64()]), vA, t, ax, ay)
+        wf.elems[e_prev.to_u64()].next = f_next
+        wf.elems[e_prev.to_u64()].corner_end = cA
+        wf.elems[f_next.to_u64()].prev = e_prev
+        wf.elems[f_next.to_u64()].corner_start = cA
+        if wf.corners[e_cs.to_u64()].alive {
+            finalize_corner(mut wf, e_cs, vA)
+            wf.corners[e_cs.to_u64()].alive = false
+        }
+        if wf.corners[f_ce.to_u64()].alive {
+            finalize_corner(mut wf, f_ce, vA)
+            wf.corners[f_ce.to_u64()].alive = false
+        }
+        wf.elems[e.to_u64()].alive = false
+        wf.elems[f.to_u64()].alive = false
+        propagate_sign(mut wf, e_prev, merged_sign)
+        bump_elem(mut wf, e_prev)
+        bump_elem(mut wf, f_next)
+        schedule_corner_splits(mut wf, cA)
+        if wf.elems[f_next.to_u64()].next == e_prev {
+            resolve_2elem(mut wf, e_prev, f_next, t)
+        }
+        return
+    }
+    let e_lo = if has_lo { new_elem(mut wf, 0, sa, ea.sign) } else { NONE }
+    let e_hi = if has_hi { new_elem(mut wf, 0, sa, ea.sign) } else { NONE }
+    let f_lo = if has_lo_f { new_elem(mut wf, 0, sb, ef.sign) } else { NONE }
+    let f_hi = if has_hi_f { new_elem(mut wf, 0, sb, ef.sign) } else { NONE }
+    let low_before = if has_lo { e_lo } else { e_prev }
+    let low_after = if has_lo_f { f_lo } else { f_next }
+    let high_before = if has_hi_f { f_hi } else { f_prev }
+    let high_after = if has_hi { e_hi } else { e_next }
+    let cA: u32 = NONE
+    if low_before == low_after {
+        consume_elem_at(mut wf, low_before, vA)
+    } else {
+        cA = new_corner(mut wf, low_before, low_after, site_of_elem(wf.sites, wf.elems[low_before.to_u64()]), site_of_elem(wf.sites, wf.elems[low_after.to_u64()]), vA, t, ax, ay)
+        wf.elems[low_before.to_u64()].next = low_after
+        wf.elems[low_before.to_u64()].corner_end = cA
+        wf.elems[low_after.to_u64()].prev = low_before
+        wf.elems[low_after.to_u64()].corner_start = cA
+    }
+    let cB: u32 = NONE
+    if high_before == high_after {
+        consume_elem_at(mut wf, high_before, vB)
+    } else {
+        cB = new_corner(mut wf, high_before, high_after, site_of_elem(wf.sites, wf.elems[high_before.to_u64()]), site_of_elem(wf.sites, wf.elems[high_after.to_u64()]), vB, t, bx, by)
+        wf.elems[high_before.to_u64()].next = high_after
+        wf.elems[high_before.to_u64()].corner_end = cB
+        wf.elems[high_after.to_u64()].prev = high_before
+        wf.elems[high_after.to_u64()].corner_start = cB
+    }
+    if has_lo {
+        wf.elems[e_lo.to_u64()].prev = e_prev
+        wf.elems[e_lo.to_u64()].next = low_after
+        wf.elems[e_lo.to_u64()].corner_start = e_cs
+        wf.elems[e_lo.to_u64()].corner_end = cA
+        wf.elems[e_prev.to_u64()].next = e_lo
+        wf.corners[e_cs.to_u64()].elem_after = e_lo
+    } else {
+        if wf.corners[e_cs.to_u64()].alive {
+            finalize_corner(mut wf, e_cs, vA)
+            wf.corners[e_cs.to_u64()].alive = false
+        }
+    }
+    if has_hi {
+        wf.elems[e_hi.to_u64()].prev = high_before
+        wf.elems[e_hi.to_u64()].next = e_next
+        wf.elems[e_hi.to_u64()].corner_start = cB
+        wf.elems[e_hi.to_u64()].corner_end = e_ce
+        wf.elems[e_next.to_u64()].prev = e_hi
+        wf.corners[e_ce.to_u64()].elem_before = e_hi
+    } else {
+        if wf.corners[e_ce.to_u64()].alive {
+            finalize_corner(mut wf, e_ce, vB)
+            wf.corners[e_ce.to_u64()].alive = false
+        }
+    }
+    if has_lo_f {
+        wf.elems[f_lo.to_u64()].prev = low_before
+        wf.elems[f_lo.to_u64()].next = f_next
+        wf.elems[f_lo.to_u64()].corner_start = cA
+        wf.elems[f_lo.to_u64()].corner_end = f_ce
+        wf.elems[f_next.to_u64()].prev = f_lo
+        wf.corners[f_ce.to_u64()].elem_before = f_lo
+    } else {
+        if wf.corners[f_ce.to_u64()].alive {
+            finalize_corner(mut wf, f_ce, vA)
+            wf.corners[f_ce.to_u64()].alive = false
+        }
+    }
+    if has_hi_f {
+        wf.elems[f_hi.to_u64()].prev = f_prev
+        wf.elems[f_hi.to_u64()].next = high_after
+        wf.elems[f_hi.to_u64()].corner_start = f_cs
+        wf.elems[f_hi.to_u64()].corner_end = cB
+        wf.elems[f_prev.to_u64()].next = f_hi
+        wf.corners[f_cs.to_u64()].elem_after = f_hi
+    } else {
+        if wf.corners[f_cs.to_u64()].alive {
+            finalize_corner(mut wf, f_cs, vB)
+            wf.corners[f_cs.to_u64()].alive = false
+        }
+    }
+    wf.elems[e.to_u64()].alive = false
+    wf.elems[f.to_u64()].alive = false
+    propagate_sign(mut wf, low_before, merged_sign)
+    propagate_sign(mut wf, high_before, merged_sign)
+    if wf.elems[low_before.to_u64()].alive { bump_elem(mut wf, low_before) }
+    if wf.elems[low_after.to_u64()].alive { bump_elem(mut wf, low_after) }
+    if wf.elems[high_before.to_u64()].alive { bump_elem(mut wf, high_before) }
+    if wf.elems[high_after.to_u64()].alive { bump_elem(mut wf, high_after) }
+    if cA != NONE { schedule_corner_splits(mut wf, cA) }
+    if cB != NONE { schedule_corner_splits(mut wf, cB) }
+    if low_before != low_after && wf.elems[low_before.to_u64()].alive && wf.elems[low_after.to_u64()].alive {
+        if wf.elems[low_after.to_u64()].next == low_before {
+            resolve_2elem(mut wf, low_before, low_after, t)
+        }
+    }
+    if high_before != high_after && wf.elems[high_before.to_u64()].alive && wf.elems[high_after.to_u64()].alive {
+        if wf.elems[high_after.to_u64()].next == high_before {
+            resolve_2elem(mut wf, high_before, high_after, t)
+        }
+    }
+}
+
+/// Build the medial axis graph of the given polygon rings.
+pub fn build_medial_graph(rings: Vec<Vec<IPoint>>) -> MedialGraph {
+    let wf = init_wavefront(rings)
+    run_wavefront(wf)
+}
+
+pub fn init_wavefront(rings: Vec<Vec<IPoint>>) -> Wavefront {
+    let norm = normalize_rings(rings)
+    let sites = build_sites(norm)
+    let mut_convex = norm.len() == 1u64
+    if mut_convex {
+        let r = norm[0]
+        let rn = r.len()
+        for i in 0..rn {
+            let a = r[(i + rn - 1u64) % rn]
+            let b = r[i]
+            let c = r[(i + 1u64) % rn]
+            let cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if cr < 0 { mut_convex = false; break }
+        }
+    }
+    let wf = Wavefront {
+        sites: sites
+        elems: Vec.new()
+        corners: Vec.new()
+        vertices: Vec.new()
+        edges: Vec.new()
+        heap: Vec.new()
+        t_now: 0.0
+        pt_v: Vec.new()
+        is_convex: mut_convex
+    }
+    let n_pts = wf.sites.n_pts
+    let n_segs = wf.sites.n_segs
+    let pt_v: Vec<u32> = Vec.new()
+    for i in 0..n_pts {
+        let p = wf.sites.pt[i.to_u64()]
+        let v = make_vertex(mut wf, p.x, p.y, 0.0)
+        pt_v.push(v)
+    }
+    let seg_elem: Vec<u32> = Vec.new()
+    for _ in 0..n_segs {
+        seg_elem.push(NONE)
+    }
+    let n_rings = wf.sites.ring_segs.len()
+    for ri in 0..n_rings {
+        let rsegs = wf.sites.ring_segs[ri]
+        let rpts = wf.sites.ring_pts[ri]
+        let ring_sign: i8 = if ring_signed_area2(norm[ri]) > 0.0 { 1 } else { -1 }
+        for j in 0..rsegs.len() {
+            let s = rsegs[j]
+            seg_elem[s.to_u64()] = new_elem(mut wf, 0, s, ring_sign)
+        }
+        let n = rpts.len()
+        let v_corner: Vec<u32> = Vec.new()
+        let v_arc: Vec<u32> = Vec.new()
+        let v_c1: Vec<u32> = Vec.new()
+        let v_c2: Vec<u32> = Vec.new()
+        for j in 0..n {
+            v_corner.push(NONE)
+            v_arc.push(NONE)
+            v_c1.push(NONE)
+            v_c2.push(NONE)
+        }
+        for j in 0..n {
+            let p_idx = rpts[j]
+            let prev_idx = rpts[(j + n - 1) % n]
+            let next_idx = rpts[(j + 1) % n]
+            let pp = wf.sites.pt[prev_idx.to_u64()]
+            let pc = wf.sites.pt[p_idx.to_u64()]
+            let pn = wf.sites.pt[next_idx.to_u64()]
+            let cross = (pc.x - pp.x) * (pn.y - pc.y) - (pc.y - pp.y) * (pn.x - pc.x)
+            let s_in = rsegs[(j + n - 1) % n]
+            let s_out = rsegs[j]
+            let v = pt_v[p_idx.to_u64()]
+            let bx = pc.x
+            let by = pc.y
+            if cross < 0.0 {
+                // reflex vertex: arc element
+                let arc = new_elem(mut wf, 1, p_idx, ring_sign)
+                let c1 = new_corner(mut wf, seg_elem[s_in.to_u64()], arc, s_in, n_segs + p_idx, v, 0.0, bx, by)
+                let c2 = new_corner(mut wf, arc, seg_elem[s_out.to_u64()], n_segs + p_idx, s_out, v, 0.0, bx, by)
+                wf.elems[arc.to_u64()].corner_start = c1
+                wf.elems[arc.to_u64()].corner_end = c2
+                wf.elems[arc.to_u64()].prev = seg_elem[s_in.to_u64()]
+                wf.elems[arc.to_u64()].next = seg_elem[s_out.to_u64()]
+                wf.corners[c1.to_u64()].elem_before = seg_elem[s_in.to_u64()]
+                wf.corners[c1.to_u64()].elem_after = arc
+                wf.corners[c2.to_u64()].elem_before = arc
+                wf.corners[c2.to_u64()].elem_after = seg_elem[s_out.to_u64()]
+                v_arc[j] = arc
+                v_c1[j] = c1
+                v_c2[j] = c2
+            } else {
+                let c = new_corner(mut wf, seg_elem[s_in.to_u64()], seg_elem[s_out.to_u64()], s_in, s_out, v, 0.0, bx, by)
+                wf.corners[c.to_u64()].elem_before = seg_elem[s_in.to_u64()]
+                wf.corners[c.to_u64()].elem_after = seg_elem[s_out.to_u64()]
+                v_corner[j] = c
+            }
+        }
+        for j in 0..n {
+            let s = rsegs[j]
+            let e = seg_elem[s.to_u64()]
+            let jn = (j + 1) % n
+            let jp = (j + n - 1) % n
+            let cs = if v_corner[j] != NONE { v_corner[j] } else { v_c2[j] }
+            let ce = if v_corner[jn] != NONE { v_corner[jn] } else { v_c1[jn] }
+            let prev_e = if v_arc[j] != NONE { v_arc[j] } else { seg_elem[rsegs[jp].to_u64()] }
+            let next_e = if v_arc[jn] != NONE { v_arc[jn] } else { seg_elem[rsegs[jn].to_u64()] }
+            wf.elems[e.to_u64()].corner_start = cs
+            wf.elems[e.to_u64()].corner_end = ce
+            wf.elems[e.to_u64()].prev = prev_e
+            wf.elems[e.to_u64()].next = next_e
+        }
+    }
+    wf.pt_v = pt_v
+    let n_elems = wf.elems.len()
+    for e in 0..n_elems {
+        bump_elem(mut wf, e.to_u32())
+    }
+    wf
+}
+
+fn vf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let mut_r = x
+    while parent[mut_r.to_u64()] != mut_r {
+        mut_r = parent[mut_r.to_u64()]
+    }
+    let root = mut_r
+    mut_r = x
+    while parent[mut_r.to_u64()] != root {
+        let nxt = parent[mut_r.to_u64()]
+        parent[mut_r.to_u64()] = root
+        mut_r = nxt
+    }
+    root
+}
+
+fn vf_union(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = vf_find(mut parent, a)
+    let rb = vf_find(mut parent, b)
+    if ra != rb { parent[rb.to_u64()] = ra }
+}
+
+fn contract_short_interior_edges(mut wf: Wavefront, thresh_cap: f64) {
+    let max_t: i64 = 0
+    for i in 0..wf.vertices.len() {
+        if wf.vertices[i].t > max_t { max_t = wf.vertices[i].t }
+    }
+    let thresh = std.f64.min(max_t.to_f64() / 4.0, thresh_cap)
+    if thresh <= 0.0 { return }
+    let parent: Vec<u32> = Vec.new()
+    for i in 0..wf.vertices.len() { parent.push(i.to_u32()) }
+    for ei in 0..wf.edges.len() {
+        let e = wf.edges[ei]
+        if !e.alive || e.v0 == e.v1 { continue }
+        let v0 = wf.vertices[e.v0.to_u64()]
+        let v1 = wf.vertices[e.v1.to_u64()]
+        if v0.t > 0 && v1.t > 0 {
+            let dx = (v0.x - v1.x).to_f64()
+            let dy = (v0.y - v1.y).to_f64()
+            if (dx * dx + dy * dy).sqrt() < thresh {
+                vf_union(mut parent, e.v0, e.v1)
+            }
+        }
+    }
+    // Merge interior vertices that coincide within a few nanometres even when
+    // no edge connects them: near-degenerate wavefront collapses (e.g. the
+    // centre of a dense convex polygon) can leave two interior components a
+    // few scaled units apart, which disconnects the medial graph.
+    let prox_tol: i64 = 10
+    let cell: i64 = 16
+    let grid_index: Map<u64, u32> = Map.new()
+    let grid_buckets: Vec<Vec<u32>> = Vec.new()
+    for i in 0..wf.vertices.len() {
+        let vi = wf.vertices[i]
+        if vi.t <= 0 { continue }
+        let gx = vi.x / cell
+        let gy = vi.y / cell
+        for dy in -1i64..=1i64 {
+            for dx in -1i64..=1i64 {
+                let key = ((gx + dx).to_u64() << 32) | ((gy + dy).to_u64() & 0xFFFF_FFFF)
+                if grid_index.lookup(key) is .Some(bi) {
+                    let bucket = grid_buckets[bi.to_u64()].clone()
+                    for k in 0..bucket.len() {
+                        let j = bucket[k].to_u64()
+                        let vj = wf.vertices[j]
+                        if (vi.x - vj.x).abs() <= prox_tol && (vi.y - vj.y).abs() <= prox_tol {
+                            vf_union(mut parent, i.to_u32(), j.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        let key0 = (gx.to_u64() << 32) | (gy.to_u64() & 0xFFFF_FFFF)
+        if grid_index.lookup(key0) is .Some(bi) {
+            grid_buckets[bi.to_u64()].push(i.to_u32())
+        } else {
+            let bi = grid_buckets.len().to_u32()
+            let nb: Vec<u32> = Vec.new()
+            nb.push(i.to_u32())
+            grid_buckets.push(nb)
+            grid_index.insert(key0, bi)
+        }
+    }
+    let rep: Vec<u32> = Vec.new()
+    for i in 0..wf.vertices.len() { rep.push(i.to_u32()) }
+    for i in 0..wf.vertices.len() {
+        let r = vf_find(mut parent, i.to_u32())
+        let cur = rep[r.to_u64()]
+        if i.to_u32() != r && wf.vertices[i].t > wf.vertices[cur.to_u64()].t {
+            rep[r.to_u64()] = i.to_u32()
+        }
+    }
+    for ei in 0..wf.edges.len() {
+        let e = wf.edges[ei]
+        if !e.alive { continue }
+        let r0 = vf_find(mut parent, e.v0)
+        let r1 = vf_find(mut parent, e.v1)
+        let n0 = rep[r0.to_u64()]
+        let n1 = rep[r1.to_u64()]
+        wf.edges[ei].v0 = n0
+        wf.edges[ei].v1 = n1
+        if n0 == n1 { wf.edges[ei].alive = false }
+    }
+}
+
+fn cycle_area(wf: Wavefront, start_elem: u32, t: f64) -> f64 {
+    let area = 0.0
+    let mut_e = start_elem
+    let guard: u64 = 0
+    while true {
+        guard += 1
+        if guard > 100000u64 { break }
+        let el = wf.elems[mut_e.to_u64()]
+        if !el.alive { break }
+        let p0 = corner_pos_at(wf, el.corner_start, t)
+        let p1 = corner_pos_at(wf, el.corner_end, t)
+        if el.kind == 0 {
+            area += 0.5 * (p0.x * p1.y - p0.y * p1.x)
+        } else {
+            let c = wf.sites.pt[el.site.to_u64()]
+            let th0 = (p0.y - c.y).atan2(p0.x - c.x)
+            let th1 = (p1.y - c.y).atan2(p1.x - c.x)
+            let sweep = -cw_angle(th0, th1)
+            area += 0.5 * (t * t * sweep + t * c.x * (th1.sin() - th0.sin()) - t * c.y * (th1.cos() - th0.cos()))
+        }
+        let nx = el.next
+        if nx == NONE || nx == start_elem { break }
+        mut_e = nx
+    }
+    area
+}
+
+fn find_cycle_death_time(wf: Wavefront, start: u32, t_lo_in: f64, t_hi_in: f64) -> f64 {
+    let mut_lo = t_lo_in
+    let mut_hi = t_hi_in
+    if cycle_area(wf, start, mut_lo) <= 0.0 { return mut_lo }
+    for _ in 0..40 {
+        let mid = (mut_lo + mut_hi) / 2.0
+        if cycle_area(wf, start, mid) > 0.0 { mut_lo = mid } else { mut_hi = mid }
+    }
+    mut_hi
+}
+
+fn finalize_cycle(mut wf: Wavefront, start: u32, t: f64) {
+    let mut_e = start
+    let guard: u64 = 0
+    while true {
+        guard += 1
+        if guard > 100000u64 { break }
+        let el = wf.elems[mut_e.to_u64()]
+        if !el.alive { break }
+        let cs = el.corner_start
+        if cs != NONE {
+            let co = wf.corners[cs.to_u64()]
+            if co.alive {
+                let p = corner_pos_at(wf, cs, t)
+                let v = make_vertex(mut wf, p.x, p.y, t)
+                finalize_corner(mut wf, cs, v)
+                wf.corners[cs.to_u64()].alive = false
+            }
+        }
+        wf.elems[mut_e.to_u64()].alive = false
+        let nx = el.next
+        if nx == NONE || nx == start { break }
+        mut_e = nx
+    }
+}
+
+fn check_cycle_deaths(mut wf: Wavefront, t_limit: f64) {
+    let visited: Vec<bool> = Vec.new()
+    for _ in 0..wf.elems.len() { visited.push(false) }
+    let dead_starts: Vec<u32> = Vec.new()
+    let dead_times: Vec<f64> = Vec.new()
+    for ei in 0..wf.elems.len() {
+        if !wf.elems[ei].alive || visited[ei] { continue }
+        let start = ei.to_u32()
+        let mut_e = start
+        let mut_sign: i8 = 0
+        let guard: u64 = 0
+        while true {
+            guard += 1
+            if guard > 100000u64 { break }
+            visited[mut_e.to_u64()] = true
+            if wf.elems[mut_e.to_u64()].sign > mut_sign { mut_sign = wf.elems[mut_e.to_u64()].sign }
+            let nx = wf.elems[mut_e.to_u64()].next
+            if nx == NONE || nx == start { break }
+            mut_e = nx
+        }
+        if mut_sign <= 0 { continue }
+        let area = cycle_area(wf, start, t_limit)
+        if area <= 0.0 {
+            let t_star = find_cycle_death_time(wf, start, wf.t_now, t_limit)
+            dead_starts.push(start)
+            dead_times.push(t_star)
+        }
+    }
+    let nd = dead_starts.len()
+    if nd == 0 { return }
+    for i in 1..nd {
+        let kt = dead_times[i]
+        let ks = dead_starts[i]
+        let j = i
+        while j > 0 && dead_times[j - 1] > kt {
+            dead_times[j] = dead_times[j - 1]
+            dead_starts[j] = dead_starts[j - 1]
+            j -= 1
+        }
+        dead_times[j] = kt
+        dead_starts[j] = ks
+    }
+    for i in 0..nd {
+        let ts = dead_times[i]
+        finalize_cycle(mut wf, dead_starts[i], ts)
+        if ts > wf.t_now { wf.t_now = ts }
+    }
+}
+
+fn has_alive_elems(wf: Wavefront) -> bool {
+    for ei in 0..wf.elems.len() {
+        if wf.elems[ei].alive { return true }
+    }
+    false
+}
+
+pub fn run_wavefront(move wf: Wavefront) -> MedialGraph {
+    let n_pts = wf.sites.n_pts
+    let n_segs = wf.sites.n_segs
+    let max_iter = 200 * (n_segs + n_pts).to_u64() + 2000
+    let iter: u64 = 0
+    while wf.heap.len() > 0 && iter < max_iter {
+        let ev = heap_pop(mut wf.heap) ?? Event { t: 0.0, kind: 255, a: 0, b: 0, gen_a: 0, gen_b: 0, qx: 0.0, qy: 0.0 }
+        iter += 1
+        if ev.t < wf.t_now - 1e-6 { continue }
+        if ev.t > wf.t_now {
+            check_cycle_deaths(mut wf, ev.t)
+            if !has_alive_elems(wf) { break }
+        }
+        if ev.kind == 0 {
+            let el = wf.elems[ev.a.to_u64()]
+            if !el.alive || el.gen != ev.gen_a { continue }
+            process_edge_event(mut wf, ev)
+        } else if ev.kind == 1 {
+            let co = wf.corners[ev.a.to_u64()]
+            let ef = wf.elems[ev.b.to_u64()]
+            if !co.alive || !ef.alive || co.gen != ev.gen_a || ef.gen != ev.gen_b { continue }
+            process_corner_elem_event(mut wf, ev)
+        } else if ev.kind == 2 {
+            let ea = wf.elems[ev.a.to_u64()]
+            let ef = wf.elems[ev.b.to_u64()]
+            if !ea.alive || !ef.alive || ea.gen != ev.gen_a || ef.gen != ev.gen_b { continue }
+            process_elem_elem_event(mut wf, ev)
+        } else if ev.kind == 3 {
+            let ca = wf.corners[ev.a.to_u64()]
+            let cb = wf.corners[ev.b.to_u64()]
+            if !ca.alive || !cb.alive || ca.gen != ev.gen_a || cb.gen != ev.gen_b { continue }
+            process_corner_corner_event(mut wf, ev.a, ev.b, ev.t, ev.qx, ev.qy)
+        } else if ev.kind == 4 {
+            let ea = wf.elems[ev.a.to_u64()]
+            let ef = wf.elems[ev.b.to_u64()]
+            if !ea.alive || !ef.alive || ea.gen != ev.gen_a || ef.gen != ev.gen_b { continue }
+            process_parallel_overlap(mut wf, ev)
+        }
+    }
+    for c in 0..wf.corners.len() {
+        let co = wf.corners[c]
+        if !co.alive { continue }
+        let p = corner_pos_at(wf, c.to_u32(), wf.t_now)
+        let v = make_vertex(mut wf, p.x, p.y, wf.t_now)
+        finalize_corner(mut wf, c.to_u32(), v)
+    }
+    if wf.is_convex {
+        contract_short_interior_edges(mut wf, 1.0e30)
+    } else {
+        contract_short_interior_edges(mut wf, 1000.0)
+    }
+    let graph = MedialGraph {
+        vertices: wf.vertices
+        edges: wf.edges
+        sites: wf.sites
+        seg_from_v: Vec.new()
+        seg_to_v: Vec.new()
+        pt_v: wf.pt_v
+    }
+    graph
+}
+
+/// Interior medial-axis graph plus the site geometry it was built from.
+pub struct MedialGraph {
+    pub vertices: Vec<MedialVertex>
+    pub edges: Vec<MedialEdge>
+    pub sites: Sites
+    pub seg_from_v: Vec<u32>
+    pub seg_to_v: Vec<u32>
+    pub pt_v: Vec<u32>
+}
+
+pub struct CellEdge {
+    pub edge: u32
+    pub v0: u32
+    pub v1: u32
+}
+
+pub struct CellChain {
+    pub site: u32
+    pub is_point: bool
+    pub start_point: IPoint
+    pub end_point: IPoint
+    pub edges: Vec<CellEdge>
+}
+
+fn vertex_ipoint(g: MedialGraph, v: u32) -> IPoint {
+    let mv = g.vertices[v.to_u64()]
+    IPoint { x: mv.x, y: mv.y }
+}
+
+/// Build the ordered cell boundary chains (one per segment site and per reflex
+/// point site) from the medial axis graph.
+pub fn build_cell_chains(g: MedialGraph) -> Vec<CellChain> {
+    let chains: Vec<CellChain> = Vec.new()
+    let n_segs = g.sites.n_segs
+    let n_pts = g.sites.n_pts
+    // segment cells
+    for s in 0..n_segs {
+        let from_pt = g.sites.seg_a[s.to_u64()]
+        let to_pt = g.sites.seg_b[s.to_u64()]
+        let dx = to_pt.x - from_pt.x
+        let dy = to_pt.y - from_pt.y
+        let len2 = dx * dx + dy * dy
+        let inc: Vec<u32> = Vec.new()
+        for ei in 0..g.edges.len() {
+            let e = g.edges[ei]
+            if !e.alive || e.v0 == e.v1 { continue }
+            if e.site_a == s || e.site_b == s {
+                inc.push(ei.to_u32())
+            }
+        }
+        if inc.len() == 0 { continue }
+        // orient each edge so v0 has higher projection onto from->to
+        let keys: Vec<f64> = Vec.new()
+        let oriented: Vec<CellEdge> = Vec.new()
+        for ei in inc {
+            let e = g.edges[ei.to_u64()]
+            let p0 = g.vertices[e.v0.to_u64()]
+            let p1 = g.vertices[e.v1.to_u64()]
+            let t0 = ((p0.fx - from_pt.x) * dx + (p0.fy - from_pt.y) * dy) / len2
+            let t1 = ((p1.fx - from_pt.x) * dx + (p1.fy - from_pt.y) * dy) / len2
+            if t0 >= t1 {
+                keys.push(t0)
+                oriented.push(CellEdge { edge: ei, v0: e.v0, v1: e.v1 })
+            } else {
+                keys.push(t1)
+                oriented.push(CellEdge { edge: ei, v0: e.v1, v1: e.v0 })
+            }
+        }
+        // insertion sort by key descending
+        let m = oriented.len()
+        for i in 1..m {
+            let k = keys[i]
+            let ce = oriented[i]
+            let j = i
+            while j > 0 && keys[j - 1] < k {
+                keys[j] = keys[j - 1]
+                oriented[j] = oriented[j - 1]
+                j -= 1
+            }
+            keys[j] = k
+            oriented[j] = ce
+        }
+        let chain = CellChain {
+            site: s
+            is_point: false
+            start_point: IPoint { x: to_pt.x.round().to_i64(), y: to_pt.y.round().to_i64() }
+            end_point: IPoint { x: from_pt.x.round().to_i64(), y: from_pt.y.round().to_i64() }
+            edges: oriented
+        }
+        chains.push(chain)
+    }
+    // point cells
+    for p in 0..n_pts {
+        let inc: Vec<u32> = Vec.new()
+        let psite = n_segs + p
+        for ei in 0..g.edges.len() {
+            let e = g.edges[ei]
+            if !e.alive || e.v0 == e.v1 { continue }
+            if e.site_a == psite || e.site_b == psite {
+                inc.push(ei.to_u32())
+            }
+        }
+        if inc.len() == 0 { continue }
+        let pv = g.pt_v[p.to_u64()]
+        let ppos = g.sites.pt[p.to_u64()]
+        let s_in = g.sites.pt_in_seg[p.to_u64()]
+        let s_out = g.sites.pt_out_seg[p.to_u64()]
+        let n_out = g.sites.seg_n[s_out.to_u64()]
+        let n_in = g.sites.seg_n[s_in.to_u64()]
+        let theta_start = n_out.y.atan2(n_out.x)
+        let theta_end_raw = n_in.y.atan2(n_in.x)
+        let span = ccw_angle(theta_start, theta_end_raw)
+        let theta_end = theta_start + span
+        let two_pi: f64 = 6.283185307179586
+        let mids: Vec<f64> = Vec.new()
+        let oriented: Vec<CellEdge> = Vec.new()
+        for ei in inc {
+            let e = g.edges[ei.to_u64()]
+            let other_site = if e.site_a == psite { e.site_b } else { e.site_a }
+            let a0 = if e.v0 == pv {
+                if other_site == s_out { theta_start } else { theta_end }
+            } else {
+                let v = g.vertices[e.v0.to_u64()]
+                let ang = (v.fy - ppos.y).atan2(v.fx - ppos.x)
+                let mut_ccw = ccw_angle(theta_start, ang)
+                if mut_ccw > two_pi - 1e-9 { mut_ccw = 0.0 }
+                theta_start + mut_ccw
+            }
+            let a1 = if e.v1 == pv {
+                if other_site == s_out { theta_start } else { theta_end }
+            } else {
+                let v = g.vertices[e.v1.to_u64()]
+                let ang = (v.fy - ppos.y).atan2(v.fx - ppos.x)
+                let mut_ccw = ccw_angle(theta_start, ang)
+                if mut_ccw > two_pi - 1e-9 { mut_ccw = 0.0 }
+                theta_start + mut_ccw
+            }
+            let lo = if a0 < a1 { a0 } else { a1 }
+            let hi = if a0 > a1 { a0 } else { a1 }
+            mids.push((lo + hi) / 2.0)
+            if a0 <= a1 {
+                oriented.push(CellEdge { edge: ei, v0: e.v0, v1: e.v1 })
+            } else {
+                oriented.push(CellEdge { edge: ei, v0: e.v1, v1: e.v0 })
+            }
+        }
+        let m = oriented.len()
+        for i in 1..m {
+            let k = mids[i]
+            let ce = oriented[i]
+            let j = i
+            while j > 0 && mids[j - 1] > k {
+                mids[j] = mids[j - 1]
+                oriented[j] = oriented[j - 1]
+                j -= 1
+            }
+            mids[j] = k
+            oriented[j] = ce
+        }
+        let chain = CellChain {
+            site: psite
+            is_point: true
+            start_point: IPoint { x: ppos.x.round().to_i64(), y: ppos.y.round().to_i64() }
+            end_point: IPoint { x: ppos.x.round().to_i64(), y: ppos.y.round().to_i64() }
+            edges: oriented
+        }
+        chains.push(chain)
+    }
+    chains
+}
+
+test "square medial axis is a star to the center" {
+    let ring: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000), IPoint.new(0, 10_000_000)]
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(ring)
+    let g = build_medial_graph(rings)
+    // 4 boundary vertices + 1 center vertex
+    assert g.vertices.len() == 5
+    let center: i64 = 0
+    for v in g.vertices {
+        if v.x == 5_000_000 && v.y == 5_000_000 {
+            center += 1
+            assert v.t == 5_000_000
+        }
+    }
+    assert center == 1
+    let alive: i64 = 0
+    for e in g.edges {
+        if e.alive && e.v0 != e.v1 { alive += 1 }
+    }
+    assert alive == 4
+    let chains = build_cell_chains(g)
+    assert chains.len() == 4
+    for c in chains {
+        assert c.edges.len() == 2
+    }
+}
+
+test "thin rectangle medial axis is the center line" {
+    let ring: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 300_000), IPoint.new(0, 300_000)]
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(ring)
+    let g = build_medial_graph(rings)
+    let alive: i64 = 0
+    let max_t: i64 = 0
+    for e in g.edges {
+        if e.alive && e.v0 != e.v1 {
+            alive += 1
+            let t0 = g.vertices[e.v0.to_u64()].t
+            let t1 = g.vertices[e.v1.to_u64()].t
+            if t0 > max_t { max_t = t0 }
+            if t1 > max_t { max_t = t1 }
+        }
+    }
+    assert max_t == 150_000
+    assert alive >= 3
+}
+
+test "regular polygon medial axis meets at the center" {
+    let ring: Vec<IPoint> = Vec.new()
+    let n: u64 = 24
+    for i in 0..n {
+        let a = 6.283185307179586 * i.to_f64() / n.to_f64()
+        ring.push(IPoint.new((5_000_000.0 * a.cos()).round().to_i64(), (5_000_000.0 * a.sin()).round().to_i64()))
+    }
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(ring)
+    let g = build_medial_graph(rings)
+    let center: i64 = 0
+    let max_t: i64 = 0
+    for v in g.vertices {
+        if (v.x.abs() <= 4 && v.y.abs() <= 4) && v.t > 4_900_000 {
+            center += 1
+        }
+        if v.t > max_t { max_t = v.t }
+    }
+    assert center >= 1
+    assert max_t >= 4_900_000 && max_t <= 5_000_000
+    let alive: i64 = 0
+    for e in g.edges {
+        if e.alive && e.v0 != e.v1 { alive += 1 }
+    }
+    assert alive >= 24
+    assert alive <= 32
+}
+
+test "U-shape has reflex arcs and correct max distance" {
+    let ring: Vec<IPoint> = [
+        IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000),
+        IPoint.new(7_000_000, 10_000_000), IPoint.new(7_000_000, 3_000_000),
+        IPoint.new(3_000_000, 3_000_000), IPoint.new(3_000_000, 10_000_000),
+        IPoint.new(0, 10_000_000)
+    ]
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(ring)
+    let g = build_medial_graph(rings)
+    let max_t: i64 = 0
+    let pt_edges: i64 = 0
+    let ll_edges: i64 = 0
+    let alive: i64 = 0
+    let interior: i64 = 0
+    for v in g.vertices {
+        if v.t > max_t { max_t = v.t }
+        if v.t > 0 { interior += 1 }
+    }
+    for e in g.edges {
+        if e.alive && e.v0 != e.v1 {
+            alive += 1
+            if e.site_a >= g.sites.n_segs || e.site_b >= g.sites.n_segs { pt_edges += 1 } else { ll_edges += 1 }
+        }
+    }
+    assert (max_t - 1_757_359).abs() <= 2
+    assert pt_edges == 8
+    assert ll_edges == 9
+    assert alive == 17
+    assert interior == 8
+}
+
+test "square with square hole medial axis is a loop around the hole" {
+    let outer: Vec<IPoint> = [IPoint.new(0, 0), IPoint.new(10_000_000, 0), IPoint.new(10_000_000, 10_000_000), IPoint.new(0, 10_000_000)]
+    let hole: Vec<IPoint> = [IPoint.new(3_000_000, 3_000_000), IPoint.new(7_000_000, 3_000_000), IPoint.new(7_000_000, 7_000_000), IPoint.new(3_000_000, 7_000_000)]
+    let rings: Vec<Vec<IPoint>> = Vec.new()
+    rings.push(outer)
+    rings.push(hole)
+    let g = build_medial_graph(rings)
+    let v1: i64 = 0
+    let v2: i64 = 0
+    let alive: i64 = 0
+    let ll: i64 = 0
+    let pl: i64 = 0
+    let interior: i64 = 0
+    for v in g.vertices {
+        if v.x == 3_000_000 && v.y == 1_500_000 && v.t == 1_500_000 { v1 += 1 }
+        if (v.x - 1_757_359).abs() <= 3 && (v.y - 1_757_359).abs() <= 3 && (v.t - 1_757_359).abs() <= 3 { v2 += 1 }
+        if v.t > 0 { interior += 1 }
+    }
+    for e in g.edges {
+        if e.alive && e.v0 != e.v1 {
+            alive += 1
+            if e.site_a >= g.sites.n_segs || e.site_b >= g.sites.n_segs { pl += 1 } else { ll += 1 }
+        }
+    }
+    assert v1 == 1
+    assert v2 == 1
+    assert interior == 12
+    assert ll == 8
+    assert pl == 16
+    assert alive == 24
+}

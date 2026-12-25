@@ -1,0 +1,720 @@
+/// Spatial acceleration structures for 2D line segments.
+///
+/// Ports OrcaSlicer's AABBTreeLines (balanced AABB tree over indexed lines,
+/// closest point queries, radius queries, ray-cast point-in-contour tests and
+/// line intersections). The tree stores scaled integer lines (`ILine`) to
+/// match OrcaSlicer's scaled `Line`; mm wrappers scale queries and results.
+namespace orca.geom
+
+pub const SPATIAL_SENTINEL: u32 = 0xffff_ffff
+
+@derive(Copy)
+pub struct AabbNode {
+    pub min_x: i64
+    pub min_y: i64
+    pub max_x: i64
+    pub max_y: i64
+    pub left: u32
+    pub right: u32
+    pub line_idx: u32
+}
+
+pub struct AabbTree {
+    pub lines: Vec<ILine>
+    pub nodes: Vec<AabbNode>
+    pub root: u32
+}
+
+pub struct ClosestHit {
+    pub dist_sq: f64
+    pub line_idx: u32
+    pub point: IPoint
+}
+
+pub struct ClosestHitMm {
+    pub dist_sq: f64
+    pub line_idx: u32
+    pub point: orca.core.Point
+}
+
+pub struct LineIntersection {
+    pub point: IPoint
+    pub line_idx: u32
+}
+
+pub struct LineIntersectionMm {
+    pub point: orca.core.Point
+    pub line_idx: u32
+}
+
+// ---------------------------------------------------------------------------
+// Tree construction.
+// ---------------------------------------------------------------------------
+
+priv fn line_bbox_node(l: ILine) -> AabbNode {
+    AabbNode {
+        min_x: if l.a.x < l.b.x { l.a.x } else { l.b.x },
+        min_y: if l.a.y < l.b.y { l.a.y } else { l.b.y },
+        max_x: if l.a.x > l.b.x { l.a.x } else { l.b.x },
+        max_y: if l.a.y > l.b.y { l.a.y } else { l.b.y },
+        left: SPATIAL_SENTINEL,
+        right: SPATIAL_SENTINEL,
+        line_idx: SPATIAL_SENTINEL,
+    }
+}
+
+priv fn build_aabb_node(mut nodes: Vec<AabbNode>, lines: Vec<ILine>, mut idx: Vec<u32>) -> u32 {
+    let n = idx.len()
+    if n == 1 {
+        let li = idx[0]
+        let nd = line_bbox_node(lines[li.to_u64()])
+        nd.line_idx = li
+        let id = nodes.len().to_u32()
+        nodes.push(nd)
+        return id
+    }
+    let min_x = lines[idx[0].to_u64()].a.x
+    let max_x = min_x
+    let min_y = lines[idx[0].to_u64()].a.y
+    let max_y = min_y
+    let cmin_x = (lines[idx[0].to_u64()].a.x.to_f64() + lines[idx[0].to_u64()].b.x.to_f64()) * 0.5
+    let cmax_x = cmin_x
+    let cmin_y = (lines[idx[0].to_u64()].a.y.to_f64() + lines[idx[0].to_u64()].b.y.to_f64()) * 0.5
+    let cmax_y = cmin_y
+    for i in 0..n {
+        let l = lines[idx[i].to_u64()]
+        if l.a.x < min_x { min_x = l.a.x }
+        if l.b.x < min_x { min_x = l.b.x }
+        if l.a.x > max_x { max_x = l.a.x }
+        if l.b.x > max_x { max_x = l.b.x }
+        if l.a.y < min_y { min_y = l.a.y }
+        if l.b.y < min_y { min_y = l.b.y }
+        if l.a.y > max_y { max_y = l.a.y }
+        if l.b.y > max_y { max_y = l.b.y }
+        let cx = (l.a.x.to_f64() + l.b.x.to_f64()) * 0.5
+        let cy = (l.a.y.to_f64() + l.b.y.to_f64()) * 0.5
+        if cx < cmin_x { cmin_x = cx }
+        if cx > cmax_x { cmax_x = cx }
+        if cy < cmin_y { cmin_y = cy }
+        if cy > cmax_y { cmax_y = cy }
+    }
+    let split_x = (cmax_x - cmin_x) >= (cmax_y - cmin_y)
+    if split_x {
+        idx.sort_by { a, b =>
+            let la = lines[a.to_u64()]
+            let lb = lines[b.to_u64()]
+            let ca = (la.a.x.to_f64() + la.b.x.to_f64()) * 0.5
+            let cb = (lb.a.x.to_f64() + lb.b.x.to_f64()) * 0.5
+            if ca < cb { .Less } else if ca > cb { .Greater } else { .Equal }
+        }
+    } else {
+        idx.sort_by { a, b =>
+            let la = lines[a.to_u64()]
+            let lb = lines[b.to_u64()]
+            let ca = (la.a.y.to_f64() + la.b.y.to_f64()) * 0.5
+            let cb = (lb.a.y.to_f64() + lb.b.y.to_f64()) * 0.5
+            if ca < cb { .Less } else if ca > cb { .Greater } else { .Equal }
+        }
+    }
+    let mid = n / 2
+    let left_idx = Vec.with_capacity<u32>(mid)
+    let right_idx = Vec.with_capacity<u32>(n - mid)
+    for i in 0..mid {
+        left_idx.push(idx[i])
+    }
+    for i in mid..n {
+        right_idx.push(idx[i])
+    }
+    let left = build_aabb_node(mut nodes, lines, mut left_idx)
+    let right = build_aabb_node(mut nodes, lines, mut right_idx)
+    let nd = AabbNode {
+        min_x: min_x,
+        min_y: min_y,
+        max_x: max_x,
+        max_y: max_y,
+        left: left,
+        right: right,
+        line_idx: SPATIAL_SENTINEL,
+    }
+    let id = nodes.len().to_u32()
+    nodes.push(nd)
+    id
+}
+
+pub fn build_aabb_tree_over_indexed_lines(move lines: Vec<ILine>) -> AabbTree {
+    let n = lines.len()
+    if n == 0 {
+        return AabbTree { lines: lines, nodes: Vec.new<AabbNode>(), root: SPATIAL_SENTINEL }
+    }
+    let idx = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        idx.push(i.to_u32())
+    }
+    let nodes = Vec.new<AabbNode>()
+    let root = build_aabb_node(mut nodes, lines, mut idx)
+    AabbTree { lines: lines, nodes: nodes, root: root }
+}
+
+pub fn build_aabb_tree_over_lines(lines: Vec<Line>) -> AabbTree {
+    let scaled = Vec.with_capacity<ILine>(lines.len())
+    for l in lines {
+        scaled.push(to_scaled_line(l))
+    }
+    build_aabb_tree_over_indexed_lines(scaled)
+}
+
+// ---------------------------------------------------------------------------
+// Bounding box distance helpers.
+// ---------------------------------------------------------------------------
+
+priv fn bbox_dist2_node(nd: AabbNode, p: IPoint) -> f64 {
+    let dx = if p.x < nd.min_x {
+        (nd.min_x - p.x).to_f64()
+    } else if p.x > nd.max_x {
+        (p.x - nd.max_x).to_f64()
+    } else {
+        0.0
+    }
+    let dy = if p.y < nd.min_y {
+        (nd.min_y - p.y).to_f64()
+    } else if p.y > nd.max_y {
+        (p.y - nd.max_y).to_f64()
+    } else {
+        0.0
+    }
+    dx * dx + dy * dy
+}
+
+priv fn bbox_intersects_line(nd: AabbNode, l: ILine) -> bool {
+    let lmin_x = if l.a.x < l.b.x { l.a.x } else { l.b.x }
+    let lmax_x = if l.a.x > l.b.x { l.a.x } else { l.b.x }
+    let lmin_y = if l.a.y < l.b.y { l.a.y } else { l.b.y }
+    let lmax_y = if l.a.y > l.b.y { l.a.y } else { l.b.y }
+    nd.min_x <= lmax_x && nd.max_x >= lmin_x && nd.min_y <= lmax_y && nd.max_y >= lmin_y
+}
+
+// ---------------------------------------------------------------------------
+// Closest point queries.
+// ---------------------------------------------------------------------------
+
+priv struct ClosestSearch {
+    best_d2: f64
+    best_idx: u32
+    best_pt: IPoint
+    max_d2: f64
+}
+
+priv fn closest_rec(tree: AabbTree, node: u32, p: IPoint, mut st: ClosestSearch) {
+    let nd = tree.nodes[node.to_u64()]
+    let bd = bbox_dist2_node(nd, p)
+    if bd > st.max_d2 || bd > st.best_d2 {
+        return
+    }
+    if nd.line_idx != SPATIAL_SENTINEL {
+        let l = tree.lines[nd.line_idx.to_u64()]
+        let d2 = line_distance_to_squared_i(p, l.a, l.b)
+        if d2 < st.best_d2 {
+            st.best_d2 = d2
+            st.best_idx = nd.line_idx
+            st.best_pt = closest_point_on_segment_i(p, l.a, l.b)
+        }
+        return
+    }
+    let dl = bbox_dist2_node(tree.nodes[nd.left.to_u64()], p)
+    let dr = bbox_dist2_node(tree.nodes[nd.right.to_u64()], p)
+    if dl <= dr {
+        closest_rec(tree, nd.left, p, mut st)
+        closest_rec(tree, nd.right, p, mut st)
+    } else {
+        closest_rec(tree, nd.right, p, mut st)
+        closest_rec(tree, nd.left, p, mut st)
+    }
+}
+
+/// Closest line, closest point and squared distance to the closest point.
+/// Returns dist_sq = -1 when the tree is empty, or max_sq_dist with
+/// line_idx = SPATIAL_SENTINEL when nothing lies within max_sq_dist.
+pub fn squared_distance_to_indexed_lines(tree: AabbTree, p: IPoint, max_sq_dist: f64 = 1.0e300) -> ClosestHit {
+    if tree.root == SPATIAL_SENTINEL {
+        return ClosestHit { dist_sq: -1.0, line_idx: SPATIAL_SENTINEL, point: IPoint.new(0, 0) }
+    }
+    let st = ClosestSearch {
+        best_d2: max_sq_dist,
+        best_idx: SPATIAL_SENTINEL,
+        best_pt: IPoint.new(0, 0),
+        max_d2: max_sq_dist,
+    }
+    closest_rec(tree, tree.root, p, mut st)
+    if st.best_idx == SPATIAL_SENTINEL {
+        ClosestHit { dist_sq: max_sq_dist, line_idx: SPATIAL_SENTINEL, point: IPoint.new(0, 0) }
+    } else {
+        ClosestHit { dist_sq: st.best_d2, line_idx: st.best_idx, point: st.best_pt }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Radius queries.
+// ---------------------------------------------------------------------------
+
+priv fn radius_rec(tree: AabbTree, node: u32, p: IPoint, max_sq_dist: f64, mut out: Vec<u32>) {
+    let nd = tree.nodes[node.to_u64()]
+    if bbox_dist2_node(nd, p) >= max_sq_dist {
+        return
+    }
+    if nd.line_idx != SPATIAL_SENTINEL {
+        let l = tree.lines[nd.line_idx.to_u64()]
+        let d2 = line_distance_to_squared_i(p, l.a, l.b)
+        if d2 < max_sq_dist {
+            out.push(nd.line_idx)
+        }
+        return
+    }
+    radius_rec(tree, nd.left, p, max_sq_dist, mut out)
+    radius_rec(tree, nd.right, p, max_sq_dist, mut out)
+}
+
+pub fn all_lines_in_radius_tree(tree: AabbTree, p: IPoint, max_distance_squared: f64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if tree.root == SPATIAL_SENTINEL {
+        return out
+    }
+    radius_rec(tree, tree.root, p, max_distance_squared, mut out)
+    out
+}
+
+pub fn all_lines_in_radius(tree: AabbTree, p: IPoint, max_distance_squared: f64) -> Vec<u32> {
+    all_lines_in_radius_tree(tree, p, max_distance_squared)
+}
+
+// ---------------------------------------------------------------------------
+// Ray casting point-in-contours.
+// ---------------------------------------------------------------------------
+
+priv fn ray_hit_count(tree: AabbTree, node: u32, p: IPoint, coord: u32) -> (i32, i32) {
+    let nd = tree.nodes[node.to_u64()]
+    if nd.line_idx != SPATIAL_SENTINEL {
+        let l = tree.lines[nd.line_idx.to_u64()]
+        let a = l.a
+        let b = l.b
+        let a_other = if coord == 0 { a.y } else { a.x }
+        let b_other = if coord == 0 { b.y } else { b.x }
+        let p_other = if coord == 0 { p.y } else { p.x }
+        let a_c = if coord == 0 { a.x } else { a.y }
+        let b_c = if coord == 0 { b.x } else { b.y }
+        let p_c = if coord == 0 { p.x } else { p.y }
+        let line_max = if a_c > b_c { a_c } else { b_c }
+        let line_min = if a_c < b_c { a_c } else { b_c }
+        if a_other == b_other {
+            if p_other == a_other && p_c >= line_min && p_c <= line_max {
+                return (-1, -1)
+            }
+            return (0, 0)
+        }
+        let min_other = if a_other < b_other { a_other } else { b_other }
+        let max_other = if a_other > b_other { a_other } else { b_other }
+        if p_other < min_other || p_other >= max_other {
+            return (0, 0)
+        }
+        if p_c > line_max {
+            return (1, 0)
+        } else if p_c < line_min {
+            return (0, 1)
+        } else {
+            let dist_oc = (b_other - a_other).to_f64()
+            let t = (p_other - a_other).to_f64() / dist_oc
+            let val_c = a_c.to_f64() + t * (b_c - a_c).to_f64()
+            if p_c.to_f64() > val_c {
+                return (1, 0)
+            } else if p_c.to_f64() < val_c {
+                return (0, 1)
+            } else {
+                return (-1, -1)
+            }
+        }
+    }
+    let above: i32 = 0
+    let below: i32 = 0
+    let left = nd.left
+    let right = nd.right
+    let nl = tree.nodes[left.to_u64()]
+    let nr = tree.nodes[right.to_u64()]
+    let p_other = if coord == 0 { p.y } else { p.x }
+    let lmin = if coord == 0 { nl.min_y } else { nl.min_x }
+    let lmax = if coord == 0 { nl.max_y } else { nl.max_x }
+    if lmin <= p_other && lmax >= p_other {
+        let (a, b) = ray_hit_count(tree, left, p, coord)
+        if a < 0 || b < 0 {
+            return (-1, -1)
+        }
+        above += a
+        below += b
+    }
+    let rmin = if coord == 0 { nr.min_y } else { nr.min_x }
+    let rmax = if coord == 0 { nr.max_y } else { nr.max_x }
+    if rmin <= p_other && rmax >= p_other {
+        let (a, b) = ray_hit_count(tree, right, p, coord)
+        if a < 0 || b < 0 {
+            return (-1, -1)
+        }
+        above += a
+        below += b
+    }
+    (above, below)
+}
+
+/// 1 if outside, -1 if inside, 0 if on a contour (or undetermined).
+pub fn point_outside_closed_contours(tree: AabbTree, p: IPoint) -> i32 {
+    if tree.root == SPATIAL_SENTINEL {
+        return 1
+    }
+    let (ha, hb) = ray_hit_count(tree, tree.root, p, 0)
+    if ha < 0 || hb < 0 {
+        return 0
+    }
+    if ha % 2 == 1 && hb % 2 == 1 {
+        return -1
+    }
+    if ha % 2 == 0 && hb % 2 == 0 {
+        return 1
+    }
+    let (ha2, hb2) = ray_hit_count(tree, tree.root, p, 1)
+    if ha2 < 0 || hb2 < 0 {
+        return 0
+    }
+    if ha2 % 2 == 1 && hb2 % 2 == 1 {
+        return -1
+    }
+    if ha2 % 2 == 0 && hb2 % 2 == 0 {
+        return 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Line intersections.
+// ---------------------------------------------------------------------------
+
+/// line_alg::intersection for scaled integer segments: both segment parameters
+/// must lie in [0, 1]; the point is truncated toward zero like Eigen's cast.
+pub fn line_alg_intersection_i(l1: ILine, l2: ILine) -> Option<IPoint> {
+    let v1x = (l1.b.x - l1.a.x).to_f64()
+    let v1y = (l1.b.y - l1.a.y).to_f64()
+    let v2x = (l2.b.x - l2.a.x).to_f64()
+    let v2y = (l2.b.y - l2.a.y).to_f64()
+    let denom = v1x * v2y - v1y * v2x
+    if denom.abs() < EPSILON {
+        return .None
+    }
+    let v12x = (l1.a.x - l2.a.x).to_f64()
+    let v12y = (l1.a.y - l2.a.y).to_f64()
+    let nume_a = v2x * v12y - v2y * v12x
+    let nume_b = v1x * v12y - v1y * v12x
+    let t1 = nume_a / denom
+    let t2 = nume_b / denom
+    if t1 >= 0.0 && t1 <= 1.0 && t2 >= 0.0 && t2 <= 1.0 {
+        let x = (l1.a.x.to_f64() + t1 * v1x).to_i64()
+        let y = (l1.a.y.to_f64() + t1 * v1y).to_i64()
+        .Some(IPoint.new(x, y))
+    } else {
+        .None
+    }
+}
+
+priv fn intersections_rec(tree: AabbTree, node: u32, line: ILine, mut out: Vec<LineIntersection>) {
+    let nd = tree.nodes[node.to_u64()]
+    if !bbox_intersects_line(nd, line) {
+        return
+    }
+    if nd.line_idx != SPATIAL_SENTINEL {
+        let l = tree.lines[nd.line_idx.to_u64()]
+        if line_alg_intersection_i(line, l) is .Some(pt) {
+            out.push(LineIntersection { point: pt, line_idx: nd.line_idx })
+        }
+        return
+    }
+    intersections_rec(tree, nd.left, line, mut out)
+    intersections_rec(tree, nd.right, line, mut out)
+}
+
+pub fn get_intersections_with_line(tree: AabbTree, line: ILine, sorted: bool = false) -> Vec<LineIntersection> {
+    let out = Vec.new<LineIntersection>()
+    if tree.root == SPATIAL_SENTINEL {
+        return out
+    }
+    intersections_rec(tree, tree.root, line, mut out)
+    if sorted {
+        out.sort_by { a, b =>
+            let da = IPoint.dist2(a.point, line.a)
+            let db = IPoint.dist2(b.point, line.a)
+            if da < db { .Less } else if da > db { .Greater } else { .Equal }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// LinesDistancer (scaled).
+// ---------------------------------------------------------------------------
+
+pub struct LinesDistancer {
+    pub tree: AabbTree
+}
+
+pub fn LinesDistancer.new(move lines: Vec<ILine>) -> LinesDistancer {
+    LinesDistancer { tree: build_aabb_tree_over_indexed_lines(lines) }
+}
+
+pub fn LinesDistancer.outside(d: LinesDistancer, p: IPoint) -> i32 {
+    point_outside_closed_contours(d.tree, p)
+}
+
+pub fn LinesDistancer.distance_from_lines_extra(d: LinesDistancer, p: IPoint, signed: bool = false) -> (f64, u32, IPoint) {
+    let hit = squared_distance_to_indexed_lines(d.tree, p)
+    if hit.dist_sq < 0.0 {
+        return (1.0e300, SPATIAL_SENTINEL, IPoint.new(0, 0))
+    }
+    let dist = hit.dist_sq.sqrt()
+    if signed {
+        dist *= d.outside(p).to_f64()
+    }
+    (dist, hit.line_idx, hit.point)
+}
+
+pub fn LinesDistancer.distance_from_lines(d: LinesDistancer, p: IPoint, signed: bool = false) -> f64 {
+    let (dist, _idx, _pt) = d.distance_from_lines_extra(p, signed)
+    dist
+}
+
+pub fn LinesDistancer.all_lines_in_radius(d: LinesDistancer, p: IPoint, radius: f64) -> Vec<u32> {
+    all_lines_in_radius_tree(d.tree, p, radius * radius)
+}
+
+pub fn LinesDistancer.intersections_with_line(d: LinesDistancer, line: ILine, sorted: bool = false) -> Vec<LineIntersection> {
+    get_intersections_with_line(d.tree, line, sorted)
+}
+
+pub fn LinesDistancer.get_line(d: LinesDistancer, idx: u64) -> ILine {
+    d.tree.lines[idx]
+}
+
+pub fn LinesDistancer.get_lines(d: LinesDistancer) -> Vec<ILine> {
+    d.tree.lines.clone()
+}
+
+// ---------------------------------------------------------------------------
+// mm wrappers.
+// ---------------------------------------------------------------------------
+
+pub fn point_outside_closed_contours_mm(tree: AabbTree, p: orca.core.Point) -> i32 {
+    point_outside_closed_contours(tree, scale_point(p))
+}
+
+pub fn squared_distance_to_lines_mm(tree: AabbTree, p: orca.core.Point, max_sq_dist_mm: f64 = 1.0e300) -> ClosestHitMm {
+    let sp = scale_point(p)
+    let max_scaled = if max_sq_dist_mm >= 1.0e299 { 1.0e300 } else { max_sq_dist_mm / (SCALING_FACTOR * SCALING_FACTOR) }
+    let hit = squared_distance_to_indexed_lines(tree, sp, max_scaled)
+    if hit.line_idx == SPATIAL_SENTINEL {
+        return ClosestHitMm { dist_sq: if hit.dist_sq < 0.0 { -1.0 } else { max_sq_dist_mm }, line_idx: SPATIAL_SENTINEL, point: orca.core.Point.new(0.0, 0.0) }
+    }
+    ClosestHitMm {
+        dist_sq: hit.dist_sq * SCALING_FACTOR * SCALING_FACTOR,
+        line_idx: hit.line_idx,
+        point: unscale_point(hit.point),
+    }
+}
+
+pub fn all_lines_in_radius_mm(tree: AabbTree, p: orca.core.Point, radius_mm: f64) -> Vec<u32> {
+    let sp = scale_point(p)
+    let r = radius_mm / SCALING_FACTOR
+    all_lines_in_radius_tree(tree, sp, r * r)
+}
+
+pub fn get_intersections_with_line_mm(tree: AabbTree, line: Line, sorted: bool = false) -> Vec<LineIntersectionMm> {
+    let out = Vec.new<LineIntersectionMm>()
+    for hit in get_intersections_with_line(tree, to_scaled_line(line), sorted) {
+        out.push(LineIntersectionMm { point: unscale_point(hit.point), line_idx: hit.line_idx })
+    }
+    out
+}
+
+pub struct LinesDistancerMm {
+    pub tree: AabbTree
+}
+
+pub fn LinesDistancerMm.new(lines: Vec<Line>) -> LinesDistancerMm {
+    LinesDistancerMm { tree: build_aabb_tree_over_lines(lines) }
+}
+
+pub fn LinesDistancerMm.outside(d: LinesDistancerMm, p: orca.core.Point) -> i32 {
+    point_outside_closed_contours_mm(d.tree, p)
+}
+
+pub fn LinesDistancerMm.distance_from_lines_extra(d: LinesDistancerMm, p: orca.core.Point, signed: bool = false) -> (f64, u32, orca.core.Point) {
+    let hit = squared_distance_to_lines_mm(d.tree, p)
+    if hit.line_idx == SPATIAL_SENTINEL {
+        return (1.0e300, SPATIAL_SENTINEL, orca.core.Point.new(0.0, 0.0))
+    }
+    let dist = hit.dist_sq.sqrt()
+    if signed {
+        dist *= d.outside(p).to_f64()
+    }
+    (dist, hit.line_idx, hit.point)
+}
+
+pub fn LinesDistancerMm.distance_from_lines(d: LinesDistancerMm, p: orca.core.Point, signed: bool = false) -> f64 {
+    let (dist, _idx, _pt) = d.distance_from_lines_extra(p, signed)
+    dist
+}
+
+pub fn LinesDistancerMm.all_lines_in_radius(d: LinesDistancerMm, p: orca.core.Point, radius: f64) -> Vec<u32> {
+    all_lines_in_radius_mm(d.tree, p, radius)
+}
+
+pub fn LinesDistancerMm.intersections_with_line(d: LinesDistancerMm, line: Line, sorted: bool = false) -> Vec<LineIntersectionMm> {
+    get_intersections_with_line_mm(d.tree, line, sorted)
+}
+
+pub fn LinesDistancerMm.get_line(d: LinesDistancerMm, idx: u64) -> Line {
+    from_scaled_line(d.tree.lines[idx])
+}
+
+pub fn LinesDistancerMm.get_lines(d: LinesDistancerMm) -> Vec<Line> {
+    let out = Vec.with_capacity<Line>(d.tree.lines.len())
+    for l in d.tree.lines {
+        out.push(from_scaled_line(l))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+priv fn sq_lines_i(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<ILine> {
+    let a = IPoint.new(x0, y0)
+    let b = IPoint.new(x1, y0)
+    let c = IPoint.new(x1, y1)
+    let d = IPoint.new(x0, y1)
+    [ILine.new(a, b), ILine.new(b, c), ILine.new(c, d), ILine.new(d, a)]
+}
+
+test "aabb tree closest point on square" {
+    let lines = sq_lines_i(0, 0, 10_000_000, 10_000_000)
+    let tree = build_aabb_tree_over_indexed_lines(lines)
+    let hit = squared_distance_to_indexed_lines(tree, IPoint.new(5_000_000, 2_000_000))
+    assert hit.line_idx != SPATIAL_SENTINEL
+    assert (hit.dist_sq - 4_000_000_000_000.0).abs() < 1.0
+    assert hit.point.x == 5_000_000 && hit.point.y == 0
+    let outside = squared_distance_to_indexed_lines(tree, IPoint.new(13_000_000, 5_000_000))
+    assert (outside.dist_sq - 9_000_000_000_000.0).abs() < 1.0
+    assert outside.point.x == 10_000_000 && outside.point.y == 5_000_000
+}
+
+test "aabb tree empty and max distance" {
+    let empty = build_aabb_tree_over_indexed_lines(Vec.new<ILine>())
+    let hit = squared_distance_to_indexed_lines(empty, IPoint.new(0, 0))
+    assert hit.dist_sq == -1.0
+    assert hit.line_idx == SPATIAL_SENTINEL
+    let lines = sq_lines_i(0, 0, 10_000_000, 10_000_000)
+    let tree = build_aabb_tree_over_indexed_lines(lines)
+    let far = squared_distance_to_indexed_lines(tree, IPoint.new(50_000_000, 50_000_000), 1_000_000.0)
+    assert far.line_idx == SPATIAL_SENTINEL
+    assert far.dist_sq == 1_000_000.0
+}
+
+test "aabb tree radius query" {
+    let lines = sq_lines_i(0, 0, 10_000_000, 10_000_000)
+    let tree = build_aabb_tree_over_indexed_lines(lines)
+    let near = all_lines_in_radius(tree, IPoint.new(5_000_000, 1_000_000), 2_000_000.0 * 2_000_000.0)
+    assert near.len() == 1
+    let corner = all_lines_in_radius(tree, IPoint.new(0, 0), 1_000_000.0 * 1_000_000.0)
+    assert corner.len() == 2
+    let none = all_lines_in_radius(tree, IPoint.new(5_000_000, 5_000_000), 1_000_000.0 * 1_000_000.0)
+    assert none.len() == 0
+}
+
+test "point outside closed contours" {
+    let lines = sq_lines_i(0, 0, 10_000_000, 10_000_000)
+    let tree = build_aabb_tree_over_indexed_lines(lines)
+    assert point_outside_closed_contours(tree, IPoint.new(5_000_000, 5_000_000)) == -1
+    assert point_outside_closed_contours(tree, IPoint.new(15_000_000, 5_000_000)) == 1
+    assert point_outside_closed_contours(tree, IPoint.new(0, 5_000_000)) == 0
+    assert point_outside_closed_contours(tree, IPoint.new(5_000_000, 0)) == 0
+    let empty = build_aabb_tree_over_indexed_lines(Vec.new<ILine>())
+    assert point_outside_closed_contours(empty, IPoint.new(0, 0)) == 1
+}
+
+test "point outside contours with hole" {
+    let outer = sq_lines_i(0, 0, 20_000_000, 20_000_000)
+    let hole = sq_lines_i(5_000_000, 5_000_000, 15_000_000, 15_000_000)
+    let all = Vec.new<ILine>()
+    for l in outer { all.push(l) }
+    for l in hole { all.push(l) }
+    let tree = build_aabb_tree_over_indexed_lines(all)
+    assert point_outside_closed_contours(tree, IPoint.new(2_000_000, 2_000_000)) == -1
+    assert point_outside_closed_contours(tree, IPoint.new(10_000_000, 10_000_000)) == 1
+    assert point_outside_closed_contours(tree, IPoint.new(25_000_000, 10_000_000)) == 1
+}
+
+test "line intersections with tree" {
+    let lines = sq_lines_i(0, 0, 10_000_000, 10_000_000)
+    let tree = build_aabb_tree_over_indexed_lines(lines)
+    let cross = ILine.new(IPoint.new(-5_000_000, 5_000_000), IPoint.new(15_000_000, 5_000_000))
+    let hits = get_intersections_with_line(tree, cross, true)
+    assert hits.len() == 2
+    assert hits[0].point.x == 0 && hits[0].point.y == 5_000_000
+    assert hits[1].point.x == 10_000_000 && hits[1].point.y == 5_000_000
+    let miss = ILine.new(IPoint.new(-5_000_000, 15_000_000), IPoint.new(15_000_000, 15_000_000))
+    let none = get_intersections_with_line(tree, miss, false)
+    assert none.len() == 0
+}
+
+test "lines distancer signed distance" {
+    let lines = sq_lines_i(0, 0, 10_000_000, 10_000_000)
+    let d = LinesDistancer.new(lines)
+    let inside = d.distance_from_lines(IPoint.new(5_000_000, 2_000_000), true)
+    assert (inside + 2_000_000.0).abs() < 1.0
+    let outside = d.distance_from_lines(IPoint.new(13_000_000, 5_000_000), true)
+    assert (outside - 3_000_000.0).abs() < 1.0
+    let (dist, idx, pt) = d.distance_from_lines_extra(IPoint.new(5_000_000, 2_000_000), false)
+    assert (dist - 2_000_000.0).abs() < 1.0
+    assert idx != SPATIAL_SENTINEL
+    assert pt.y == 0
+    assert d.outside(IPoint.new(5_000_000, 5_000_000)) == -1
+    assert d.get_lines().len() == 4
+}
+
+test "lines distancer mm wrappers" {
+    let a = Line.new(orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 0.0))
+    let b = Line.new(orca.core.Point.new(10.0, 0.0), orca.core.Point.new(10.0, 10.0))
+    let c = Line.new(orca.core.Point.new(10.0, 10.0), orca.core.Point.new(0.0, 10.0))
+    let d = Line.new(orca.core.Point.new(0.0, 10.0), orca.core.Point.new(0.0, 0.0))
+    let dist = LinesDistancerMm.new([a, b, c, d])
+    let signed = dist.distance_from_lines(orca.core.Point.new(5.0, 2.0), true)
+    assert (signed + 2.0).abs() < 1.0e-6
+    let outside = dist.distance_from_lines(orca.core.Point.new(13.0, 5.0), true)
+    assert (outside - 3.0).abs() < 1.0e-6
+    assert dist.outside(orca.core.Point.new(5.0, 5.0)) == -1
+    let hits = dist.intersections_with_line(Line.new(orca.core.Point.new(-5.0, 5.0), orca.core.Point.new(15.0, 5.0)), true)
+    assert hits.len() == 2
+    assert (hits[0].point.x - 0.0).abs() < 1.0e-6
+    assert (hits[1].point.x - 10.0).abs() < 1.0e-6
+    let near = dist.all_lines_in_radius(orca.core.Point.new(5.0, 1.0), 2.0)
+    assert near.len() == 1
+    let line0 = dist.get_line(0)
+    assert (line0.length() - 10.0).abs() < 1.0e-6
+}
+
+test "aabb tree many lines" {
+    let lines = Vec.new<ILine>()
+    for i in 0..100 {
+        let x = i.to_i64() * 1_000_000
+        lines.push(ILine.new(IPoint.new(x, 0), IPoint.new(x, 10_000_000)))
+    }
+    let tree = build_aabb_tree_over_indexed_lines(lines)
+    let hit = squared_distance_to_indexed_lines(tree, IPoint.new(50_400_000, 5_000_000))
+    assert hit.line_idx == 50
+    assert (hit.dist_sq - 400_000.0 * 400_000.0).abs() < 1.0
+    let near = all_lines_in_radius(tree, IPoint.new(50_000_000, 5_000_000), 1_500_000.0 * 1_500_000.0)
+    assert near.len() == 3
+}
