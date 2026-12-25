@@ -513,6 +513,12 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
 | `~/.capy/work/orcaslicer-gui-nightly` | Nightly GUI build tree (`w/bgui-final` = merged ST build, 3 artifacts only; `w/pkg` = mt package; `w/orca/src` with the BORC-70/71/72/76/77 + BORC-84/85/86 patches; `w/browser-port` with the BORC-63/65/70/71/74/76/77/78 + BORC-84/86 patches; `w/owx/build/wasm/wx.js` with BORC-75; `w/browser-port/patches/{blood-shim-nightly,orcaslicer-st,tbb-serial-st}.patch`; `build-native.sh`; `tools/test-blood-borc23.mjs`) |
 | `~/.capy/work/orcaslicer-oracle` | Oracle app, models, 46 golden runs + `manifest.json` |
 
+Paths under `~/.capy/...` (the nightly GUI build tree, the oracle, and the per-task `handoffs/`
+patches referenced in the Build section) are local build/handoff directories outside this
+repository; the repository holds the Borcaslicer project folder itself (`src/`, `include/`,
+`tools/`, `web/`, `parity/`, `build/` wasm + manifests, `index.html`, `README.md`,
+`PARITY.md`).
+
 ## Toolchain
 
 - Blood 0.0.23 at `~/.blood/toolchains/v0.0.23/blood` (default via `tools/env.sh`, BORC-81; 0.0.22 at `~/.blood/toolchains/v0.0.22/blood`);
