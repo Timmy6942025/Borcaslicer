@@ -13,6 +13,22 @@
 
   function $(id) { return document.getElementById(id); }
 
+  // BORC-89: yield to the browser between chunks of long boot work (decompression, base64
+  // decode, IDB spill) so no single main-thread task grows past ~10 ms at 1x (and Chrome never
+  // shows the "Page unresponsive" dialog on a slow Chromebook).
+  var __yieldChannel = null, __yieldQueue = [];
+  function yieldToBrowser() {
+    if (typeof scheduler !== "undefined" && typeof scheduler.yield === "function") return scheduler.yield();
+    return new Promise(function (resolve) {
+      if (!__yieldChannel) {
+        __yieldChannel = new MessageChannel();
+        __yieldChannel.port1.onmessage = function () { var r = __yieldQueue.shift(); if (r) r(); };
+      }
+      __yieldQueue.push(resolve);
+      __yieldChannel.port2.postMessage(0);
+    });
+  }
+
   var build = JSON.parse($("orca-build").textContent);
   $("orca-build").textContent = "";
   var wasmBase64 = $("orca-wasm").textContent.trim();
@@ -25,6 +41,73 @@
   wasmBase64 = "";
   globalThis.__ORCA_BLOOD_WASM_U8 = bloodBytes;
   globalThis.__ORCA_BLOOD_WASM_B64 = "";
+
+  // BORC-89: Blood RPC worker. The heavy Blood calls (session create/upload/step/result/export,
+  // support preview, preset index, convex hull, G-code processing) run in this worker; the
+  // async bridge wrappers patched into orcaslicer.js await its replies while JSPI suspends the
+  // GUI wasm stack, so the page's main thread stays responsive during slicing and export.
+  // The worker also compiles the Blood module off the main thread and hands the compiled
+  // WebAssembly.Module back for the synchronous probe/selftest instance.
+  function createBloodRpc(wasmBytes) {
+    var worker = null, nextId = 1, pending = new Map(), initError = null;
+    function ensure() {
+      if (worker) return worker;
+      var el = $("orca-blood-rpc-worker-src");
+      var src = el ? el.textContent : "";
+      if (el) el.textContent = "";
+      if (!src) return null;
+      var url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      worker = new Worker(url);
+      worker.onmessage = function (ev) {
+        var m = ev.data || {};
+        if (m.type === "module") {
+          globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__ = m.module;
+          return;
+        }
+        if (m.type === "init-error") { initError = m.error || "init failed"; return; }
+        if (m.type === "ready") return;
+        if (m.type === "reply" && m.id && pending.has(m.id)) {
+          var p = pending.get(m.id);
+          pending.delete(m.id);
+          if (m.error) p.reject(new Error(m.error));
+          else {
+            if (m.result && m.result.error) console.error("[borca] blood rpc error: " + m.result.error);
+            p.resolve(m.result);
+          }
+        }
+      };
+      worker.onerror = function (ev) {
+        var err = new Error("blood rpc worker error: " + (ev.message || "unknown"));
+        pending.forEach(function (p) { p.reject(err); });
+        pending.clear();
+      };
+      worker.postMessage({ type: "init", bytes: wasmBytes });
+      return worker;
+    }
+    function call(op, args, transfers) {
+      return new Promise(function (resolve, reject) {
+        try {
+          var w = ensure();
+          if (!w) { reject(new Error("blood rpc worker source missing")); return; }
+          var id = nextId++;
+          var t0 = performance.now();
+          pending.set(id, {
+            resolve: function (r) {
+              var ms = performance.now() - t0;
+              if (ms > 20) console.log("[borca] blood rpc " + op + " " + ms.toFixed(1) + " ms");
+              resolve(r);
+            },
+            reject: reject
+          });
+          w.postMessage({ type: "call", id: id, op: op, args: args || [] }, transfers || []);
+        } catch (e) { reject(e); }
+      });
+    }
+    return { call: call, ensure: ensure };
+  }
+  var bloodRpc = createBloodRpc(bloodBytes);
+  window.__BORCA_BLOOD_RPC__ = bloodRpc;
+  try { bloodRpc.ensure(); } catch (e) { console.warn("[borca] blood rpc worker failed: " + e); }
 
   $("build-meta").textContent = "abi " + build.abi + " · wasm " + build.wasmBytes + " B · sha256 " + build.sha256.slice(0, 12) +
     (build.gui ? " · gui " + build.gui.version : "");
@@ -179,6 +262,58 @@
     return out;
   }
 
+  // BORC-89: chunked, yielding variants. The decode loop yields to the browser whenever a slice
+  // has run for more than ~6 ms of wall time, so a 36 MB wasm or an 8 MB font never becomes one
+  // long main-thread task (at 20x CPU throttle a 50 ms task would be a 1 s stall).
+  async function b64ToBytesAsync(b64) {
+    if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
+    if (b64.indexOf("\n") >= 0 || b64.indexOf("\r") >= 0 || b64.indexOf(" ") >= 0 || b64.indexOf("\t") >= 0) b64 = b64.replace(/\s+/g, "");
+    var n = b64.length;
+    var pad = b64.charCodeAt(n - 1) === 61 ? (b64.charCodeAt(n - 2) === 61 ? 2 : 1) : 0;
+    var out = new Uint8Array((n / 4) * 3 - pad);
+    var CHUNK = 1024 * 1024;
+    var o = 0, last = performance.now();
+    for (var i = 0; i < n; i += CHUNK) {
+      var s = atob(b64.slice(i, Math.min(n, i + CHUNK)));
+      for (var j = 0, m = s.length; j < m; j++) out[o++] = s.charCodeAt(j);
+      if (performance.now() - last > 6) { await yieldToBrowser(); last = performance.now(); }
+    }
+    return out;
+  }
+
+  async function brotliDecompressAsync(B, compressed, rawSize, onProgress, outChunk) {
+    var out = new Uint8Array(rawSize);
+    var stream = new B.BrotliDecStream();
+    var IN = 512 * 1024;
+    var OUT = outChunk || 512 * 1024;
+    var ip = 0, op = 0, last = performance.now();
+    try {
+      while (true) {
+        var chunk = ip < compressed.length
+          ? compressed.subarray(ip, Math.min(compressed.length, ip + IN))
+          : new Uint8Array(0);
+        var r = stream.dec(chunk, OUT);
+        var code = r.code;
+        var buf = r.buf;
+        var got = buf.length;
+        var consumed = r.input_offset;
+        if (got) { out.set(buf, op); op += got; }
+        ip += consumed;
+        r.free();
+        if (onProgress) onProgress(op / rawSize);
+        if (code === 1) break;
+        if (code === 2 && chunk.length === 0) throw new Error("brotli: needs more input at end");
+        if (code !== 2 && code !== 3) throw new Error("brotli: unexpected result code " + code);
+        if (code === 3 && got === 0 && consumed === 0) throw new Error("brotli: stalled");
+        if (performance.now() - last > 6) { await yieldToBrowser(); last = performance.now(); }
+      }
+    } finally {
+      try { stream.free(); } catch (e) {}
+    }
+    if (op !== rawSize) throw new Error("brotli: decoded " + op + " bytes, expected " + rawSize);
+    return out;
+  }
+
   function loadBrotliDecoder() {
     var wasmBytes = b64ToBytes($("orca-brotli-dec-wasm").textContent);
     $("orca-brotli-dec-wasm").textContent = "";
@@ -233,6 +368,7 @@
     for (var i = 0; i < chunks.length; i++) if (chunks[i].unloadable) unloadableChunks.push(chunks[i]);
     var IDLE_MS = 60;
     var unloadTimer = null;
+    var fontsPosted = false;
 
     // --- IndexedDB spill -----------------------------------------------------
     var IDB_NAME = "borca-lazy-v1";
@@ -301,9 +437,35 @@
       if (ch.unloadable) scheduleUnload();
     }
 
+    // BORC-89: chunked decompression for lazy chunks (fonts, profiles, images). Yields to the
+    // browser between brotli slices so an 8 MB font is not one 50 ms main-thread task.
+    async function loadChunkChunked(ch) {
+      if (ch.raw) return;
+      if (!ch.br) throw new Error("lazy chunk not resident: " + ch.name);
+      var t0 = performance.now();
+      var raw = await brotliDecompressAsync(B, ch.br, ch.rawSize);
+      if (idbState.ok || !ch.unloadable) ch.br = null;
+      ch.raw = raw;
+      ch.loadedOnce = true;
+      ch.lastUse = performance.now();
+      for (var i = 0; i < ch.entries.length; i++) {
+        var e = ch.entries[i];
+        var node = e.node;
+        if (node && node.usedBytes === e.len && node.contents.length === 0) {
+          node.contents = raw.subarray(e.off, e.off + e.len);
+          node.usedBytes = e.len;
+        }
+      }
+      stats.loaded++;
+      var ms = Math.round((performance.now() - t0) * 10) / 10;
+      stats.loads.push({ name: ch.name, raw: ch.rawSize, ms: ms });
+      console.log("[borca] lazy chunk " + ch.name + " loaded: " + ch.rawSize + " B in " + ms + " ms");
+      if (ch.unloadable) scheduleUnload();
+    }
+
     function loadChunkAsync(ch) {
       if (ch.raw) return Promise.resolve();
-      if (ch.br) { loadChunk(ch); return Promise.resolve(); }
+      if (ch.br) return loadChunkChunked(ch);
       if (ch.loading) return ch.loading;
       if (!idbState.ok || !idbState.db) return Promise.reject(new Error("lazy chunk not resident and no IndexedDB: " + ch.name));
       ch.loading = idbGet(idbState.db, ch.key).then(function (buf) {
@@ -312,7 +474,7 @@
         if (!ch.raw && !ch.br) {
           stats.idbReads++;
           ch.br = new Uint8Array(buf);
-          loadChunk(ch);
+          return loadChunkChunked(ch);
         }
       }, function (e) {
         ch.loading = null;
@@ -320,6 +482,35 @@
         throw e;
       });
       return ch.loading;
+    }
+
+    // BORC-89: decompress the font chunks asynchronously before the GUI script runs, so the
+    // first paint's synchronous FS.open in app-fonts.js finds them already resident.
+    async function preloadFonts() {
+      var fonts = [];
+      for (var i = 0; i < chunks.length; i++) if (chunks[i].name.indexOf("fonts/") === 0) fonts.push(chunks[i]);
+      for (var i = 0; i < fonts.length; i++) {
+        var ch = fonts[i];
+        if (ch.raw) continue;
+        try {
+          if (!ch.br && idbState.ok && idbState.db) {
+            var buf = await idbGet(idbState.db, ch.key);
+            if (buf && !ch.raw && !ch.br) { ch.br = new Uint8Array(buf); stats.idbReads++; }
+          }
+          if (ch.br && !ch.raw) {
+            var t0 = performance.now();
+            var raw = await brotliDecompressAsync(B, ch.br, ch.rawSize);
+            if (idbState.ok || !ch.unloadable) ch.br = null;
+            ch.raw = raw;
+            ch.loadedOnce = true;
+            ch.lastUse = performance.now();
+            stats.loaded++;
+            var ms = Math.round((performance.now() - t0) * 10) / 10;
+            stats.loads.push({ name: ch.name, raw: ch.rawSize, ms: ms });
+            console.log("[borca] lazy chunk " + ch.name + " preloaded: " + ch.rawSize + " B in " + ms + " ms");
+          }
+        } catch (e) { console.warn("[borca] font preload failed for " + ch.name + ": " + e); }
+      }
     }
 
     function unloadChunk(ch) {
@@ -341,7 +532,7 @@
     }
 
     function maybeUnload() {
-      if (Module.wxFontFaces && Module.wxFontFaces.length) return;
+      if (!Module.wxFontFaces || Module.wxFontFaces.length) return;
       var now = performance.now();
       var pending = false;
       for (var i = 0; i < unloadableChunks.length; i++) {
@@ -390,6 +581,7 @@
           }
           var node = dirNode.node_ops.mknod(dirNode, name, 32768 | 511, 0);
           node.usedBytes = len;
+          if (ch.raw) { node.contents = ch.raw.subarray(off, off + len); }
           var entry = { chunk: ch, off: off, len: len, node: node };
           node.__orcaLazy = entry;
           ch.entries.push(entry);
@@ -403,7 +595,11 @@
           var e = entryFor(FS, path);
           if (e !== undefined && !e.chunk.raw) {
             var ch = e.chunk;
-            if (ch.br) {
+            if (ch.br && ch.name.indexOf("fonts/") === 0 && !fontsPosted) {
+              // app-fonts.js opens fonts synchronously before main(); preloadFonts() normally
+              // makes them resident first, so this is only the no-IndexedDB fallback. After
+              // wxPostFonts the font atlas build reopens them from C++, which can await the
+              // chunked async load.
               loadChunk(ch);
             } else {
               return loadChunkAsync(ch).then(function () {
@@ -463,6 +659,7 @@
         var origPost = Module.wxPostFonts;
         Module.wxPostFonts = function () {
           var r = origPost.apply(this, arguments);
+          fontsPosted = true;
           try {
             if (!Module.wxFontFaces || Module.wxFontFaces.length === 0) maybeUnload();
           } catch (err) {}
@@ -478,8 +675,9 @@
     // the bundle and the in-memory ArrayBuffers have been freed; if IndexedDB is
     // unavailable or the write fails the base64 is decoded into ArrayBuffers instead
     // (the pre-BORC-78 behavior: unloadable chunks keep their compressed bytes).
-    function decodeAll() {
+    async function decodeAll() {
       var items = [];
+      var last = performance.now();
       for (var i = 0; i < chunks.length; i++) {
         var ch = chunks[i];
         var b64 = ch.el.textContent;
@@ -487,50 +685,50 @@
         ch.br = b64ToBytes(b64);
         items.push([ch.key, ch.br.buffer]);
         if (onProgress) onProgress((i + 1) / chunks.length);
+        if (performance.now() - last > 6) { await yieldToBrowser(); last = performance.now(); }
       }
       return items;
     }
-    var ready = idbOpen().then(function (db) {
-      if (!db) { decodeAll(); idbState.error = "indexedDB unavailable"; stats.idb = "unavailable"; return false; }
+    var ready = idbOpen().then(async function (db) {
+      if (!db) { await decodeAll(); idbState.error = "indexedDB unavailable"; stats.idb = "unavailable"; return false; }
       idbState.db = db;
-      return idbGet(db, bundleId + ":meta").then(function (metaRec) {
-        if (metaRec && metaRec.count === chunks.length && metaRec.totalBr === totalBr) {
-          for (var i = 0; i < chunks.length; i++) chunks[i].el.textContent = "";
-          idbState.ok = true;
-          stats.idb = "cached";
-          var fonts = [];
-          for (var i = 0; i < chunks.length; i++) if (chunks[i].name.indexOf("fonts/") === 0) fonts.push(chunks[i]);
-          return Promise.all(fonts.map(function (c) {
-            return idbGet(db, c.key).then(function (buf) {
-              if (buf && !c.raw && !c.br) { c.br = new Uint8Array(buf); stats.idbReads++; }
-            });
-          })).then(function () { return true; });
-        }
-        var items = decodeAll();
-        items.push([bundleId + ":meta", { count: chunks.length, totalBr: totalBr, at: Date.now() }]);
-        return idbPut(db, items, true).then(function (ok) {
-          if (!ok) { idbState.error = "idb put failed"; stats.idb = "put-failed"; return false; }
-          idbState.ok = true;
-          stats.idb = "spilled";
-          for (var i = 0; i < chunks.length; i++) {
-            var ch = chunks[i];
-            if (ch.name.indexOf("fonts/") === 0 && !ch.loadedOnce) continue;
-            if (!ch.raw) ch.br = null;
-          }
-          return true;
-        });
-      });
-    }).catch(function (e) {
+      var metaRec = await idbGet(db, bundleId + ":meta");
+      if (metaRec && metaRec.count === chunks.length && metaRec.totalBr === totalBr) {
+        for (var i = 0; i < chunks.length; i++) chunks[i].el.textContent = "";
+        idbState.ok = true;
+        stats.idb = "cached";
+        var fonts = [];
+        for (var i = 0; i < chunks.length; i++) if (chunks[i].name.indexOf("fonts/") === 0) fonts.push(chunks[i]);
+        await Promise.all(fonts.map(function (c) {
+          return idbGet(db, c.key).then(function (buf) {
+            if (buf && !c.raw && !c.br) { c.br = new Uint8Array(buf); stats.idbReads++; }
+          });
+        }));
+        return true;
+      }
+      var items = await decodeAll();
+      items.push([bundleId + ":meta", { count: chunks.length, totalBr: totalBr, at: Date.now() }]);
+      var ok = await idbPut(db, items, true);
+      if (!ok) { idbState.error = "idb put failed"; stats.idb = "put-failed"; return false; }
+      idbState.ok = true;
+      stats.idb = "spilled";
+      for (var i = 0; i < chunks.length; i++) {
+        var ch = chunks[i];
+        if (ch.name.indexOf("fonts/") === 0 && !ch.loadedOnce) continue;
+        if (!ch.raw) ch.br = null;
+      }
+      return true;
+    }).catch(async function (e) {
       idbState.error = String(e);
       stats.idb = "error";
       for (var i = 0; i < chunks.length; i++) {
         var ch = chunks[i];
-        if (!ch.br && !ch.raw && ch.el.textContent.length) { ch.br = b64ToBytes(ch.el.textContent); ch.el.textContent = ""; }
+        if (!ch.br && !ch.raw && ch.el.textContent.length) { ch.br = await b64ToBytesAsync(ch.el.textContent); ch.el.textContent = ""; }
       }
       return false;
     });
 
-    var api = { chunks: chunks, stats: stats, loadChunk: loadChunk, loadChunkAsync: loadChunkAsync, unloadChunk: unloadChunk, maybeUnload: maybeUnload, install: install, byPath: byPath, ready: ready, idbState: idbState, bundleId: bundleId };
+    var api = { chunks: chunks, stats: stats, loadChunk: loadChunk, loadChunkAsync: loadChunkAsync, preloadFonts: preloadFonts, unloadChunk: unloadChunk, maybeUnload: maybeUnload, install: install, byPath: byPath, ready: ready, idbState: idbState, bundleId: bundleId };
     window.__BORCA_LAZY__ = api;
     return api;
   }
@@ -887,23 +1085,23 @@
       var B = loadBrotliDecoder();
       T.decoderReady = Math.round(performance.now() - t0);
 
-      var jsBr = b64ToBytes($("orca-gui-js-br").textContent);
+      var jsBr = await b64ToBytesAsync($("orca-gui-js-br").textContent);
       $("orca-gui-js-br").textContent = "";
-      var jsRaw = brotliDecompress(B, jsBr, gui.jsRawBytes, function (f) { overlay("Decompressing OrcaSlicer GUI…", f * 0.02); });
+      var jsRaw = await brotliDecompressAsync(B, jsBr, gui.jsRawBytes, function (f) { overlay("Decompressing OrcaSlicer GUI…", f * 0.02); });
       jsBr = null;
       var jsSrc = new TextDecoder("utf-8").decode(jsRaw);
       jsRaw = null;
       T.jsReady = Math.round(performance.now() - t0);
 
-      var wasmBr = b64ToBytes($("orca-gui-wasm-br").textContent);
+      var wasmBr = await b64ToBytesAsync($("orca-gui-wasm-br").textContent);
       $("orca-gui-wasm-br").textContent = "";
-      var wasmBytes = brotliDecompress(B, wasmBr, gui.wasmRawBytes, function (f) { overlay("Decompressing OrcaSlicer GUI…", 0.02 + f * 0.16); });
+      var wasmBytes = await brotliDecompressAsync(B, wasmBr, gui.wasmRawBytes, function (f) { overlay("Decompressing OrcaSlicer GUI…", 0.02 + f * 0.16); });
       wasmBr = null;
       T.wasmReady = Math.round(performance.now() - t0);
 
-      var dataBr = b64ToBytes($("orca-gui-data-br").textContent);
+      var dataBr = await b64ToBytesAsync($("orca-gui-data-br").textContent);
       $("orca-gui-data-br").textContent = "";
-      var dataBytes = brotliDecompress(B, dataBr, gui.dataRawBytes, function (f) { overlay("Decompressing OrcaSlicer GUI…", 0.18 + f * 0.27); });
+      var dataBytes = await brotliDecompressAsync(B, dataBr, gui.dataRawBytes, function (f) { overlay("Decompressing OrcaSlicer GUI…", 0.18 + f * 0.27); });
       dataBr = null;
       T.dataReady = Math.round(performance.now() - t0);
       guiState.bytes = { js: gui.jsRawBytes, wasm: gui.wasmRawBytes, data: gui.dataRawBytes, dataTotal: gui.dataTotalRawBytes || gui.dataRawBytes };
@@ -918,6 +1116,8 @@
         await lazy.ready;
         T.lazyIdbReady = Math.round(performance.now() - t0);
         guiState.lazyIdb = lazy.stats.idb;
+        await lazy.preloadFonts();
+        T.fontsPreloaded = Math.round(performance.now() - t0);
       }
 
       var split = null;

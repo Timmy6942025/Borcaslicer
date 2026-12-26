@@ -437,7 +437,7 @@ if (opts.phases.includes("selftest")) {
       var rc = null, how = null, errs = [];
       if (typeof M._orca_blood_selftest === 'function') {
         how = 'direct';
-        try { rc = M._orca_blood_selftest(); } catch (e) { errs.push('direct: ' + String(e && e.stack || e)); }
+        try { rc = M._orca_blood_selftest(); if (rc && typeof rc.then === 'function') rc = await rc; } catch (e) { errs.push('direct: ' + String(e && e.stack || e)); }
       }
       if ((rc === null || rc === undefined) && typeof M.wxCall === 'function') {
         how = 'wxCall';

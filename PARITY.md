@@ -1,8 +1,42 @@
-# Borcaslicer parity tracker (BORC-87 merged build: BORC-80 merge + Blood 0.0.23 + BORC-82 persistence + BORC-84/85/86 fixes, 2026-12-25)
+# Borcaslicer parity tracker (BORC-88/89 merged build: BORC-87 build + tooltip/colour-scheme viewport fix + off-main-thread Blood RPC worker, 2026-12-26)
 
 Final combined build: all landed work (BORC-24…79) merged into one Blood wasm (v0.0.23), one
 slim LTO GUI wasm, single-file `index.html` repackaged and verified in headless Chrome.
 Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 golden runs).
+
+**BORC-88/89 (2026-12-26): merged the responsiveness fixes into the canonical deliverable.**
+BORC-88: `W/orca/src/slic3r/GUI/GLTexture.cpp` allocates the scene-cache capture texture
+`GL_RGB8`/`GL_RGB` when the default framebuffer has no alpha (WebGL2 RGB8 + MSAA), else
+`RGBA8` — the RGB8 MSAA default framebuffer copy/blit into an RGBA8 texture raised
+`INVALID_OPERATION`, leaving the cached scene texture black (tooltip hover, colour-scheme
+switch and Preview re-click blacked out the 3D viewport). BORC-89: the heavy Blood bridge
+calls (session create/upload/step/result/export, support preview, preset index, convex hull,
+G-code processing) run in a Blob-URL Worker (`web/blood-rpc-worker.js`) through async RPCs;
+the GUI wasm bridge imports are `WebAssembly.Suspending` functions so the wasm stack
+suspends while the worker computes (no "Page unresponsive" dialog during slicing/export).
+The worker compiles the Blood module off the main thread and hands the compiled
+`WebAssembly.Module` back for the synchronous probe/selftest instance. Loader: chunked,
+yielding brotli/base64 decode (`scheduler.yield`/MessageChannel); C++: `ORCA_YIELD()` points
+(bbs_3mf.cpp, Preset.cpp, PresetBundle.cpp, Plater.cpp, SplashScreen.cpp, orca_yield.hpp),
+no redundant `invalid_all_plate_thumbnails()` on Preview switch, imstb_truetype.h; wx loop
+waits 1000 ms after 1.5 s idle (`patchIdleWait`) instead of spinning at 60 fps. Blood wasm
+unchanged (3,257,039 B `aadfcc36…`); ST GUI rebuilt (`orcaslicer.js` 7,023,196 B `e3fe3efa…`,
+`orcaslicer.wasm` 36,220,370 B `61669400…`, `orcaslicer.data` 156,639,295 B `5871e057…`);
+`index.html` re-embedded: **104,516,163 B `7781f17d…`** (manifest matches; 211 lazy chunks,
+49 patches). Verification on the final `index.html`: `test_file_url.mjs` **6/6** (38.5 s;
+boot heap 91,815,936 B, title `Untitled - OrcaSlicer`); hover repro (tooltip visible,
+viewport not black); colour-scheme switches (Speed / Line Width / Line Type restore) render
+the recoloured model immediately (BORC-114 B1 fixed); `test_gui_file_url.mjs` **39/39**
+(full suite, see below); long-task profile at 1x/4x/10x/20x CPU throttle: 1x max long task
+174 ms boot / 392 open3mf / 603 slice-cube20 / 590 preview / 580 export / 393 wizard (one
+4.4 s `render_thumbnail` glReadPixels stall on slice-medium — SwiftShader readback, also
+present on the old build); 4x ≤ 2.3 s; 10x ≤ 1.8 s; 20x boot 2.4 s / open3mf 3.1 s /
+slice-cube20 3.4 s / slice-medium 2.6 s / preview 3.4 s / export 3.6 s (was 12.3 s / 12.3 s /
+4.7 s / 40.2 s / 1.5 s / 0.5 s on the old build; the 20x wizard flow failed in the harness
+because its fixed sleeps click before the main window finishes loading at 20x). Idle CPU
+~3.3% at 1x (BORC-128). Idle memory: the worker costs ~48 MiB (16 MB Blood wasm memory +
+isolate) — idleGc largest renderer 581.8–597.9 MiB (mean 592.2 MiB) vs 539.76 MiB on the
+BORC-87 build; the RAM goal continues in BORC-90. See `reports/borc88.md`, `reports/BORC-89.md`.
 
 **BORC-87 (2026-12-25): merged BORC-84/85/86 audit fixes into the canonical deliverable.**
 Patches applied to `src/` (Blood), `W/orca`, `W/orca/src`, `W/browser-port` and
@@ -164,26 +198,13 @@ Blood wasm 2,735,979 B `f6250dae…`; GUI wasm 42,654,901 B `e63120ca…`; `inde
 tolerance, same 2 tracked outliers), BORC-58 12-run golden suite 12/12 (10/10 non-BBL in
 tolerance), cube20 GUI export `d9da6112…` (Blood preview path, clean stream; was
 `4515ddeb…`), arachne `625af433…`, big_sphere_1m CLI `e4c80b40…`. See "Verification
-
-**BORC-62 (2026-12-24):** merged the RAM/gap-fix wave (BORC-53…61) into the deliverable
-`index.html`: Blood preset index (BORC-55), Blood G-code preview (BORC-56), ironing + fuzzy
-skin (BORC-58), plate_origin / variable layer height / seam painting (BORC-59), lazy data
-loading as the ST default (BORC-53), slim GUI wasm (`ORCA_SLIM=ON`, `ORCA_SLIM_LTO=off`,
-`ORCA_BLOOD_ONLY=ON`, BORC-54), wx font fixes (BORC-60) and language-switch fixes (BORC-61).
-Blood wasm 2,735,979 B `f6250dae…`; GUI wasm 42,654,901 B `e63120ca…`; `index.html`
-106,632,885 B `4e30e31c…` (lazy data: boot chunk 2,094,969 B raw + 211 lazy chunks
-154,544,172 B raw / 62,924,499 B br). Verification: `test_file_url.mjs` 6/6,
-`test_gui_file_url.mjs` 38/38 (34 existing + `gui-ironing`, `gui-fuzzy`,
-`gui-variable-layer-height`, `gui-seam-paint`), 46-run sweep 46/46 (28/30 non-BBL in
-tolerance, same 2 tracked outliers), BORC-58 12-run golden suite 12/12 (10/10 non-BBL in
-tolerance), cube20 GUI export `d9da6112…` (Blood preview path, clean stream; was
-`4515ddeb…`), arachne `625af433…`, big_sphere_1m CLI `e4c80b40…`. See "Verification
 (BORC-62 merge)" below and `reports/BORC-62.md`.
 
 **BORC-48 (2026-12-24):** the deliverable `index.html` is now the **single-threaded (ST)**
 bundle that works double-clicked from `file://` (no launcher, no COOP/COEP, no
 SharedArrayBuffer, no flags). It embeds the same Blood wasm (`be416a39…`) and the ST GUI
-package `2.6.0-dev-1-st`; the previous multi-threaded bundle is kept as `index-mt.html`.
+package `2.6.0-dev-1-st`; the previous multi-threaded bundle (`index-mt.html`) is not committed
+(127.5 MB > GitHub's 100 MB limit; `build/bundle-manifest-mt.json` is kept).
 ST G-code is byte-identical to mt for the verified models (same Blood backend), and the full
 46-run sweep was re-run with identical results. See "ST file:// build and verification
 (BORC-48)" below.
@@ -200,21 +221,27 @@ their scripts and message the GUI. `test_file_url.mjs` 6/6, `test_gui_file_url.m
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (BORC-87 merged build: BORC-80 merge + Blood 0.0.23 + BORC-82 persistence + BORC-84/85/86 fixes) | 104,486,036 B (99.7 MB) | `6316b8605f33cfda1045dce7085987a742190ef5e03c99d3bf221c5e5dbbc4ef` |
-| `index-mt.html` — previous multi-threaded bundle (launcher-only, needs COOP/COEP) | 127,504,196 B (121.6 MB) | `b5d21db955a467c7fd9f9d3239dfaf3f113a9809654469acef80504703d3c209` |
-| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (BORC-87 merged Blood, v0.0.23 + BORC-86 infill fix) | 3,257,039 B | `aadfcc36e8e8ed1829a73ac5f3611227c087d51eb28e5995e26d423329725fee` |
-| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,022,905 / 36,219,960 / 156,639,295 B | `713dff22…` / `94410b09…` / `5871e057…` (see `build/bundle-manifest.json`) |
-| mt GUI package `2.6.0-dev-1` (`orcaslicer.js` / `.wasm` / `.data`) | 5,827,967 / 72,227,929 / 212,782,657 B | `42b74549…` / `2f807873…` / `42d493bf…` (see `build/bundle-manifest-mt.json`) |
+| `index.html` — single self-contained **ST (file://)** bundle (BORC-88/89 merged build) | 104,516,163 B (99.7 MB) | `7781f17d444f8ae2deca13d1e203a0d8393c6093263397f71b59b66d667e0ff8` |
+| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix) | 3,257,039 B | `aadfcc36e8e8ed1829a73ac5f3611227c087d51eb28e5995e26d423329725fee` |
+| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,023,196 / 36,220,370 / 156,639,295 B | `e3fe3efa…` / `61669400…` / `5871e057…` (raw files; manifest records the patched JS `f3d38cb6…`) |
+| mt GUI package `2.6.0-dev-1` (`orcaslicer.js` / `.wasm` / `.data`) — reference only, `index-mt.html` is **not in this repo** (127.5 MB > GitHub's 100 MB limit) | 5,835,181 / 72,227,929 / 212,782,657 B | `5047dcc5…` / `2f807873…` / `42d493bf…` (see `build/bundle-manifest-mt.json`) |
 
-The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, 31 exports; it is
-byte-identical in `index.html` and `index-mt.html`. `build/bundle-manifest.json` records the
-embedded Blood wasm sha256, the GUI version and the brotli/base64 payload hashes for
-`index.html` (`mode: "st"`, `jsRawBytes` 5,807,228 = patched JS, `jsBrBytes` 1,025,168,
-`wasmBrBytes` 15,579,525, `dataBrBytes` 61,625,484, patches `scriptName, wasmBinary,
+The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, **38 exports**
+(33 `orca_*` functions + `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`,
+`__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`; it is
+embedded unchanged in `index.html` (the mt bundle's older Blood wasm is a different build).
+`build/bundle-manifest.json` records the embedded Blood wasm sha256, the GUI version and the
+brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 568,183 = patched
+JS → `jsBrBytes` 105,785, `wasmRawBytes` 36,220,370 → `wasmBrBytes` 10,109,402,
+`dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044, `dataTotalRawBytes` 156,639,295
+→ `dataTotalBrBytes` 63,360,543, `lazy.chunks` 211, 49 patches: `scriptName, wasmBinary,
 getWasmBinary, noServiceWorker, wxwvResolveFileOrigin, webviewMemfs, webviewLoad,
-webviewSetHtml, freeWasmBinary, freeWasmBinaryInstantiateWasm`). `build/bundle-manifest-mt.json`
-records the mt bundle (`jsRawBytes` 5,835,181, `jsBrBytes` 1,026,732, `wasmBrBytes` 15,234,700,
-`dataBrBytes` 76,798,289). BORC-50 (memory/perf on file://): ST data payload 212,782,657 →
+webviewSetHtml, freeWasmBinary, freeWasmBinaryInstantiateWasm, lazyLoadPackage, lazyInstall,
+lazyAsyncOpenat, lazyAsyncOpenatImport, lazyAsyncCtorsExport, lazyAsyncCtorsReturn,
+lazyAsyncInitRuntimeAwait`, the BORC-89 `bloodRpc*` wrappers, `bloodPrecompiledModule`,
+`bloodSelftestPromising`, `idleWaitFrame`/`idleWaitInput`/`idleWaitTimers`/`idleWait`).
+`build/bundle-manifest-mt.json` records the mt bundle (`jsRawBytes` 5,835,181, `jsBrBytes`
+1,026,732, `wasmBrBytes` 15,234,700, `dataBrBytes` 76,798,289). BORC-50 (memory/perf on file://): ST data payload 212,782,657 →
 156,639,141 B (the 53.5 MB presets bundle is never read on the ST page thread), loader frees the
 base64 payload strings / wasm binary / raw font copies after boot; G-code byte-identical, parity
 sweep 46/46 identical, `test_file_url.mjs` 6/6, `test_gui_file_url.mjs` 10/10. Report:
@@ -230,7 +257,7 @@ The ST GUI is the same nightly `c7358b6` (2.6.0-dev) source built without `-pthr
 inline slicing/UI threads and skipped/inline network threads, `W/browser-port/patches/
 orcaslicer-st.patch` + `tbb-serial-st.patch`), packaged as `2.6.0-dev-1-st`, and embedded by
 `node tools/embed.mjs` (default ST → `index.html` + `build/bundle-manifest.json`; `--mt` →
-`index-mt.html` + `build/bundle-manifest-mt.json`). The ST JS adds file://-safe webview
+`index-mt.html` + `build/bundle-manifest-mt.json`; `index-mt.html` is not committed). The ST JS adds file://-safe webview
 origin patches (`wxwvResolveFileOrigin`, `webviewMemfs`, `webviewLoad`, `webviewSetHtml`).
 
 **From `file://` in headless Chrome with no flags** (`crossOriginIsolated: false`,
@@ -298,127 +325,121 @@ origin patches (`wxwvResolveFileOrigin`, `webviewMemfs`, `webviewLoad`, `webview
 | Tree-support brim exclusion (`no_brim_area_support`) | BORC-41 | done |
 | `big_sphere_1m__grid` support perf + NaN fix in `raw_offset_ring` | BORC-42 | done — 58.6 s pipeline (was >400 s) |
 
-## Full 46-run golden sweep (BORC-42, combined wasm)
+## Full 46-run golden sweep (BORC-107, Blood 0.0.23, merged build)
 
 Command:
 
 ```sh
-tools/parity_sweep.sh --include-slow --big-sphere-timeout 600 \
-  --out ~/.capy/work/merge-parity
+tools/parity_sweep.sh --out ~/.capy/work/borc107/parity-out
 ```
 
-Result: 100 s wall (includes `blood test`), 46 picked, 46 measured, 0 skipped, 0 timed out,
-0 failed. Non-BBL measured 30: 28 in tolerance, 2 out (below). BBL measured 16, documented
-separately. Full table: `~/.capy/work/merge-parity/parity_table.md`.
+Result (2026-12-26, Blood 0.0.23 `#d1b78d0b`, repo HEAD 35c0ceb): 46 picked, 45 measured,
+1 skipped (`big_sphere_1m__arachne`, slow — BORC-105 measured it separately: 24999.3 /
+−0.10% / 3628.9 / −4.73% / 0.0 / 300 layers / 0 arcs), 0 timed out, 0 failed. Non-BBL
+measured 29: 27 in tolerance, 2 out (below). BBL measured 16, documented separately. This
+table replaces the BORC-42/0.0.22 snapshot; the 0.0.22→0.0.23 compiler change moved a few
+cells (see `handoffs/borc107/drift_vs_parity_md.md`). Source:
+`~/.capy/work/borc107/parity-out/parity_table.md`.
+
+### Parity table
 
 | config | vol ours | vol golden | dV% | time ours | time golden | dT% | support ours | support golden | dS% | layers | warnings | arcs ours | arcs golden |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| big_sphere_1m__arachne | 24999.1 | 25024.8 | -0.1% | 3629.0 | 3809.2 | -4.73% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
-| big_sphere_1m__bbl_standard | 26071.7 | 25992.4 | +0.31% | 2374.8 | 2410.0 | -1.46% | 0.0 | 0.0 | +0.0% | 300 | 0 | 7460 | 7917 |
-| big_sphere_1m__grid | 26013.6 | 25930.6 | +0.32% | 3937.4 | 4120.8 | -4.45% | 943.2 | 944.1 | -0.09% | 300 | 0 | 0 | 0 |
-| big_sphere_1m__snug | 25694.0 | 25613.2 | +0.32% | 3836.9 | 4008.6 | -4.29% | 623.6 | 626.7 | -0.5% | 300 | 0 | 0 | 0 |
-| big_sphere_1m__standard | 25070.4 | 24986.5 | +0.34% | 3620.9 | 3792.3 | -4.52% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
-| big_sphere_1m__tree | 25753.7 | 25690.6 | +0.25% | 3830.7 | 4041.7 | -5.22% | 683.3 | 704.0 | -2.94% | 300 | 0 | 0 | 0 |
+| big_sphere_1m__arachne | — | 25024.8 | — | — | 3809.2 | — | — | 0.0 | — | — | — | — | 0 |
+| big_sphere_1m__bbl_standard | 26072.4 | 25992.4 | +0.31% | 2374.6 | 2410.0 | -1.47% | 0.0 | 0.0 | +0.0% | 300 | 0 | 7457 | 7917 |
+| big_sphere_1m__grid | 26013.8 | 25930.6 | +0.32% | 3935.6 | 4120.8 | -4.49% | 943.2 | 944.1 | -0.09% | 300 | 0 | 0 | 0 |
+| big_sphere_1m__snug | 25694.2 | 25613.2 | +0.32% | 3835.0 | 4008.6 | -4.33% | 623.6 | 626.7 | -0.5% | 300 | 0 | 0 | 0 |
+| big_sphere_1m__standard | 25070.6 | 24986.5 | +0.34% | 3619.2 | 3792.3 | -4.56% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
+| big_sphere_1m__tree | 25753.9 | 25690.6 | +0.25% | 3828.9 | 4041.7 | -5.27% | 683.3 | 704.0 | -2.94% | 300 | 0 | 0 | 0 |
 | cube20__arachne | 2878.7 | 2877.7 | +0.03% | 697.2 | 696.8 | +0.06% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
-| cube20__bbl_arachne | 3162.2 | 3158.7 | +0.11% | 773.6 | 771.3 | +0.3% | 0.0 | 0.0 | +0.0% | 100 | 0 | 106 | 106 |
-| cube20__bbl_standard | 3151.6 | 3148.3 | +0.11% | 772.9 | 770.5 | +0.32% | 0.0 | 0.0 | +0.0% | 100 | 0 | 106 | 106 |
-| cube20__bbl_tree | 3151.6 | 3148.3 | +0.11% | 772.9 | 770.5 | +0.32% | 0.0 | 0.0 | +0.0% | 100 | 0 | 106 | 106 |
-| cube20__grid | 2868.2 | 2867.3 | +0.03% | 697.0 | 696.1 | +0.13% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
-| cube20__snug | 2868.2 | 2867.3 | +0.03% | 697.0 | 696.1 | +0.13% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
-| cube20__standard | 2868.2 | 2867.3 | +0.03% | 697.0 | 696.1 | +0.13% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
-| cube20__tree | 2868.2 | 2867.3 | +0.03% | 697.0 | 696.1 | +0.13% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
+| cube20__bbl_arachne | 3162.2 | 3158.7 | +0.11% | 773.6 | 771.3 | +0.31% | 0.0 | 0.0 | +0.0% | 100 | 0 | 106 | 106 |
+| cube20__bbl_standard | 3151.6 | 3148.3 | +0.11% | 773.0 | 770.5 | +0.33% | 0.0 | 0.0 | +0.0% | 100 | 0 | 106 | 106 |
+| cube20__bbl_tree | 3151.6 | 3148.3 | +0.11% | 773.0 | 770.5 | +0.33% | 0.0 | 0.0 | +0.0% | 100 | 0 | 106 | 106 |
+| cube20__grid | 2868.2 | 2867.3 | +0.03% | 696.9 | 696.1 | +0.11% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
+| cube20__snug | 2868.2 | 2867.3 | +0.03% | 696.9 | 696.1 | +0.11% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
+| cube20__standard | 2868.2 | 2867.3 | +0.03% | 696.9 | 696.1 | +0.11% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
+| cube20__tree | 2868.2 | 2867.3 | +0.03% | 696.9 | 696.1 | +0.11% | 0.0 | 0.0 | +0.0% | 100 | 0 | 0 | 0 |
 | cylinder30__arachne | 6132.0 | 6127.1 | +0.08% | 1060.6 | 1059.2 | +0.13% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| cylinder30__bbl_arachne | 6521.0 | 6512.2 | +0.14% | 1108.3 | 1091.3 | +1.56% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1909 | 1865 |
-| cylinder30__bbl_standard | 6510.6 | 6501.1 | +0.15% | 1106.2 | 1091.2 | +1.37% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1911 | 1865 |
-| cylinder30__bbl_tree | 6510.6 | 6501.1 | +0.15% | 1106.2 | 1091.2 | +1.37% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1911 | 1865 |
-| cylinder30__grid | 6121.6 | 6116.2 | +0.09% | 1050.6 | 1059.2 | -0.81% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| cylinder30__snug | 6121.6 | 6116.2 | +0.09% | 1050.6 | 1059.2 | -0.81% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| cylinder30__standard | 6121.6 | 6116.2 | +0.09% | 1050.6 | 1059.2 | -0.81% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| cylinder30__tree | 6121.6 | 6116.2 | +0.09% | 1050.6 | 1059.2 | -0.81% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| overhang_step_40x40x10__arachne | 6521.8 | 6512.7 | +0.14% | 1072.6 | 1063.6 | +0.85% | 0.0 | 0.0 | +0.0% | 50 | 0 | 0 | 0 |
-| overhang_step_40x40x10__bbl_arachne | 6934.2 | 6929.5 | +0.07% | 1089.6 | 1081.8 | +0.72% | 0.0 | 0.0 | +0.0% | 50 | 0 | 56 | 62 |
-| overhang_step_40x40x10__bbl_standard | 6921.4 | 6916.6 | +0.07% | 1089.2 | 1080.8 | +0.77% | 0.0 | 0.0 | +0.0% | 50 | 0 | 56 | 62 |
+| cylinder30__bbl_arachne | 6520.9 | 6512.2 | +0.13% | 1108.3 | 1091.3 | +1.56% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1908 | 1865 |
+| cylinder30__bbl_standard | 6510.7 | 6501.1 | +0.15% | 1106.2 | 1091.2 | +1.37% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1910 | 1865 |
+| cylinder30__bbl_tree | 6510.7 | 6501.1 | +0.15% | 1106.2 | 1091.2 | +1.37% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1910 | 1865 |
+| cylinder30__grid | 6121.6 | 6116.2 | +0.09% | 1049.6 | 1059.2 | -0.91% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
+| cylinder30__snug | 6121.6 | 6116.2 | +0.09% | 1049.6 | 1059.2 | -0.91% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
+| cylinder30__standard | 6121.6 | 6116.2 | +0.09% | 1049.6 | 1059.2 | -0.91% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
+| cylinder30__tree | 6121.6 | 6116.2 | +0.09% | 1049.6 | 1059.2 | -0.91% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
+| overhang_step_40x40x10__arachne | 6521.8 | 6512.7 | +0.14% | 1072.3 | 1063.6 | +0.82% | 0.0 | 0.0 | +0.0% | 50 | 0 | 0 | 0 |
+| overhang_step_40x40x10__bbl_arachne | 6934.2 | 6929.5 | +0.07% | 1089.5 | 1081.8 | +0.72% | 0.0 | 0.0 | +0.0% | 50 | 0 | 56 | 62 |
+| overhang_step_40x40x10__bbl_standard | 6921.4 | 6916.6 | +0.07% | 1089.0 | 1080.8 | +0.76% | 0.0 | 0.0 | +0.0% | 50 | 0 | 56 | 62 |
 | overhang_step_40x40x10__bbl_tree | 7896.9 | 7915.3 | -0.23% | 1458.1 | 1359.3 | +7.27% | 975.7 | 998.7 | -2.3% | 50 | 0 | 444 | 5378 |
-| overhang_step_40x40x10__grid | 7381.9 | 7360.5 | +0.29% | 1258.2 | 1242.7 | +1.25% | 873.6 | 861.9 | +1.36% | 50 | 0 | 0 | 0 |
-| overhang_step_40x40x10__snug | 7217.3 | 7207.3 | +0.14% | 1224.0 | 1211.0 | +1.07% | 709.0 | 708.7 | +0.04% | 50 | 0 | 0 | 0 |
-| overhang_step_40x40x10__standard | 6508.3 | 6498.6 | +0.15% | 1071.6 | 1060.5 | +1.05% | 0.0 | 0.0 | +0.0% | 50 | 0 | 0 | 0 |
-| overhang_step_40x40x10__tree | 7443.7 | 7427.2 | +0.22% | 1586.7 | 1434.0 | +10.65% | 935.3 | 928.5 | +0.72% | 50 | 0 | 0 | 0 |
-| sphere30__arachne | 4248.6 | 4239.4 | +0.22% | 896.4 | 911.7 | -1.68% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| sphere30__bbl_arachne | 4581.6 | 4567.1 | +0.32% | 948.3 | 954.7 | -0.66% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1739 | 1753 |
-| sphere30__bbl_standard | 4571.6 | 4554.3 | +0.38% | 941.5 | 950.9 | -0.99% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1849 | 1882 |
-| sphere30__bbl_tree | 4701.3 | 4705.1 | -0.08% | 1002.8 | 997.1 | +0.57% | 140.3 | 161.4 | -13.07% | 150 | 0 | 1929 | 2793 |
-| sphere30__grid | 4392.4 | 4395.5 | -0.07% | 967.4 | 965.2 | +0.23% | 156.5 | 168.3 | -7.04% | 150 | 0 | 0 | 0 |
-| sphere30__snug | 4343.1 | 4331.5 | +0.27% | 951.1 | 943.2 | +0.83% | 107.2 | 104.3 | +2.75% | 150 | 0 | 0 | 0 |
-| sphere30__standard | 4235.9 | 4227.1 | +0.21% | 896.3 | 913.0 | -1.83% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
-| sphere30__tree | 4371.5 | 4364.9 | +0.15% | 967.0 | 954.8 | +1.28% | 135.6 | 137.8 | -1.58% | 150 | 0 | 0 | 0 |
-| tower60__arachne | 2659.9 | 2658.8 | +0.04% | 1817.2 | 1817.2 | +0.0% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
-| tower60__bbl_arachne | 3010.2 | 3007.8 | +0.08% | 930.0 | 954.6 | -2.58% | 0.0 | 0.0 | +0.0% | 300 | 0 | 306 | 311 |
-| tower60__bbl_standard | 2992.3 | 2990.0 | +0.08% | 926.5 | 953.0 | -2.79% | 0.0 | 0.0 | +0.0% | 300 | 0 | 306 | 311 |
-| tower60__bbl_tree | 2992.3 | 2990.0 | +0.08% | 926.5 | 953.0 | -2.79% | 0.0 | 0.0 | +0.0% | 300 | 0 | 306 | 311 |
+| overhang_step_40x40x10__grid | 7381.9 | 7360.5 | +0.29% | 1258.0 | 1242.7 | +1.23% | 873.6 | 861.9 | +1.36% | 50 | 0 | 0 | 0 |
+| overhang_step_40x40x10__snug | 7217.3 | 7207.3 | +0.14% | 1223.9 | 1211.0 | +1.06% | 709.0 | 708.7 | +0.04% | 50 | 0 | 0 | 0 |
+| overhang_step_40x40x10__standard | 6508.3 | 6498.6 | +0.15% | 1071.3 | 1060.5 | +1.01% | 0.0 | 0.0 | +0.0% | 50 | 0 | 0 | 0 |
+| overhang_step_40x40x10__tree | 7443.7 | 7427.2 | +0.22% | 1586.5 | 1434.0 | +10.64% | 935.3 | 928.5 | +0.72% | 50 | 0 | 0 | 0 |
+| sphere30__arachne | 4248.3 | 4239.4 | +0.21% | 896.8 | 911.7 | -1.64% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
+| sphere30__bbl_arachne | 4581.2 | 4567.1 | +0.31% | 948.8 | 954.7 | -0.62% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1740 | 1753 |
+| sphere30__bbl_standard | 4571.6 | 4554.3 | +0.38% | 941.7 | 950.9 | -0.97% | 0.0 | 0.0 | +0.0% | 150 | 0 | 1850 | 1882 |
+| sphere30__bbl_tree | 4701.4 | 4705.1 | -0.08% | 1003.0 | 997.1 | +0.59% | 140.3 | 161.4 | -13.07% | 150 | 0 | 1930 | 2793 |
+| sphere30__grid | 4391.3 | 4395.5 | -0.1% | 967.5 | 965.2 | +0.25% | 156.5 | 168.3 | -7.04% | 150 | 0 | 0 | 0 |
+| sphere30__snug | 4342.0 | 4331.5 | +0.24% | 951.2 | 943.2 | +0.85% | 107.2 | 104.3 | +2.75% | 150 | 0 | 0 | 0 |
+| sphere30__standard | 4234.8 | 4227.1 | +0.18% | 896.4 | 913.0 | -1.81% | 0.0 | 0.0 | +0.0% | 150 | 0 | 0 | 0 |
+| sphere30__tree | 4370.4 | 4364.9 | +0.13% | 967.1 | 954.8 | +1.29% | 135.6 | 137.8 | -1.58% | 150 | 0 | 0 | 0 |
+| tower60__arachne | 2659.9 | 2658.8 | +0.04% | 1817.1 | 1817.2 | -0.0% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
+| tower60__bbl_arachne | 3010.2 | 3007.8 | +0.08% | 929.3 | 954.6 | -2.65% | 0.0 | 0.0 | +0.0% | 300 | 0 | 306 | 311 |
+| tower60__bbl_standard | 2992.3 | 2990.0 | +0.08% | 926.9 | 953.0 | -2.74% | 0.0 | 0.0 | +0.0% | 300 | 0 | 306 | 311 |
+| tower60__bbl_tree | 2992.3 | 2990.0 | +0.08% | 926.9 | 953.0 | -2.74% | 0.0 | 0.0 | +0.0% | 300 | 0 | 306 | 311 |
 | tower60__grid | 2642.4 | 2641.3 | +0.04% | 1817.2 | 1817.2 | +0.0% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
 | tower60__snug | 2642.4 | 2641.3 | +0.04% | 1817.2 | 1817.2 | +0.0% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
 | tower60__standard | 2642.4 | 2641.3 | +0.04% | 1817.2 | 1817.2 | +0.0% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
 | tower60__tree | 2642.4 | 2641.3 | +0.04% | 1817.2 | 1817.2 | +0.0% | 0.0 | 0.0 | +0.0% | 300 | 0 | 0 | 0 |
 
+Rows with — were skipped, timed out, failed or not run (see Skipped / timed out / failed / not run). `layers` is our object layer count; `arcs` counts G2/G3 lines in G-code.
+
 ### Out of tolerance (non-BBL)
 
-Thresholds: volume ±1%, time ±10%, support ±5%. Non-BBL measured 30: 28 in tolerance, 2 out.
+Thresholds: volume ±1%, time ±10%, support ±5%. BBL rows are documented separately below.
 
-| config | violation | note |
-|---|---|---|
-| overhang_step_40x40x10__tree | time +10.65% (limit ±10%) | tree-support path generation; support volume +0.72% |
-| sphere30__grid | support −7.04% (limit ±5%) | `grid_extract` interface gap (was −11.9% in BORC-23) |
+Non-BBL measured: 29 (in tolerance: 27, out of tolerance: 2); skipped: 1; timed out: 0; failed: 0; not run: 0.
+
+| config | violations |
+|---|---|
+| overhang_step_40x40x10__tree | time +10.64% (limit ±10%) |
+| sphere30__grid | support -7.04% (limit ±5%) |
 
 ### BBL rows (documented separately)
 
-BBL measured 16; thresholds not applied (known start G-code template evaluation, arc fitting
-and comment-format gaps). Volumes are within ±0.38% except overhang tree −0.23% and sphere30
-bbl_tree −0.08%; times −2.79…+7.27%; support −2.3% (overhang bbl_tree) and −13.07%
-(sphere30 bbl_tree); overhang bbl_tree arcs 444 vs 5378.
+BBL measured: 16; skipped: 0; timed out: 0; failed: 0; not run: 0. BBL thresholds are not applied here (known start G-code template evaluation, arc fitting and comment-format gaps).
 
 | config | dV% | dT% | dS% |
 |---|---:|---:|---:|
-| big_sphere_1m__bbl_standard | +0.31% | -1.46% | +0.0% |
-| cube20__bbl_arachne | +0.11% | +0.3% | +0.0% |
-| cube20__bbl_standard | +0.11% | +0.32% | +0.0% |
-| cube20__bbl_tree | +0.11% | +0.32% | +0.0% |
-| cylinder30__bbl_arachne | +0.14% | +1.56% | +0.0% |
+| big_sphere_1m__bbl_standard | +0.31% | -1.47% | +0.0% |
+| cube20__bbl_arachne | +0.11% | +0.31% | +0.0% |
+| cube20__bbl_standard | +0.11% | +0.33% | +0.0% |
+| cube20__bbl_tree | +0.11% | +0.33% | +0.0% |
+| cylinder30__bbl_arachne | +0.13% | +1.56% | +0.0% |
 | cylinder30__bbl_standard | +0.15% | +1.37% | +0.0% |
 | cylinder30__bbl_tree | +0.15% | +1.37% | +0.0% |
 | overhang_step_40x40x10__bbl_arachne | +0.07% | +0.72% | +0.0% |
-| overhang_step_40x40x10__bbl_standard | +0.07% | +0.77% | +0.0% |
+| overhang_step_40x40x10__bbl_standard | +0.07% | +0.76% | +0.0% |
 | overhang_step_40x40x10__bbl_tree | -0.23% | +7.27% | -2.3% |
-| sphere30__bbl_arachne | +0.32% | -0.66% | +0.0% |
-| sphere30__bbl_standard | +0.38% | -0.99% | +0.0% |
-| sphere30__bbl_tree | -0.08% | +0.57% | -13.07% |
-| tower60__bbl_arachne | +0.08% | -2.58% | +0.0% |
-| tower60__bbl_standard | +0.08% | -2.79% | +0.0% |
-| tower60__bbl_tree | +0.08% | -2.79% | +0.0% |
+| sphere30__bbl_arachne | +0.31% | -0.62% | +0.0% |
+| sphere30__bbl_standard | +0.38% | -0.97% | +0.0% |
+| sphere30__bbl_tree | -0.08% | +0.59% | -13.07% |
+| tower60__bbl_arachne | +0.08% | -2.65% | +0.0% |
+| tower60__bbl_standard | +0.08% | -2.74% | +0.0% |
+| tower60__bbl_tree | +0.08% | -2.74% | +0.0% |
 
 ### Feature E (mm, ours/golden)
 
-Ours = pure extrusion E (moves with XY motion; pure-E unretracts excluded, BORC-37). Golden
-= parsed from golden G-code, which includes pure-E unretracts in the feature section, so
-Outer wall/Sparse/Top/Bottom/Internal solid/Custom differ systematically by the unretract
-amount while total E matches (cube20 standard +0.03%, arachne +0.03%, overhang snug +0.07%).
-Pure feature E for the CLI-verified runs:
-
-| run | Inner wall | Outer wall | Sparse infill | Top surface | Bottom surface | Internal solid | Internal Bridge | Custom |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| cube20__standard (CLI) | 240.5782 | 233.4111 | 462.2322 | 26.9082 | 26.7866 | 136.1821 | 36.3652 | 30.0 |
-| cube20__arachne (CLI) | 241.1274 | 233.4111 | 464.9096 | 27.0554 | 26.7866 | 137.1821 | 36.5487 | 30.0 |
-| overhang_step__snug (CLI) | 246.5251 | 233.8806 | 693.3447 | 177.5816 | 116.5555 | 894.1358 | 248.3294 | 30.0 |
-
-Full sweep feature E table (ours/golden, from `~/.capy/work/merge-parity/parity_table.md`):
+Extrusion E summed per feature section; ours from result `feature_e`, golden parsed from golden G-code. `—` = absent/not parseable.
 
 | config | Inner wall | Outer wall | Sparse infill | Top surface | Bottom surface | Internal solid infill | Internal Bridge | Custom |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| big_sphere_1m__arachne | 1385.67/1385.64 | 1284.56/1571.00 | 6542.67/6786.78 | 14.10/26.78 | 0.73/1.71 | 1075.21/1141.05 | 15.29/16.94 | 30.00/32.00 |
-| big_sphere_1m__bbl_standard | 1428.29/1428.26 | 1325.72/1553.19 | 6762.86/6947.62 | 14.71/28.47 | 0.69/2.13 | 1126.44/1149.83 | 16.24/13.74 | 109.71/225.31 |
-| big_sphere_1m__grid | 1384.99/1384.99 | 1285.16/1570.16 | 6554.16/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
-| big_sphere_1m__snug | 1384.99/1384.99 | 1285.16/1570.16 | 6554.16/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
-| big_sphere_1m__standard | 1384.99/1384.99 | 1285.16/1570.16 | 6554.16/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
-| big_sphere_1m__tree | 1384.99/1384.99 | 1285.16/1570.16 | 6554.16/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
+| big_sphere_1m__arachne | —/1385.64 | —/1571.00 | —/6786.78 | —/26.78 | —/1.71 | —/1141.05 | —/16.94 | —/32.00 |
+| big_sphere_1m__bbl_standard | 1428.29/1428.26 | 1325.72/1553.19 | 6763.16/6947.62 | 14.71/28.47 | 0.69/2.13 | 1126.44/1149.83 | 16.24/13.74 | 109.71/225.31 |
+| big_sphere_1m__grid | 1384.99/1384.99 | 1285.16/1570.16 | 6554.28/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
+| big_sphere_1m__snug | 1384.99/1384.99 | 1285.16/1570.16 | 6554.28/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
+| big_sphere_1m__standard | 1384.99/1384.99 | 1285.16/1570.16 | 6554.28/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
+| big_sphere_1m__tree | 1384.99/1384.99 | 1285.16/1570.16 | 6554.28/6774.50 | 13.84/24.57 | 0.71/1.70 | 1098.39/1141.35 | 15.31/16.94 | 30.00/32.00 |
 | cube20__arachne | 241.13/241.13 | 233.41/333.41 | 464.91/556.91 | 27.06/27.06 | 26.91/27.88 | 136.87/141.50 | 36.55/37.54 | 30.00/32.00 |
 | cube20__bbl_arachne | 246.48/246.44 | 241.03/320.99 | 479.59/552.39 | 30.50/30.50 | 27.35/28.03 | 141.20/145.61 | 38.81/39.55 | 109.71/225.31 |
 | cube20__bbl_standard | 245.92/245.87 | 241.03/320.99 | 476.82/549.62 | 30.50/30.50 | 27.22/27.90 | 140.49/144.95 | 38.61/39.36 | 109.71/225.31 |
@@ -428,9 +449,9 @@ Full sweep feature E table (ours/golden, from `~/.capy/work/merge-parity/parity_
 | cube20__standard | 240.58/240.58 | 233.41/333.41 | 462.23/554.23 | 26.91/26.91 | 26.79/27.76 | 136.18/140.86 | 36.37/37.35 | 30.00/32.00 |
 | cube20__tree | 240.58/240.58 | 233.41/333.41 | 462.23/554.23 | 26.91/26.91 | 26.79/27.76 | 136.18/140.86 | 36.37/37.35 | 30.00/32.00 |
 | cylinder30__arachne | 435.39/435.39 | 415.12/565.12 | 1244.65/1386.64 | 50.12/50.37 | 50.26/51.19 | 255.70/258.56 | 68.15/69.08 | 30.00/32.00 |
-| cylinder30__bbl_arachne | 446.43/446.39 | 428.57/548.54 | 1283.87/1396.66 | 54.82/59.88 | 51.37/51.80 | 263.77/266.37 | 72.56/72.90 | 109.71/225.31 |
-| cylinder30__bbl_standard | 445.76/445.73 | 428.57/548.54 | 1281.28/1394.75 | 54.82/59.88 | 51.21/51.64 | 263.12/264.69 | 72.33/72.69 | 109.71/225.31 |
-| cylinder30__bbl_tree | 445.76/445.73 | 428.57/548.54 | 1281.28/1394.75 | 54.82/59.88 | 51.21/51.64 | 263.12/264.69 | 72.33/72.69 | 109.71/225.31 |
+| cylinder30__bbl_arachne | 446.43/446.39 | 428.57/548.54 | 1283.87/1396.66 | 54.82/59.88 | 51.37/51.80 | 263.76/266.37 | 72.56/72.90 | 109.71/225.31 |
+| cylinder30__bbl_standard | 445.76/445.73 | 428.57/548.54 | 1281.30/1394.75 | 54.82/59.88 | 51.21/51.64 | 263.12/264.69 | 72.33/72.69 | 109.71/225.31 |
+| cylinder30__bbl_tree | 445.76/445.73 | 428.57/548.54 | 1281.30/1394.75 | 54.82/59.88 | 51.21/51.64 | 263.12/264.69 | 72.33/72.69 | 109.71/225.31 |
 | cylinder30__grid | 434.75/434.75 | 415.12/565.12 | 1242.15/1384.15 | 49.95/50.20 | 50.11/51.04 | 255.06/257.71 | 67.94/68.87 | 30.00/32.00 |
 | cylinder30__snug | 434.75/434.75 | 415.12/565.12 | 1242.15/1384.15 | 49.95/50.20 | 50.11/51.04 | 255.06/257.71 | 67.94/68.87 | 30.00/32.00 |
 | cylinder30__standard | 434.75/434.75 | 415.12/565.12 | 1242.15/1384.15 | 49.95/50.20 | 50.11/51.04 | 255.06/257.71 | 67.94/68.87 | 30.00/32.00 |
@@ -443,14 +464,14 @@ Full sweep feature E table (ours/golden, from `~/.capy/work/merge-parity/parity_
 | overhang_step_40x40x10__snug | 246.53/246.52 | 233.88/283.88 | 693.34/728.35 | 177.58/178.58 | 116.56/117.52 | 894.14/901.29 | 248.33/249.63 | 30.00/32.00 |
 | overhang_step_40x40x10__standard | 246.53/246.52 | 233.88/283.88 | 693.34/728.35 | 177.58/178.58 | 116.56/117.52 | 894.14/901.29 | 248.33/249.63 | 30.00/32.00 |
 | overhang_step_40x40x10__tree | 246.53/246.52 | 233.88/283.88 | 693.34/728.35 | 177.58/178.58 | 116.56/117.52 | 894.14/901.29 | 248.33/249.63 | 30.00/32.00 |
-| sphere30__arachne | 336.48/336.41 | 318.17/461.11 | 807.48/911.90 | 2.75/6.07 | 0.21/1.21 | 256.66/295.51 | 4.26/5.11 | 30.00/32.00 |
-| sphere30__bbl_arachne | 346.88/347.31 | 328.24/442.55 | 833.34/924.78 | 3.09/8.44 | 0.20/1.71 | 263.66/284.18 | 4.59/5.11 | 109.71/225.31 |
-| sphere30__bbl_standard | 346.24/346.20 | 328.24/442.61 | 830.50/907.83 | 3.06/6.56 | 0.19/1.70 | 263.57/297.73 | 4.59/4.31 | 109.71/225.31 |
-| sphere30__bbl_tree | 346.24/346.20 | 328.24/442.61 | 830.50/907.83 | 3.06/6.56 | 0.19/1.70 | 263.57/297.73 | 4.59/4.31 | 109.71/225.31 |
-| sphere30__grid | 335.85/335.84 | 318.17/461.17 | 805.17/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
-| sphere30__snug | 335.85/335.84 | 318.17/461.17 | 805.17/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
-| sphere30__standard | 335.85/335.84 | 318.17/461.17 | 805.17/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
-| sphere30__tree | 335.85/335.84 | 318.17/461.17 | 805.17/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
+| sphere30__arachne | 336.48/336.41 | 318.17/461.11 | 807.37/911.90 | 2.75/6.07 | 0.21/1.21 | 256.66/295.51 | 4.26/5.11 | 30.00/32.00 |
+| sphere30__bbl_arachne | 346.88/347.31 | 328.24/442.55 | 833.19/924.78 | 3.09/8.44 | 0.20/1.71 | 263.66/284.18 | 4.59/5.11 | 109.71/225.31 |
+| sphere30__bbl_standard | 346.24/346.20 | 328.24/442.61 | 830.53/907.83 | 3.06/6.56 | 0.19/1.70 | 263.57/297.73 | 4.59/4.31 | 109.71/225.31 |
+| sphere30__bbl_tree | 346.24/346.20 | 328.24/442.61 | 830.53/907.83 | 3.06/6.56 | 0.19/1.70 | 263.57/297.73 | 4.59/4.31 | 109.71/225.31 |
+| sphere30__grid | 335.85/335.84 | 318.17/461.17 | 804.71/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
+| sphere30__snug | 335.85/335.84 | 318.17/461.17 | 804.71/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
+| sphere30__standard | 335.85/335.84 | 318.17/461.17 | 804.71/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
+| sphere30__tree | 335.85/335.84 | 318.17/461.17 | 804.71/907.02 | 2.71/6.01 | 0.20/1.19 | 255.30/296.70 | 4.26/5.11 | 30.00/32.00 |
 | tower60__arachne | 337.38/337.38 | 342.19/642.19 | 347.83/638.83 | 5.70/5.70 | 5.66/6.63 | 29.41/35.00 | 7.68/8.67 | 30.00/32.00 |
 | tower60__bbl_arachne | 346.97/346.93 | 353.11/593.07 | 358.82/592.42 | 7.12/7.12 | 5.66/6.81 | 30.34/33.91 | 8.17/8.95 | 109.71/225.31 |
 | tower60__bbl_standard | 345.27/345.23 | 353.11/593.07 | 353.56/587.16 | 7.12/7.12 | 5.60/6.75 | 30.01/33.60 | 8.08/8.86 | 109.71/225.31 |
@@ -473,15 +494,15 @@ Full sweep feature E table (ours/golden, from `~/.capy/work/merge-parity/parity_
 - **Support volume:** overhang snug +0.04%, grid +1.36%, tree +0.72%, bbl_tree −2.3%;
   sphere30 snug +2.75%, tree −1.58%, grid −7.04% (out of ±5%), bbl_tree −13.07%;
   big_sphere snug −0.5%, grid −0.09%, tree −2.94%.
-- **Time estimate:** non-BBL −4.73…+1.28% on all runs except overhang tree +10.65% (out of
-  ±10%); BBL −2.79…+7.27%.
-- **Arcs:** non-BBL 0 (classic wall generator); BBL cube20 106/106, cylinder30 1909–1911/1865,
-  overhang 56/62, sphere30 1739–1929/1753–2793, tower60 306/311, big_sphere 7460/7917;
+- **Time estimate:** non-BBL −5.27…+1.29% on all runs except overhang tree +10.64% (out of
+  ±10%); BBL −2.74…+7.27%.
+- **Arcs:** non-BBL 0 (classic wall generator); BBL cube20 106/106, cylinder30 1908–1910/1865,
+  overhang 56/62, sphere30 1740–1930/1753–2793, tower60 306/311, big_sphere 7457/7917;
   overhang bbl_tree 444 vs 5378 (tree support path arcs not fitted).
 - **Retraction:** cube20 retract E 206.0 exact; overhang snug 119 vs 121; overhang tree
   total E −8.46% (golden retracts more often in the tree support body; support path length
   matches +0.3%).
-- **Travel moves:** cube20 533 vs 575 (`reduce_crossing_wall` not implemented); overhang snug
+- **Travel moves:** cube20 532 vs 575 (`reduce_crossing_wall` not implemented); overhang snug
   564 vs 569.
 
 ## Tracked simplifications and restoration plan
@@ -489,8 +510,8 @@ Full sweep feature E table (ours/golden, from `~/.capy/work/merge-parity/parity_
 | Simplification | Area | Why temporary | Restore task | Status |
 |---|---|---|---|---|
 | `reduce_crossing_wall` not implemented | G-code / travel | travel ordering optimization not ported | later wave | open |
-| `grid_extract` support interface gap (sphere30 grid support −7.04%, bbl_tree −13.07%) | Support | contact/interface cell extraction simplified | later wave | open |
-| Overhang tree time +10.65% (tree-support path generation) | Support / G-code | simplified organic tree path ordering | later wave | open |
+| Support interface gap (sphere30 grid support −7.04%, bbl_tree −13.07% — both in `generate_tree`; sphere30__bbl_tree uses tree support) | Support | contact/interface cell extraction simplified | later wave | open |
+| Overhang tree time +10.64% (tree-support path generation) | Support / G-code | simplified organic tree path ordering | later wave | open |
 | Tree-support retraction frequency (golden 429 vs 125 retract E on overhang tree; total E −8.46%) | G-code | retraction on travel inside tree support body not matched | later wave | open |
 | BBL overhang tree arcs 444 vs 5378 | G-code | tree-support path arc fitting not matched | later wave | open |
 | Gyroid optimized branch, wave medial-axis gap lines, adaptive octree, lightning EdgeGrid/multi-layer, concentric outline squaring, Arachne variable-width concentric | Infill | simplified pattern implementations | later wave | open |
@@ -498,7 +519,7 @@ Full sweep feature E table (ours/golden, from `~/.capy/work/merge-parity/parity_
 | No JPG thumbnails, no Wasm postprocessor execution, config block subset (151 vs 810 keys) | G-code | not ported | later wave | open |
 | Pipeline working `Vec` memory not counted in `session_memory_stats` (only `RawBuf`s budget-checked) | Bridge / memory | accounting gap; big_sphere_1m uses 156,827,648 B (149.56 MiB) of the 256 MiB cap on the merged build (was 262,799,360 B before the BORC-86 crosshatch fix) | later wave | open |
 | wx 3.3.2 pin not ported (guarded wxCHECK_VERSION + shims); Python plugins, WebRTC camera, native screen capture stubbed; LAN printer pages need service worker | GUI | nightly pins wx 3.3.2; single file cannot register `wxwebview-sw.js` | later wave | open |
-| Single-threaded GUI build (`ORCA_ST=ON`): slicing/G-code processing runs on the page thread; cloud login, device manager, LAN printing, print host upload and network threads skipped or inline (may time out) | GUI / ST | `file://` requirement (no COOP/COEP, no SharedArrayBuffer, no `-pthread`); JSPI on the page thread | later wave (mt bundle kept as `index-mt.html`) | documented |
+| Single-threaded GUI build (`ORCA_ST=ON`): slicing/G-code processing runs in the Blood RPC worker (BORC-89) while the GUI wasm stack suspends via JSPI; cloud login, device manager, LAN printing, print host upload and network threads skipped or inline (may time out) | GUI / ST | `file://` requirement (no COOP/COEP, no SharedArrayBuffer, no `-pthread`); JSPI on the page thread | later wave (mt bundle `index-mt.html` not committed) | documented |
 | wxWebView parent↔iframe script bridge on `file://` — **fixed in BORC-51**: MEMFS pages load as same-origin `srcdoc` frames (postMessage/MessageChannel bridge fallback for cross-origin frames); homepage and Setup Wizard render, run scripts and message the GUI. Network-dependent wizard steps (Check for new printers, cloud login) still cannot reach the network from `file://`; `wxpage_wv_run` with `want=1` is same-origin only (no Orca caller uses it) | GUI / ST | `file://` opaque origin; `blob:null` frame was cross-origin and could not load parent blob: subresources | — | closed (BORC-51) |
 | ST wx `utils.cpp` `emscripten_async_run_in_main_runtime_thread_` stand-in | GUI / ST | no pthread runtime in the ST build | later wave | open |
 | First-run Setup Wizard modal on `file://` — **fixed in BORC-51**: ST `start-up.js` preRun seeds the default `OrcaSlicer.conf` (Creality Ender-3 V3 SE, 0.4 nozzle) when MEMFS has none, so the main window opens directly (heap 442.5 MiB); the wizard is still reachable from the printer/filament settings gears | GUI | MEMFS is per-tab, so every fresh double-click had an empty data dir | — | closed (BORC-51) |
@@ -509,7 +530,7 @@ support-preview extrusion entities (BORC-30), per-object config overrides and tr
 welding (BORC-33), Arachne large-model performance and correctness (BORC-24/34/36/40),
 auto-brim and tree-support brim exclusion (BORC-38/41), tree base-fill accuracy (BORC-39).
 
-## Verification (BORC-42, mt single-file build — historical; now `index-mt.html`)
+## Verification (BORC-42, mt single-file build — historical; the mt bundle is not committed)
 
 Run via the COOP/COEP launcher (`node serve.mjs --port=8791 --no-open`):
 
@@ -649,10 +670,10 @@ node tools/test_gui_file_url.mjs --file /Users/Timothy/Borcasclier/index.html --
   probe+upload_volume_mesh 15:44:31.392 → Preparing to slice 15:44:43.939 → export done
   15:44:44.051 (~12.5 s slice, 17.75 s navigate→export done).
 - **Promotion:** `tools/embed.mjs` default now ST when `W/bgui-st/orcaslicer.wasm` exists
-  (`--mt` → `index-mt.html` + `build/bundle-manifest-mt.json`, `--st` explicit ST); `node
+  (`--mt` → `index-mt.html` + `build/bundle-manifest-mt.json` (not committed), `--st` explicit ST); `node
   tools/embed.mjs` regenerated `index.html` (127,938,469 B, sha256 `d9c5caa2…`, byte-identical
   to the verified ST bundle) + `build/bundle-manifest.json`. Old mt `index.html` preserved as
-  `index-mt.html` (127,504,196 B, sha256 `b5d21db9…`) with `build/bundle-manifest-mt.json`.
+  `index-mt.html` (127,504,196 B, sha256 `b5d21db9…`, not committed) with `build/bundle-manifest-mt.json`.
 
 Renders: `~/.capy/artifacts/captain-borcaslicer/renders/BORC-48/` (curated ST file:// GUI
 screenshots + `result.json` from both suites).

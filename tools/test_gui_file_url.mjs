@@ -493,7 +493,7 @@ const hasLog = (ctx, re) => ctx.logs.some((l) => re.test(l));
 const noFallback = (ctx) => !hasLog(ctx, /C\+\+ slicing fallback|C\+\+ export fallback|C\+\+ support preview fallback/);
 const bloodSlice = (ctx) => hasLog(ctx, /process_blood: Blood slice applied .*error=0\) -> no C\+\+ fallback/);
 const bloodExport = (ctx) => hasLog(ctx, /export_gcode_blood: Blood G-code exported .*-> no C\+\+ fallback/);
-const selftestEval = `(function(){ try { var rc = Module._orca_blood_selftest(); var p = Module._orca_blood_selftest_report() >>> 0; var h = Module.HEAPU8; var b = []; for (var i = p; h[i] && b.length < 400; i++) b.push(h[i]); return JSON.stringify({ rc: rc, report: new TextDecoder().decode(new Uint8Array(b)) }); } catch (e) { return JSON.stringify({ error: String(e) }); } })()`;
+const selftestEval = `(async function(){ try { var rc = Module._orca_blood_selftest(); if (rc && typeof rc.then === 'function') rc = await rc; var p = Module._orca_blood_selftest_report() >>> 0; var h = Module.HEAPU8; var b = []; for (var i = p; h[i] && b.length < 400; i++) b.push(h[i]); return JSON.stringify({ rc: rc, report: new TextDecoder().decode(new Uint8Array(b)) }); } catch (e) { return JSON.stringify({ error: String(e) }); } })()`;
 
 const fontProbeEval = `(function(){ try { var fams = []; document.fonts.forEach(function(f){ fams.push(f.family + ':' + f.weight + ':' + f.style + ':' + f.status); }); return JSON.stringify({ count: document.fonts.size, fams: fams, wxFontFaces: (Module.wxFontFaces||[]).length }); } catch(e) { return JSON.stringify({error:String(e)}); } })()`;
 

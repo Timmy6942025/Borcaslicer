@@ -260,7 +260,104 @@ function patchGuiJs(src, opts = {}) {
     src = src.replace('globalThis.__ORCA_BLOOD_WASM_BYTES=null', 'globalThis.__ORCA_BLOOD_WASM_U8=null');
     patches.push("bloodBytesU8");
   }
+  // BORC-89: Blood RPC worker. The heavy Blood bridge imports become async functions that await
+  // the worker (web/blood-rpc-worker.js) while JSPI suspends the GUI wasm stack, so slicing,
+  // export, support preview, preset index, convex hull and G-code processing never block the
+  // page's main thread. The synchronous probe/selftest instance reuses the module the worker
+  // compiled off the main thread.
+  if (isSt) {
+    patchBloodRpc(src, apply, patches);
+    patchIdleWait(apply, patches);
+  }
   return { src, patches };
+}
+
+
+// BORC-89: idle CPU. The wx event loop waits for an animation frame every pass (60 fps) even
+// when nothing is happening; on a 20x-throttled Chromebook that spin is ~40% of a core. When
+// no input arrived and the pass did no more work than the cheapest pass seen, wait 100 ms
+// (input still wakes the loop immediately through wxFrameWaiter).
+function patchIdleWait(apply, patches) {
+  apply("idleWaitFrame",
+    'var wxWaitFrame=function(){return new Promise(function(resolve){var done=false;var fin=function(frame){if(done)return;done=true;wxFrameWaiter=null;resolve(frame)};if(wxWakeOnInput)wxFrameWaiter=function(){fin(0)};requestAnimationFrame(function(){fin(1)})})};',
+    'var wxIdle={last:0,ema:0,active:0,seen:false};var wxWaitFrame=function(){var now=performance.now();var pass=wxIdle.last?now-wxIdle.last:0;wxIdle.last=now;if(pass>0){wxIdle.ema=wxIdle.ema?wxIdle.ema+(pass-wxIdle.ema)*0.15:pass}var limit=wxIdle.ema*1.6+0.3;if(wxIdle.seen||pass>limit){wxIdle.active=now;wxIdle.seen=false}var idle=now-wxIdle.active>1500&&pass<=limit;return new Promise(function(resolve){var done=false;var timer=null;var fin=function(frame){if(done)return;done=true;wxFrameWaiter=null;if(timer!==null){clearTimeout(timer);timer=null}wxIdle.last=performance.now();resolve(frame)};if(wxWakeOnInput)wxFrameWaiter=function(){fin(0)};if(idle){timer=setTimeout(function(){fin(1)},1000)}else{requestAnimationFrame(function(){fin(1)})}})};');
+  apply("idleWaitInput",
+    'else if(d.wx==="in"){wxInputFromPage(d);if(wxFrameWaiter)wxFrameWaiter()}',
+    'else if(d.wx==="in"){wxIdle.seen=true;wxIdle.active=performance.now();wxInputFromPage(d);if(wxFrameWaiter)wxFrameWaiter()}');
+  // wx timers (emscripten_async_call) queue their callback as input; wake the idle wait so a
+  // timer fires on time even while the loop sleeps between idle passes.
+  apply("idleWaitTimers",
+    'var wrapper=()=>getWasmTableEntry(func)(arg);if(millis>=0||ENVIRONMENT_IS_NODE){safeSetTimeout(wrapper,millis)}else{safeRequestAnimationFrame(wrapper)}',
+    'var wrapper=()=>{getWasmTableEntry(func)(arg);if(typeof wxFrameWaiter!=="undefined"&&wxFrameWaiter)wxFrameWaiter()};if(millis>=0||ENVIRONMENT_IS_NODE){safeSetTimeout(wrapper,millis)}else{safeRequestAnimationFrame(wrapper)}');
+  patches.push("idleWait");
+}
+
+function patchBloodRpc(src, apply, patches) {
+  const helper = `var __borcaBloodRpc=(function(){
+function client(){var r=globalThis.__BORCA_BLOOD_RPC__;if(!r)throw new Error("Blood RPC client missing");return r;}
+function bytes(ptr,len){var n=len>>>0;if(!n)return new Uint8Array(0);return HEAPU8.slice(ptr>>>0,(ptr>>>0)+n);}
+function dispatch(ev){if(!ev||!ev.length)return;var off=0,res=ev.length;while(off+8<=res){var type=ev[off]|(ev[off+1]<<8);var len=(ev[off+4]|(ev[off+5]<<8)|(ev[off+6]<<16)|(ev[off+7]<<24))>>>0;var p=off+8;if(p+len>res)break;var gptr=_malloc(len||1)>>>0;if(gptr){if(len)HEAPU8.set(ev.subarray(p,p+len),gptr);if(typeof Module._orca_shim_on_event==="function")Module._orca_shim_on_event(type,gptr,len);_free(gptr);}off=p+len;}}
+async function call(op,args){try{return await client().call(op,args);}catch(err){console.error("[orca-blood] rpc "+op+" failed: "+((err&&err.stack)||err));return {res:-11};}}
+function intOf(r){return (r&&typeof r.res==="number")?r.res|0:-11;}
+return {
+sessionCreate:async function(cp,cl,rp,rl){return intOf(await call("session_create",[bytes(cp,cl),bytes(rp,rl)]));},
+payload:async function(op,sid,ptr,len){return intOf(await call(op,[sid,bytes(ptr,len)]));},
+simple:async function(op,sid){return intOf(await call(op,[sid]));},
+volumePaint:async function(sid,kind,ptr,len){return intOf(await call("volume_paint",[sid,kind>>>0,bytes(ptr,len)]));},
+step:async function(sid){var r=await call("step",[sid]);if(!r)return -11;if(r.ev)dispatch(r.ev);return r.res|0;},
+result:async function(sid,outPtr,outCap){var r=await call("result",[sid,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+progress64:async function(sid){var r=await call("progress64",[sid]);try{return BigInt(r&&r.res!==undefined?r.res:"0");}catch(e){return 0n;}},
+supportPreview:async function(cp,cl,rp,rl,dp,dl,vp,vc,ip,ic,pp,pl,outPtr,outCap){var r=await call("support_preview",[bytes(cp,cl),bytes(rp,rl),bytes(dp,dl),bytes(vp,(vc>>>0)*4),bytes(ip,(ic>>>0)*4),bytes(pp,pl),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+presetIndexAvailable:async function(){var r=await call("preset_index_available",[]);return r&&r.res?1:0;},
+presetIndexBuild:async function(payloadPtr,payloadLen,outPtr,outCap){var r=await call("preset_index_build",[bytes(payloadPtr,payloadLen),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+convexHull:async function(ptsPtr,ptCount,outPtr,outCap){var r=await call("convex_hull",[bytes(ptsPtr,(ptCount>>>0)*4),ptCount>>>0,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+gcodeProcess:async function(cp,cl,gp,gl,op,ol,outPtr,outCap){var r=await call("gcode_process",[bytes(cp,cl),bytes(gp,gl),bytes(op,ol),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+gcodeReserved:async function(gp,gl,maxCount,isBbl,outPtr,outCap){var r=await call("gcode_reserved",[bytes(gp,gl),maxCount>>>0,isBbl>>>0,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+gcodeThumbList:async function(sp,sl,ep,el,outPtr,outCap){var r=await call("gcode_thumb_list",[bytes(sp,sl),bytes(ep,el),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
+callOp:async function(name,op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap){var r=await call("call_op",[name,op>>>0,bytes(payloadPtr,payloadLen),bytes(configPtr,configLen),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;}
+};})();`;
+  apply("bloodRpcHelper", "var wasmImports={", helper + "var wasmImports={");
+  const wrap = (name, params, body) => {
+    const oldText = `orca_blood_${name}:_orca_blood_${name},`;
+    const newText = `orca_blood_${name}:(function(f){f.isAsync=true;return f})(async function(${params}){${body}}),`;
+    apply("bloodRpc:" + name, oldText, newText);
+  };
+  wrap("session_create", "cp,cl,rp,rl", "return await __borcaBloodRpc.sessionCreate(cp,cl,rp,rl)");
+  wrap("add_instance", "sid,ptr,len", 'return await __borcaBloodRpc.payload("add_instance",sid,ptr,len)');
+  wrap("begin_object", "sid,ptr,len", 'return await __borcaBloodRpc.payload("begin_object",sid,ptr,len)');
+  wrap("begin_volume", "sid,ptr,len", 'return await __borcaBloodRpc.payload("begin_volume",sid,ptr,len)');
+  wrap("volume_vertices", "sid,ptr,floatCount", 'return await __borcaBloodRpc.payload("volume_vertices",sid,ptr,(floatCount>>>0)*4)');
+  wrap("volume_indices", "sid,ptr,indexCount", 'return await __borcaBloodRpc.payload("volume_indices",sid,ptr,(indexCount>>>0)*4)');
+  wrap("volume_paint", "sid,kind,ptr,len", "return await __borcaBloodRpc.volumePaint(sid,kind,ptr,len)");
+  wrap("end_volume", "sid", 'return await __borcaBloodRpc.simple("end_volume",sid)');
+  wrap("end_object", "sid", 'return await __borcaBloodRpc.simple("end_object",sid)');
+  wrap("prepare", "sid", 'return await __borcaBloodRpc.simple("prepare",sid)');
+  wrap("step", "sid", "return await __borcaBloodRpc.step(sid)");
+  wrap("result", "sid,outPtr,outCap", "return await __borcaBloodRpc.result(sid,outPtr,outCap)");
+  wrap("export_begin", "sid,ptr,len", 'return await __borcaBloodRpc.payload("export_begin",sid,ptr,len)');
+  wrap("destroy", "sid", 'return await __borcaBloodRpc.simple("destroy",sid)');
+  wrap("cancel", "sid", 'return await __borcaBloodRpc.simple("cancel",sid)');
+  wrap("progress64", "sid", "return await __borcaBloodRpc.progress64(sid)");
+  wrap("convex_hull", "ptsPtr,ptCount,outPtr,outCap", "return await __borcaBloodRpc.convexHull(ptsPtr,ptCount,outPtr,outCap)");
+  wrap("preset_index_available", "", "return await __borcaBloodRpc.presetIndexAvailable()");
+  wrap("preset_index_build", "payloadPtr,payloadLen,outPtr,outCap", "return await __borcaBloodRpc.presetIndexBuild(payloadPtr,payloadLen,outPtr,outCap)");
+  wrap("gcode_process", "configPtr,configLen,gcodePtr,gcodeLen,optsPtr,optsLen,outPtr,outCap", "return await __borcaBloodRpc.gcodeProcess(configPtr,configLen,gcodePtr,gcodeLen,optsPtr,optsLen,outPtr,outCap)");
+  wrap("gcode_contains_reserved_tags", "gcodePtr,gcodeLen,maxCount,isBbl,outPtr,outCap", "return await __borcaBloodRpc.gcodeReserved(gcodePtr,gcodeLen,maxCount,isBbl,outPtr,outCap)");
+  wrap("gcode_thumbnail_list", "sPtr,sLen,extPtr,extLen,outPtr,outCap", "return await __borcaBloodRpc.gcodeThumbList(sPtr,sLen,extPtr,extLen,outPtr,outCap)");
+  wrap("calib_call", "op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap", 'return await __borcaBloodRpc.callOp("orca_calib_call",op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap)');
+  wrap("wipe_tower_call", "op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap", 'return await __borcaBloodRpc.callOp("orca_wipe_tower_call",op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap)');
+  apply("bloodPrecompiledModule",
+    "state.module=new WebAssembly.Module(bytes);",
+    "state.module=globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__||new WebAssembly.Module(bytes);");
+  // The selftest calls the now-async session_create; wrap the export as promising so the wasm
+  // stack can suspend (Module._orca_blood_selftest() returns a Promise of the rc).
+  const selftestOld = "var exportPattern=/^(main|__main_argc_argv|__wasm_call_ctors)$/;";
+  if (src.includes(selftestOld)) {
+    apply("bloodSelftestPromising", selftestOld, "var exportPattern=/^(main|__main_argc_argv|__wasm_call_ctors|orca_blood_selftest)$/;");
+  } else {
+    apply("bloodSelftestPromising", "var exportPattern=/^(main|__main_argc_argv)$/;", "var exportPattern=/^(main|__main_argc_argv|orca_blood_selftest)$/;");
+  }
+  patches.push("bloodRpc");
 }
 
 // Replace the generated loadPackage({files:[...],remote_package_size:N}) call with the boot
@@ -472,8 +569,9 @@ const template = readFileSync(join(root, "web", "index.template.html"), "utf8");
 const styles = readFileSync(join(root, "web", "styles.css"), "utf8");
 const loader = readFileSync(join(root, "web", "loader.js"), "utf8");
 const worker = readFileSync(join(root, "web", "worker.js"), "utf8");
+const bloodRpcWorker = readFileSync(join(root, "web", "blood-rpc-worker.js"), "utf8");
 
-for (const [name, src] of [["worker.js", worker], ["loader.js", loader], ["brotli decoder js", guiPayloads.decJs]]) {
+for (const [name, src] of [["worker.js", worker], ["loader.js", loader], ["blood-rpc-worker.js", bloodRpcWorker], ["brotli decoder js", guiPayloads.decJs]]) {
   if (/<\/script/i.test(src)) throw new Error(name + " must not contain a closing script tag");
 }
 if (/https?:\/\//.test(loader.replace(/https?:\/\/www\.w3\.org/g, ""))) {
@@ -486,6 +584,7 @@ const replacements = {
   "{{BUILD_JSON}}": JSON.stringify(build),
   "{{WASM_BASE64}}": bloodB64,
   "{{WORKER_JS}}": worker,
+  "{{BLOOD_RPC_WORKER_JS}}": bloodRpcWorker,
   "{{LOADER_JS}}": loader,
   "{{BROTLI_DEC_WASM_B64}}": guiPayloads.decWasmB64,
   "{{BROTLI_DEC_JS}}": guiPayloads.decJs,

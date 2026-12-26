@@ -5,22 +5,48 @@ OrcaSlicer → Blood → WebAssembly. The deliverable is a single self-contained
 OpenGL compiled with Emscripten) with the **libslic3r slicing backend ported to low-memory
 Blood Wasm** and bridged over a C ABI (`orca_session_*`).
 
-**Current deliverable (BORC-80 merge + Blood 0.0.23 + BORC-82 persistence + BORC-84/85/86
-audit fixes, 2026-12-25): single-threaded `index.html` that works double-clicked from
-`file://`** — no launcher, no COOP/COEP headers, no SharedArrayBuffer, no flags (stock
-Chromebook). This is the merged wave 2–6 build: all RAM/gap-fix patches from BORC-53…79
-integrated into one Blood wasm (v0.0.23, BORC-81), one slim LTO GUI wasm and one lazy-data
-bundle, plus BORC-82 state persistence (printer/filament/process, language, region, user
-presets, recent files and preferences survive reloads via IndexedDB; see "State persistence
-across sessions" under Run) and the BORC-84/85/86 audit fixes (Cmd+S Save Project downloads,
-wizard Welcome/Back navigation + printer/nozzle selection, offline messages for Online tab /
-Plugins / Check for Updates, ⌘ shortcut labels, Speed Dial webview pre-touch, wizard logo
-and Device-tab console errors gone, Blood crosshatch/TPMS-D infill fix). Page renderer RSS
-at boot is **539.8 MiB (566.0 MB) mean** (was 1.23–1.40 GB at BORC-62) — under the 600 MB
-target. Blood 0.0.23 fixes the #4872 triangular pair-loop miscompile in
-`thick_polyline_to_extrusion_paths` (variable-width/gap-fill/bridge infill output changes;
-cube20 bridge infill now matches the golden coordinates 115/116, was 0/116; all parity
-metrics stay in tolerance).
+**Current deliverable (BORC-88/89 merge: BORC-87 build + tooltip/colour-scheme viewport fix
++ off-main-thread Blood RPC worker + yielding loader, 2026-12-26): single-threaded
+`index.html` that works double-clicked from `file://`** — no launcher, no COOP/COEP headers,
+no SharedArrayBuffer, no flags (stock Chromebook). This is the merged wave 2–7 build: all
+RAM/gap-fix patches from BORC-53…79 integrated into one Blood wasm (v0.0.23, BORC-81), one
+slim LTO GUI wasm and one lazy-data bundle, BORC-82 state persistence (printer/filament/
+process, language, region, user presets, recent files and preferences survive reloads via
+IndexedDB; see "State persistence across sessions" under Run), the BORC-84/85/86 audit fixes
+(Cmd+S Save Project downloads, wizard Welcome/Back navigation + printer/nozzle selection,
+offline messages for Online tab / Plugins / Check for Updates, ⌘ shortcut labels, Speed Dial
+webview pre-touch, wizard logo and Device-tab console errors gone, Blood crosshatch/TPMS-D
+infill fix), and the BORC-88/89 responsiveness fixes:
+
+- **BORC-88 — black viewport after tooltip hover / colour-scheme switch / Preview re-click:**
+  under `__EMSCRIPTEN__` the scene-cache capture texture is allocated `GL_RGB8`/`GL_RGB` when
+  the default framebuffer has no alpha (WebGL2 RGB8 + MSAA), else `RGBA8` (GLTexture.cpp).
+  Copying/blitting an RGB8 MSAA default framebuffer into an RGBA8 texture raised
+  `INVALID_OPERATION`, so the cached scene texture stayed black and the next overlay-only
+  frame drew black. Hovering toolbar buttons no longer blacks out the 3D viewport, and
+  colour-scheme switches / Preview tab re-clicks render the recoloured model immediately.
+- **BORC-89 — "Page unresponsive" on a low-end Chromebook:** the heavy Blood bridge calls
+  (session create/upload/step/result/export, support preview, preset index, convex hull,
+  G-code processing) now run in a Blob-URL Worker (`web/blood-rpc-worker.js`) through async
+  RPCs; the GUI wasm's bridge imports are `WebAssembly.Suspending` functions so the wasm
+  stack suspends while the worker computes and the page's main thread stays free (no
+  "Page unresponsive" dialog during slicing/export). The worker compiles the Blood module
+  off the main thread and hands the compiled `WebAssembly.Module` back for the synchronous
+  probe/selftest instance. The loader decompresses boot/lazy chunks in yielding slices
+  (`scheduler.yield`/MessageChannel), C++ adds `ORCA_YIELD()` points, the redundant
+  `invalid_all_plate_thumbnails()` on Preview switch is gone, and the wx event loop waits
+  1000 ms after 1.5 s idle instead of spinning at 60 fps (idle CPU ~3.3% → near zero at 1x).
+  At 20x CPU throttle the longest main-thread task dropped from 12.3 s (boot) / 12.3 s
+  (open 3MF) / 40.2 s (slice medium) to 2.4 s / 3.1 s / 2.6 s; at 10x every flow is ≤ 1.8 s.
+  The worker costs ~48 MiB of idle renderer RSS (16 MB Blood wasm memory + isolate); the
+  RAM goal continues in BORC-90.
+
+Page renderer RSS (largest renderer, idleGc) at boot is **539.8 MiB mean** on the BORC-87
+build (was 1.23–1.40 GB at BORC-62) and **~592 MiB** on the BORC-88/89 build with the RPC
+worker (measured under host load; see Memory below). Blood 0.0.23 fixes the #4872 triangular
+pair-loop miscompile in `thick_polyline_to_extrusion_paths` (variable-width/gap-fill/bridge
+infill output changes; cube20 bridge infill now matches the golden coordinates 115/116, was
+0/116; all parity metrics stay in tolerance).
 
 - **Blood wasm** (`build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm`, 3,257,039 B,
   `aadfcc36…`, built with Blood 0.0.23): vendor/preset index (`orca_preset_index_build`,
@@ -33,7 +59,7 @@ metrics stay in tolerance).
   (`fill_cross_hatch` / `fill_tpms_d` no longer emit the raw unclipped pattern alongside the
   clipped lines; `tpmsd_make_waves` extends to `wave.len()`). 33 ABI functions / 23 structs /
   94 constants.
-- **GUI wasm** (`W/bgui-final/orcaslicer.wasm`, 36,219,960 B, `94410b09…`): built with
+- **GUI wasm** (`W/bgui-final/orcaslicer.wasm`, 36,220,370 B, `61669400…`): built with
   `ORCA_ST=ON`, `ORCA_SLIM=ON`, `ORCA_SLIM_LTO=full` + `-Wl,--lto-O1` (BORC-63 EH fix),
   `ORCA_BLOOD_ONLY=ON`, `ORCA_MALLOC=dlmalloc`, `ORCA_INITIAL_MEMORY=64MB`,
   `ORCA_STACK_SIZE=8MB`, `ORCA_MEMORY_GROWTH_GEOMETRIC_STEP=0`, `ORCA_MAXIMUM_MEMORY=4GB`,
@@ -44,7 +70,10 @@ metrics stay in tolerance).
   `FS.open`), BORC-70/71/72/76/77 orca patches, BORC-84/85/86 GUI patches (Plater save to
   Downloads, wizard Welcome/Back + nozzle selection, Online/Plugins/Updates messages, ⌘
   shortcut prefixes, WebViewHostDialog lazy pre-touch, webview logo preload, Device-tab
-  probe gating).
+  probe gating), BORC-88 (GLTexture.cpp: RGB8 capture texture when the default framebuffer
+  has no alpha, RGBA8 otherwise) and BORC-89 (Plater.cpp: no `invalid_all_plate_thumbnails()`
+  on Preview switch; `ORCA_YIELD()` points in bbs_3mf.cpp, Preset.cpp, PresetBundle.cpp,
+  Plater.cpp, SplashScreen.cpp, orca_yield.hpp; imstb_truetype.h; browser-port CMakeLists).
 - **Lazy data is the ST default** (BORC-53 + BORC-78): `orcaslicer.data` is split into a
   2,095,123 B boot chunk (436,044 B br) and 211 brotli-compressed lazy chunks
   (154,544,172 B raw → 62,924,499 B br) materialized into MEMFS on demand via an `FS.open`
@@ -65,21 +94,29 @@ metrics stay in tolerance).
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle | 104,486,036 B (99.7 MB) | `6316b8605f33cfda1045dce7085987a742190ef5e03c99d3bf221c5e5dbbc4ef` |
-| `index-mt.html` — previous multi-threaded bundle (launcher-only, needs COOP/COEP) | 127,504,196 B (121.6 MB) | `b5d21db955a467c7fd9f9d3239dfaf3f113a9809654469acef80504703d3c209` |
+| `index.html` — single self-contained **ST (file://)** bundle (BORC-88/89 merge) | 104,516,163 B (99.7 MB) | `7781f17d444f8ae2deca13d1e203a0d8393c6093263397f71b59b66d667e0ff8` |
 | `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | 3,257,039 B | `aadfcc36e8e8ed1829a73ac5f3611227c087d51eb28e5995e26d423329725fee` |
-| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,022,905 / 36,219,960 / 156,639,295 B | `713dff22…` / `94410b09…` / `5871e057…` (see `build/bundle-manifest.json`) |
+| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,023,196 / 36,220,370 / 156,639,295 B | `e3fe3efa…` / `61669400…` / `5871e057…` (raw files; the manifest records the patched JS `f3d38cb6…`) |
 
-The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, 33 functions /
-23 structs / 94 constants in `include/orca_slicer_abi.h`. `build/bundle-manifest.json`
-describes `index.html` (`mode: "st"`, GUI `2.6.0-dev-1-st`, `jsRawBytes` 560,590 → `jsBrBytes`
-104,553, `wasmRawBytes` 36,219,960 → `wasmBrBytes` 10,107,867, `dataRawBytes` 2,095,123 boot
-chunk → `dataBrBytes` 436,044, `dataTotalRawBytes` 156,639,295 → `dataTotalBrBytes` 63,360,543,
-`lazy.chunks` 211, patches `scriptName, wasmBinary, getWasmBinary, noServiceWorker,
-wxwvResolveFileOrigin, webviewMemfs, webviewLoad, webviewSetHtml, freeWasmBinary,
-freeWasmBinaryInstantiateWasm, lazyLoadPackage, lazyInstall, lazyAsyncOpenat,
-lazyAsyncOpenatImport, lazyAsyncCtorsExport, lazyAsyncCtorsReturn, lazyAsyncInitRuntimeAwait`).
-`build/bundle-manifest-mt.json` describes `index-mt.html` (the older mt bundle, unchanged).
+`index-mt.html` (the previous multi-threaded bundle, 127,504,196 B `b5d21db9…`, launcher-only,
+needs COOP/COEP) is **not in this repo** — it exceeds GitHub's 100 MB file limit and was never
+committed; `build/bundle-manifest-mt.json` is kept for reference. The ST `index.html` is the
+deliverable.
+
+The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, 38 exports (33
+`orca_*` functions + `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`,
+`__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`.
+`build/bundle-manifest.json` describes `index.html` (`mode: "st"`, GUI `2.6.0-dev-1-st`,
+`jsRawBytes` 568,183 = patched JS → `jsBrBytes` 105,785, `wasmRawBytes` 36,220,370 →
+`wasmBrBytes` 10,109,402, `dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044,
+`dataTotalRawBytes` 156,639,295 → `dataTotalBrBytes` 63,360,543, `lazy.chunks` 211, 49
+patches: `scriptName, wasmBinary, getWasmBinary, noServiceWorker, wxwvResolveFileOrigin,
+webviewMemfs, webviewLoad, webviewSetHtml, freeWasmBinary, freeWasmBinaryInstantiateWasm,
+lazyLoadPackage, lazyInstall, lazyAsyncOpenat, lazyAsyncOpenatImport, lazyAsyncCtorsExport,
+lazyAsyncCtorsReturn, lazyAsyncInitRuntimeAwait`, the BORC-89 `bloodRpc*` wrappers
+(`bloodRpcHelper`, `bloodRpc:session_create` … `bloodRpc:wipe_tower_call`, `bloodRpc`),
+`bloodPrecompiledModule`, `bloodSelftestPromising`, and `idleWaitFrame`/`idleWaitInput`/
+`idleWaitTimers`/`idleWait`).
 
 ## Run
 
@@ -91,10 +128,11 @@ external files; the GUI's own webview pages (homepage, Setup Wizard/guide, dialo
 loaded from MEMFS as same-origin `srcdoc` frames on `file://` (a postMessage/MessageChannel
 bridge takes over if a frame is cross-origin).
 
-`serve.mjs` / `open.sh` remain for the old multi-threaded bundle (`index-mt.html`, which
-needs `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`
-+ `Cross-Origin-Resource-Policy: same-origin` so `SharedArrayBuffer` works) and can also
-serve `index.html` over http if wanted.
+`serve.mjs` / `open.sh` are the COOP/COEP launcher for the old multi-threaded bundle
+(`index-mt.html`, not in this repo; it needs `Cross-Origin-Opener-Policy: same-origin` +
+`Cross-Origin-Embedder-Policy: require-corp` + `Cross-Origin-Resource-Policy: same-origin`
+so `SharedArrayBuffer` works) and can also serve `index.html` over http if wanted — the ST
+`index.html` does not need them.
 
 **First run:** MEMFS is per-tab, so a fresh profile (no saved state in IndexedDB) has no
 `OrcaSlicer.conf`. The ST build's `start-up.js` preRun seeds the default one when it is
@@ -105,7 +143,7 @@ selected (heap 87.6 MiB, no blocking Setup Wizard modal). The Setup Wizard is st
 available from the UI: Help → Setup Wizard (opens the Welcome page), or Prepare tab → printer
 settings gear (Printer Selection page, all 72 vendors / 476 printers from the bundled presets,
 select a printer → Confirm) or the filament settings gear (filament selection). `index.html?log=trace` merges the log level into the
-conf. The mt build (`index-mt.html`) keeps its own first-run behaviour.
+conf. The mt build (`index-mt.html`, not in this repo) keeps its own first-run behaviour.
 
 **State persistence across sessions (BORC-82):** the loader mirrors the user state to
 IndexedDB (DB `borca-state-v1`, store `state`, key `orca-state`, schema `v:1`) and restores it
@@ -200,6 +238,7 @@ cd $W/bgui-merge2 && ninja -k 0 -j12 orca_app
 cp $W/bgui-merge2/orcaslicer.{js,wasm,data} $W/bgui-final/
 
 # mt (launcher-only) build -> W/bgui (not kept in this tree; index-mt.html is the previous
+# bundle, not committed — over GitHub's 100 MB limit)
 # mt bundle)
 cd ~/.capy/work/orcaslicer-gui-nightly && bash build-native.sh slicer
 ```
@@ -216,7 +255,7 @@ support-preview entity parsing (`parse_support_entities`, `SectionCursor::u8`,
 ST build specifics: `ORCA_ST=ON` in `W/browser-port/browser-build/CMakeLists.txt` (no
 `-pthread`, no `PROXY_TO_PTHREAD`/`OFFSCREENCANVAS_SUPPORT`/`PTHREAD_POOL_SIZE`, serial TBB
 shim `W/eng-orca/engine/shims/tbb-serial`, `W/prefix6-st-oz` wx 3.1.5 ST, `W/ow/prefix-st-oz`,
-`W/occt/prefix-st-oz-7.6.0`, stand-in `stand-ins/emscripten_st_thread_stub.c`). 52 `W/orca/src`
+`W/occt/prefix-st-oz-7.6.0`, stand-in `stand-ins/emscripten_st_thread_stub.c`). 55 `W/orca/src`
 files are patched for single-threaded execution (slicing/UI threads run inline, network/cloud
 threads skipped or inline) in `W/browser-port/patches/orcaslicer-st.patch`; the serial TBB
 shim is in `W/browser-port/patches/tbb-serial-st.patch`. The merged tree also carries the
@@ -235,15 +274,10 @@ from `/Users/Timothy/Borcasclier/build/orca_slicer_gui.wasm`.
 
 ### 3. Package (optional)
 
-```sh
-# ST package (2.6.0-dev-1-st) — optional; embed.mjs reads the raw W/bgui-final files directly
-# (W/bgui-st and W/pkg-st are not kept in this tree)
-node ~/.capy/work/orcaslicer-abi/slicers.wasm/package/package.mjs \
-  --app orca --src w/bgui-final --version 2.6.0-dev-1-st --out w/pkg-st
-# mt package (2.6.0-dev-1)
-node ~/.capy/work/orcaslicer-abi/slicers.wasm/package/package.mjs \
-  --app orca --src w/bgui --version 2.6.0-dev-1 --out w/pkg
-```
+`tools/embed.mjs` reads the raw `W/bgui-final` files (`orcaslicer.js`, `orcaslicer.wasm`,
+`orcaslicer.data`) directly — no separate packaging step is needed for the ST bundle (the
+`package.mjs` helper used in earlier waves is not kept in this tree; `W/bgui-st` and
+`W/pkg-st` are not kept either).
 
 ### 4. Single-file bundle
 
@@ -254,7 +288,7 @@ cd /Users/Timothy/Borcasclier
 node tools/embed.mjs --st --lazy \
   --gui-dir=$HOME/.capy/work/orcaslicer-gui-nightly/w/bgui-final \
   --out=index.html --manifest=build/bundle-manifest.json
-node tools/embed.mjs --mt     # mt (launcher-only) -> index-mt.html + build/bundle-manifest-mt.json
+node tools/embed.mjs --mt     # mt (launcher-only) -> index-mt.html + build/bundle-manifest-mt.json (not committed)
 ```
 
 `embed.mjs` defaults to the ST build whenever `W/bgui-st/orcaslicer.wasm` exists (falls back
@@ -284,9 +318,9 @@ node tools/test_file_url.mjs --file /Users/Timothy/Borcasclier/index.html --out 
 # multi-plate, language switch, persistence across reloads, ironing, fuzzy skin, variable layer
 # height, seam painting
 node tools/test_gui_file_url.mjs --file /Users/Timothy/Borcasclier/index.html --out ~/.capy/work/merge/gui-all
-# (BORC-87 merged build: 39/39 pass across the runs — 35/39 full pass + 4 reruns after updating
-#  fresh-boot heap 91095040 B, gui-snug 463,512 B and gui-step-import 230.939 / 106,765 B for the
-#  BORC-86 crosshatch infill fix, plus the pre-existing emboss Undo/Redo flake passing standalone)
+# (BORC-88/89 merged build: 39/39 pass in one full run, 849 s, no reruns; BORC-87 needed 4 reruns
+#  after updating fresh-boot heap 91095040 B, gui-snug 463,512 B and gui-step-import 230.939 /
+#  106,765 B for the BORC-86 crosshatch infill fix, plus the pre-existing emboss Undo/Redo flake)
 ```
 
 `test_file_url.mjs` and `test_gui_file_url.mjs` are headless-Chrome CDP harnesses; the GUI
@@ -306,7 +340,7 @@ node tools/test_blood_abi.mjs build/orca_slicer.wasm
 node tools/test_blood_glue.mjs build/orca_slicer.wasm
 node tools/test_gui.mjs http://127.0.0.1:8791/ 90 shot.png     # mt GUI boot timings + screenshot
 tools/parity_sweep.sh --include-slow --big-sphere-timeout 600 --out ~/.capy/work/merge/parity
-node ~/.capy/work/merge/measure.mjs --file /Users/Timothy/Borcasclier/index.html --mode bigsphere --out ~/.capy/work/merge/measure
+node ~/.capy/artifacts/captain-borcaslicer/handoffs/BORC-69/measure-flags.mjs --file /Users/Timothy/Borcasclier/index.html --out mem-boot.json
 ```
 
 ## Parity summary
@@ -314,47 +348,40 @@ node ~/.capy/work/merge/measure.mjs --file /Users/Timothy/Borcasclier/index.html
 Full per-area status, oracle numbers, tolerances and tracked simplifications: **`PARITY.md`**.
 Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 golden runs).
 
-- **ST `index.html` from `file://` (BORC-87 merged build: BORC-80 merge + Blood 0.0.23 +
-  BORC-82 persistence + BORC-84/85/86 fixes, 2026-12-25):** `index.html` 104,486,036 B sha256
-  `6316b860…`; Blood wasm 3,257,039 B `aadfcc36…`; GUI wasm 36,219,960 B `94410b09…`.
-  `test_file_url.mjs` **6/6 PASS** (32.8 s; selftest `rc=1 abi=1 wasm_bytes=3257039`, boot
-  heap 91,815,936 B = 87.56 MiB; cube20 G-code 246,317 B sha `37f7be4c…` in both CLI phases;
-  boot.png sha `c82d9d41…` byte-identical to BORC-81/82). `test_gui_file_url.mjs` **39/39
-  scenarios PASS** across the runs (full pass 35/39 + 4 reruns: 3 expectations updated for
-  the BORC-86 crosshatch infill fix and the new boot heap — `fresh-boot` heap 91,095,040 B,
-  `gui-snug` G-code 463,512 B (was 998,958 B; raw unclipped crosshatch pattern gone),
-  `gui-step-import` volume 230.939 / G-code 106,765 B (was 240.731 / 107,382 B) — plus the
-  pre-existing intermittent Undo/Redo DynamicConfig trap on `gui-emboss-font`, which passed
-  standalone; every slice/export is Blood, no C++ fallback, no page errors). `gui-persistence`
+- **ST `index.html` from `file://` (BORC-88/89 merged build, 2026-12-26):** `index.html`
+  104,516,163 B sha256 `7781f17d…`; Blood wasm 3,257,039 B `aadfcc36…` (unchanged); GUI wasm
+  36,220,370 B `61669400…`. `test_file_url.mjs` **6/6 PASS** (38.5 s; selftest `rc=1 abi=1
+  wasm_bytes=3257039`, boot heap 91,815,936 B = 87.56 MiB, title `Untitled - OrcaSlicer`).
+  `test_gui_file_url.mjs` **39/39 scenarios PASS in one full run** (849 s, no reruns, 0
+  errors; every slice/export is Blood, no C++ fallback, no page errors). `gui-persistence`
   (23 checks, 5 loads in one profile): load 1 fresh profile → default conf (en_GB, Creality
   Ender-3 V3 SE 0.4, nothing restored) → region wizard (Welcome → Get Started → Europe,
   `firstguide.finish=true`) → open `cube20__standard.3mf` (recent file + `Uploads/` copy);
-  load 2 restored (2 files, 54,951 B: conf + Uploads; region, recent file and homepage
+  load 2 restored (2 files, 54,200 B: conf + Uploads; region, recent file and homepage
   thumbnail present) → printer wizard (Generic Belt Printer → `MyBeltPrinter 0.4 nozzle`) →
   filament Generic PETG → layer height 0.3 → Save Process as `BORC82 Test Preset` → language
-  Deutsch; load 3 restored (5 files, 56,407 B: conf 9,648 B, user preset `.json` 359 B +
-  `.info` 88 B, `hints.cereal` 12 B, `Uploads/cube20__standard.3mf` 46,300 B; German UI,
-  Generic Belt Printer / Generic PETG / BORC82 Test Preset, recent file on the German
-  homepage); load 4 stable (same 5 files); `clear()` → load 5 first-run default conf, empty
-  `user/` and `Uploads/`. Restored-boot heap: 96,993,280 B (92.5 MiB) for the Custom-vendor
-  state, 129,957,888 B (123.9 MiB) for the Creality 0.2-nozzle + recent-file state, back to
-  91,160,576 B after clear. `?reset=1` verified by probe: state `reset`, default conf, empty
-  `user/`, next reload restores the re-persisted default. `gui-slice-export` screenshot
-  byte-identical to BORC-81 (`7bad5d64…` / `d2ed2a6a…`), `gui-language-switch` exported
-  246,317 B sha `37f7be4c…`, `gui-emboss` (Noto Sans 1444/2860, 747,131 B), `gui-emboss-font`
-  (HarmonyOS Sans SC 1644/3260, 743,312 B), `gui-ironing` (266,471 B), `gui-fuzzy` (612,269 B),
-  `gui-variable-layer-height` (253,926 B, 101 layers), `gui-seam-paint` (248,654 B),
-  `gui-multi-plate` (plate 0 257,900 B, plate 1 246,820 B plate-local), 9 calibration flows,
-  `gui-view`. Audit-fix checks on the merged file: BORC-86 scenarios 4/4 (Online tab
-  placeholder, Plugins message, Check for Updates offline message, ⌘/⌥ shortcut labels, Speed
-  Dial list, Prusa MK4 sparse infill inside the cube X/Y 21.293..38.707, G-code 263,079 B
-  `930e7f63…`), BORC-85 scenarios 4/4 (Welcome → Region → Printer → Filament → Back → Printer
-  → Back → Welcome; Creality + Prusa MK4 → both default 0.4 nozzles, active Prusa MK4,
-  0.24mm Draft slices; Prusa-only; default-only), BORC-84 scenarios 7/7 (Cmd+S downloads the
-  3MF matching MEMFS, Save As, reopen; wizard logo blob 128×128 loaded, 0 console errors;
-  Device tab helper box with 0 ws errors, `?bridge=` still probes, Download click starts the
-  probe). See `reports/BORC-87.md`, `reports/BORC-82.md`, `reports/BORC-84.md`,
-  `reports/BORC-85.md`, `reports/BORC-86.md`.
+  Deutsch; load 3 restored (5 files, 55,644 B: conf, user preset `.json` + `.info`,
+  `hints.cereal`, `Uploads/cube20__standard.3mf` 46,300 B; German UI, Generic Belt Printer /
+  Generic PETG / BORC82 Test Preset, recent file on the German homepage); load 4 stable (same
+  5 files); `clear()` → load 5 first-run default conf, empty `user/` and `Uploads/`.
+  Restored-boot heap: 91,815,936 B (load 2), 97,124,352 B (loads 3–4), 91,095,040 B after
+  clear. `?reset=1` verified by probe: state `reset`, default conf, empty `user/`, next
+  reload restores the re-persisted default. G-code unchanged from BORC-87: `gui-slice-export`
+  246,317 B `37f7be4c…`, `gui-arachne` 245,848 B `625af433…`, `gui-snug` 463,512 B,
+  `gui-tree` 1,296,658 B, `gui-brim-ears` 259,563 B, `gui-spiral-vase` 91,104 B,
+  `gui-preset-edit` 181,956 B, `gui-language-switch` 246,317 B `37f7be4c…`, `gui-ironing`
+  266,471 B, `gui-fuzzy` 612,269 B, `gui-variable-layer-height` 253,926 B, `gui-seam-paint`
+  248,654 B, 9 calibration flows, `gui-view`, `gui-multi-plate`. BORC-88/89 checks: hover
+  tooltip no longer blacks out the viewport (tooltip visible, plate/grid/view cube/toolbar
+  intact); colour-scheme switches (Speed, Line Width, Line Type restore) render the
+  recoloured model immediately (BORC-114 B1 fixed); long-task profile at 1x/4x/10x/20x CPU
+  throttle (headless Chrome, `longtask.mjs`): 1x max long task 174 ms boot / 392 open3mf /
+  603 slice-cube20 / 590 preview / 580 export / 393 wizard (one 4.4 s `render_thumbnail`
+  glReadPixels stall on slice-medium — SwiftShader readback, also on the old build); 4x ≤
+  2.3 s; 10x ≤ 1.8 s; 20x boot 2.4 s / open3mf 3.1 s / slice-cube20 3.4 s / slice-medium
+  2.6 s / preview 3.4 s / export 3.6 s (old build: 12.3 s / 12.3 s / 4.7 s / 40.2 s / 1.5 s
+  / 0.5 s). See `reports/borc88.md`, `reports/BORC-89.md`, `reports/BORC-87.md`,
+  `reports/BORC-82.md`, `reports/BORC-84.md`, `reports/BORC-85.md`, `reports/BORC-86.md`.
 - **ST G-code (merged build):** cube20 standard 246,317 B sha256 `37f7be4c…` (GUI export and
   CLI; unchanged), cube20 Arachne 245,848 B sha256 `625af433…` (GUI export and CLI,
   unchanged), big_sphere_1m CLI (Creality profile defaults, crosshatch) **5,279,088 B sha256
@@ -369,9 +396,14 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
 - **Memory (BORC-87 merged build, headless Chrome, `measure-flags.mjs` / `measure.mjs`,
   idleGc):** boot wasm heap **91,815,936 B (87.56 MiB)** (was 463,994,880 B = 442.5 MiB at
   BORC-62); boot V8 backing after GC **6,662,571 B (6.35 MiB)** (was 90.5 MB); V8 used
-  15.39 MB; **page renderer RSS (largest renderer) 564,969,472–567,459,840 B, mean
-  565,979,819 B (539.76 MiB)** over 3 fresh-profile runs (was 1.23–1.40 GB at BORC-62;
-  542.14 MiB at BORC-82) — under the 600 MB target; boot wall 2.24–2.39 s. Wizard-open heap
+  15.42 / 15.41 / 15.41 MB (3 runs); **page renderer RSS (largest renderer)
+  564,969,472–567,459,840 B, mean 565,979,819 B (539.76 MiB)** over 3 fresh-profile runs
+  (was 1.23–1.40 GB at BORC-62; 542.14 MiB at BORC-82) — under the 600 MB target; boot wall
+  2.24–2.39 s. **BORC-88/89 build (with the Blood RPC worker):** idleGc largest renderer
+  581.8–597.9 MiB (mean 592.2 MiB) over 3 fresh-profile runs measured while the host was
+  loaded (load avg 20–26; the BORC-87 build measured 544.1 MiB in the same session) — the
+  worker's 16 MB Blood wasm memory + isolate costs ~48 MiB; the RAM goal (under 500 MiB)
+  continues in BORC-90. Wizard-open heap
   **176,160,768 B (168.0 MiB)** (was 531.0 MiB), Blood wasm memory 68,747,264 B (65.6 MiB),
   V8 used 16.9 MB, backing 56.3 MB. big_sphere_1m CLI heap **241,434,624 B (230.25 MiB)**
   (was 300,089,344 B / 286.19 MiB before the crosshatch fix), Blood wasm memory
@@ -385,22 +417,23 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   (env-blocked on 0.0.22 too).
 - **ST `index.html` from `file://` (BORC-48/BORC-50/BORC-51):** the original 10 GUI
   scenarios and the 6-phase `test_file_url.mjs` suite still pass (now 39 scenarios total).
-- **cube20 standard (ours vs golden):** total E 1393.4636 vs 1393.0938 (+0.027%), time 697.02
-  vs 696.14 (+0.13%); feature E Inner 240.5782, Outer 333.4111, Internal Bridge 37.3652 vs
+- **cube20 standard (ours vs golden):** total E 1393.4636 vs 1393.0938 (+0.027%), time 696.92
+  vs 696.14 (+0.11%); feature E Inner 240.5782, Outer 333.4111, Internal Bridge 37.3652 vs
   37.3538 (+0.03%), Internal solid 142.1821, Sparse 553.2322, Top 26.9082, Bottom 27.7866,
-  Custom 32.0; travel 533 vs 575; outer wall L1 bounds match golden.
+  Custom 32.0; travel 532 vs 575; outer wall L1 bounds match golden.
 - **cube20 arachne:** total E 1397.8369 vs 1397.4234 (+0.030%), time 697.19 vs 696.8 (+0.06%).
 - **overhang snug:** support vol 708.966 vs 708.7 (+0.04%), total E 3114.6049 vs 3112.454
-  (+0.07%), time 1224.0 vs 1211.0 (+1.07%).
-- **overhang tree:** support vol 935.266 vs 928.55 (+0.72%), time 1586.67 vs 1433.994
-  (+10.65%, tracked), total E 3214.7494.
+  (+0.07%), time 1223.9 vs 1211.0 (+1.06%).
+- **overhang tree:** support vol 935.266 vs 928.55 (+0.72%), time 1586.5 vs 1434.0
+  (+10.64%, tracked), total E 3214.7494.
 - **multi-instance (2 cubes, 3MF with two items):** 100 layers, outer wall L1 X 20.23..69.77
   Y 20.23..39.77 (n=10), total volume 5599.99, G-code 443,371 B; GUI Clone (Cmd+K) slice
-  STATS objects=2, 428,626 B, 20,341 moves.
+  STATS objects=2, 428,626 B, 20,342 moves.
 - **Full 46-run sweep (re-run on the BORC-87 merged Blood wasm, 233 s, exit 0):** 46 runs
   (45 measured, 1 skipped `big_sphere_1m__arachne`, 0 timed out, 0 failed). Non-BBL 29: 27 in
   tolerance, 2 out (overhang_step_40x40x10__tree time +10.64%, sphere30__grid support
-  −7.04% — same tracked outliers as BORC-48/50/58/62/80). BBL 16 documented separately.
+  −7.04% — same tracked outliers as BORC-48/50/58/62/80; the sphere30 −7.04% is in
+  `generate_tree` (sphere30__bbl_tree uses tree support), not `grid_extract`). BBL 16 documented separately.
   Table rows identical to BORC-81's 0.0.23 sweep (the crosshatch/TPMS-D fix does not change
   the grid-infill parity configs; cube20__standard.gcode sha `8264dc37…` unchanged). Table:
   `~/.capy/work/borc87/parity-out/parity_table.md`.
@@ -415,7 +448,8 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
 - **ST (single-threaded) limitations:** cloud login / device manager / LAN printing / print
   host upload / network threads are skipped or run inline (may time out); the wx
   `utils.cpp` `emscripten_async_run_in_main_runtime_thread_` stand-in is still needed; slicing
-  and G-code processing run on the page thread (single-threaded; big_sphere_1m ~18.6 s CLI
+  and G-code processing run in the Blood RPC worker (BORC-89) while the GUI wasm stack
+  suspends via JSPI (single-threaded; big_sphere_1m ~18.6 s CLI
   wall, heap ~230 MiB for big_sphere_1m / ~88 MiB for cube20, max 4 GB). The wxWebView
   bridge works on `file://` (same-origin `srcdoc` frames + postMessage fallback): the
   homepage and Setup Wizard pages render, run their scripts and message the GUI. Network-
@@ -446,9 +480,10 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   (non-Marlin flavor, BBL printer, m73, arc fitting, multi-filament diameter, pre-heating,
   imex, firmware retraction) fall back to the chunked `process_buffer` path; travel time
   attribution on very long travel moves differs slightly from GCodeProcessor.
-- **`reduce_crossing_wall` not implemented** (travel 533 vs 575 on cube20).
-- **Supports:** sphere30 grid support −7.04% and bbl_tree −13.07% (`grid_extract` interface
-  gap); overhang tree time +10.65% and total E −8.46% (tree-support retraction frequency);
+- **`reduce_crossing_wall` not implemented** (travel 532 vs 575 on cube20).
+- **Supports:** sphere30 grid support −7.04% and bbl_tree −13.07% (both in `generate_tree` —
+  sphere30__bbl_tree uses tree support); overhang tree time +10.64% and total E −8.46%
+  (tree-support retraction frequency);
   BBL overhang tree arcs 444 vs 5378.
 - **Infill:** gyroid_optimized, wave medial-axis gap lines, adaptive octree, lightning
   EdgeGrid/multi-layer, concentric outline squaring, Arachne variable-width concentric.
@@ -498,15 +533,15 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
 | Path | What it is |
 |---|---|
 | `index.html` | Generated single-file ST bundle (self-contained, works from `file://`) |
-| `index-mt.html` | Previous multi-threaded bundle (launcher-only, needs COOP/COEP) |
-| `serve.mjs`, `open.sh` | COOP/COEP launcher for `index-mt.html` (or optional http serving) |
+| `index-mt.html` | Previous multi-threaded bundle (launcher-only, needs COOP/COEP) — **not in this repo** (127.5 MB > GitHub's 100 MB limit); `build/bundle-manifest-mt.json` is kept |
+| `serve.mjs`, `open.sh` | COOP/COEP launcher for the old mt bundle (or optional http serving; not needed for the ST `index.html`) |
 | `PARITY.md` | Per-area parity tracker, oracle numbers, tolerances, tracked simplifications |
 | `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | Blood wasm backend (merged BORC-80 + Blood 0.0.23 + BORC-86 infill fix, 3,257,039 B) |
 | `build/bundle-manifest.json` | ST `index.html` manifest: Blood wasm sha256, GUI version, payload hashes, lazy chunk list |
-| `build/bundle-manifest-mt.json` | mt `index-mt.html` manifest |
+| `build/bundle-manifest-mt.json` | mt bundle manifest (reference; `index-mt.html` is not committed) |
 | `src/core`, `src/geom`, `src/config`, `src/slice`, `src/arachne`, `src/infill`, `src/support`, `src/gcode`, `src/bridge`, `src/pipeline`, `src/wasm`, `src/parity`, `src/borc58` | Blood packages: geometry kernel, config/profiles (+ preset index), slicing (+ fuzzy, VLH), Arachne, infill, supports, G-code (+ preview, seam paint), C ABI/session (+ paint decode), pipeline (+ ironing), wasm exports, parity sweep, ironing/fuzzy golden suite |
 | `include/orca_slicer_abi.h` | Generated C ABI header (94 constants, 23 structs, 33 functions) |
-| `tools/` | `env.sh`, `build_blood_abi.sh`, `wasm_ld_borc15.sh`, `gen_abi_header.mjs`, `test_blood_abi.mjs`, `test_blood_glue.mjs`, `verify_wasm.mjs`, `embed.mjs`, `split_data.mjs`, `lazy-boot-images.json`, `test_file_url.mjs`, `test_gui_file_url.mjs`, `test_gui.mjs`, `verify_index.mjs`, `parity_sweep.sh`, `parity_report.mjs`, `patches/`, `vendor/` |
+| `tools/` | `env.sh`, `build.sh`, `build_blood_abi.sh`, `wasm_ld_borc15.sh`, `gen_abi_header.mjs`, `test_abi_header.c`, `test_blood_abi.mjs`, `test_blood_glue.mjs`, `verify_wasm.mjs`, `embed.mjs`, `split_data.mjs`, `lazy-boot-images.json`, `test_file_url.mjs`, `test_gui_file_url.mjs`, `test_gui.mjs`, `test_gcode_processor.mjs`, `verify_gcode_aux.mjs`, `verify_index.mjs`, `parity_sweep.sh`, `parity_report.mjs`, `patches/`, `vendor/` (`embed.mjs.orig`, `test_gui_file_url.mjs.orig` are pre-patch copies) |
 | `parity/configs` | 46 golden run configs used by `tools/parity_sweep.sh` |
 | `parity/fixtures` | `cube20__ironing.3mf`, `cube20__fuzzy.3mf` fixtures for the `gui-ironing` / `gui-fuzzy` scenarios |
 | `web/` | Single-file loader shell (`index.template.html`, `loader.js`, `worker.js`, `styles.css`) |
