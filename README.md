@@ -86,8 +86,8 @@ pair-loop miscompile in `thick_polyline_to_extrusion_paths` (variable-width/gap-
 infill output changes; cube20 bridge infill now matches the golden coordinates 115/116, was
 0/116; all parity metrics stay in tolerance).
 
-- **Blood wasm** (`build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm`, 3,433,684 B,
-  `283fdf88…`, built with Blood 0.0.23): vendor/preset index (`orca_preset_index_build`,
+- **Blood wasm** (`build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm`, 3,783,388 B,
+  `7196a1fd…`, built with Blood 0.0.23): vendor/preset index (`orca_preset_index_build`,
   BORC-55), G-code preview (`ORCA_EVT_PREVIEW_STATS`/`MOVES`, BORC-56), ironing + fuzzy skin
   (classic + Arachne, BORC-58), plate_origin / variable layer height / seam painting
   (BORC-59), the `CLIPPER_SAFETY_OFFSET` fix, the G-code processor cluster
@@ -95,16 +95,27 @@ infill output changes; cube20 bridge infill now matches the golden coordinates 1
   BORC-70), calibration / wipe-tower helpers (`orca_calib_call`, `orca_wipe_tower_call`,
   BORC-71), the convex hull (`orca_convex_hull`, BORC-72), the BORC-86 infill fix
   (`fill_cross_hatch` / `fill_tpms_d` no longer emit the raw unclipped pattern alongside the
-  clipped lines; `tpmsd_make_waves` extends to `wave.len()`), and the BORC-137 merge:
+  clipped lines; `tpmsd_make_waves` extends to `wave.len()`), the BORC-137 merge:
   BBL finalize post-process (`src/gcode/finalize.blood`), full config block
   (`src/gcode/config_block.blood`, `config_schema.blood`), spiral vase wiring, fuzzy noise
   types (`src/slice/noise.blood`), overhang speed estimator (`src/gcode/overhang.blood`),
   ironing outer extension + retract/wipe, VLH support, fuzzy skin painting, painted
   supports, overhang hole-ring fix, tree branch-column model + BBL double-wall sheath,
-  support-island retraction, support arc tolerance 0.0375, and the BORC-91 hot loops
+  support-island retraction, support arc tolerance 0.0375, the BORC-91 hot loops
   (`src/slice/geom2d.blood` WIndex/SplitPair, `src/gcode/timer.blood` Copy structs,
-  reusable cooling timer, zero-copy generator paths). 33 ABI functions / 23 structs /
-  94 constants (unchanged).
+  reusable cooling timer, zero-copy generator paths), and the BORC-95 infill/Arachne parity
+  merge: full `FillAdaptive` octree port (`src/infill/adaptive.blood`), full
+  `FillLightning` port (`src/infill/lightning.blood`), Arachne `FillConcentricInternal`
+  variable-width concentric (`src/infill/concentric.blood`, `fill_concentric_internal_vw_arachne`;
+  the classic `fill_concentric_internal_vw` stays for pipeline parity), `gyroid_optimized`
+  + TPMS-FK rings (`src/infill/gyroid.blood`), wave medial-axis gap lines
+  (`src/infill/medial.blood`, `src/infill/wave.blood`), new config keys
+  (`gyroid_optimized`, `fill_multiline`, `adaptive_infill_mode/interior_density/gradient`,
+  `lightning_*_angle`, `sparse_infill_smooth_factor`, `top/bottom_surface_fill_order`,
+  `sparse_infill_strategy`), and Arachne robustness (binary min-heap + caps in
+  `st_get_nearest_beading`, `work_budget` guards in the transition/rib passes, `sort_by`
+  edge compare, `st_connect_junctions` guards, Voronoi `same_t` cascade guard). 33 ABI
+  functions / 23 structs / 94 constants (unchanged).
 - **GUI wasm** (`W/bgui-final/orcaslicer.wasm`, 36,152,922 B, `c71544bd…`): built with
   `ORCA_ST=ON`, `ORCA_SLIM=ON`, `ORCA_SLIM_LTO=full` + `-Wl,--lto-O1` (BORC-63 EH fix),
   `ORCA_BLOOD_ONLY=ON`, `ORCA_MALLOC=dlmalloc`, `ORCA_INITIAL_MEMORY=64MB`,
@@ -147,8 +158,8 @@ infill output changes; cube20 bridge infill now matches the golden coordinates 1
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix) | 104,818,906 B (99.96 MB) | `b5fcdde31bfbf7e31315ed413188a44f66963a5c713f27c23cf468f80df39b93` |
-| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | 3,433,684 B | `283fdf8805845ff1a0d8a3617717fd6db6443beed6757a9739cb7172deea2544` |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix + BORC-95 infill/Arachne parity) | 101,349,853 B (96.65 MB) | `c2a6a2f357e25d66b299e533f6b6a0b8a84fd6858e0ec300390766dfa7fa8310` |
+| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | 3,783,388 B | `7196a1fd0275e762eeae944635fa01c5ba5c58add2432ca13798d58170c4bad9` |
 | ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; the manifest records the patched JS `6d951ade…`) |
 
 `index-mt.html` (the previous multi-threaded bundle, 127,504,196 B `b5d21db9…`, launcher-only,
@@ -160,6 +171,9 @@ The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, 38 exp
 `orca_*` functions + `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`,
 `__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`.
 `build/bundle-manifest.json` describes `index.html` (`mode: "st"`, GUI `2.6.0-dev-1-st`,
+`bloodWasm` 3,783,388 B `7196a1fd…` embedded brotli-compressed (`brBytes` 831,027, base64
+1,108,036 B instead of 5,044,520 B raw — BORC-95 keeps the bundle under GitHub's 100 MiB
+limit; the loader decodes it asynchronously in `bootGui` with the vendored brotli decoder),
 `jsRawBytes` 569,403 = patched JS → `jsBrBytes` 105,998, `wasmRawBytes` 36,152,922 →
 `wasmBrBytes` 10,092,746, `dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044,
 `dataTotalRawBytes` 156,803,307 → `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 45
@@ -247,7 +261,7 @@ This runs `blood check`/`blood test` on `src/bridge` + `src/wasm`, builds
 cdylib`, with `tools/wasm_ld_borc15.sh` enforcing 16 MB initial / 256 MB max), regenerates
 `include/orca_slicer_abi.h` (94 constants, 23 structs, 33 functions), runs the C/C++ header
 layout checks, the Node ABI harness, the JS glue harness and `tools/verify_wasm.mjs`.
-The merged wasm is 3,433,684 B (`283fdf88…`), built with Blood 0.0.23
+The merged wasm is 3,783,388 B (`7196a1fd…`), built with Blood 0.0.23
 (`tools/env.sh` defaults to `~/.blood/toolchains/v0.0.23/blood`; `src/gcode/package.blood`
 carries the `orca_geom` dep that 0.0.23's scoped dot-call rule requires, BORC-81). Other Blood suites:
 `blood test src/config/preset_index_tests.blood` (4/4), `node handoffs/BORC-59/test_features.mjs
@@ -475,6 +489,40 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   / 496.3 / 498.8 → 6-run mean 497.1 MiB; the previous 739ce4a `index.html` measured 497.6 /
   497.5 / 498.5 MiB in the same session, so the fix adds no measurable RAM; loaded machine)
   — under the 500 MiB goal. Report: `reports/borc139.md`.
+- **BORC-95 — infill/Arachne parity merge (2026-12-27):** Blood wasm rebuilt from the
+  BORC-95 patch (15 files, +8,816/−794): full `FillAdaptive` octree port, full
+  `FillLightning` port, Arachne `FillConcentricInternal` variable-width concentric
+  (`fill_concentric_internal_vw_arachne`; the classic `fill_concentric_internal_vw` stays
+  for pipeline parity), `gyroid_optimized` + TPMS-FK rings, wave medial-axis gap lines
+  (`src/infill/medial.blood`), new config keys, and Arachne robustness (min-heap + caps in
+  `st_get_nearest_beading`, `work_budget` guards, `sort_by` edge compare,
+  `st_connect_junctions` guards, Voronoi `same_t` cascade guard). Wasm **3,783,388 B sha256
+  `7196a1fd…`** (0 imports, 40/40 bridge+wasm tests, 18,924 ABI checks, 2,472 glue checks,
+  probe verifier ok; ABI header unchanged 94/23/33). The larger wasm pushed the raw-base64
+  bundle over GitHub's 100 MiB limit, so ST now embeds the Blood wasm brotli-compressed
+  (831,027 B → base64 1,108,036 B; `build.wasmBrBytes`; `web/loader.js` decodes it
+  asynchronously in `bootGui` with the vendored brotli decoder, the RPC worker gets the
+  bytes lazily from the loader closure). `index.html` re-embedded: **101,349,853 B sha256
+  `c2a6a2f357e25d66b299e533f6b6a0b8a84fd6858e0ec300390766dfa7fa8310`** (96.65 MB, 3,507,747 B
+  under the 100 MiB limit; 45 patches, jsRaw 569,403 → jsBr 105,998, lazy 213 chunks).
+  Parity: standard 46-run sweep 45 measured, 0 failed, 1 skipped — every row identical to
+  the BORC-137 table (non-BBL 28/29 in tolerance; `sphere30__snug` support +5.1%
+  pre-existing); 21 new-pattern oracle runs 17/21 within ±1% volume (was 13/21):
+  adaptivecubic +30.7% → +0.29% (cube20), +15.9% → +0.08% (overhang_step), +31.5% → +0.07%
+  (sphere30); lightning +20.0% → +0.03% (cube20), +6.96% → +1.83% (overhang_step), +39.9%
+  → −1.61% (sphere30); gyroid_optimized +1.91% → +0.26%; tpmsfk +5.22% → +2.64%; remaining
+  residuals cube20__crosshatch −1.24% (unchanged, BORC-86 fix intact), cube20__tpmsfk
+  +2.64%, overhang_step__lightning +1.83% vol / +10.36% time, sphere30__lightning −1.61%.
+  Arachne robustness: 5/5 calibration capture tests (freq arachne/classic, vfa 426 layers,
+  maxflow, damp), ringing notch test pass; src/infill + src/arachne 95/95, BORC-58 golden
+  12/12, test_features 12/12. Verification on the re-embedded `index.html`:
+  `test_file_url.mjs` **6/6 PASS** (30.7 s; cube20 G-code 246,317 B `37f7be4c…` both CLI
+  phases); `test_gui_file_url.mjs` **42/42 PASS** in one full run (946 s; all G-code sizes
+  unchanged); longtask 1x max 170 ms boot / 385 open3mf / 327 slice-cube20 / 327
+  slice-medium / 710 preview / 324 export / 370 wizard (0 tasks > 2 s); 20x 2990 / 3780 /
+  3690 / 3133 / 3762 / 3754 / 3240 ms (all flows ok; load avg 7–8); idleGc largest renderer
+  499.0 / 497.6 / 499.0 MiB → **mean 498.6 MiB** (under the 500 MiB goal; loaded machine).
+  Report: `reports/BORC-95.md`.
 - **ST G-code (final wave):** cube20 standard 246,317 B sha256 `37f7be4c…` (GUI export and
   CLI; unchanged), cube20 Arachne 245,848 B sha256 `625af433…` (GUI export and CLI,
   unchanged), big_sphere_1m CLI (Creality profile defaults, crosshatch) **5,279,088 B sha256
@@ -535,6 +583,11 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   444 → 2251 vs 5378). `cube20__standard.gcode` 246,117 B sha `8264dc37…` unchanged;
   `cube20__bbl_standard.gcode` 293,891 B `6e7a4855…` (166 M73 lines, 807 config-block keys).
   Table: `handoffs/borc137/parity_table.md`.
+- **Full 46-run sweep (BORC-95 merged Blood wasm 3,783,388 B `7196a1fd…`):** 46 runs (45
+  measured, 1 skipped, 0 timed out, 0 failed); every row identical to the BORC-137 table
+  (non-BBL 28/29 in tolerance; `sphere30__snug` support +5.1% pre-existing). 21 new-pattern
+  oracle runs: 17/21 within ±1% volume (was 13/21) — see the BORC-95 bullet above. Tables:
+  `handoffs/borc95/parity_table.md`, `handoffs/borc95/parity_new_patterns.md`.
 - **big_sphere_1m (BORC-87 merged build):** CLI from `file://` with the Creality profile
   defaults (crosshatch): Blood slice applied + Blood G-code exported 5,279,088 B sha256
   `d99d0a78…` (sparse infill X 20.6..79, Y 21..79 inside the sphere/bed; was 8,451,339 B
@@ -587,8 +640,12 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   non-BBL outlier, 0.1% over the ±5% line); `sphere30__grid` +2.22%, `sphere30__bbl_tree`
   −3.24%, `overhang_step__tree` time +1.78% (was +10.64%); BBL overhang tree arcs 2251 vs
   5378 (improved 5×, not matched).
-- **Infill:** gyroid_optimized, wave medial-axis gap lines, adaptive octree, lightning
-  EdgeGrid/multi-layer, concentric outline squaring, Arachne variable-width concentric.
+- **Infill (BORC-95):** adaptive cubic, lightning, gyroid_optimized, TPMS-FK and wave
+  medial-axis gap lines are ported; remaining residuals: `cube20__crosshatch` −1.24%
+  (unchanged), `cube20__tpmsfk` +2.64%, `overhang_step__lightning` +1.83% vol / +10.36%
+  time, `sphere30__lightning` −1.61%. Arachne variable-width concentric is available as
+  `fill_concentric_internal_vw_arachne` (the classic `fill_concentric_internal_vw` stays
+  for pipeline parity).
 - **G-code:** seam linear fit, simplified pressure equalizer/cooling, no wipe-tower purge
   G-code, partial multi-nozzle tool ordering, no JPG thumbnails, no Wasm postprocessor
   execution; the full config block is emitted for BBL machines only (807 vs 810 keys) so
@@ -647,10 +704,10 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
 | `index-mt.html` | Previous multi-threaded bundle (launcher-only, needs COOP/COEP) — **not in this repo** (127.5 MB > GitHub's 100 MB limit); `build/bundle-manifest-mt.json` is kept |
 | `serve.mjs`, `open.sh` | COOP/COEP launcher for the old mt bundle (or optional http serving; not needed for the ST `index.html`) |
 | `PARITY.md` | Per-area parity tracker, oracle numbers, tolerances, tracked simplifications |
-| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | Blood wasm backend (final wave: Blood 0.0.23 + BORC-86 infill fix + BORC-137 merge of BORC-93/96/91/136, 3,433,684 B) |
+| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | Blood wasm backend (final wave + BORC-95: Blood 0.0.23 + BORC-86 infill fix + BORC-137 merge of BORC-93/96/91/136 + BORC-95 infill/Arachne parity, 3,783,388 B) |
 | `build/bundle-manifest.json` | ST `index.html` manifest: Blood wasm sha256, GUI version, payload hashes, lazy chunk list |
 | `build/bundle-manifest-mt.json` | mt bundle manifest (reference; `index-mt.html` is not committed) |
-| `src/core`, `src/geom`, `src/config`, `src/slice`, `src/arachne`, `src/infill`, `src/support`, `src/gcode`, `src/bridge`, `src/pipeline`, `src/wasm`, `src/parity`, `src/borc58`, `src/borc96` | Blood packages: geometry kernel, config/profiles (+ preset index), slicing (+ fuzzy, noise, VLH), Arachne, infill, supports, G-code (+ preview, seam paint, overhang estimator, finalize, config block), C ABI/session (+ paint decode), pipeline (+ ironing), wasm exports, parity sweep, ironing/fuzzy golden suite, BORC-96 feature tests |
+| `src/core`, `src/geom`, `src/config`, `src/slice`, `src/arachne`, `src/infill`, `src/support`, `src/gcode`, `src/bridge`, `src/pipeline`, `src/wasm`, `src/parity`, `src/borc58`, `src/borc95`, `src/borc96` | Blood packages: geometry kernel, config/profiles (+ preset index), slicing (+ fuzzy, noise, VLH), Arachne, infill (+ adaptive octree, lightning, medial-axis gap lines), supports, G-code (+ preview, seam paint, overhang estimator, finalize, config block), C ABI/session (+ paint decode), pipeline (+ ironing), wasm exports, parity sweep, ironing/fuzzy golden suite, BORC-95 new-pattern/calibration tests, BORC-96 feature tests |
 | `include/orca_slicer_abi.h` | Generated C ABI header (94 constants, 23 structs, 33 functions) |
 | `tools/` | `env.sh`, `build.sh`, `build_blood_abi.sh`, `wasm_ld_borc15.sh`, `gen_abi_header.mjs`, `test_abi_header.c`, `test_blood_abi.mjs`, `test_blood_glue.mjs`, `verify_wasm.mjs`, `embed.mjs`, `split_data.mjs`, `lazy-boot-images.json`, `test_file_url.mjs`, `test_gui_file_url.mjs`, `test_gui.mjs`, `test_gcode_processor.mjs`, `verify_gcode_aux.mjs`, `verify_index.mjs`, `parity_sweep.sh`, `parity_report.mjs`, `patches/`, `vendor/` (`embed.mjs.orig`, `test_gui_file_url.mjs.orig` are pre-patch copies) |
 | `parity/configs` | 46 golden run configs used by `tools/parity_sweep.sh` |

@@ -621,7 +621,7 @@ pub fn apply_bridge_over_infill(cfg: PipelineConfig, mut layers: Vec<BridgeInfil
             let s = lower.fill_surfaces[si]
             if s.surface_type is .Internal && sparse_density < 0.9999 {
                 let ex = to_infill_ex(s.expolygon.clone())
-                let pls = fill_sparse_surface(cfg, lidx - 1u64, lower.height, lower.print_z, ex, object_bbox)
+                let pls = fill_sparse_surface(cfg, lidx - 1u64, lower.height, lower.print_z, ex, object_bbox, infill_ctx_none())
                 for pi in 0..pls.len() {
                     let pts: Vec<orca.core.Point> = []
                     for k in 0..pls[pi].points.len() { pts.push(pls[pi].points[k]) }

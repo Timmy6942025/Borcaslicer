@@ -5,5 +5,6 @@ Package {
         Dep { name: "orca_core" }
         Dep { name: "orca_geom" }
         Dep { name: "orca_slice" }
+        Dep { name: "orca_arachne" }
     ]
 }

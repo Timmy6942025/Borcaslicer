@@ -1,11 +1,12 @@
 {
   "out": "/Users/Timothy/Borcasclier/index.html",
   "mode": "st",
-  "bytes": 104818906,
-  "sha256": "b5fcdde31bfbf7e31315ed413188a44f66963a5c713f27c23cf468f80df39b93",
+  "bytes": 101349853,
+  "sha256": "c2a6a2f357e25d66b299e533f6b6a0b8a84fd6858e0ec300390766dfa7fa8310",
   "bloodWasm": {
-    "bytes": 3433684,
-    "sha256": "283fdf8805845ff1a0d8a3617717fd6db6443beed6757a9739cb7172deea2544"
+    "bytes": 3783388,
+    "sha256": "7196a1fd0275e762eeae944635fa01c5ba5c58add2432ca13798d58170c4bad9",
+    "brBytes": 831027
   },
   "gui": {
     "version": "2.6.0-dev-1-st",

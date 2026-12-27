@@ -2049,9 +2049,13 @@ pub fn run_wavefront(move wf: Wavefront) -> MedialGraph {
     let n_segs = wf.sites.n_segs
     let max_iter = 200 * (n_segs + n_pts).to_u64() + 2000
     let iter: u64 = 0
+    let same_t: u64 = 0
+    let same_t_limit = 8u64 * (n_pts.to_u64() + n_segs.to_u64()) + 200u64
     while wf.heap.len() > 0 && iter < max_iter {
         let ev = heap_pop(mut wf.heap) ?? Event { t: 0.0, kind: 255, a: 0, b: 0, gen_a: 0, gen_b: 0, qx: 0.0, qy: 0.0 }
         iter += 1
+        if ev.t <= wf.t_now + 1e-9 { same_t += 1 } else { same_t = 0 }
+        if same_t > same_t_limit || wf.heap.len() > 500000u64 { break }
         if ev.t < wf.t_now - 1e-6 { continue }
         if ev.t > wf.t_now {
             check_cycle_deaths(mut wf, ev.t)

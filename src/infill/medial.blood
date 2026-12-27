@@ -1,0 +1,25 @@
+/// Medial axis polylines of an expolygon (ExPolygon::medial_axis /
+/// Geometry/MedialAxis.cpp). Uses the slice kernel's medial-axis approximation
+/// (principal-axis chord midpoints, widths filtered to [min_width, max_width]).
+namespace orca.infill
+
+pub fn medial_axis_polylines(ex: ExPolygon, min_width: f64, max_width: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let gex = to_geom_ex(ex)
+    let tps = orca.slice.medial_axis_approx(gex, min_width, max_width)
+    for tp in tps {
+        let pl = Polyline.new()
+        for q in tp.points { pl.points.push(q) }
+        if pl.points.len() >= 2 { out.push(pl) }
+    }
+    out
+}
+
+test "medial axis of a thin rectangle is a center line" {
+    let ex = rect_expolygon(0.0, 0.0, 10.0, 0.3)
+    let pls = medial_axis_polylines(ex, 0.02, 2.0)
+    assert pls.len() > 0
+    let total = 0.0
+    for pl in pls { total += pl.length() }
+    assert total > 5.0
+}

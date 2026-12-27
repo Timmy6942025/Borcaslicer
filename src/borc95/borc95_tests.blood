@@ -1,0 +1,312 @@
+/// BORC-95 infill/Arachne parity runs against the new-pattern oracle goldens
+/// (gyroid_optimized, wave, adaptivecubic, lightning, concentric, Arachne
+/// variable-width concentric, TPMS FK/D, crosshatch).
+/// Run: PARITY_CONFIGS=~/.capy/work/borc95/configs_new PARITY_GOLDEN=~/.capy/work/borc95/golden_new \
+///      PARITY_OUT=~/.capy/work/borc95/out_new blood test src/borc95
+namespace orca.borc95
+
+const B95_DEFAULT_MODELS: str = "/Users/Timothy/.capy/work/orcaslicer-oracle/models/"
+const B95_DEFAULT_OUT: str = "/Users/Timothy/.capy/work/borc95/out_new/"
+const B95_DEFAULT_CONFIGS: str = "/Users/Timothy/.capy/work/borc95/configs_new/"
+
+fn b95_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn b95_slash(dir: str) -> str {
+    if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+fn borc95_run(name: str, model: str, cfg_name: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out_dir = b95_slash(b95_env_or("PARITY_OUT", B95_DEFAULT_OUT))
+    std.sys.Fs.make_dir_all(out_dir)?
+    let models_dir = b95_slash(b95_env_or("PARITY_MODELS", B95_DEFAULT_MODELS))
+    let configs_dir = b95_slash(b95_env_or("PARITY_CONFIGS", B95_DEFAULT_CONFIGS))
+    let model_bytes = std.sys.Fs.read("${models_dir}${model}")?
+    let cfg_bytes = std.sys.Fs.read("${configs_dir}${cfg_name}")?
+    let t0 = std.perf.now_ns()
+    let mesh = orca.slice.load_stl_bytes(model_bytes)
+    let cfg = orca.pipeline.parse_config(cfg_bytes)
+    let res = orca.pipeline.run_pipeline_cfg(cfg, mesh, "model.stl")
+    let t1 = std.perf.now_ns()
+    let ms = (t1 - t0).to_f64() / 1000000.0
+    std.sys.write_text("${out_dir}${name}.gcode", res.gcode)?
+    let mut_s = "name\t${name}\n".clone()
+    mut_s.push("result\t${name}\t${res.total_e}\t${res.filament_volume_mm3}\t${res.filament_length_mm}\t${res.time_estimate_s}\t${res.support_volume_mm3}\t${res.layer_count}\t${res.gcode_layer_count}\t${res.support_layer_count}\t${res.warnings.len()}\t${ms}\n")
+    mut_s.push("total_e\t${res.total_e}\n")
+    mut_s.push("filament_volume_mm3\t${res.filament_volume_mm3}\n")
+    mut_s.push("filament_length_mm\t${res.filament_length_mm}\n")
+    mut_s.push("time_estimate_s\t${res.time_estimate_s}\n")
+    mut_s.push("support_volume_mm3\t${res.support_volume_mm3}\n")
+    mut_s.push("layer_count\t${res.layer_count}\n")
+    mut_s.push("gcode_layer_count\t${res.gcode_layer_count}\n")
+    mut_s.push("support_layer_count\t${res.support_layer_count}\n")
+    mut_s.push("warnings\t${res.warnings.len()}\n")
+    mut_s.push("ms\t${ms}\n")
+    mut_s.push("extrude_moves\t${res.extrude_moves}\n")
+    mut_s.push("travel_moves\t${res.travel_moves}\n")
+    mut_s.push("retract_e\t${res.retract_e}\n")
+    mut_s.push("arc_moves\t${res.stats.arc_moves}\n")
+    mut_s.push("stats_layer_count\t${res.stats.layer_count}\n")
+    mut_s.push("gcode_bytes\t${res.gcode.len()}\n")
+    for i in 0..res.warnings.len() {
+        let w = res.warnings[i].clone()
+        mut_s.push("warning\t${w}\n")
+    }
+    for i in 0..res.feature_e.len() {
+        let fe = res.feature_e[i].clone()
+        mut_s.push("fe\t${fe.0}\t${fe.1}\n")
+    }
+    for i in 0..res.feature_sections.len() {
+        let fs = res.feature_sections[i].clone()
+        mut_s.push("fs\t${fs.0}\t${fs.1}\n")
+    }
+    std.sys.write_text("${out_dir}${name}.txt", mut_s)?
+}
+
+test "borc95 cube20__adaptivecubic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__adaptivecubic", "cube20.stl", "cube20__adaptivecubic.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__concentric_solid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__concentric_solid", "cube20.stl", "cube20__concentric_solid.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__concentric_sparse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__concentric_sparse", "cube20.stl", "cube20__concentric_sparse.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__crosshatch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__crosshatch", "cube20.stl", "cube20__crosshatch.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__gyroid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__gyroid", "cube20.stl", "cube20__gyroid.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__gyroid_opt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__gyroid_opt", "cube20.stl", "cube20__gyroid_opt.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__lightning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__lightning", "cube20.stl", "cube20__lightning.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__standard_test" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__standard_test", "cube20.stl", "cube20__standard_test.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__top_concentric" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__top_concentric", "cube20.stl", "cube20__top_concentric.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__tpmsd" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__tpmsd", "cube20.stl", "cube20__tpmsd.json")?
+        ()
+    }
+}
+
+test "borc95 cube20__tpmsfk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("cube20__tpmsfk", "cube20.stl", "cube20__tpmsfk.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__adaptivecubic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__adaptivecubic", "overhang_step_40x40x10.stl", "overhang_step__adaptivecubic.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__concentric_solid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__concentric_solid", "overhang_step_40x40x10.stl", "overhang_step__concentric_solid.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__concentric_sparse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__concentric_sparse", "overhang_step_40x40x10.stl", "overhang_step__concentric_sparse.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__gyroid_opt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__gyroid_opt", "overhang_step_40x40x10.stl", "overhang_step__gyroid_opt.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__lightning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__lightning", "overhang_step_40x40x10.stl", "overhang_step__lightning.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__wave" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__wave", "overhang_step_40x40x10.stl", "overhang_step__wave.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__wave_nothick" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__wave_nothick", "overhang_step_40x40x10.stl", "overhang_step__wave_nothick.json")?
+        ()
+    }
+}
+
+test "borc95 overhang_step__wavezigzag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("overhang_step__wavezigzag", "overhang_step_40x40x10.stl", "overhang_step__wavezigzag.json")?
+        ()
+    }
+}
+
+test "borc95 sphere30__adaptivecubic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("sphere30__adaptivecubic", "sphere30.stl", "sphere30__adaptivecubic.json")?
+        ()
+    }
+}
+
+test "borc95 sphere30__lightning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        borc95_run("sphere30__lightning", "sphere30.stl", "sphere30__lightning.json")?
+        ()
+    }
+}
+
+fn b95_u32le(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn b95_calib_run(name: str, wall_generator: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let cap_dir = b95_slash(b95_env_or("B95_CAPTURE", "/Users/Timothy/.capy/artifacts/captain-borcaslicer/handoffs/borc110/capture/"))
+    let out_dir = b95_slash(b95_env_or("PARITY_OUT", B95_DEFAULT_OUT))
+    std.sys.Fs.make_dir_all(out_dir)?
+    let vb = std.sys.Fs.read("${cap_dir}${name}/verts.f32")?
+    let ib = std.sys.Fs.read("${cap_dir}${name}/idx.u32")?
+    let cb = std.sys.Fs.read("${cap_dir}${name}/config.json")?
+    let verts: Vec<orca.slice.Vec3> = []
+    let nv = vb.len() / 12u64
+    for i in 0..nv {
+        let o = i * 12u64
+        let x = std.f32.from_bits(b95_u32le(vb, o)).to_f64()
+        let y = std.f32.from_bits(b95_u32le(vb, o + 4u64)).to_f64()
+        let z = std.f32.from_bits(b95_u32le(vb, o + 8u64)).to_f64()
+        verts.push(orca.slice.Vec3 { x: x, y: y, z: z })
+    }
+    let idx: Vec<u32> = []
+    let ni = ib.len() / 4u64
+    for i in 0..ni { idx.push(b95_u32le(ib, i * 4u64)) }
+    let mesh = orca.slice.TriangleMesh { vertices: verts, indices: idx }
+    let cfg = orca.pipeline.parse_config(cb)
+    let cfg2 = orca.pipeline.PipelineConfig { wall_generator: wall_generator.clone(), ..cfg }
+    let res = orca.pipeline.run_pipeline_cfg(cfg2, mesh, "model.drc")
+    std.sys.write_text("${out_dir}calib_${name}_${wall_generator}.gcode", res.gcode)?
+}
+
+test "borc95 calib freq arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        b95_calib_run("freq", "arachne")?
+        ()
+    }
+}
+
+test "borc95 calib freq classic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        b95_calib_run("freq", "classic")?
+        ()
+    }
+}
+
+test "borc95 calib vfa arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        b95_calib_run("vfa", "arachne")?
+        ()
+    }
+}
+
+test "borc95 calib maxflow arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        b95_calib_run("maxflow", "arachne")?
+        ()
+    }
+}
+
+test "borc95 calib damp arachne" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        b95_calib_run("damp", "arachne")?
+        ()
+    }
+}
+
+test "borc95 arachne ringing notch" {
+    let pts: Vec<orca.arachne.ArachnePoint> = []
+    let raw: Vec<(f64, f64)> = [(4.0, -53.424428), (3.862821, -53.54292), (-1.957637, -53.54292), (-3.694191, -52.04292), (-52.04292, -52.04292), (-52.04292, -3.988857), (-53.54292, -2.261773), (-53.54292, 3.527303), (-53.132379, 4.0), (-53.54292, 4.472697), (-53.54292, 10.261773), (-52.04292, 11.988857), (-52.04292, 59.95708), (-59.95708, 59.95708), (-59.95708, 26.403884), (-59.513533, 26.403884), (-54.95708, 29.594341), (-54.95708, 22.977575), (-59.513533, 26.168044), (-59.95708, 26.168044), (-59.95708, -13.114624), (-54.95708, -16.615661), (-54.95708, -24.160347), (-59.95708, -27.66138), (-59.95708, -59.95708), (-26.403883, -59.95708), (-26.403883, -59.513533), (-29.594344, -54.95708), (-22.977575, -54.95708), (-26.168044, -59.513533), (-26.168044, -59.95708), (13.114624, -59.95708), (16.615661, -54.95708), (24.160347, -54.95708), (27.661379, -59.95708), (59.95708, -59.95708), (59.95708, -52.04292), (11.694191, -52.04292), (9.957637, -53.54292), (4.137179, -53.54292)]
+    for q in raw { pts.push(orca.arachne.ArachnePoint { x: q.0, y: q.1 }) }
+    let outline: Vec<Vec<orca.arachne.ArachnePoint>> = [pts]
+    let ext_spacing = orca.infill.flow_spacing(0.42, 0.2)
+    let per_spacing = orca.infill.flow_spacing(0.45, 0.2)
+    let cfg = orca.arachne.ArachneConfig {
+        bead_width_0: ext_spacing
+        bead_width_x: per_spacing
+        inset_count: 1i64
+        wall_0_inset: -(0.42 * 0.5 - ext_spacing * 0.5)
+        layer_height: 0.2
+        min_bead_width: 0.34
+        min_feature_size: 0.1
+        min_length_factor: 0.5
+        wall_transition_length: 0.4
+        wall_transition_angle: 10.0
+        wall_transition_filter_deviation: 0.1
+        wall_distribution_count: 1i64
+        is_top_or_bottom_layer: false
+        keep_last_printed_line: false
+        wall_maximum_resolution: 0.5
+        wall_maximum_deviation: 0.025
+    }
+    let res = orca.arachne.generate_walls(outline, cfg)
+    assert res.walls.len() >= 1
+    assert res.walls.len() < 10000
+}
+

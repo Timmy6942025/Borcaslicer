@@ -160,7 +160,20 @@ pub fn fill_gyroid(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
         let aligned = align_point_to_grid(bb0.min, pt(grid, grid), pt(0.0, 0.0))
         let origin = pt(aligned.x - shift, aligned.y - shift)
         let bb = bbox_inflate(bb0, job.spacing * job.multiline.to_f64())
-        let waves = make_gyroid_waves(job.z, density_adjusted, job.spacing, bb, origin)
+        let waves: Vec<Polyline> = []
+        if job.gyroid_optimized {
+            let lh = if job.layer_height > 0.0 { job.layer_height } else { job.spacing }
+            let omega = compute_omega_factor(density_adjusted, job.spacing * job.multiline.to_f64(), lh)
+            let density_factor = max_f(0.001, job.density * GYROID_DENSITY_ADJUST / job.multiline.to_f64())
+            let period = (2.0 * PI).to_f32() * job.spacing.to_f32() / density_factor.to_f32()
+            let cell = 0.40
+            let bb_cell = bbox_inflate(bb, cell)
+            let aligned_cell = align_point_to_grid(bb_cell.min, pt(cell, cell), pt(0.0, 0.0))
+            let bb_opt = bbox_merge_point(bb_cell, aligned_cell)
+            waves = gyroid_optimized_rings(bb_opt, job.z, period.to_f64(), omega, 0.04)
+        } else {
+            waves = make_gyroid_waves(job.z, density_adjusted, job.spacing, bb, origin)
+        }
         let multi = multiline_fill(waves, job)
         let clipped = clip_polylines_to_expolygon(multi, rot_ex)
         let joined = join_close_ends(clipped, 1e-6, true)
@@ -326,23 +339,170 @@ pub fn fischer_koch(x: f64, y: f64, z: f64) -> f64 {
 }
 
 /// Marching squares on a scalar field sampled on a raster (rsize mm pixels,
-/// gsize raster pixels per cell). Returns rings in field coordinates (mm).
-pub fn marching_squares_rings(bb: orca.core.BBox, z: f64, period: f64, isoval: f64, rsize: f64, gsizef: f64) -> Vec<Polyline> {
+/// gsize raster pixels per cell). Exact port of libslic3r/MarchingSquares.hpp:
+/// tags at grid corners, NEXT_CCW dirs, ring scan, then edge interpolation by
+/// binary search over the raster pixels along each cell edge.
+pub struct MsField {
+    pub kind: u32
+    pub min_x: i64
+    pub min_y: i64
+    pub rows: i64
+    pub cols: i64
+    pub gsize: i64
+    pub rsize: i64
+    pub z: f64
+    pub freq: f32
+    pub fx: f32
+    pub fy: f32
+    pub fz: f32
+}
+
+pub fn fk_scalar_f32(x: f64, y: f64, z: f64, freq: f32) -> f32 {
+    let xf = (freq.to_f64() * x).to_f32()
+    let yf = (freq.to_f64() * y).to_f32()
+    let zf = (freq.to_f64() * z).to_f32()
+    std.f32.cos(2.0f32 * xf) * std.f32.sin(yf) * std.f32.cos(zf)
+        + std.f32.cos(2.0f32 * yf) * std.f32.sin(zf) * std.f32.cos(xf)
+        + std.f32.cos(2.0f32 * zf) * std.f32.sin(xf) * std.f32.cos(yf)
+}
+
+pub fn gyroid_scalar_f32(x: f64, y: f64, z: f64, fx: f32, fy: f32, fz: f32) -> f32 {
+    let xf = fx * x.to_f32()
+    let yf = fy * y.to_f32()
+    let zf = fz * z.to_f32()
+    std.f32.sin(xf) * std.f32.cos(yf) + std.f32.sin(yf) * std.f32.cos(zf) + std.f32.sin(zf) * std.f32.cos(xf)
+}
+
+pub fn ms_field_scalar(f: MsField, row: i64, col: i64) -> f32 {
+    let x_mm = (col * f.rsize + f.min_x).to_f64() / 1000000.0
+    let y_mm = (row * f.rsize + f.min_y).to_f64() / 1000000.0
+    if f.kind == 1 {
+        gyroid_scalar_f32(x_mm, y_mm, f.z, f.fx, f.fy, f.fz)
+    } else {
+        fk_scalar_f32(x_mm, y_mm, f.z, f.freq)
+    }
+}
+
+pub fn ms_next_dir(d_all: u8, prev: u8) -> u8 {
+    if d_all == 5 {
+        if prev == 8 { 1 } else { 4 }
+    } else if d_all == 10 {
+        if prev == 4 { 8 } else { 2 }
+    } else {
+        d_all
+    }
+}
+
+pub fn ms_interpolate_edge(f: MsField, idx: i64, d: u8, isoval: f32) -> (i64, i64) {
+    let grid_c = 2 + f.cols / f.gsize
+    let gr = idx / grid_c
+    let gc = idx % grid_c
+    let tl_r = (gr - 1) * f.gsize
+    let tl_c = (gc - 1) * f.gsize
+    let bl_r = gr * f.gsize
+    let bl_c = (gc - 1) * f.gsize
+    let br_r = gr * f.gsize
+    let br_c = gc * f.gsize
+    let tr_r = (gr - 1) * f.gsize
+    let tr_c = gc * f.gsize
+    let from_r = 0i64
+    let from_c = 0i64
+    let to_r = 0i64
+    let to_c = 0i64
+    let dir: u8 = 0
+    if d == 1 {
+        from_r = tl_r
+        from_c = tl_c
+        to_r = bl_r
+        to_c = bl_c
+        dir = 2
+    } else if d == 2 {
+        from_r = bl_r
+        from_c = bl_c
+        to_r = br_r
+        to_c = br_c
+        dir = 4
+    } else if d == 4 {
+        from_r = br_r
+        from_c = br_c
+        to_r = tr_r
+        to_c = tr_c
+        dir = 8
+    } else {
+        from_r = tr_r
+        from_c = tr_c
+        to_r = tl_r
+        to_c = tl_c
+        dir = 1
+    }
+    if dir == 1 {
+        to_c -= 1
+    } else if dir == 2 {
+        to_r += 1
+    } else if dir == 4 {
+        to_c += 1
+    } else {
+        to_r -= 1
+    }
+    let fr = if from_r < 0 { 0 } else if from_r > f.rows - 1 { f.rows - 1 } else { from_r }
+    let fc = if from_c < 0 { 0 } else if from_c > f.cols - 1 { f.cols - 1 } else { from_c }
+    let tr = if to_r < 0 { 0 } else if to_r > f.rows { f.rows } else { to_r }
+    let tc = if to_c < 0 { 0 } else if to_c > f.cols { f.cols } else { to_c }
+    let r = fr
+    let c = fc
+    let res_r = tr
+    let res_c = tc
+    let found = false
+    let guard: u64 = 0
+    while (r != tr || c != tc) && guard < 100000 {
+        guard += 1
+        let val = ms_field_scalar(f, r, c)
+        if val >= isoval {
+            res_r = r
+            res_c = c
+            found = true
+            break
+        }
+        if dir == 1 {
+            c -= 1
+        } else if dir == 2 {
+            r += 1
+        } else if dir == 4 {
+            c += 1
+        } else {
+            r -= 1
+        }
+    }
+    if !found {
+        res_r = tr
+        res_c = tc
+    }
+    if dir == 8 {
+        res_r += 1
+    } else if dir == 1 {
+        res_c += 1
+    }
+    (res_r, res_c)
+}
+
+pub fn marching_squares_rings_ex(f: MsField, isoval: f32) -> Vec<Polyline> {
     let rings: Vec<Polyline> = []
-    let freq = 2.0 * PI / period
-    let rows = (bb.height() / rsize).to_i64()
-    let cols = (bb.width() / rsize).to_i64()
-    if rows <= 0 || cols <= 0 { return rings }
-    let gsize = std.f64.round(gsizef / rsize).to_i64()
-    if gsize <= 0 { return rings }
-    let grid_r = 2 + rows / gsize
-    let grid_c = 2 + cols / gsize
-    // Corner value at grid corner (gr, gc).
-    // Build tags and dirs.
-    let n_cells: u64 = (grid_r * grid_c).to_u64()
-    let dirs: Vec<u8> = []
-    for _ in 0..n_cells { dirs.push(0) }
-        // Compute NEXT_CCW table at runtime (const fn not needed).
+    if f.rows <= 0 || f.cols <= 0 || f.gsize <= 0 { return rings }
+    let grid_r = 2 + f.rows / f.gsize
+    let grid_c = 2 + f.cols / f.gsize
+    let n_cells = (grid_r * grid_c).to_u64()
+    let tags: Vec<bool> = []
+    for gr in 0..grid_r {
+        for gc in 0..grid_c {
+            let rr = (gr - 1) * f.gsize
+            let cc = (gc - 1) * f.gsize
+            if rr >= 0 && rr < f.rows && cc >= 0 && cc < f.cols {
+                tags.push(ms_field_scalar(f, rr, cc) > isoval)
+            } else {
+                tags.push(false)
+            }
+        }
+    }
     let table: Vec<u8> = []
     for cbda_i in 0..16 {
         let cbda: u8 = cbda_i.to_u8()
@@ -350,41 +510,37 @@ pub fn marching_squares_rings(bb: orca.core.BBox, z: f64, period: f64, isoval: f
         let adcb: u8 = (dcba >> 1) | ((dcba << 3) & 8)
         table.push(((~dcba) & adcb) & 15)
     }
-    // Tag function: grid corner -> bool.
-    // Precompute corner values on the grid (grid_r x grid_c).
-    let vals: Vec<f64> = []
+    let dirs: Vec<u8> = []
+    for _ in 0..n_cells { dirs.push(0) }
     for gr in 0..grid_r {
         for gc in 0..grid_c {
-            let rr = (gr - 1) * gsize
-            let cc = (gc - 1) * gsize
-            if rr >= 0 && rr < rows && cc >= 0 && cc < cols {
-                let x = cc.to_f64() * rsize
-                let y = rr.to_f64() * rsize
-                vals.push(fischer_koch(freq * x, freq * y, freq * z))
-            } else {
-                vals.push(-1e30)
-            }
-        }
-    }
-    for gr in 0..(grid_r - 1) {
-        for gc in 0..(grid_c - 1) {
             let ia = (gr * grid_c + gc).to_u64()
+            let id = (gr * grid_c + gc + 1).to_u64()
             let ib = ((gr + 1) * grid_c + gc).to_u64()
             let ic = ((gr + 1) * grid_c + gc + 1).to_u64()
-            let id = (gr * grid_c + gc + 1).to_u64()
-            let cbda: u8 = (if vals[ia] > isoval { 1 } else { 0 })
-                | (if vals[id] > isoval { 2 } else { 0 })
-                | (if vals[ib] > isoval { 4 } else { 0 })
-                | (if vals[ic] > isoval { 8 } else { 0 })
-            dirs[(gr * grid_c + gc).to_u64()] = table[cbda.to_u64()]
+            let ta: u8 = 0
+            if ia < n_cells {
+                if tags[ia] { ta = 1 }
+            }
+            let td: u8 = 0
+            if id < n_cells {
+                if tags[id] { td = 2 }
+            }
+            let tb: u8 = 0
+            if ib < n_cells {
+                if tags[ib] { tb = 4 }
+            }
+            let tc: u8 = 0
+            if ic < n_cells {
+                if tags[ic] { tc = 8 }
+            }
+            dirs[ia] = table[(ta | td | tb | tc).to_u64()]
         }
     }
-    // March rings.
     let start: u64 = 0
     let guard: u64 = 0
-    while start < n_cells && guard < 100000 {
+    while guard < 1000000 {
         guard += 1
-        // find next cell with dirs != 0
         let found = false
         let idx = start
         while idx < n_cells {
@@ -396,93 +552,114 @@ pub fn marching_squares_rings(bb: orca.core.BBox, z: f64, period: f64, isoval: f
         }
         if !found { break }
         let start_idx = idx
-        let ring_pts: Vec<orca.core.Point> = []
+        let ring: Vec<(i64, u8)> = []
         let cur = start_idx
-        let prev: u8 = 15
+        let next = ms_next_dir(dirs[cur], 15)
         let g2: u64 = 0
-        while g2 < 100000 {
+        while g2 < 1000000 {
             g2 += 1
-            let d_all = dirs[cur]
-            if d_all == 0 { break }
-            let d = next_dir(d_all, prev)
-            if d == 0 { break }
-            dirs[cur] = d_all & (15 ^ d)
-            // Edge point for direction d in cell cur.
-            let gr = (cur / grid_c.to_u64()).to_i64()
-            let gc = (cur % grid_c.to_u64()).to_i64()
-            let p = ms_edge_point(gr, gc, d, gsize, rsize, rows, cols, vals, grid_c, isoval, freq, z, bb)
-            ring_pts.push(p)
-            // Step to neighbor cell.
-            if d == 1 { cur -= 1 }
-            else if d == 2 { cur += grid_c.to_u64() }
-            else if d == 4 { cur += 1 }
-            else if d == 8 { cur -= grid_c.to_u64() }
-            prev = d
+            if next == 0 { break }
+            ring.push((cur.to_i64(), next))
+            dirs[cur] = dirs[cur] & (15 ^ next)
+            if next == 1 {
+                cur -= 1
+            } else if next == 2 {
+                cur += grid_c.to_u64()
+            } else if next == 4 {
+                cur += 1
+            } else if next == 8 {
+                cur -= grid_c.to_u64()
+            }
             if cur == start_idx { break }
+            next = ms_next_dir(dirs[cur], next)
         }
-        if ring_pts.len() >= 2 {
-            let pl = Polyline.from_points(ring_pts)
+        if ring.len() > 1 {
+            let pl = Polyline.new()
+            for rv in ring {
+                let (rr, cc) = ms_interpolate_edge(f, rv.0, rv.1, isoval)
+                let x = (cc * f.rsize + f.min_x).to_f64() / 1000000.0
+                let y = (rr * f.rsize + f.min_y).to_f64() / 1000000.0
+                pl.points.push(pt(x, y))
+            }
             pl.points.push(pl.first_point())
             rings.push(pl)
         }
         start = start_idx
-        // If the start cell still has dirs, loop again from it; else advance.
-        if dirs[start_idx] == 0 { start = start_idx + 1 }
     }
     rings
 }
 
-pub fn next_dir(d_all: u8, prev: u8) -> u8 {
-    if d_all == 5 {
-        // left | right
-        if prev == 8 { 1 } else { 4 }
-    } else if d_all == 10 {
-        // up | down
-        if prev == 4 { 8 } else { 2 }
-    } else {
-        d_all
+/// Fischer-Koch scalar field rings (FillTpmsFK.cpp ScalarField).
+pub fn marching_squares_rings(bb: orca.core.BBox, z: f64, period: f64, isoval: f64, rsize: f64, gsizef: f64) -> Vec<Polyline> {
+    let rsize_i = std.f64.round(rsize * 1000000.0).to_i64()
+    let gsize = std.f64.round(gsizef / rsize).to_i64()
+    let min_x = std.f64.round(bb.min.x * 1000000.0).to_i64()
+    let min_y = std.f64.round(bb.min.y * 1000000.0).to_i64()
+    let max_x = std.f64.round(bb.max.x * 1000000.0).to_i64()
+    let max_y = std.f64.round(bb.max.y * 1000000.0).to_i64()
+    let rows = (max_y - min_y) / rsize_i
+    let cols = (max_x - min_x) / rsize_i
+    let freq = (2.0 * PI).to_f32() / period.to_f32()
+    let f = MsField {
+        kind: 0u32
+        min_x: min_x
+        min_y: min_y
+        rows: rows
+        cols: cols
+        gsize: gsize
+        rsize: rsize_i
+        z: z
+        freq: freq
+        fx: 0.0f32
+        fy: 0.0f32
+        fz: 0.0f32
     }
+    marching_squares_rings_ex(f, isoval.to_f32())
 }
 
-pub fn ms_edge_point(gr: i64, gc: i64, d: u8, gsize: i64, rsize: f64, rows: i64, cols: i64, vals: Vec<f64>, grid_c: i64, isoval: f64, freq: f64, z: f64, bb: orca.core.BBox) -> orca.core.Point {
-    // Cell corners in raster coordinates: a=(gr-1,gc-1), b=(gr,gc-1), c=(gr,gc), d=(gr-1,gc) times gsize.
-    let ar = (gr - 1) * gsize
-    let ac = (gc - 1) * gsize
-    let br = gr * gsize
-    let bc = (gc - 1) * gsize
-    let cr = gr * gsize
-    let cc = gc * gsize
-    let dr = (gr - 1) * gsize
-    let dc = gc * gsize
-    let mut_r0 = 0i64
-    let mut_c0 = 0i64
-    let mut_r1 = 0i64
-    let mut_c1 = 0i64
-    if d == 1 {
-        // left edge a-b
-        mut_r0 = ar; mut_c0 = ac; mut_r1 = br; mut_c1 = bc
-    } else if d == 2 {
-        // down edge b-c
-        mut_r0 = br; mut_c0 = bc; mut_r1 = cr; mut_c1 = cc
-    } else if d == 4 {
-        // right edge c-d
-        mut_r0 = cr; mut_c0 = cc; mut_r1 = dr; mut_c1 = dc
-    } else {
-        // up edge d-a
-        mut_r0 = dr; mut_c0 = dc; mut_r1 = ar; mut_c1 = ac
+/// Gyroid optimized branch (FillGyroid.cpp marchsq::GyroidField): marching
+/// squares on the gyroid implicit field with fz = omega * baseline.
+pub fn gyroid_optimized_rings(bb: orca.core.BBox, z: f64, period: f64, omega: f64, tolerance: f64) -> Vec<Polyline> {
+    let rsize_i = 4000i64
+    let gsize = 100i64
+    let min_x = std.f64.round(bb.min.x * 1000000.0).to_i64()
+    let min_y = std.f64.round(bb.min.y * 1000000.0).to_i64()
+    let max_x = std.f64.round(bb.max.x * 1000000.0).to_i64()
+    let max_y = std.f64.round(bb.max.y * 1000000.0).to_i64()
+    let rows = (max_y - min_y) / rsize_i
+    let cols = (max_x - min_x) / rsize_i
+    let period_f = period.to_f32()
+    let p_clamped = if period_f < 0.001f32 { 0.001f32 } else { period_f }
+    let baseline = (2.0 * PI).to_f32() / p_clamped
+    let f = MsField {
+        kind: 1u32
+        min_x: min_x
+        min_y: min_y
+        rows: rows
+        cols: cols
+        gsize: gsize
+        rsize: rsize_i
+        z: z
+        freq: 0.0f32
+        fx: baseline
+        fy: baseline
+        fz: omega.to_f32() * baseline
     }
-    let clamp_r0 = if mut_r0 < 0 { 0 } else if mut_r0 >= rows { rows - 1 } else { mut_r0 }
-    let clamp_c0 = if mut_c0 < 0 { 0 } else if mut_c0 >= cols { cols - 1 } else { mut_c0 }
-    let clamp_r1 = if mut_r1 < 0 { 0 } else if mut_r1 >= rows { rows - 1 } else { mut_r1 }
-    let clamp_c1 = if mut_c1 < 0 { 0 } else if mut_c1 >= cols { cols - 1 } else { mut_c1 }
-    let v0 = fischer_koch(freq * clamp_c0.to_f64() * rsize, freq * clamp_r0.to_f64() * rsize, freq * z)
-    let v1 = fischer_koch(freq * clamp_c1.to_f64() * rsize, freq * clamp_r1.to_f64() * rsize, freq * z)
-    let denom = v1 - v0
-    let t = if std.f64.abs(denom) < 1e-12 { 0.5 } else { (isoval - v0) / denom }
-    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
-    let rr = mut_r0.to_f64() + (mut_r1 - mut_r0).to_f64() * tc
-    let cc2 = mut_c0.to_f64() + (mut_c1 - mut_c0).to_f64() * tc
-    pt(bb.min.x + cc2 * rsize, bb.min.y + rr * rsize)
+    let rings = marching_squares_rings_ex(f, 0.0f32)
+    let out: Vec<Polyline> = []
+    for pl in move rings {
+        let mut_pl = move pl
+        mut_pl.simplify(tolerance)
+        out.push(move mut_pl)
+    }
+    out
+}
+
+pub fn compute_omega_factor(density_adjusted: f64, line_spacing: f64, layer_height: f64) -> f64 {
+    let lh_ratio = if line_spacing > 0.0 { layer_height / line_spacing } else { 0.5 }
+    let correction = 1.0 / std.f64.sqrt(1.0 + lh_ratio)
+    let raw = std.f64.sqrt(1.0 / max_f(density_adjusted, 0.1)) * correction
+    if raw < 1.0 { 1.0 } else if raw > 2.0 { 2.0 } else { raw }
 }
 
 pub fn fill_tpms_fk(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
@@ -502,7 +679,7 @@ pub fn fill_tpms_fk(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
         let simplified: Vec<Polyline> = []
         for pl in move rings {
             let mut_pl = move pl
-            mut_pl.simplify(0.05)
+            mut_pl.simplify(0.04)
             simplified.push(move mut_pl)
         }
         let multi = multiline_fill(simplified, job)

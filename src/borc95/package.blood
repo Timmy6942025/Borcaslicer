@@ -1,0 +1,15 @@
+Package {
+    name: "orca_borc95"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "orca_core" }
+        Dep { name: "orca_geom" }
+        Dep { name: "orca_config" }
+        Dep { name: "orca_slice" }
+        Dep { name: "orca_arachne" }
+        Dep { name: "orca_infill" }
+        Dep { name: "orca_support" }
+        Dep { name: "orca_gcode" }
+        Dep { name: "orca_pipeline" }
+    ]
+}

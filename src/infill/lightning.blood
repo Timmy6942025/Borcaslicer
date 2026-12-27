@@ -1,433 +1,2527 @@
-/// Lightning infill (FillLightning.cpp + Lightning/*), simplified:
-/// per-layer overhang sampling, tree attachment, propagation and polyline
-/// extraction. Uses a flat node arena instead of shared pointers.
+/// Full port of OrcaSlicer's lightning infill (FillLightning.cpp + Lightning/*,
+/// EdgeGrid, FillBase helpers, FillCornerSmoothing). Replaces the simplified
+/// src/infill/lightning.blood.
+///
+/// Coordinates are unscaled millimetres (f64) at the public API boundary. The
+/// C++ implementation uses scaled integer coordinates (1e-6 mm); the grid,
+/// distance-field and tree code below emulates the scaled integer arithmetic
+/// where it affects ordering or tie-breaking.
 namespace orca.infill
 
+const LIGHTNING_SCALE: f64 = 1000000.0
+const LIGHTNING_LOCATOR_CELL_SIZE: f64 = 4.0
+const LIGHTNING_SCALED_EPSILON: f64 = 0.0001
+const LIGHTNING_EPS_COORD: f64 = 1e-10
+const LIGHTNING_EPS_DIMLESS: f64 = 1e-4
+const LIGHTNING_GRID_SENTINEL: u64 = 18446744073709551615u64
+
+@derive(Copy, Eq)
+pub struct IPoint {
+    pub x: i64 = 0
+    pub y: i64 = 0
+}
+
+priv fn to_scaled(v: f64) -> i64 {
+    std.f64.round(v * LIGHTNING_SCALE).to_i64()
+}
+
+priv fn from_scaled(v: i64) -> f64 {
+    v.to_f64() / LIGHTNING_SCALE
+}
+
+priv fn to_ipoint(p: orca.core.Point) -> IPoint {
+    IPoint { x: to_scaled(p.x), y: to_scaled(p.y) }
+}
+
+priv fn from_ipoint(p: IPoint) -> orca.core.Point {
+    pt(from_scaled(p.x), from_scaled(p.y))
+}
+
+/// C++ `coord_t(norm)` truncation to the 1e-6 mm grid.
+priv fn coord_dist(d: f64) -> f64 {
+    std.f64.floor(d * LIGHTNING_SCALE) / LIGHTNING_SCALE
+}
+
+priv fn trunc_to_i64(v: f64) -> i64 {
+    std.f64.trunc(v).to_i64()
+}
+
+priv fn point_hash_scaled(p: IPoint) -> i64 {
+    (2759 + p.x) * 31 + p.y
+}
+
+priv fn grid_key(gx: i64, gy: i64) -> u64 {
+    let kx = (gx & 0xFFFFFFFF).to_u64()
+    let ky = (gy & 0xFFFFFFFF).to_u64()
+    (kx << 32) | ky
+}
+
+priv fn normalize_vec(p: orca.core.Point) -> orca.core.Point {
+    let l = std.f64.hypot(p.x, p.y)
+    if l < 1e-12 { pt(0.0, 0.0) } else { pt(p.x / l, p.y / l) }
+}
+
+// ---------------------------------------------------------------------------
+// Bounding box helper with the C++ `defined` flag.
+// ---------------------------------------------------------------------------
+
+pub struct LightningBBox {
+    pub min: orca.core.Point = orca.core.Point { x: 0.0, y: 0.0 }
+    pub max: orca.core.Point = orca.core.Point { x: 0.0, y: 0.0 }
+    pub defined: bool = false
+}
+
+priv fn lbbox_new() -> LightningBBox {
+    LightningBBox {}
+}
+
+priv fn lbbox_merge_point(mut b: LightningBBox, p: orca.core.Point) {
+    if !b.defined {
+        b.min = p
+        b.max = p
+        b.defined = true
+    } else {
+        if p.x < b.min.x { b.min.x = p.x }
+        if p.y < b.min.y { b.min.y = p.y }
+        if p.x > b.max.x { b.max.x = p.x }
+        if p.y > b.max.y { b.max.y = p.y }
+    }
+}
+
+priv fn lbbox_merge(a: LightningBBox, b: LightningBBox) -> LightningBBox {
+    let out = LightningBBox { min: a.min, max: a.max, defined: a.defined }
+    if b.defined {
+        if !out.defined {
+            out.min = b.min
+            out.max = b.max
+            out.defined = true
+        } else {
+            if b.min.x < out.min.x { out.min.x = b.min.x }
+            if b.min.y < out.min.y { out.min.y = b.min.y }
+            if b.max.x > out.max.x { out.max.x = b.max.x }
+            if b.max.y > out.max.y { out.max.y = b.max.y }
+        }
+    }
+    out
+}
+
+priv fn lbbox_inflate(b: LightningBBox, d: f64) -> LightningBBox {
+    LightningBBox { min: pt(b.min.x - d, b.min.y - d), max: pt(b.max.x + d, b.max.y + d), defined: b.defined }
+}
+
+priv fn lbbox_from_polygons(polys: Vec<Polygon>) -> LightningBBox {
+    let b = lbbox_new()
+    for poly in polys {
+        for p in poly.points {
+            lbbox_merge_point(mut b, p)
+        }
+    }
+    b
+}
+
+priv fn lbbox_from_edge_grid(g: EdgeGrid) -> LightningBBox {
+    LightningBBox {
+        min: from_ipoint(IPoint { x: g.min_x_s, y: g.min_y_s })
+        max: from_ipoint(IPoint { x: g.max_x_s, y: g.max_y_s })
+        defined: g.has_bbox
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EdgeGrid (EdgeGrid.cpp / EdgeGrid.hpp).
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct EdgeGridCell {
+    pub begin: u64 = 0
+    pub end: u64 = 0
+}
+
+pub struct EdgeGrid {
+    pub min_x_s: i64 = 0
+    pub min_y_s: i64 = 0
+    pub max_x_s: i64 = 0
+    pub max_y_s: i64 = 0
+    pub has_bbox: bool = false
+    pub resolution: f64 = 4.0
+    pub res_s: i64 = 4000000
+    pub rows: u64 = 0
+    pub cols: u64 = 0
+    pub contours: Vec<Polygon> = []
+    pub cell_data: Vec<(u64, u64)> = []
+    pub cells: Vec<EdgeGridCell> = []
+}
+
+priv fn edge_grid_new() -> EdgeGrid {
+    EdgeGrid {}
+}
+
+priv fn edge_grid_set_bbox(mut g: EdgeGrid, b: LightningBBox) {
+    g.min_x_s = to_scaled(b.min.x)
+    g.min_y_s = to_scaled(b.min.y)
+    g.max_x_s = to_scaled(b.max.x)
+    g.max_y_s = to_scaled(b.max.y)
+    g.has_bbox = b.defined
+}
+
+priv fn edge_grid_visit_line_cells(g: EdgeGrid, p1_in: IPoint, p2_in: IPoint, mut out: Vec<(i64, i64)>) {
+    out.clear()
+    let p1x = p1_in.x - g.min_x_s
+    let p1y = p1_in.y - g.min_y_s
+    let p2x = p2_in.x - g.min_x_s
+    let p2y = p2_in.y - g.min_y_s
+    let res = g.res_s
+    if res <= 0 { return }
+    let cols = g.cols.to_i64()
+    let rows = g.rows.to_i64()
+    let mut_ix = p1x / res
+    let mut_iy = p1y / res
+    let ixb = p2x / res
+    let iyb = p2y / res
+    let first_in_grid = mut_ix >= 0 && mut_iy >= 0 && mut_ix < cols && mut_iy < rows
+    if first_in_grid {
+        out.push((mut_iy, mut_ix))
+    }
+    if mut_ix == ixb && mut_iy == iyb {
+        return
+    }
+    let dx = if p2x >= p1x { p2x - p1x } else { p1x - p2x }
+    let dy = if p2y >= p1y { p2y - p1y } else { p1y - p2y }
+    if p1x < p2x {
+        let mut_ex = ((mut_ix + 1) * res - p1x) * dy
+        if p1y < p2y {
+            let mut_ey = ((mut_iy + 1) * res - p1y) * dx
+            loop {
+                if mut_ex < mut_ey {
+                    mut_ey -= mut_ex
+                    mut_ex = dy * res
+                    mut_ix += 1
+                } else if mut_ex == mut_ey {
+                    mut_ex = dy * res
+                    mut_ey = dx * res
+                    mut_ix += 1
+                    mut_iy += 1
+                } else {
+                    mut_ex -= mut_ey
+                    mut_ey = dx * res
+                    mut_iy += 1
+                }
+                if mut_ix < 0 || mut_iy < 0 || mut_ix >= cols || mut_iy >= rows { return }
+                out.push((mut_iy, mut_ix))
+                if mut_ix == ixb && mut_iy == iyb { break }
+            }
+        } else {
+            let mut_ey = (p1y - mut_iy * res) * dx
+            loop {
+                if mut_ex <= mut_ey {
+                    mut_ey -= mut_ex
+                    mut_ex = dy * res
+                    mut_ix += 1
+                } else {
+                    mut_ex -= mut_ey
+                    mut_ey = dx * res
+                    mut_iy -= 1
+                }
+                if mut_ix < 0 || mut_iy < 0 || mut_ix >= cols || mut_iy >= rows { return }
+                out.push((mut_iy, mut_ix))
+                if mut_ix == ixb && mut_iy == iyb { break }
+            }
+        }
+    } else {
+        let mut_ex = (p1x - mut_ix * res) * dy
+        if p1y < p2y {
+            let mut_ey = ((mut_iy + 1) * res - p1y) * dx
+            loop {
+                if mut_ex < mut_ey {
+                    mut_ey -= mut_ex
+                    mut_ex = dy * res
+                    mut_ix -= 1
+                } else {
+                    mut_ex -= mut_ey
+                    mut_ey = dx * res
+                    mut_iy += 1
+                }
+                if mut_ix < 0 || mut_iy < 0 || mut_ix >= cols || mut_iy >= rows { return }
+                out.push((mut_iy, mut_ix))
+                if mut_ix == ixb && mut_iy == iyb { break }
+            }
+        } else {
+            let mut_ey = (p1y - mut_iy * res) * dx
+            loop {
+                if mut_ex < mut_ey {
+                    mut_ey -= mut_ex
+                    mut_ex = dy * res
+                    mut_ix -= 1
+                } else if mut_ex == mut_ey {
+                    if dx > 0 {
+                        mut_ex = dy * res
+                        mut_ix -= 1
+                    }
+                    if dy > 0 {
+                        mut_ey = dx * res
+                        mut_iy -= 1
+                    }
+                } else {
+                    mut_ex -= mut_ey
+                    mut_ey = dx * res
+                    mut_iy -= 1
+                }
+                if mut_ix < 0 || mut_iy < 0 || mut_ix >= cols || mut_iy >= rows { return }
+                out.push((mut_iy, mut_ix))
+                if mut_ix == ixb && mut_iy == iyb { break }
+            }
+        }
+    }
+}
+
+priv fn edge_grid_create(mut g: EdgeGrid, polygons: Vec<Polygon>, resolution: f64) {
+    g.contours.clear()
+    for poly in polygons {
+        if poly.points.len() > 0 {
+            g.contours.push(poly.clone())
+        }
+    }
+    g.resolution = resolution
+    g.res_s = to_scaled(resolution)
+    if g.res_s <= 0 { g.res_s = 1 }
+    let mut_has = g.has_bbox
+    let ci: u64 = 0
+    while ci < g.contours.len() {
+        let n = g.contours[ci].points.len()
+        let j: u64 = 0
+        while j < n {
+            let ip = to_ipoint(g.contours[ci].points[j])
+            if !mut_has {
+                g.min_x_s = ip.x
+                g.min_y_s = ip.y
+                g.max_x_s = ip.x
+                g.max_y_s = ip.y
+                mut_has = true
+            } else {
+                if ip.x < g.min_x_s { g.min_x_s = ip.x }
+                if ip.y < g.min_y_s { g.min_y_s = ip.y }
+                if ip.x > g.max_x_s { g.max_x_s = ip.x }
+                if ip.y > g.max_y_s { g.max_y_s = ip.y }
+            }
+            j += 1
+        }
+        ci += 1
+    }
+    g.has_bbox = mut_has
+    let eps: i64 = 16
+    g.min_x_s -= eps
+    g.min_y_s -= eps
+    g.max_x_s += eps
+    g.max_y_s += eps
+    let w = g.max_x_s - g.min_x_s
+    let h = g.max_y_s - g.min_y_s
+    let cols = if w > 0 { (w + g.res_s - 1) / g.res_s } else { 1 }
+    let rows = if h > 0 { (h + g.res_s - 1) / g.res_s } else { 1 }
+    g.cols = cols.to_u64()
+    g.rows = rows.to_u64()
+    g.cells.clear()
+    let total = g.cols * g.rows
+    for _ in 0..total {
+        g.cells.push(EdgeGridCell {})
+    }
+    if total == 0 { return }
+    let buf: Vec<(i64, i64)> = []
+    ci = 0
+    while ci < g.contours.len() {
+        let n = g.contours[ci].points.len()
+        if n >= 1 {
+            let j: u64 = 0
+            while j < n {
+                let a = to_ipoint(g.contours[ci].points[j])
+                let b = to_ipoint(g.contours[ci].points[(j + 1) % n])
+                edge_grid_visit_line_cells(g, a, b, mut buf)
+                for cell in buf {
+                    let idx = cell.0.to_u64() * g.cols + cell.1.to_u64()
+                    g.cells[idx].end += 1
+                }
+                j += 1
+            }
+        }
+        ci += 1
+    }
+    let cnt = g.cells[0].end
+    for i in 1..g.cells.len() {
+        g.cells[i].begin = cnt
+        cnt += g.cells[i].end
+        g.cells[i].end = cnt
+    }
+    g.cell_data.clear()
+    for _ in 0..cnt {
+        g.cell_data.push((0u64, 0u64))
+    }
+    for i in 0..g.cells.len() {
+        g.cells[i].end = g.cells[i].begin
+    }
+    ci = 0
+    while ci < g.contours.len() {
+        let n = g.contours[ci].points.len()
+        if n >= 1 {
+            let j: u64 = 0
+            while j < n {
+                let a = to_ipoint(g.contours[ci].points[j])
+                let b = to_ipoint(g.contours[ci].points[(j + 1) % n])
+                edge_grid_visit_line_cells(g, a, b, mut buf)
+                for cell in buf {
+                    let idx = cell.0.to_u64() * g.cols + cell.1.to_u64()
+                    let pos = g.cells[idx].end
+                    g.cell_data[pos] = (ci, j)
+                    g.cells[idx].end += 1
+                }
+                j += 1
+            }
+        }
+        ci += 1
+    }
+}
+
+priv fn edge_grid_cell_data_range(g: EdgeGrid, iy: i64, ix: i64) -> (u64, u64) {
+    let idx = iy.to_u64() * g.cols + ix.to_u64()
+    let cell = g.cells[idx]
+    (cell.begin, cell.end)
+}
+
+priv fn edge_grid_segment(g: EdgeGrid, contour_idx: u64, seg_idx: u64) -> (IPoint, IPoint) {
+    let n = g.contours[contour_idx].points.len()
+    let a = to_ipoint(g.contours[contour_idx].points[seg_idx])
+    let b = to_ipoint(g.contours[contour_idx].points[(seg_idx + 1) % n])
+    (a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers (Geometry.hpp, Polygon.cpp, ClipperUtils).
+// ---------------------------------------------------------------------------
+
+priv fn cross2_i64(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    ax * by - ay * bx
+}
+
+priv fn segments_intersect_i64(ip1: IPoint, ip2: IPoint, jp1: IPoint, jp2: IPoint) -> bool {
+    let ivx = ip2.x - ip1.x
+    let ivy = ip2.y - ip1.y
+    let vij1x = jp1.x - ip1.x
+    let vij1y = jp1.y - ip1.y
+    let vij2x = jp2.x - ip1.x
+    let vij2y = jp2.y - ip1.y
+    let tij1 = cross2_i64(ivx, ivy, vij1x, vij1y)
+    let tij2 = cross2_i64(ivx, ivy, vij2x, vij2y)
+    let s1a: i64 = if tij1 > 0 { 1 } else if tij1 < 0 { -1 } else { 0 }
+    let s1b: i64 = if tij2 > 0 { 1 } else if tij2 < 0 { -1 } else { 0 }
+    let jvx = jp2.x - jp1.x
+    let jvy = jp2.y - jp1.y
+    let vji1x = ip1.x - jp1.x
+    let vji1y = ip1.y - jp1.y
+    let vji2x = ip2.x - jp1.x
+    let vji2y = ip2.y - jp1.y
+    let tji1 = cross2_i64(jvx, jvy, vji1x, vji1y)
+    let tji2 = cross2_i64(jvx, jvy, vji2x, vji2y)
+    let s2a: i64 = if tji1 > 0 { 1 } else if tji1 < 0 { -1 } else { 0 }
+    let s2b: i64 = if tji2 > 0 { 1 } else if tji2 < 0 { -1 } else { 0 }
+    let test1: i64 = s1a * s1b
+    let test2: i64 = s2a * s2b
+    if test1 <= 0 && test2 <= 0 {
+        if test1 != 0 || test2 != 0 { return true }
+        if s1a == 0 && s1b == 0 {
+            let axis_x = std.f64.abs(ivx.to_f64()) > std.f64.abs(ivy.to_f64())
+            let mut_i = if axis_x { ip1.x } else { ip1.y }
+            let mut_j = if axis_x { ip2.x } else { ip2.y }
+            let mut_k = if axis_x { jp1.x } else { jp1.y }
+            let mut_l = if axis_x { jp2.x } else { jp2.y }
+            if mut_i > mut_j {
+                let t = mut_i
+                mut_i = mut_j
+                mut_j = t
+            }
+            if mut_k > mut_l {
+                let t = mut_k
+                mut_k = mut_l
+                mut_l = t
+            }
+            return (mut_k >= mut_i && mut_k <= mut_j) || (mut_i >= mut_k && mut_i <= mut_l)
+        }
+    }
+    false
+}
+
+/// Geometry::segment_segment_intersection on scaled coordinates as f64.
+/// Note: the C++ callers pass segment endpoints where vectors are expected;
+/// this function preserves the C++ formula exactly.
+priv fn segment_segment_intersection_f64(p1: orca.core.Point, v1: orca.core.Point, p2: orca.core.Point, v2: orca.core.Point) -> Option<orca.core.Point> {
+    let denom0 = v1.x * v2.y - v2.x * v1.y
+    if std.f64.abs(denom0) < LIGHTNING_EPS_DIMLESS { return .None }
+    let s12_x = p1.x - p2.x
+    let s12_y = p1.y - p2.y
+    let mut_s_numer = v1.x * s12_y - v1.y * s12_x
+    let mut_denom = denom0
+    let mut_denom_is_positive = false
+    if mut_denom < 0.0 {
+        mut_denom_is_positive = true
+        mut_denom = -mut_denom
+        mut_s_numer = -mut_s_numer
+    }
+    if mut_s_numer < 0.0 { return .None }
+    let mut_t_numer = v2.x * s12_y - v2.y * s12_x
+    if !mut_denom_is_positive { mut_t_numer = -mut_t_numer }
+    if mut_t_numer < 0.0 || mut_s_numer > mut_denom || mut_t_numer > mut_denom { return .None }
+    let t = mut_t_numer / mut_denom
+    .Some(pt(p1.x + t * v1.x, p1.y + t * v1.y))
+}
+
+priv fn point_on_ring_boundary(p: orca.core.Point, ring: [orca.core.Point]) -> bool {
+    let n = ring.len()
+    if n < 2 { return false }
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let (d, _) = closest_on_segment(p, a, b)
+        if d <= LIGHTNING_EPS_COORD { return true }
+    }
+    false
+}
+
+priv fn lightning_inside(polygons: Vec<Polygon>, p: orca.core.Point) -> bool {
+    for poly in polygons {
+        if point_on_ring_boundary(p, poly.points) { return true }
+    }
+    point_in_rings_evenodd(p, polygons)
+}
+
+priv fn line_distance_to_squared(p: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let (d, _) = closest_on_segment(p, a, b)
+    d * d
+}
+
+priv fn lightning_offset_expolygon(ex: ExPolygon, delta: f64) -> Vec<ExPolygon> {
+    let loops: Vec<Polygon> = []
+    let cl = offset_ring(ex.contour.points, delta, 3.0)
+    for l in move cl { loops.push(move l) }
+    for h in ex.holes {
+        let rev: Vec<orca.core.Point> = []
+        let n = h.points.len()
+        for i in 0..n { rev.push(h.points[n - 1 - i]) }
+        let hl = offset_ring(rev, -delta, 3.0)
+        for l in move hl {
+            let mut_l = move l
+            mut_l.reverse()
+            loops.push(move mut_l)
+        }
+    }
+    assemble_expolygons(loops)
+}
+
+priv fn lightning_offset_expolygons(exs: Vec<ExPolygon>, delta: f64) -> Vec<ExPolygon> {
+    let out: Vec<ExPolygon> = []
+    for ex in exs {
+        let parts = lightning_offset_expolygon(ex, delta)
+        for p in move parts { out.push(move p) }
+    }
+    out
+}
+
+priv fn union_polygons_to_expolygons(polys: Vec<Polygon>) -> Vec<ExPolygon> {
+    let empty: Vec<Polygon> = []
+    let loops = boolean_rings(polys, empty, 0)
+    assemble_expolygons(loops)
+}
+
+priv fn union_expolygons_list(exs: Vec<ExPolygon>) -> Vec<ExPolygon> {
+    if exs.len() == 0 { return [] }
+    let acc: Vec<ExPolygon> = [exs[0].clone()]
+    for i in 1..exs.len() {
+        acc = union_expolygons(acc, [exs[i].clone()])
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// sample_grid_pattern / slice_region_by_vertical_lines (FillRectilinear.cpp).
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct SegmentIntersection {
+    pub contour: u64 = 0
+    pub segment: u64 = 0
+    pub pos_p: i64 = 0
+    pub pos_q: i64 = 1
+    pub is_endpoint: bool = false
+    pub kind: u32 = 0
+}
+
+const SI_OUTER_LOW: u32 = 1
+const SI_OUTER_HIGH: u32 = 2
+const SI_INNER_LOW: u32 = 3
+const SI_INNER_HIGH: u32 = 4
+
+priv fn rational_lt(ap: i64, aq: i64, bp: i64, bq: i64) -> bool {
+    if ap == 0 || bp == 0 { return ap < bp }
+    let sign1: i64 = if ap > 0 { 1 } else { -1 }
+    let sign2: i64 = if bp > 0 { 1 } else { -1 }
+    if sign1 * sign2 < 0 { return sign1 < 0 }
+    let p1: u64 = if sign1 > 0 { ap.to_u64() } else { (-ap).to_u64() }
+    let p2: u64 = if sign2 > 0 { bp.to_u64() } else { (-bp).to_u64() }
+    let l_hi = (p1 >> 32) * bq.to_u64()
+    let l_lo = (p1 & 0xFFFFFFFFu64) * bq.to_u64()
+    let l_hi2 = l_hi + (l_lo >> 32)
+    let r_hi = (p2 >> 32) * aq.to_u64()
+    let r_lo = (p2 & 0xFFFFFFFFu64) * aq.to_u64()
+    let r_hi2 = r_hi + (r_lo >> 32)
+    if l_hi2 == r_hi2 {
+        let ll = l_lo & 0xFFFFFFFFu64
+        let rl = r_lo & 0xFFFFFFFFu64
+        if sign1 < 0 { ll > rl } else { ll < rl }
+    } else {
+        if sign1 < 0 { l_hi2 > r_hi2 } else { l_hi2 < r_hi2 }
+    }
+}
+
+priv fn rational_round(p: i64, q: i64) -> i64 {
+    let mut_pp = p
+    if mut_pp < 0 {
+        mut_pp -= q >> 1
+    } else {
+        mut_pp += q >> 1
+    }
+    mut_pp / q
+}
+
+priv fn sample_grid_pattern(expolygon: ExPolygon, spacing: f64, global_bbox: LightningBBox) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    if spacing <= 0.0 || !global_bbox.defined { return out }
+    let spacing_s = to_scaled(spacing)
+    if spacing_s <= 0 { return out }
+    let x0_s = to_scaled(global_bbox.min.x)
+    let width_s = to_scaled(global_bbox.max.x) - x0_s
+    let n_vlines = (width_s + spacing_s - 1) / spacing_s
+    if n_vlines <= 0 { return out }
+    let rings = expolygon_rings(expolygon)
+    let ring_pts: Vec<Vec<IPoint>> = []
+    for r in rings {
+        let pts: Vec<IPoint> = []
+        for p in r.points { pts.push(to_ipoint(p)) }
+        ring_pts.push(pts)
+    }
+    let vi: i64 = 0
+    while vi < n_vlines {
+        let x_s = x0_s + vi * spacing_s
+        let ints: Vec<SegmentIntersection> = []
+        let ci: u64 = 0
+        while ci < ring_pts.len() {
+            let pts = ring_pts[ci]
+            let n = pts.len()
+            if n >= 1 {
+                let j: u64 = 0
+                while j < n {
+                    let i_prev = (j + n - 1) % n
+                    let p1 = pts[i_prev]
+                    let p2 = pts[j]
+                    let l = if p1.x < p2.x { p1.x } else { p2.x }
+                    let r = if p1.x > p2.x { p1.x } else { p2.x }
+                    if x_s >= l && x_s <= r {
+                        let skip = false
+                        let pos_p: i64 = 0
+                        let pos_q: i64 = 1
+                        let is_endpoint = false
+                        if p1.x == x_s && p2.x == x_s {
+                            skip = true
+                        } else if p1.x == x_s {
+                            let p0 = pts[(i_prev + n - 1) % n]
+                            if (p0.x - p1.x) * (p2.x - p1.x) > 0 {
+                                skip = true
+                            } else {
+                                pos_p = p1.y
+                                pos_q = 1
+                                is_endpoint = true
+                            }
+                        } else if p2.x == x_s {
+                            let p3 = pts[(j + 1) % n]
+                            if (p3.x - p2.x) * (p1.x - p2.x) > 0 {
+                                skip = true
+                            } else {
+                                pos_p = p2.y
+                                pos_q = 1
+                                is_endpoint = true
+                            }
+                        } else {
+                            if p2.x > p1.x {
+                                pos_p = x_s - p1.x
+                                pos_q = p2.x - p1.x
+                            } else {
+                                pos_p = p1.x - x_s
+                                pos_q = p1.x - p2.x
+                            }
+                            pos_p = pos_p * (p2.y - p1.y) + p1.y * pos_q
+                            is_endpoint = false
+                        }
+                        if !skip {
+                            let dir = p2.x - p1.x
+                            let low = dir > 0
+                            let kind = if ci == 0 {
+                                if low { SI_OUTER_LOW } else { SI_OUTER_HIGH }
+                            } else {
+                                if low { SI_INNER_LOW } else { SI_INNER_HIGH }
+                            }
+                            ints.push(SegmentIntersection {
+                                contour: ci
+                                segment: j
+                                pos_p: pos_p
+                                pos_q: pos_q
+                                is_endpoint: is_endpoint
+                                kind: kind
+                            })
+                        }
+                    }
+                    j += 1
+                }
+            }
+            ci += 1
+        }
+        ints.sort_by { a, b =>
+            if rational_lt(a.pos_p, a.pos_q, b.pos_p, b.pos_q) { .Less }
+            else if rational_lt(b.pos_p, b.pos_q, a.pos_p, a.pos_q) { .Greater }
+            else { .Equal }
+        }
+        let w: u64 = 0
+        let i: u64 = 0
+        while i < ints.len() {
+            let cur = ints[i]
+            let take_next = true
+            if w > 0 {
+                let is2 = ints[w - 1]
+                if cur.contour == is2.contour && cur.pos_q == 1 && is2.pos_q == 1 {
+                    if cur.pos_p == is2.pos_p {
+                        take_next = false
+                    } else if cur.kind == is2.kind {
+                        let low = cur.kind == SI_OUTER_LOW || cur.kind == SI_INNER_LOW
+                        if low {
+                            take_next = false
+                        } else {
+                            ints[w - 1] = cur
+                            take_next = false
+                        }
+                    }
+                }
+            }
+            if take_next {
+                ints[w] = cur
+                w += 1
+            }
+            i += 1
+        }
+        while ints.len() > w {
+            let _ = ints.pop() ?? SegmentIntersection {}
+        }
+        let k: u64 = 0
+        while k + 1 < ints.len() {
+            let a_s = rational_round(ints[k].pos_p, ints[k].pos_q)
+            let b_s = rational_round(ints[k + 1].pos_p, ints[k + 1].pos_q)
+            let y_s = a_s - (a_s % spacing_s) - spacing_s
+            while y_s < b_s {
+                if y_s > a_s {
+                    out.push(from_ipoint(IPoint { x: x_s, y: y_s }))
+                }
+                y_s += spacing_s
+            }
+            k += 2
+        }
+        vi += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// mt19937_64 (used by Node::convertToPolylines).
+// ---------------------------------------------------------------------------
+
+pub struct Mt19937_64 {
+    pub state: Vec<u64> = []
+    pub index: u64 = 312
+}
+
+@overflow(wrap)
+priv fn mt_seed(seed: u64) -> Mt19937_64 {
+    let state: Vec<u64> = Vec.with_capacity(312)
+    state.push(seed)
+    for i in 1u64..312u64 {
+        let prev = state[i - 1]
+        state.push(6364136223846793005u64 * (prev ^ (prev >> 62)) + i)
+    }
+    Mt19937_64 { state: state, index: 312 }
+}
+
+@overflow(wrap)
+priv fn mt_next(mut rng: Mt19937_64) -> u64 {
+    if rng.index >= 312 {
+        for i in 0u64..312u64 {
+            let y = (rng.state[i] & 0xFFFFFFFF80000000u64) | (rng.state[(i + 1) % 312] & 0x7FFFFFFFu64)
+            let mut_x = y >> 1
+            if (y & 1u64) != 0 {
+                mut_x ^= 0xB5026F5AA96619E9u64
+            }
+            rng.state[i] = rng.state[(i + 156) % 312] ^ mut_x
+        }
+        rng.index = 0
+    }
+    let mut_y = rng.state[rng.index]
+    rng.index += 1
+    mut_y ^= (mut_y >> 29) & 0x5555555555555555u64
+    mut_y ^= (mut_y << 17) & 0x71D67FFFEDA60000u64
+    mut_y ^= (mut_y << 37) & 0xFFF7EEE000000000u64
+    mut_y ^= mut_y >> 43
+    mut_y
+}
+
+// ---------------------------------------------------------------------------
+// DistanceField (DistanceField.cpp / DistanceField.hpp).
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct UnsupportedCell {
+    pub loc_s: IPoint = IPoint {}
+    pub dist_to_boundary: f64 = 0.0
+}
+
+pub struct DistanceField {
+    pub cell_size_s: i64 = 0
+    pub cell_size: f64 = 0.0
+    pub supporting_radius: f64 = 0.0
+    pub supporting_radius_s: i64 = 0
+    pub supporting_radius2_s: i64 = 0
+    pub unsupported_points: Vec<UnsupportedCell> = []
+    pub unsupported_points_erased: Vec<bool> = []
+    pub bbox_min_s: IPoint = IPoint {}
+    pub bbox_max_s: IPoint = IPoint {}
+    pub bbox_defined: bool = false
+    pub grid_size: u64 = 0
+    pub grid_min: IPoint = IPoint {}
+    pub grid_max: IPoint = IPoint {}
+    pub grid_size_x: i64 = 0
+    pub grid_size_y: i64 = 0
+    pub grid_data: Vec<u64> = []
+    pub grid_data_erased: Vec<bool> = []
+}
+
+priv fn distance_field_to_grid_point(df: DistanceField, p: IPoint) -> IPoint {
+    if df.cell_size_s <= 0 { return IPoint {} }
+    IPoint {
+        x: (p.x - df.bbox_min_s.x) / df.cell_size_s
+        y: (p.y - df.bbox_min_s.y) / df.cell_size_s
+    }
+}
+
+priv fn distance_field_from_grid_point(df: DistanceField, gp: IPoint) -> IPoint {
+    IPoint {
+        x: gp.x * df.cell_size_s + df.bbox_min_s.x
+        y: gp.y * df.cell_size_s + df.bbox_min_s.y
+    }
+}
+
+priv fn distance_field_grid_contains(df: DistanceField, gp: IPoint) -> bool {
+    gp.x >= df.grid_min.x && gp.x <= df.grid_max.x && gp.y >= df.grid_min.y && gp.y <= df.grid_max.y
+}
+
+priv fn distance_field_flat_idx(df: DistanceField, gp: IPoint) -> u64 {
+    let ox = gp.x - df.grid_min.x
+    let oy = gp.y - df.grid_min.y
+    (df.grid_size_x * oy + ox).to_u64()
+}
+
+priv fn distance_field_find_cell_idx(df: DistanceField, gp: IPoint) -> u64 {
+    if !distance_field_grid_contains(df, gp) { return LIGHTNING_GRID_SENTINEL }
+    let flat = distance_field_flat_idx(df, gp)
+    if !df.grid_data_erased[flat] {
+        return df.grid_data[flat]
+    }
+    LIGHTNING_GRID_SENTINEL
+}
+
+priv fn distance_field_mark_erased(mut df: DistanceField, gp: IPoint) {
+    if !distance_field_grid_contains(df, gp) { return }
+    let flat = distance_field_flat_idx(df, gp)
+    if !df.grid_data_erased[flat] {
+        df.grid_data_erased[flat] = true
+        if df.grid_size > 0 { df.grid_size -= 1 }
+    }
+}
+
+priv fn distance_field_grid_initialize(mut df: DistanceField) {
+    if df.unsupported_points.len() == 0 { return }
+    if df.cell_size_s <= 0 { return }
+    let min_x = df.unsupported_points[0].loc_s.x
+    let min_y = df.unsupported_points[0].loc_s.y
+    let max_x = min_x
+    let max_y = min_y
+    for cell in df.unsupported_points {
+        if cell.loc_s.x < min_x { min_x = cell.loc_s.x }
+        if cell.loc_s.y < min_y { min_y = cell.loc_s.y }
+        if cell.loc_s.x > max_x { max_x = cell.loc_s.x }
+        if cell.loc_s.y > max_y { max_y = cell.loc_s.y }
+    }
+    let gmin = distance_field_to_grid_point(df, IPoint { x: min_x, y: min_y })
+    let gmax = distance_field_to_grid_point(df, IPoint { x: max_x, y: max_y })
+    df.grid_min = gmin
+    df.grid_max = gmax
+    df.grid_size_x = gmax.x - gmin.x + 1
+    df.grid_size_y = gmax.y - gmin.y + 1
+    let total = (df.grid_size_x * df.grid_size_y).to_u64()
+    df.grid_data.clear()
+    df.grid_data_erased.clear()
+    for _ in 0..total {
+        df.grid_data.push(LIGHTNING_GRID_SENTINEL)
+        df.grid_data_erased.push(true)
+    }
+    let ci: u64 = 0
+    while ci < df.unsupported_points.len() {
+        let gp = distance_field_to_grid_point(df, df.unsupported_points[ci].loc_s)
+        let flat = distance_field_flat_idx(df, gp)
+        df.grid_data[flat] = ci
+        df.grid_data_erased[flat] = false
+        ci += 1
+    }
+    df.grid_size = df.unsupported_points.len()
+}
+
+priv fn distance_field_new(radius: f64, current_outline: Vec<Polygon>, current_outlines_bbox: LightningBBox, current_overhang: Vec<Polygon>) -> DistanceField {
+    let _ = current_outline
+    let radius_s = to_scaled(radius)
+    let cell_size_s = radius_s / 6
+    let df = DistanceField {
+        cell_size_s: cell_size_s
+        cell_size: from_scaled(cell_size_s)
+        supporting_radius: radius
+        supporting_radius_s: radius_s
+        supporting_radius2_s: radius_s * radius_s
+        bbox_min_s: IPoint { x: to_scaled(current_outlines_bbox.min.x), y: to_scaled(current_outlines_bbox.min.y) }
+        bbox_max_s: IPoint { x: to_scaled(current_outlines_bbox.max.x), y: to_scaled(current_outlines_bbox.max.y) }
+        bbox_defined: current_outlines_bbox.defined
+    }
+    let overhang_bbox = lbbox_from_polygons(current_overhang.clone())
+    let union_ex = union_polygons_to_expolygons(current_overhang)
+    let half_s = cell_size_s / 2
+    let half = from_scaled(half_s)
+    let expolys = if cell_size_s > 0 {
+        let eroded = lightning_offset_expolygons(union_ex, -half)
+        lightning_offset_expolygons(eroded, half)
+    } else {
+        union_ex
+    }
+    for expoly in expolys {
+        let sampled = sample_grid_pattern(expoly, from_scaled(cell_size_s), overhang_bbox)
+        let rings = expolygon_rings(expoly)
+        for sp in sampled {
+            let d2 = 1e300
+            for ring in rings {
+                let n = ring.points.len()
+                if n > 2 {
+                    let prev = ring.points[n - 1]
+                    for p2 in ring.points {
+                        let (d, _) = closest_on_segment(sp, prev, p2)
+                        let dd = d * d
+                        if dd < d2 { d2 = dd }
+                        prev = p2
+                    }
+                }
+            }
+            let dist_to_boundary = coord_dist(std.f64.sqrt(d2))
+            df.unsupported_points.push(UnsupportedCell { loc_s: to_ipoint(sp), dist_to_boundary: dist_to_boundary })
+        }
+    }
+    let ci: u64 = 0
+    while ci < df.unsupported_points.len() {
+        let p = df.unsupported_points[ci].loc_s
+        if !df.bbox_defined {
+            df.bbox_min_s = p
+            df.bbox_max_s = p
+            df.bbox_defined = true
+        } else {
+            if p.x < df.bbox_min_s.x { df.bbox_min_s.x = p.x }
+            if p.y < df.bbox_min_s.y { df.bbox_min_s.y = p.y }
+            if p.x > df.bbox_max_s.x { df.bbox_max_s.x = p.x }
+            if p.y > df.bbox_max_s.y { df.bbox_max_s.y = p.y }
+        }
+        ci += 1
+    }
+    let sort_radius = radius
+    df.unsupported_points.sort_by { a, b =>
+        let da = a.dist_to_boundary
+        let db = b.dist_to_boundary
+        if std.f64.abs(db - da) > sort_radius {
+            if da < db { .Less } else { .Greater }
+        } else {
+            let ha = point_hash_scaled(a.loc_s).to_u64() % 191u64
+            let hb = point_hash_scaled(b.loc_s).to_u64() % 191u64
+            if ha < hb { .Less } else if ha > hb { .Greater } else { .Equal }
+        }
+    }
+    df.unsupported_points_erased.clear()
+    for _ in 0..df.unsupported_points.len() {
+        df.unsupported_points_erased.push(false)
+    }
+    distance_field_grid_initialize(mut df)
+    df
+}
+
+priv fn distance_field_try_get_next_point(df: DistanceField, start_idx: u64) -> Option<(orca.core.Point, u64)> {
+    let i = start_idx
+    while i < df.unsupported_points.len() {
+        if !df.unsupported_points_erased[i] {
+            return .Some((from_ipoint(df.unsupported_points[i].loc_s), i))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn distance_field_update(mut df: DistanceField, to_node: orca.core.Point, added_leaf: orca.core.Point) {
+    if df.cell_size_s <= 0 { return }
+    let to_s = to_ipoint(to_node)
+    let leaf_s = to_ipoint(added_leaf)
+    let vx = (leaf_s.x - to_s.x).to_f64()
+    let vy = (leaf_s.y - to_s.y).to_f64()
+    let l2 = vx * vx + vy * vy
+    let r_s = df.supporting_radius_s.to_f64()
+    let extent_x = 0.0
+    let extent_y = 0.0
+    if l2 > 0.0 {
+        let len = std.f64.sqrt(l2)
+        extent_x = -vy * r_s / len
+        extent_y = vx * r_s / len
+    }
+    let iextent_x = trunc_to_i64(extent_x)
+    let iextent_y = trunc_to_i64(extent_y)
+    let gmin_x = leaf_s.x - df.supporting_radius_s
+    let gmin_y = leaf_s.y - df.supporting_radius_s
+    let gmax_x = leaf_s.x + df.supporting_radius_s
+    let gmax_y = leaf_s.y + df.supporting_radius_s
+    let corners_x: [i64; 4] = [to_s.x - iextent_x, to_s.x + iextent_x, leaf_s.x - iextent_x, leaf_s.x + iextent_x]
+    let corners_y: [i64; 4] = [to_s.y - iextent_y, to_s.y + iextent_y, leaf_s.y - iextent_y, leaf_s.y + iextent_y]
+    for k in 0..4 {
+        if corners_x[k] < gmin_x { gmin_x = corners_x[k] }
+        if corners_x[k] > gmax_x { gmax_x = corners_x[k] }
+        if corners_y[k] < gmin_y { gmin_y = corners_y[k] }
+        if corners_y[k] > gmax_y { gmax_y = corners_y[k] }
+    }
+    if gmin_x < df.bbox_min_s.x { gmin_x = df.bbox_min_s.x }
+    if gmin_y < df.bbox_min_s.y { gmin_y = df.bbox_min_s.y }
+    if gmax_x > df.bbox_max_s.x { gmax_x = df.bbox_max_s.x }
+    if gmax_y > df.bbox_max_s.y { gmax_y = df.bbox_max_s.y }
+    let grid_min = distance_field_to_grid_point(df, IPoint { x: gmin_x, y: gmin_y })
+    let grid_max = distance_field_to_grid_point(df, IPoint { x: gmax_x, y: gmax_y })
+    let gy = grid_min.y
+    while gy <= grid_max.y {
+        let gx = grid_min.x
+        while gx <= grid_max.x {
+            let grid_loc = distance_field_from_grid_point(df, IPoint { x: gx, y: gy })
+            let dx = grid_loc.x - leaf_s.x
+            let dy = grid_loc.y - leaf_s.y
+            let d2 = dx * dx + dy * dy
+            let inside = true
+            if d2 > df.supporting_radius2_s {
+                let vxx = (grid_loc.x - to_s.x).to_f64()
+                let vxy = (grid_loc.y - to_s.y).to_f64()
+                let d = vx * vxx + vy * vxy
+                if d >= 0.0 && d <= l2 {
+                    let d2r = extent_x * vxx + extent_y * vxy
+                    if d2r < -1.0 || d2r > 1.0 {
+                        inside = false
+                    }
+                }
+            }
+            if inside {
+                let cell_idx = distance_field_find_cell_idx(df, IPoint { x: gx, y: gy })
+                if cell_idx != LIGHTNING_GRID_SENTINEL {
+                    let cell = df.unsupported_points[cell_idx]
+                    let cdx = cell.loc_s.x - leaf_s.x
+                    let cdy = cell.loc_s.y - leaf_s.y
+                    if cdx * cdx + cdy * cdy <= df.supporting_radius2_s {
+                        df.unsupported_points_erased[cell_idx] = true
+                        distance_field_mark_erased(mut df, IPoint { x: gx, y: gy })
+                    }
+                }
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TreeNode / Layer / Generator data structures.
+// ---------------------------------------------------------------------------
+
 pub struct LightningNode {
-    pub p: orca.core.Point
+    pub p: orca.core.Point = orca.core.Point { x: 0.0, y: 0.0 }
     pub parent: i64 = -1
     pub children: Vec<u64> = []
     pub is_root: bool = true
+    pub has_last_grounding: bool = false
     pub last_grounding: orca.core.Point = orca.core.Point { x: 0.0, y: 0.0 }
-    pub has_grounding: bool = false
 }
 
 pub struct LightningLayer {
     pub roots: Vec<u64> = []
 }
 
+pub struct LightningParams {
+    pub infill_extrusion_width: f64 = 0.45
+    pub fallback_width: f64 = 0.45
+    pub layer_height: f64 = 0.2
+    pub density: f64 = 0.15
+    pub multiline: u32 = 1
+    pub overhang_angle_deg: f64 = 45.0
+    pub prune_angle_deg: f64 = 45.0
+    pub straightening_angle_deg: f64 = 45.0
+}
+
 pub struct LightningGenerator {
     pub nodes: Vec<LightningNode> = []
     pub layers: Vec<LightningLayer> = []
     pub overhangs: Vec<Vec<Polygon>> = []
+    pub outlines: Vec<Vec<Polygon>> = []
+    pub bboxes: Vec<LightningBBox> = []
+    pub infill_extrusion_width: f64 = 0.45
     pub supporting_radius: f64 = 3.0
     pub wall_supporting_radius: f64 = 0.2
     pub prune_length: f64 = 0.2
     pub straightening_max_distance: f64 = 0.2
     pub layer_height: f64 = 0.2
+    pub density: f64 = 0.15
+    pub multiline: u32 = 1
+    pub locator_cell_size: f64 = 4.0
 }
 
-pub fn lightning_new_node(mut g: LightningGenerator, p: orca.core.Point, is_root: bool, has_grounding: bool, grounding: orca.core.Point) -> u64 {
+pub struct GroundingLocation {
+    pub tree_node: i64 = -1
+    pub has_boundary: bool = false
+    pub boundary_location: orca.core.Point = orca.core.Point { x: 0.0, y: 0.0 }
+}
+
+pub struct AttachResult {
+    pub new_child: u64 = 0
+    pub new_root: i64 = -1
+}
+
+// ---------------------------------------------------------------------------
+// TreeNode (TreeNode.cpp / TreeNode.hpp).
+// ---------------------------------------------------------------------------
+
+priv fn node_create(mut g: LightningGenerator, p: orca.core.Point, has_grounding: bool, grounding: orca.core.Point) -> u64 {
     let id = g.nodes.len()
-    g.nodes.push(LightningNode { p: p, parent: -1, children: [], is_root: is_root, last_grounding: grounding, has_grounding: has_grounding })
+    g.nodes.push(LightningNode {
+        p: p
+        parent: -1
+        children: []
+        is_root: true
+        has_last_grounding: has_grounding
+        last_grounding: grounding
+    })
     id
 }
 
-pub fn lightning_add_child(mut g: LightningGenerator, parent: u64, p: orca.core.Point) -> u64 {
+priv fn node_add_child_point(mut g: LightningGenerator, parent: u64, p: orca.core.Point) -> u64 {
     let id = g.nodes.len()
-    g.nodes.push(LightningNode { p: p, parent: parent.to_i64(), children: [], is_root: false, last_grounding: orca.core.Point { x: 0.0, y: 0.0 }, has_grounding: false })
+    g.nodes.push(LightningNode {
+        p: p
+        parent: parent.to_i64()
+        children: []
+        is_root: false
+        has_last_grounding: false
+        last_grounding: orca.core.Point { x: 0.0, y: 0.0 }
+    })
     g.nodes[parent].children.push(id)
     id
 }
 
-/// Closest point on a set of rings to p, and its distance.
-pub fn closest_on_rings(p: orca.core.Point, rings: Vec<Polygon>) -> (f64, orca.core.Point) {
-    let best_d = 1e30
-    let best_q = p
-    for r in rings {
-        let m = r.points.len()
-        if m < 2 { continue }
-        for i in 0..m {
-            let a = r.points[i]
-            let b = r.points[(i + 1) % m]
-            let (d, q) = closest_on_segment(p, a, b)
-            if d < best_d {
-                best_d = d
-                best_q = q
-            }
-        }
-    }
-    (best_d, best_q)
+priv fn node_add_child_node(mut g: LightningGenerator, parent: u64, child: u64) -> u64 {
+    g.nodes[parent].children.push(child)
+    g.nodes[child].parent = parent.to_i64()
+    g.nodes[child].is_root = false
+    child
 }
 
-/// Does the segment ab cross any ring edge?
-pub fn segment_crosses_rings(a: orca.core.Point, b: orca.core.Point, rings: Vec<Polygon>) -> bool {
-    for r in rings {
-        let m = r.points.len()
-        if m < 2 { continue }
-        for i in 0..m {
-            let c = r.points[i]
-            let d = r.points[(i + 1) % m]
-            if segments_cross(a, b, c, d) { return true }
-        }
-    }
-    false
+priv fn node_get_weighted_distance(g: LightningGenerator, node: u64, unsupported_location: orca.core.Point, supporting_radius: f64) -> f64 {
+    let valence = g.nodes[node].children.len() + (if g.nodes[node].is_root { 0u64 } else { 1u64 })
+    let valence_boost = if valence > 0 && valence < 4 { 4.0 * supporting_radius } else { 0.0 }
+    let dist_here = coord_dist(dist(g.nodes[node].p, unsupported_location))
+    dist_here - valence_boost
 }
 
-pub fn lightning_weighted_distance(g: LightningGenerator, node: u64, p: orca.core.Point, supporting_radius: f64) -> f64 {
-    let n = g.nodes[node]
-    let valence = n.children.len() + (if n.is_root { 0 } else { 1 })
-    let boost = if valence > 0 && valence < 4 { 4.0 * supporting_radius } else { 0.0 }
-    dist(n.p, p) - boost
-}
-
-pub fn lightning_has_offspring(g: LightningGenerator, root: u64, candidate: u64) -> bool {
+priv fn node_has_offspring(g: LightningGenerator, root: u64, candidate: u64) -> bool {
     if root == candidate { return true }
-    for c in g.nodes[root].children {
-        if lightning_has_offspring(g, c, candidate) { return true }
+    let kids = g.nodes[root].children.clone()
+    for c in kids {
+        if node_has_offspring(g, c, candidate) { return true }
     }
     false
 }
 
-/// Generate lightning trees for all layers (top to bottom).
-pub fn lightning_generate(contours: Vec<Vec<Polygon>>, overhangs_in: Vec<Vec<Polygon>>, spacing: f64, density: f64, layer_height: f64) -> LightningGenerator {
-    let mut_g = LightningGenerator {
-        nodes: []
-        layers: []
-        overhangs: []
-        supporting_radius: spacing / max_f(density, 0.15)
-        wall_supporting_radius: layer_height
-        prune_length: layer_height
-        straightening_max_distance: layer_height
-        layer_height: layer_height
-    }
-    let nl = contours.len()
-    if nl == 0 { return mut_g }
-    for _ in 0..nl {
-        mut_g.layers.push(LightningLayer { roots: [] })
-        mut_g.overhangs.push([])
-    }
-    // Compute overhangs if not provided.
-    let have_overhangs = overhangs_in.len() == nl
-    for li in 0..nl {
-        if have_overhangs {
-            mut_g.overhangs[li] = overhangs_in[li].clone()
-        } else {
-            let here = contours[li]
-            let shrunk = offset_polygons_simple(here, -mut_g.wall_supporting_radius)
-            if li + 1 < nl {
-                let above = contours[li + 1]
-                let diff = diff_polygons_simple(shrunk, above)
-                mut_g.overhangs[li] = diff
-            } else {
-                mut_g.overhangs[li] = shrunk
-            }
-        }
-    }
-    let cell_size = mut_g.supporting_radius / 6.0
-    // Process layers top to bottom.
-    let mut_li = nl.to_i64() - 1
-    while mut_li >= 0 {
-        let li = mut_li.to_u64()
-        let outlines = contours[li].clone()
-        let overhang = mut_g.overhangs[li].clone()
-        // Sample unsupported points on a grid inside the overhang.
-        let cells_loc: Vec<orca.core.Point> = []
-        let cells_dist: Vec<f64> = []
-        let cells_erased: Vec<bool> = []
-        if overhang.len() > 0 && cell_size > 0.0 {
-            let mut_bb = overhang[0].bbox()
-            for p in overhang { mut_bb = bbox_merge(mut_bb, p.bbox()) }
-            let x0 = std.f64.floor(mut_bb.min.x / cell_size) * cell_size
-            let y0 = std.f64.floor(mut_bb.min.y / cell_size) * cell_size
-            let x = x0
-            let gx: u64 = 0
-            while x <= mut_bb.max.x + 1e-9 && gx < 2000 {
-                gx += 1
-                let y = y0
-                let gy: u64 = 0
-                while y <= mut_bb.max.y + 1e-9 && gy < 2000 {
-                    gy += 1
-                    let p = pt(x, y)
-                    if point_in_rings_evenodd(p, overhang) {
-                        let d = dist_to_polygons_boundary(p, overhang)
-                        cells_loc.push(p)
-                        cells_dist.push(d)
-                        cells_erased.push(false)
-                    }
-                    y += cell_size
-                }
-                x += cell_size
-            }
-        }
-        // Sort cells by distance to boundary (stable, with a hash tie-break).
-        let order: Vec<u64> = []
-        for i in 0..cells_loc.len() { order.push(i) }
-        order.sort_by { a, b => cells_dist[a].cmp(cells_dist[b]) }
-        // Existing tree nodes in this layer (for grounding).
-        let mut_layer_nodes: Vec<u64> = []
-        let roots0 = mut_g.layers[li].roots.clone()
-        for r in roots0 {
-            collect_tree_nodes(mut_g, r, mut mut_layer_nodes)
-        }
-        for oi in order {
-            if cells_erased[oi] { continue }
-            let unsupported = cells_loc[oi]
-            let (within_dist, boundary_pt) = closest_on_rings(unsupported, outlines)
-            let mut_current_dist = within_dist
-            let mut_sub_tree: i64 = -1
-            if mut_current_dist >= mut_g.wall_supporting_radius {
-                let search_radius = min_f(mut_current_dist, within_dist)
-                for ni in mut_layer_nodes {
-                    let np = mut_g.nodes[ni].p
-                    if dist(np, unsupported) > search_radius { continue }
-                    if segment_crosses_rings(unsupported, np, outlines) { continue }
-                    let cd = lightning_weighted_distance(mut_g, ni, unsupported, mut_g.supporting_radius)
-                    if cd < mut_current_dist {
-                        mut_current_dist = cd
-                        mut_sub_tree = ni.to_i64()
-                    }
-                }
-            }
-            let grounding_pt = if mut_sub_tree >= 0 { mut_g.nodes[mut_sub_tree.to_u64()].p } else { boundary_pt }
-            if mut_sub_tree >= 0 {
-                let child = lightning_add_child(mut mut_g, mut_sub_tree.to_u64(), unsupported)
-                mut_layer_nodes.push(child)
-            } else {
-                let root = lightning_new_node(mut mut_g, boundary_pt, true, true, boundary_pt)
-                let child = lightning_add_child(mut mut_g, root, unsupported)
-                mut_g.layers[li].roots.push(root)
-                mut_layer_nodes.push(root)
-                mut_layer_nodes.push(child)
-            }
-            // Update the distance field: erase cells supported by the new branch.
-            for ci in 0..cells_loc.len() {
-                if cells_erased[ci] { continue }
-                let cp = cells_loc[ci]
-                if dist(cp, unsupported) <= mut_g.supporting_radius {
-                    cells_erased[ci] = true
-                } else {
-                    let (d, _) = closest_on_segment(cp, grounding_pt, unsupported)
-                    if d <= mut_g.supporting_radius * 0.5 {
-                        cells_erased[ci] = true
-                    }
-                }
-            }
-        }
-        // Propagate trees to the layer below.
-        if li > 0 {
-            let below = contours[li - 1].clone()
-            let below_rings: Vec<Polygon> = []
-            for p in move below { below_rings.push(move p) }
-            let cur_roots = mut_g.layers[li].roots.clone()
-            for r in cur_roots {
-                let copy_root = lightning_deep_copy(mut mut_g, r, -1)
-                lightning_prune(mut mut_g, copy_root, mut_g.prune_length)
-                lightning_straighten(mut mut_g, copy_root, mut_g.straightening_max_distance)
-                let mut_rerooted: Vec<u64> = []
-                let keep = lightning_realign(mut mut_g, copy_root, below_rings, mut mut_rerooted)
-                if keep {
-                    mut_g.layers[li - 1].roots.push(copy_root)
-                }
-                for rr in mut_rerooted {
-                    mut_g.layers[li - 1].roots.push(rr)
-                }
-            }
-        }
-        mut_li -= 1
-    }
-    mut_g
-}
-
-pub fn collect_tree_nodes(g: LightningGenerator, root: u64, mut out: Vec<u64>) {
-    out.push(root)
-    for c in g.nodes[root].children {
-        collect_tree_nodes(g, c, mut out)
-    }
-}
-
-pub fn lightning_deep_copy(mut g: LightningGenerator, src: u64, parent: i64) -> u64 {
-    let s = g.nodes[src].clone()
+priv fn node_deep_copy(mut g: LightningGenerator, src: u64, parent: i64) -> u64 {
+    let p = g.nodes[src].p
+    let is_root = g.nodes[src].is_root
+    let has_lg = g.nodes[src].has_last_grounding
+    let lg = g.nodes[src].last_grounding
+    let kids = g.nodes[src].children.clone()
     let id = g.nodes.len()
+    let new_has = false
+    let new_lg = orca.core.Point { x: 0.0, y: 0.0 }
+    if is_root {
+        new_has = true
+        if has_lg { new_lg = lg } else { new_lg = p }
+    }
     g.nodes.push(LightningNode {
-        p: s.p
+        p: p
         parent: parent
         children: []
-        is_root: s.is_root
-        last_grounding: s.last_grounding
-        has_grounding: s.has_grounding
+        is_root: is_root
+        has_last_grounding: new_has
+        last_grounding: new_lg
     })
-    for c in s.children {
-        let cc = lightning_deep_copy(mut g, c, id.to_i64())
+    for c in kids {
+        let cc = node_deep_copy(mut g, c, id.to_i64())
         g.nodes[id].children.push(cc)
     }
     id
 }
 
-pub fn lightning_prune(mut g: LightningGenerator, node: u64, pruning_distance: f64) -> f64 {
-    if pruning_distance <= 0.0 { return 0.0 }
-    let mut_max = 0.0
-    let kids = g.nodes[node].children.clone()
-    let mut_keep: Vec<u64> = []
-    for c in kids {
-        let dist_pruned = lightning_prune(mut g, c, pruning_distance)
-        if dist_pruned >= pruning_distance {
-            if dist_pruned > mut_max { mut_max = dist_pruned }
-            mut_keep.push(c)
-        } else {
-            let a = g.nodes[node].p
-            let b = g.nodes[c].p
-            let ab_len = dist(a, b)
-            if dist_pruned + ab_len <= pruning_distance {
-                if dist_pruned + ab_len > mut_max { mut_max = dist_pruned + ab_len }
-            } else {
-                let t = (pruning_distance - dist_pruned) / ab_len
-                g.nodes[c].p = pt(b.x + (a.x - b.x) * t, b.y + (a.y - b.y) * t)
-                if pruning_distance > mut_max { mut_max = pruning_distance }
-                mut_keep.push(c)
-            }
+priv fn node_reroot(mut g: LightningGenerator, node: u64, new_parent: i64) {
+    if !g.nodes[node].is_root {
+        let old_parent = g.nodes[node].parent
+        if old_parent >= 0 {
+            node_reroot(mut g, old_parent.to_u64(), node.to_i64())
+            g.nodes[node].children.push(old_parent.to_u64())
         }
     }
-    g.nodes[node].children = mut_keep
-    mut_max
-}
-
-pub fn lightning_straighten(mut g: LightningGenerator, node: u64, magnitude: f64) {
-    let kids = g.nodes[node].children.clone()
-    if kids.len() == 1 && g.nodes[node].parent >= 0 {
-        let parent = g.nodes[node].parent.to_u64()
-        let child = kids[0]
-        let a = g.nodes[parent].p
-        let b = g.nodes[child].p
-        let mid = pt((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
-        let cur = g.nodes[node].p
-        let d = dist(cur, mid)
-        if d > 1e-9 {
-            let step = min_f(d, magnitude)
-            g.nodes[node].p = pt(cur.x + (mid.x - cur.x) / d * step, cur.y + (mid.y - cur.y) / d * step)
+    if new_parent >= 0 {
+        let np = new_parent.to_u64()
+        let kids = g.nodes[node].children.clone()
+        let kept: Vec<u64> = []
+        for c in kids {
+            if c != np { kept.push(c) }
         }
-    }
-    for c in kids {
-        lightning_straighten(mut g, c, magnitude)
+        g.nodes[node].children = kept
+        g.nodes[node].is_root = false
+        g.nodes[node].parent = new_parent
+    } else {
+        g.nodes[node].is_root = true
+        g.nodes[node].parent = -1
     }
 }
 
-pub fn lightning_realign(mut g: LightningGenerator, node: u64, outlines: Vec<Polygon>, mut rerooted: Vec<u64>) -> bool {
+priv fn node_closest_node(g: LightningGenerator, node: u64, loc: orca.core.Point) -> u64 {
+    let result = node
+    let closest_dist = coord_dist(dist(g.nodes[node].p, loc))
+    let kids = g.nodes[node].children.clone()
+    for child in kids {
+        let candidate = node_closest_node(g, child, loc)
+        let child_dist = coord_dist(dist(g.nodes[candidate].p, loc))
+        if child_dist < closest_dist {
+            closest_dist = child_dist
+            result = candidate
+        }
+    }
+    result
+}
+
+priv fn node_realign(mut g: LightningGenerator, node: u64, outlines: Vec<Polygon>, outline_locator: EdgeGrid, mut rerooted_parts: Vec<u64>) -> bool {
     if outlines.len() == 0 { return false }
     let p = g.nodes[node].p
-    if point_in_rings_evenodd(p, outlines) {
+    if lightning_inside(outlines, p) {
         let kids = g.nodes[node].children.clone()
-        let mut_keep: Vec<u64> = []
-        let mut_reground = false
-        for c in kids {
-            let connect = lightning_realign(mut g, c, outlines, mut rerooted)
-            let cp = g.nodes[c].p
-            if connect && segment_crosses_rings(cp, p, outlines) {
-                g.nodes[c].parent = -1
-                g.nodes[c].is_root = true
-                g.nodes[c].has_grounding = false
-                rerooted.push(c)
-                mut_reground = true
-            } else if connect {
-                mut_keep.push(c)
+        let kept: Vec<u64> = []
+        let reground_me = false
+        for child in kids {
+            let connect_branch = node_realign(mut g, child, outlines, outline_locator, mut rerooted_parts)
+            if connect_branch {
+                let cp = g.nodes[child].p
+                let within = outline_locator.resolution * 2.0
+                if line_segment_polygons_intersection(cp, p, outline_locator, within) is .Some(_) {
+                    g.nodes[child].has_last_grounding = false
+                    g.nodes[child].parent = -1
+                    g.nodes[child].is_root = true
+                    rerooted_parts.push(child)
+                    reground_me = true
+                    connect_branch = false
+                }
+            }
+            if connect_branch {
+                kept.push(child)
             }
         }
-        g.nodes[node].children = mut_keep
-        if mut_reground { g.nodes[node].has_grounding = false }
+        g.nodes[node].children = kept
+        if reground_me {
+            g.nodes[node].has_last_grounding = false
+        }
         return true
     }
     let kids = g.nodes[node].children.clone()
-    for c in kids {
-        if lightning_realign(mut g, c, outlines, mut rerooted) {
-            g.nodes[c].last_grounding = p
-            g.nodes[c].has_grounding = true
-            g.nodes[c].parent = -1
-            g.nodes[c].is_root = true
-            rerooted.push(c)
+    for child in kids {
+        if node_realign(mut g, child, outlines, outline_locator, mut rerooted_parts) {
+            g.nodes[child].last_grounding = p
+            g.nodes[child].has_last_grounding = true
+            g.nodes[child].parent = -1
+            g.nodes[child].is_root = true
+            rerooted_parts.push(child)
         }
     }
-    g.nodes[node].children = []
+    g.nodes[node].children.clear()
     false
 }
 
-pub fn offset_polygons_simple(polys: Vec<Polygon>, delta: f64) -> Vec<Polygon> {
-    let out: Vec<Polygon> = []
-    for p in polys {
-        let res = offset_ring(p.points, delta, 4.0)
-        for r in move res { out.push(move r) }
+priv fn node_straighten_rec(mut g: LightningGenerator, node: u64, magnitude: f64, junction_above: orca.core.Point, accumulated_dist: f64, max_remove_colinear_dist2: f64) -> (f64, orca.core.Point) {
+    let junction_magnitude = from_scaled((to_scaled(magnitude) * 3) / 4)
+    let kids_len = g.nodes[node].children.len()
+    if kids_len == 1 {
+        let child_p = g.nodes[node].children[0]
+        let p_here = g.nodes[node].p
+        let child_dist = coord_dist(dist(p_here, g.nodes[child_p].p))
+        let below = node_straighten_rec(mut g, child_p, magnitude, junction_above, accumulated_dist + child_dist, max_remove_colinear_dist2)
+        let total_dist_to_junction_below = below.0
+        let junction_loc = below.1
+        let a = junction_above
+        let b = junction_loc
+        if a.x != b.x || a.y != b.y {
+            let a_s = to_ipoint(a)
+            let b_s = to_ipoint(b)
+            let abx = b_s.x - a_s.x
+            let aby = b_s.y - a_s.y
+            let acc_s = to_scaled(accumulated_dist)
+            let tot_s = to_scaled(total_dist_to_junction_below)
+            let denom = if tot_s > 1 { tot_s } else { 1 }
+            let dest_s = IPoint { x: a_s.x + (abx * acc_s) / denom, y: a_s.y + (aby * acc_s) / denom }
+            let p_s = to_ipoint(g.nodes[node].p)
+            let dx_s = dest_s.x - p_s.x
+            let dy_s = dest_s.y - p_s.y
+            let mag_s = to_scaled(magnitude)
+            if dx_s * dx_s + dy_s * dy_s <= mag_s * mag_s {
+                g.nodes[node].p = from_ipoint(dest_s)
+            } else {
+                let len = std.f64.hypot(dx_s.to_f64(), dy_s.to_f64())
+                if len > 0.0 {
+                    let step_x = trunc_to_i64(dx_s.to_f64() / len * mag_s.to_f64())
+                    let step_y = trunc_to_i64(dy_s.to_f64() / len * mag_s.to_f64())
+                    g.nodes[node].p = from_ipoint(IPoint { x: p_s.x + step_x, y: p_s.y + step_y })
+                }
+            }
+        }
+        let close_enough = 0.00001
+        let child_p2 = g.nodes[node].children[0]
+        let parent_i = g.nodes[node].parent
+        if parent_i >= 0 {
+            let parent_node = parent_i.to_u64()
+            let cp = g.nodes[child_p2].p
+            let pp = g.nodes[parent_node].p
+            let mp = g.nodes[node].p
+            if dist2(cp, pp) < max_remove_colinear_dist2 && line_distance_to_squared(mp, pp, cp) < close_enough * close_enough {
+                g.nodes[child_p2].parent = parent_i
+                let sibs = g.nodes[parent_node].children.clone()
+                let replaced = false
+                let new_sibs: Vec<u64> = []
+                for s in sibs {
+                    if !replaced && s == node {
+                        new_sibs.push(child_p2)
+                        replaced = true
+                    } else {
+                        new_sibs.push(s)
+                    }
+                }
+                g.nodes[parent_node].children = new_sibs
+            }
+        }
+        return (total_dist_to_junction_below, junction_loc)
+    } else {
+        let weight = 1000.0
+        let p_here = g.nodes[node].p
+        let dir_x: i64 = 0
+        let dir_y: i64 = 0
+        let jp_s = to_ipoint(junction_above)
+        let p_s = to_ipoint(p_here)
+        let jdx = jp_s.x - p_s.x
+        let jdy = jp_s.y - p_s.y
+        let jlen = std.f64.hypot(jdx.to_f64(), jdy.to_f64())
+        if jlen > 0.0 {
+            dir_x = trunc_to_i64(jdx.to_f64() / jlen * weight)
+            dir_y = trunc_to_i64(jdy.to_f64() / jlen * weight)
+        }
+        let prevent_junction_moving = false
+        let n_children = g.nodes[node].children.len()
+        let ci: u64 = 0
+        while ci < n_children {
+            let child_p = g.nodes[node].children[ci]
+            let child_dist = coord_dist(dist(p_here, g.nodes[child_p].p))
+            let below = node_straighten_rec(mut g, child_p, magnitude, p_here, child_dist, max_remove_colinear_dist2)
+            let below_loc = below.1
+            let bl_s = to_ipoint(below_loc)
+            let bdx = bl_s.x - p_s.x
+            let bdy = bl_s.y - p_s.y
+            let blen = std.f64.hypot(bdx.to_f64(), bdy.to_f64())
+            if blen > 0.0 {
+                dir_x += trunc_to_i64(bdx.to_f64() / blen * weight)
+                dir_y += trunc_to_i64(bdy.to_f64() / blen * weight)
+            }
+            if below.0 < magnitude {
+                prevent_junction_moving = true
+            }
+            ci += 1
+        }
+        if (dir_x != 0 || dir_y != 0) && g.nodes[node].children.len() > 0 && !g.nodes[node].is_root && !prevent_junction_moving {
+            let dir_len = std.f64.floor(std.f64.hypot(dir_x.to_f64(), dir_y.to_f64())).to_i64()
+            let jm_s = to_scaled(junction_magnitude)
+            if dir_len > jm_s {
+                dir_x = (dir_x * jm_s) / dir_len
+                dir_y = (dir_y * jm_s) / dir_len
+            }
+            let cur_s = to_ipoint(g.nodes[node].p)
+            g.nodes[node].p = from_ipoint(IPoint { x: cur_s.x + dir_x, y: cur_s.y + dir_y })
+        }
+        return (accumulated_dist, g.nodes[node].p)
+    }
+}
+
+priv fn node_straighten(mut g: LightningGenerator, node: u64, magnitude: f64, max_remove_colinear_dist: f64) {
+    let p = g.nodes[node].p
+    let d2 = max_remove_colinear_dist * max_remove_colinear_dist
+    let _ = node_straighten_rec(mut g, node, magnitude, p, 0.0, d2)
+}
+
+priv fn node_prune(mut g: LightningGenerator, node: u64, pruning_distance: f64) -> f64 {
+    if pruning_distance <= 0.0 { return 0.0 }
+    let max_distance_pruned = 0.0
+    let kids = g.nodes[node].children.clone()
+    let kept: Vec<u64> = []
+    for child in kids {
+        let dist_pruned_child = node_prune(mut g, child, pruning_distance)
+        if dist_pruned_child >= pruning_distance {
+            if dist_pruned_child > max_distance_pruned { max_distance_pruned = dist_pruned_child }
+            kept.push(child)
+        } else {
+            let a = g.nodes[node].p
+            let b = g.nodes[child].p
+            let ab_len = coord_dist(dist(a, b))
+            if dist_pruned_child + ab_len <= pruning_distance {
+                if dist_pruned_child + ab_len > max_distance_pruned { max_distance_pruned = dist_pruned_child + ab_len }
+            } else {
+                let a_s = to_ipoint(a)
+                let b_s = to_ipoint(b)
+                let bax = a_s.x - b_s.x
+                let bay = a_s.y - b_s.y
+                let len = std.f64.hypot(bax.to_f64(), bay.to_f64())
+                if len > 0.0 {
+                    let rem_s = to_scaled(pruning_distance) - to_scaled(dist_pruned_child)
+                    let nx = b_s.x + trunc_to_i64(bax.to_f64() / len * rem_s.to_f64())
+                    let ny = b_s.y + trunc_to_i64(bay.to_f64() / len * rem_s.to_f64())
+                    g.nodes[child].p = from_ipoint(IPoint { x: nx, y: ny })
+                }
+                if pruning_distance > max_distance_pruned { max_distance_pruned = pruning_distance }
+                kept.push(child)
+            }
+        }
+    }
+    g.nodes[node].children = kept
+    max_distance_pruned
+}
+
+priv fn node_propagate_to_next_layer(mut g: LightningGenerator, node: u64, next_outlines: Vec<Polygon>, outline_locator: EdgeGrid, prune_distance: f64, smooth_magnitude: f64, max_remove_colinear_dist: f64) -> Vec<u64> {
+    let next_trees: Vec<u64> = []
+    let tree_below = node_deep_copy(mut g, node, -1)
+    let _ = node_prune(mut g, tree_below, prune_distance)
+    node_straighten(mut g, tree_below, smooth_magnitude, max_remove_colinear_dist)
+    if node_realign(mut g, tree_below, next_outlines, outline_locator, mut next_trees) {
+        next_trees.push(tree_below)
+    }
+    next_trees
+}
+
+priv fn node_convert_to_polylines_rec(g: LightningGenerator, node: u64, long_line_idx: u64, mut output: Vec<Polyline>, mut rng: Mt19937_64) {
+    let p = g.nodes[node].p
+    let kids = g.nodes[node].children.clone()
+    if kids.len() == 0 {
+        output[long_line_idx].points.push(p)
+        return
+    }
+    let first_child_idx = mt_next(mut rng) % kids.len()
+    node_convert_to_polylines_rec(g, kids[first_child_idx], long_line_idx, mut output, mut rng)
+    output[long_line_idx].points.push(p)
+    let idx_offset: u64 = 1
+    while idx_offset < kids.len() {
+        let child_idx = (first_child_idx + idx_offset) % kids.len()
+        let child = kids[child_idx]
+        output.push(Polyline.new())
+        let child_line_idx = output.len() - 1
+        node_convert_to_polylines_rec(g, child, child_line_idx, mut output, mut rng)
+        output[child_line_idx].points.push(p)
+        idx_offset += 1
+    }
+}
+
+priv fn remove_junction_overlap(mut result_lines: Vec<Polyline>, line_overlap: f64) {
+    let reduction_s = trunc_to_i64(line_overlap / 0.000001)
+    let res_line_idx: u64 = 0
+    while res_line_idx < result_lines.len() {
+        if result_lines[res_line_idx].points.len() <= 1 {
+            let last = result_lines.len() - 1
+            result_lines[res_line_idx] = result_lines[last].clone()
+            let _ = result_lines.pop() ?? Polyline.new()
+            continue
+        }
+        let to_be_reduced = reduction_s
+        let a = to_ipoint(result_lines[res_line_idx].last_point())
+        let point_idx = result_lines[res_line_idx].points.len().to_i64() - 2
+        while point_idx >= 0 {
+            let b = to_ipoint(result_lines[res_line_idx].points[point_idx.to_u64()])
+            let abx = b.x - a.x
+            let aby = b.y - a.y
+            let ab_len = std.f64.floor(std.f64.hypot(abx.to_f64(), aby.to_f64())).to_i64()
+            if ab_len >= to_be_reduced {
+                if to_be_reduced <= 0 { break }
+                let ratio = to_be_reduced.to_f64() / ab_len.to_f64()
+                let dx = trunc_to_i64(abx.to_f64() * ratio)
+                let dy = trunc_to_i64(aby.to_f64() * ratio)
+                let last_idx = result_lines[res_line_idx].points.len() - 1
+                result_lines[res_line_idx].points[last_idx] = from_ipoint(IPoint { x: a.x + dx, y: a.y + dy })
+                break
+            } else {
+                to_be_reduced -= ab_len
+                let _ = result_lines[res_line_idx].points.pop() ?? orca.core.Point { x: 0.0, y: 0.0 }
+            }
+            a = b
+            point_idx -= 1
+        }
+        if result_lines[res_line_idx].points.len() <= 1 {
+            let last = result_lines.len() - 1
+            result_lines[res_line_idx] = result_lines[last].clone()
+            let _ = result_lines.pop() ?? Polyline.new()
+        } else {
+            res_line_idx += 1
+        }
+    }
+}
+
+priv fn node_convert_to_polylines(g: LightningGenerator, node: u64, line_overlap: f64) -> Vec<Polyline> {
+    let result: Vec<Polyline> = []
+    result.push(Polyline.new())
+    let seed = point_hash_scaled(to_ipoint(g.nodes[node].p)).to_u64()
+    let rng = mt_seed(seed)
+    node_convert_to_polylines_rec(g, node, 0u64, mut result, mut rng)
+    remove_junction_overlap(mut result, line_overlap)
+    result
+}
+
+priv fn node_visit_nodes(g: LightningGenerator, node: u64, mut out: Vec<u64>) {
+    out.push(node)
+    let kids = g.nodes[node].children.clone()
+    for c in kids {
+        node_visit_nodes(g, c, mut out)
+    }
+}
+
+priv fn lbbox_merge_node(mut b: LightningBBox, g: LightningGenerator, node: u64) {
+    lbbox_merge_point(mut b, g.nodes[node].p)
+    let kids = g.nodes[node].children.clone()
+    for c in kids {
+        lbbox_merge_node(mut b, g, c)
+    }
+}
+
+priv fn lbbox_from_roots(g: LightningGenerator, roots: Vec<u64>) -> LightningBBox {
+    let b = lbbox_new()
+    for r in roots {
+        lbbox_merge_node(mut b, g, r)
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Layer (Layer.cpp / Layer.hpp).
+// ---------------------------------------------------------------------------
+
+priv fn grid_point_from_point(p: orca.core.Point, bbox: LightningBBox) -> (i64, i64) {
+    let px = to_scaled(p.x) - to_scaled(bbox.min.x)
+    let py = to_scaled(p.y) - to_scaled(bbox.min.y)
+    let cs: i64 = 4000000
+    (px / cs, py / cs)
+}
+
+priv fn grid_key_from_point(p: orca.core.Point, bbox: LightningBBox) -> u64 {
+    let g = grid_point_from_point(p, bbox)
+    grid_key(g.0, g.1)
+}
+
+priv fn sparse_grid_insert(mut m: Map<u64, Vec<u64>>, key: u64, node: u64) {
+    let list: Vec<u64> = []
+    match m.remove(key) {
+        .Some(v) => { list = v }
+        .None => {}
+    }
+    list.push(node)
+    m.insert(key, move list)
+}
+
+priv fn grounding_p(g: LightningGenerator, gl: GroundingLocation) -> orca.core.Point {
+    if gl.tree_node >= 0 {
+        g.nodes[gl.tree_node.to_u64()].p
+    } else {
+        gl.boundary_location
+    }
+}
+
+priv fn layer_fill_locator(g: LightningGenerator, layer_id: u64, current_outlines_bbox: LightningBBox, mut tree_node_locator: Map<u64, Vec<u64>>) {
+    let roots = g.layers[layer_id].roots.clone()
+    let visited: Vec<u64> = []
+    for r in roots {
+        visited.clear()
+        node_visit_nodes(g, r, mut visited)
+        for nid in visited {
+            let key = grid_key_from_point(g.nodes[nid].p, current_outlines_bbox)
+            sparse_grid_insert(mut tree_node_locator, key, nid)
+        }
+    }
+}
+
+priv fn polygon_collides_with_line_segment(from: orca.core.Point, to: orca.core.Point, outline_locator: EdgeGrid) -> bool {
+    let p1 = to_ipoint(from)
+    let p2 = to_ipoint(to)
+    let buf: Vec<(i64, i64)> = []
+    edge_grid_visit_line_cells(outline_locator, p1, p2, mut buf)
+    for cell in buf {
+        let range = edge_grid_cell_data_range(outline_locator, cell.0, cell.1)
+        let k = range.0
+        while k < range.1 {
+            let cs = outline_locator.cell_data[k]
+            let seg = edge_grid_segment(outline_locator, cs.0, cs.1)
+            if segments_intersect_i64(seg.0, seg.1, p1, p2) {
+                return true
+            }
+            k += 1
+        }
+    }
+    false
+}
+
+priv fn line_segment_polygons_intersection(a: orca.core.Point, b: orca.core.Point, outline_locator: EdgeGrid, within_max_dist: f64) -> Option<orca.core.Point> {
+    let line_a = pt(to_scaled(a.x).to_f64(), to_scaled(a.y).to_f64())
+    let line_b = pt(to_scaled(b.x).to_f64(), to_scaled(b.y).to_f64())
+    let p1 = to_ipoint(a)
+    let p2 = to_ipoint(b)
+    let buf: Vec<(i64, i64)> = []
+    edge_grid_visit_line_cells(outline_locator, p1, p2, mut buf)
+    let d2min = 1e300
+    let intersection_pt = pt(0.0, 0.0)
+    for cell in buf {
+        let range = edge_grid_cell_data_range(outline_locator, cell.0, cell.1)
+        let k = range.0
+        while k < range.1 {
+            let cs = outline_locator.cell_data[k]
+            let seg = edge_grid_segment(outline_locator, cs.0, cs.1)
+            let seg_a = pt(seg.0.x.to_f64(), seg.0.y.to_f64())
+            let seg_b = pt(seg.1.x.to_f64(), seg.1.y.to_f64())
+            if segment_segment_intersection_f64(seg_a, seg_b, line_a, line_b) is .Some(ip) {
+                let dx = ip.x - line_b.x
+                let dy = ip.y - line_b.y
+                let d = dx * dx + dy * dy
+                if d < d2min {
+                    d2min = d
+                    intersection_pt = ip
+                }
+            }
+            k += 1
+        }
+    }
+    let within_s = to_scaled(within_max_dist).to_f64()
+    if d2min < within_s * within_s {
+        .Some(from_ipoint(IPoint { x: std.f64.round(intersection_pt.x).to_i64(), y: std.f64.round(intersection_pt.y).to_i64() }))
+    } else {
+        .None
+    }
+}
+
+priv fn layer_get_best_grounding_location(g: LightningGenerator, unsupported_location: orca.core.Point, current_outlines: Vec<Polygon>, current_outlines_bbox: LightningBBox, outline_locator: EdgeGrid, supporting_radius: f64, wall_supporting_radius: f64, tree_node_locator: Map<u64, Vec<u64>>, exclude_tree: i64) -> GroundingLocation {
+    let node_location = orca.core.Point { x: 0.0, y: 0.0 }
+    let d2 = 1e300
+    for contour in current_outlines {
+        let n = contour.points.len()
+        if n > 2 {
+            let prev = contour.points[n - 1]
+            for p2 in contour.points {
+                let (d, q) = closest_on_segment(unsupported_location, prev, p2)
+                let dd = d * d
+                if dd < d2 {
+                    d2 = dd
+                    node_location = q
+                }
+                prev = p2
+            }
+        }
+    }
+    let within_dist = coord_dist(dist(node_location, unsupported_location))
+    let current_dist = coord_dist(dist(node_location, unsupported_location))
+    let sub_tree: i64 = -1
+    if current_dist >= wall_supporting_radius {
+        let search_radius = std.f64.min(current_dist, within_dist)
+        let cell_size = LIGHTNING_LOCATOR_CELL_SIZE
+        let region_min = pt(unsupported_location.x - search_radius, unsupported_location.y - search_radius)
+        let region_max = pt(unsupported_location.x + search_radius + cell_size, unsupported_location.y + search_radius + cell_size)
+        let rmin = grid_point_from_point(region_min, current_outlines_bbox)
+        let rmax = grid_point_from_point(region_max, current_outlines_bbox)
+        let current_dist_grid_x: i64 = -9223372036854775807
+        let current_dist_grid_y: i64 = -9223372036854775807
+        let gy = rmin.1
+        while gy < rmax.1 {
+            let gx = rmin.0
+            while gx < rmax.0 {
+                let key = grid_key(gx, gy)
+                if tree_node_locator.lookup(key) is .Some(cands) {
+                    for candidate in cands {
+                        let skip = false
+                        if exclude_tree >= 0 {
+                            let ex = exclude_tree.to_u64()
+                            if candidate == ex || node_has_offspring(g, ex, candidate) {
+                                skip = true
+                            }
+                        }
+                        if !skip {
+                            let cand_p = g.nodes[candidate].p
+                            if polygon_collides_with_line_segment(unsupported_location, cand_p, outline_locator) {
+                                skip = true
+                            }
+                        }
+                        if !skip {
+                            let candidate_dist = node_get_weighted_distance(g, candidate, unsupported_location, supporting_radius)
+                            if candidate_dist < current_dist || (candidate_dist == current_dist && (gy < current_dist_grid_y || (gy == current_dist_grid_y && gx < current_dist_grid_x))) {
+                                current_dist = candidate_dist
+                                sub_tree = candidate.to_i64()
+                                current_dist_grid_x = gx
+                                current_dist_grid_y = gy
+                            }
+                        }
+                    }
+                }
+                gx += 1
+            }
+            gy += 1
+        }
+    }
+    if sub_tree < 0 {
+        GroundingLocation { tree_node: -1, has_boundary: true, boundary_location: node_location }
+    } else {
+        GroundingLocation { tree_node: sub_tree, has_boundary: false, boundary_location: orca.core.Point { x: 0.0, y: 0.0 } }
+    }
+}
+
+priv fn layer_attach(mut g: LightningGenerator, layer_id: u64, unsupported_location: orca.core.Point, ground: GroundingLocation) -> AttachResult {
+    if ground.has_boundary {
+        let root = node_create(mut g, ground.boundary_location, true, ground.boundary_location)
+        let child = node_add_child_point(mut g, root, unsupported_location)
+        g.layers[layer_id].roots.push(root)
+        AttachResult { new_child: child, new_root: root.to_i64() }
+    } else {
+        let child = node_add_child_point(mut g, ground.tree_node.to_u64(), unsupported_location)
+        AttachResult { new_child: child, new_root: -1 }
+    }
+}
+
+priv fn layer_generate_new_trees(mut g: LightningGenerator, layer_id: u64, current_overhang: Vec<Polygon>, current_outlines: Vec<Polygon>, current_outlines_bbox: LightningBBox, outlines_locator: EdgeGrid, supporting_radius: f64, wall_supporting_radius: f64) {
+    let df = distance_field_new(supporting_radius, current_outlines, current_outlines_bbox, current_overhang)
+    let tree_node_locator: Map<u64, Vec<u64>> = Map.new()
+    layer_fill_locator(g, layer_id, current_outlines_bbox, mut tree_node_locator)
+    let unsupported_cell_idx: u64 = 0
+    loop {
+        let next = distance_field_try_get_next_point(df, unsupported_cell_idx)
+        let .Some(found) = next else { break }
+        let unsupported_location = found.0
+        unsupported_cell_idx = found.1
+        let ground = layer_get_best_grounding_location(g, unsupported_location, current_outlines, current_outlines_bbox, outlines_locator, supporting_radius, wall_supporting_radius, tree_node_locator, -1)
+        let attach = layer_attach(mut g, layer_id, unsupported_location, ground)
+        let new_child = attach.new_child
+        let new_parent = attach.new_root
+        let child_p = g.nodes[new_child].p
+        sparse_grid_insert(mut tree_node_locator, grid_key_from_point(child_p, current_outlines_bbox), new_child)
+        if new_parent >= 0 {
+            let parent_p = g.nodes[new_parent.to_u64()].p
+            sparse_grid_insert(mut tree_node_locator, grid_key_from_point(parent_p, current_outlines_bbox), new_parent.to_u64())
+        }
+        let ground_p = grounding_p(g, ground)
+        distance_field_update(mut df, ground_p, unsupported_location)
+    }
+}
+
+priv fn layer_reconnect_roots(mut g: LightningGenerator, layer_id: u64, to_be_reconnected_tree_roots: Vec<u64>, current_outlines: Vec<Polygon>, current_outlines_bbox: LightningBBox, outline_locator: EdgeGrid, supporting_radius: f64, wall_supporting_radius: f64) {
+    let tree_connecting_ignore_offset = 0.0001
+    let tree_node_locator: Map<u64, Vec<u64>> = Map.new()
+    layer_fill_locator(g, layer_id, current_outlines_bbox, mut tree_node_locator)
+    let within_max_dist = outline_locator.resolution * 2.0
+    for root_ptr in to_be_reconnected_tree_roots {
+        let old_root_it: u64 = 1000000000
+        let roots_now = g.layers[layer_id].roots.clone()
+        for i in 0..roots_now.len() {
+            if roots_now[i] == root_ptr {
+                old_root_it = i
+            }
+        }
+        if old_root_it >= roots_now.len() { continue }
+        let handled = false
+        if g.nodes[root_ptr].has_last_grounding {
+            let ground_loc = g.nodes[root_ptr].last_grounding
+            let root_p = g.nodes[root_ptr].p
+            if ground_loc.x != root_p.x || ground_loc.y != root_p.y {
+                let hit = line_segment_polygons_intersection(root_p, ground_loc, outline_locator, within_max_dist)
+                if hit is .Some(new_root_pt) {
+                    let new_root = node_create(mut g, new_root_pt, true, new_root_pt)
+                    node_add_child_node(mut g, root_ptr, new_root)
+                    node_reroot(mut g, new_root, -1)
+                    sparse_grid_insert(mut tree_node_locator, grid_key_from_point(new_root_pt, current_outlines_bbox), new_root)
+                    g.layers[layer_id].roots[old_root_it] = new_root
+                    handled = true
+                }
+            }
+        }
+        if handled { continue }
+        let tree_connecting_ignore_width = wall_supporting_radius - tree_connecting_ignore_offset
+        let root_p = g.nodes[root_ptr].p
+        let ground = layer_get_best_grounding_location(g, root_p, current_outlines, current_outlines_bbox, outline_locator, supporting_radius, tree_connecting_ignore_width, tree_node_locator, root_ptr.to_i64())
+        if ground.has_boundary {
+            let ground_pt = ground.boundary_location
+            if ground_pt.x == root_p.x && ground_pt.y == root_p.y { continue }
+            let new_root = node_create(mut g, ground_pt, true, ground_pt)
+            let attach_ptr = node_closest_node(g, root_ptr, ground_pt)
+            node_reroot(mut g, attach_ptr, -1)
+            node_add_child_node(mut g, new_root, attach_ptr)
+            sparse_grid_insert(mut tree_node_locator, grid_key_from_point(ground_pt, current_outlines_bbox), new_root)
+            g.layers[layer_id].roots[old_root_it] = new_root
+        } else {
+            let ground_tree = ground.tree_node.to_u64()
+            let ground_tree_p = g.nodes[ground_tree].p
+            let attach_ptr = node_closest_node(g, root_ptr, ground_tree_p)
+            node_reroot(mut g, attach_ptr, -1)
+            node_add_child_node(mut g, ground_tree, attach_ptr)
+            let last_idx = g.layers[layer_id].roots.len() - 1
+            g.layers[layer_id].roots[old_root_it] = g.layers[layer_id].roots[last_idx]
+            let _ = g.layers[layer_id].roots.pop() ?? root_ptr
+        }
+    }
+}
+
+priv fn layer_convert_to_lines(g: LightningGenerator, layer_id: u64, limit_to_outline: Vec<Polygon>, line_overlap: f64) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    if layer_id >= g.layers.len() { return out }
+    let roots = g.layers[layer_id].roots.clone()
+    if roots.len() == 0 { return out }
+    let result_lines: Vec<Polyline> = []
+    for tree in roots {
+        let lines = node_convert_to_polylines(g, tree, line_overlap)
+        for pl in move lines { result_lines.push(move pl) }
+    }
+    clip_polylines_to_polygons(result_lines, limit_to_outline)
+}
+
+// ---------------------------------------------------------------------------
+// Generator (Generator.cpp / Generator.hpp).
+// ---------------------------------------------------------------------------
+
+priv fn lightning_params_radii(params: LightningParams) -> (f64, f64, f64, f64) {
+    let width_s = std.f64.trunc((params.infill_extrusion_width / 0.000001).to_f32().to_f64())
+    let use_width_s = if width_s < LIGHTNING_EPS_DIMLESS {
+        let fb_s = std.f64.trunc((params.fallback_width / 0.000001).to_f32().to_f64())
+        if fb_s < LIGHTNING_EPS_DIMLESS { 450000.0 } else { fb_s }
+    } else {
+        width_s
+    }
+    let density = if params.density > 0.0 { params.density } else { 0.15 }
+    let percent = density * 100.0
+    let sr_s = std.f64.trunc((use_width_s * 100.0 * params.multiline.to_f64()) / percent)
+    let supporting_radius = sr_s / LIGHTNING_SCALE
+    let layer_thickness_s = params.layer_height / 0.000001
+    let overhang_rad = params.overhang_angle_deg * PI / 180.0
+    let prune_rad = params.prune_angle_deg * PI / 180.0
+    let straight_rad = params.straightening_angle_deg * PI / 180.0
+    let wall_supporting_radius = std.f64.trunc(layer_thickness_s * std.f64.tan(overhang_rad)) / LIGHTNING_SCALE
+    let prune_length = std.f64.trunc(layer_thickness_s * std.f64.tan(prune_rad)) / LIGHTNING_SCALE
+    let straightening_max_distance = std.f64.trunc(layer_thickness_s * std.f64.tan(straight_rad)) / LIGHTNING_SCALE
+    (supporting_radius, wall_supporting_radius, prune_length, straightening_max_distance)
+}
+
+priv fn lightning_generate_initial_overhangs(outlines_ex: Vec<Vec<ExPolygon>>, wall_supporting_radius: f64) -> Vec<Vec<Polygon>> {
+    let nl = outlines_ex.len()
+    let overhangs: Vec<Vec<Polygon>> = []
+    for _ in 0..nl { overhangs.push([]) }
+    let above: Vec<ExPolygon> = []
+    let li = nl.to_i64() - 1
+    while li >= 0 {
+        let lid = li.to_u64()
+        let here = outlines_ex[lid].clone()
+        let unioned = union_expolygons_list(here.clone())
+        let shrunk = lightning_offset_expolygons(unioned, -wall_supporting_radius)
+        let overhang_ex = diff_expolygons(shrunk, above)
+        let flat: Vec<Polygon> = []
+        for e in overhang_ex {
+            for r in move expolygon_rings(e) { flat.push(move r) }
+        }
+        overhangs[lid] = flat
+        above = here
+        li -= 1
+    }
+    overhangs
+}
+
+priv fn lightning_generate_trees(mut g: LightningGenerator) {
+    let nl = g.outlines.len()
+    g.layers.clear()
+    g.bboxes.clear()
+    for _ in 0..nl {
+        g.layers.push(LightningLayer {})
+        g.bboxes.push(LightningBBox {})
+    }
+    if nl == 0 { return }
+    let top_layer_id = nl - 1
+    let outlines_locator = edge_grid_new()
+    let top_bbox = lbbox_from_polygons(g.outlines[top_layer_id].clone())
+    edge_grid_set_bbox(mut outlines_locator, lbbox_inflate(top_bbox, LIGHTNING_SCALED_EPSILON))
+    edge_grid_create(mut outlines_locator, g.outlines[top_layer_id].clone(), LIGHTNING_LOCATOR_CELL_SIZE)
+    let layer_id = top_layer_id.to_i64()
+    while layer_id >= 0 {
+        let lid = layer_id.to_u64()
+        let current_outlines = g.outlines[lid].clone()
+        let current_outlines_bbox = lbbox_from_polygons(current_outlines.clone())
+        g.bboxes[lid] = current_outlines_bbox.clone()
+        let to_be_reconnected = g.layers[lid].roots.clone()
+        let overhang_here = g.overhangs[lid].clone()
+        let sr = g.supporting_radius
+        let wsr = g.wall_supporting_radius
+        layer_generate_new_trees(mut g, lid, overhang_here, current_outlines.clone(), current_outlines_bbox, outlines_locator, sr, wsr)
+        layer_reconnect_roots(mut g, lid, to_be_reconnected, current_outlines.clone(), current_outlines_bbox, outlines_locator, sr, wsr)
+        if lid == 0 { break }
+        let below_outlines = g.outlines[lid - 1].clone()
+        let below_bbox = lbbox_inflate(lbbox_from_polygons(below_outlines.clone()), LIGHTNING_SCALED_EPSILON)
+        if outlines_locator.has_bbox {
+            below_bbox = lbbox_merge(below_bbox, lbbox_from_edge_grid(outlines_locator))
+        }
+        if g.layers[lid].roots.len() > 0 {
+            let roots_bbox = lbbox_from_roots(g, g.layers[lid].roots.clone())
+            below_bbox = lbbox_merge(below_bbox, lbbox_inflate(roots_bbox, LIGHTNING_SCALED_EPSILON))
+        }
+        edge_grid_set_bbox(mut outlines_locator, below_bbox)
+        edge_grid_create(mut outlines_locator, below_outlines.clone(), LIGHTNING_LOCATOR_CELL_SIZE)
+        let cur_roots = g.layers[lid].roots.clone()
+        let prune_len = g.prune_length
+        let straight_max = g.straightening_max_distance
+        for tree in cur_roots {
+            let new_roots = node_propagate_to_next_layer(mut g, tree, below_outlines.clone(), outlines_locator, prune_len, straight_max, LIGHTNING_LOCATOR_CELL_SIZE / 2.0)
+            for nr in new_roots {
+                g.layers[lid - 1].roots.push(nr)
+            }
+        }
+        layer_id -= 1
+    }
+}
+
+pub fn lightning_generator_from_expolygons(outlines_ex: Vec<Vec<ExPolygon>>, params: LightningParams) -> LightningGenerator {
+    let radii = lightning_params_radii(params)
+    let g = LightningGenerator {
+        infill_extrusion_width: params.infill_extrusion_width
+        supporting_radius: radii.0
+        wall_supporting_radius: radii.1
+        prune_length: radii.2
+        straightening_max_distance: radii.3
+        layer_height: params.layer_height
+        density: params.density
+        multiline: params.multiline
+        locator_cell_size: LIGHTNING_LOCATOR_CELL_SIZE
+    }
+    let nl = outlines_ex.len()
+    let outlines: Vec<Vec<Polygon>> = []
+    for li in 0..nl {
+        let flat: Vec<Polygon> = []
+        let layer_ex = outlines_ex[li].clone()
+        for e in layer_ex {
+            for r in move expolygon_rings(e) { flat.push(move r) }
+        }
+        outlines.push(flat)
+    }
+    g.outlines = outlines
+    g.overhangs = lightning_generate_initial_overhangs(outlines_ex, g.wall_supporting_radius)
+    lightning_generate_trees(mut g)
+    g
+}
+
+pub fn lightning_generator_new(move outlines: Vec<Vec<Polygon>>, params: LightningParams) -> LightningGenerator {
+    let radii = lightning_params_radii(params)
+    let g = LightningGenerator {
+        infill_extrusion_width: params.infill_extrusion_width
+        supporting_radius: radii.0
+        wall_supporting_radius: radii.1
+        prune_length: radii.2
+        straightening_max_distance: radii.3
+        layer_height: params.layer_height
+        density: params.density
+        multiline: params.multiline
+        locator_cell_size: LIGHTNING_LOCATOR_CELL_SIZE
+    }
+    g.outlines = outlines
+    let outlines_ex: Vec<Vec<ExPolygon>> = []
+    for li in 0..g.outlines.len() {
+        let exs = assemble_expolygons(g.outlines[li].clone())
+        outlines_ex.push(exs)
+    }
+    g.overhangs = lightning_generate_initial_overhangs(outlines_ex, g.wall_supporting_radius)
+    lightning_generate_trees(mut g)
+    g
+}
+
+pub fn lightning_generator_with_overhangs(move outlines: Vec<Vec<Polygon>>, move overhangs: Vec<Vec<Polygon>>, params: LightningParams) -> LightningGenerator {
+    let radii = lightning_params_radii(params)
+    let g = LightningGenerator {
+        infill_extrusion_width: params.infill_extrusion_width
+        supporting_radius: radii.0
+        wall_supporting_radius: radii.1
+        prune_length: radii.2
+        straightening_max_distance: radii.3
+        layer_height: params.layer_height
+        density: params.density
+        multiline: params.multiline
+        locator_cell_size: LIGHTNING_LOCATOR_CELL_SIZE
+    }
+    g.outlines = outlines
+    g.overhangs = overhangs
+    lightning_generate_trees(mut g)
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Corner smoothing (FillCornerSmoothing.cpp / FillCornerSmoothing.hpp).
+// ---------------------------------------------------------------------------
+
+pub struct LightningCornerSmoother {
+    pub factor: f64 = 0.0
+    pub tolerance: f64 = 0.0
+    pub corner_distance_ratio: f64 = 0.0
+    pub max_corner_distance: f64 = 0.0
+    pub corner_points: Vec<orca.core.Point> = []
+    pub window: Vec<orca.core.Point> = []
+    pub held: u64 = 0
+}
+
+priv fn corner_smoother_new(smoothing: CornerSmoothing, max_corner_distance: f64) -> LightningCornerSmoother {
+    let ratio = 0.5 * sanitize_smooth_factor(smoothing.factor)
+    let win: Vec<orca.core.Point> = []
+    win.push(pt(0.0, 0.0))
+    win.push(pt(0.0, 0.0))
+    win.push(pt(0.0, 0.0))
+    LightningCornerSmoother {
+        factor: smoothing.factor
+        tolerance: smoothing.tolerance
+        corner_distance_ratio: ratio
+        max_corner_distance: max_corner_distance
+        corner_points: []
+        window: win
+        held: 0
+    }
+}
+
+priv fn lightning_bezier_control_points(reach: f64, outgoing: orca.core.Point) -> Vec<orca.core.Point> {
+    let spacing = 0.3 * reach
+    let pts: Vec<orca.core.Point> = []
+    pts.push(pt(-reach, 0.0))
+    pts.push(pt(-(reach - spacing), 0.0))
+    pts.push(pt(-(reach - 2.0 * spacing), 0.0))
+    let k1 = reach - 2.0 * spacing
+    let k2 = reach - spacing
+    pts.push(pt(k1 * outgoing.x, k1 * outgoing.y))
+    pts.push(pt(k2 * outgoing.x, k2 * outgoing.y))
+    pts.push(pt(reach * outgoing.x, reach * outgoing.y))
+    pts
+}
+
+priv fn lightning_bezier_derivatives(control: Vec<orca.core.Point>, t: f64) -> (orca.core.Point, orca.core.Point) {
+    let work: Vec<orca.core.Point> = []
+    for p in control { work.push(p) }
+    let count = work.len()
+    while count > 3 {
+        let i: u64 = 0
+        while i + 1 < count {
+            let a = work[i]
+            let b = work[i + 1]
+            work[i] = pt((1.0 - t) * a.x + t * b.x, (1.0 - t) * a.y + t * b.y)
+            i += 1
+        }
+        count -= 1
+    }
+    let degree = 5.0
+    let w0 = work[0]
+    let w1 = work[1]
+    let w2 = work[2]
+    let first = pt(degree * ((1.0 - t) * (w1.x - w0.x) + t * (w2.x - w1.x)), degree * ((1.0 - t) * (w1.y - w0.y) + t * (w2.y - w1.y)))
+    let second = pt(degree * (degree - 1.0) * (w2.x - 2.0 * w1.x + w0.x), degree * (degree - 1.0) * (w2.y - 2.0 * w1.y + w0.y))
+    (first, second)
+}
+
+priv fn lightning_bezier_point(control: Vec<orca.core.Point>, t: f64) -> orca.core.Point {
+    let work: Vec<orca.core.Point> = []
+    for p in control { work.push(p) }
+    let count = work.len()
+    while count > 1 {
+        let i: u64 = 0
+        while i + 1 < count {
+            let a = work[i]
+            let b = work[i + 1]
+            work[i] = pt((1.0 - t) * a.x + t * b.x, (1.0 - t) * a.y + t * b.y)
+            i += 1
+        }
+        count -= 1
+    }
+    work[0]
+}
+
+priv fn lightning_peak_curvature_by_reach(cosine: f64) -> f64 {
+    let c = if cosine < -1.0 { -1.0 } else if cosine > 1.0 { 1.0 } else { cosine }
+    let turn = std.f64.acos(c)
+    let outgoing = pt(c, std.f64.sin(turn))
+    let control = lightning_bezier_control_points(1.0, outgoing)
+    let samples: u64 = 256
+    let peak = 0.0
+    let i: u64 = 0
+    while i <= samples {
+        let t = i.to_f64() / samples.to_f64()
+        let deriv = lightning_bezier_derivatives(control, t)
+        let first = deriv.0
+        let second = deriv.1
+        let speed = std.f64.hypot(first.x, first.y)
+        if speed > LIGHTNING_EPS_DIMLESS {
+            let cross = first.x * second.y - first.y * second.x
+            let val = std.f64.abs(cross) / (speed * speed * speed)
+            if val > peak { peak = val }
+        }
+        i += 1
+    }
+    peak
+}
+
+priv fn lightning_tangent_polygon(cosine: f64, count: u64, mut vertices: Vec<orca.core.Point>) -> f64 {
+    vertices.clear()
+    let c = if cosine < -1.0 { -1.0 } else if cosine > 1.0 { 1.0 } else { cosine }
+    let turn = std.f64.acos(c)
+    let sine = std.f64.sin(turn)
+    let outgoing = pt(c, sine)
+    let tangents: Vec<(orca.core.Point, orca.core.Point)> = []
+    tangents.push((pt(-1.0, 0.0), pt(1.0, 0.0)))
+    let control = lightning_bezier_control_points(1.0, outgoing)
+    let from = 0.0
+    let i: u64 = 1
+    while i < 2 * count {
+        let angle = 0.5 * turn * i.to_f64() / count.to_f64()
+        let low: f64 = from
+        let high: f64 = 1.0
+        let t = 0.5 * (low + high)
+        let iteration: u64 = 0
+        while iteration < 64 && high - low > 1e-15 {
+            let deriv = lightning_bezier_derivatives(control, t)
+            let first = deriv.0
+            let second = deriv.1
+            let error = std.f64.atan2(first.y, first.x) - angle
+            if std.f64.abs(error) < 1e-14 { break }
+            if error < 0.0 { low = t } else { high = t }
+            let rate = (first.x * second.y - first.y * second.x) / (first.x * first.x + first.y * first.y)
+            let next = if rate > 0.0 { t - error / rate } else { low }
+            if next > low && next < high { t = next } else { t = 0.5 * (low + high) }
+            iteration += 1
+        }
+        from = low
+        let p = lightning_bezier_point(control, t)
+        let deriv2 = lightning_bezier_derivatives(control, t)
+        let d = normalize_vec(deriv2.0)
+        tangents.push((p, d))
+        i += 1
+    }
+    tangents.push((outgoing, outgoing))
+    let deviation = 0.0
+    let vi: u64 = 0
+    while vi < count {
+        let t0 = tangents[2 * vi]
+        let t2 = tangents[2 * vi + 2]
+        let point = t0.0
+        let direction = t0.1
+        let next_point = t2.0
+        let next_direction = t2.1
+        let denom = direction.x * next_direction.y - direction.y * next_direction.x
+        let num = (next_point.x - point.x) * next_direction.y - (next_point.y - point.y) * next_direction.x
+        let k = if std.f64.abs(denom) > 1e-30 { num / denom } else { 0.0 }
+        let vertex = pt(point.x + k * direction.x, point.y + k * direction.y)
+        let mid = tangents[2 * vi + 1].0
+        let dev = std.f64.hypot(vertex.x - mid.x, vertex.y - mid.y)
+        if dev > deviation { deviation = dev }
+        let along_outgoing = if std.f64.abs(sine) > 1e-30 { vertex.y / sine } else { 0.0 }
+        vertices.push(pt(vertex.x - along_outgoing * c, along_outgoing))
+        vi += 1
+    }
+    deviation
+}
+
+priv fn lightning_unit_corner(cosine: f64, count: u64) -> (Vec<orca.core.Point>, f64) {
+    let vertices: Vec<orca.core.Point> = []
+    let deviation = lightning_tangent_polygon(cosine, count, mut vertices)
+    (vertices, deviation)
+}
+
+priv fn corner_smoother_corner_vertices(smoother: LightningCornerSmoother, reach: f64, cosine: f64) -> Option<Vec<orca.core.Point>> {
+    let tolerance = if smoother.tolerance > 0.0 && std.f64.is_finite(smoother.tolerance) { smoother.tolerance } else { LIGHTNING_EPS_COORD }
+    let c = if cosine < -1.0 { -1.0 } else if cosine > 1.0 { 1.0 } else { cosine }
+    let turn = std.f64.acos(c)
+    let curvature = lightning_peak_curvature_by_reach(cosine) / reach
+    let most_f = std.f64.min(256.0, turn / std.f64.sqrt(2.0 * curvature * tolerance))
+    let most = std.f64.floor(most_f).to_u64()
+    let count_f = std.f64.ceil(turn / std.f64.sqrt(8.0 * curvature * tolerance) - LIGHTNING_EPS_DIMLESS)
+    let count = if count_f < most.to_f64() { count_f.to_u64() } else { most }
+    if count < 2 { return .None }
+    loop {
+        let uc = lightning_unit_corner(cosine, count)
+        let deviation = reach * uc.1
+        if deviation <= tolerance || count >= most { break }
+        let next_f = std.f64.ceil(count.to_f64() * std.f64.sqrt(deviation / tolerance))
+        let next = if next_f > (count + 1).to_f64() { next_f.to_u64() } else { count + 1 }
+        count = if next < most { next } else { most }
+    }
+    let uc2 = lightning_unit_corner(cosine, count)
+    .Some(uc2.0)
+}
+
+priv fn lightning_is_on_straight_run(previous: orca.core.Point, vertex: orca.core.Point, next: orca.core.Point) -> bool {
+    let in_x = vertex.x - previous.x
+    let in_y = vertex.y - previous.y
+    let out_x = next.x - vertex.x
+    let out_y = next.y - vertex.y
+    let in_len = std.f64.hypot(in_x, in_y)
+    let out_len = std.f64.hypot(out_x, out_y)
+    if in_len < LIGHTNING_EPS_COORD || out_len < LIGHTNING_EPS_COORD { return true }
+    let ix = in_x / in_len
+    let iy = in_y / in_len
+    let ox = out_x / out_len
+    let oy = out_y / out_len
+    let dot = ix * ox + iy * oy
+    let cross = ix * oy - iy * ox
+    dot > 0.0 && std.f64.abs(cross) < LIGHTNING_EPS_DIMLESS
+}
+
+priv fn corner_smoother_round_corner(mut s: LightningCornerSmoother, previous: orca.core.Point, corner: orca.core.Point, next: orca.core.Point) {
+    s.corner_points.clear()
+    let in_x = corner.x - previous.x
+    let in_y = corner.y - previous.y
+    let out_x = next.x - corner.x
+    let out_y = next.y - corner.y
+    let in_len = std.f64.hypot(in_x, in_y)
+    let out_len = std.f64.hypot(out_x, out_y)
+    if in_len < LIGHTNING_EPS_COORD || out_len < LIGHTNING_EPS_COORD {
+        s.corner_points.push(corner)
+        return
+    }
+    let ix = in_x / in_len
+    let iy = in_y / in_len
+    let ox = out_x / out_len
+    let oy = out_y / out_len
+    let cross = ix * oy - iy * ox
+    let dot = ix * ox + iy * oy
+    let cosine = std.f64.round(dot * 1e12) * 1e-12
+    if std.f64.abs(cross) < LIGHTNING_EPS_DIMLESS || cosine < -0.9 {
+        s.corner_points.push(corner)
+        return
+    }
+    let reach = s.corner_distance_ratio * std.f64.min(in_len, out_len)
+    if s.max_corner_distance > 0.0 {
+        reach = std.f64.min(reach, s.max_corner_distance)
+    }
+    let verts = corner_smoother_corner_vertices(s, reach, cosine)
+    if verts is .Some(vs) {
+        for v in vs {
+            s.corner_points.push(pt(corner.x + reach * (v.x * ix + v.y * ox), corner.y + reach * (v.x * iy + v.y * oy)))
+        }
+    } else {
+        s.corner_points.push(corner)
+    }
+}
+
+priv fn corner_smoother_emit_point(mut out: Vec<orca.core.Point>, p: orca.core.Point) {
+    let sx = std.f64.floor(p.x * LIGHTNING_SCALE + 0.5)
+    let sy = std.f64.floor(p.y * LIGHTNING_SCALE + 0.5)
+    out.push(pt(sx / LIGHTNING_SCALE, sy / LIGHTNING_SCALE))
+}
+
+priv fn corner_smoother_emit_corner(mut s: LightningCornerSmoother, previous: orca.core.Point, corner: orca.core.Point, next: orca.core.Point, mut out: Vec<orca.core.Point>) {
+    corner_smoother_round_corner(mut s, previous, corner, next)
+    for p in s.corner_points {
+        corner_smoother_emit_point(mut out, p)
+    }
+}
+
+priv fn corner_smoother_push(mut s: LightningCornerSmoother, point: orca.core.Point, mut out: Vec<orca.core.Point>) {
+    if s.held == 0 {
+        corner_smoother_emit_point(mut out, point)
+        s.window[0] = point
+        s.held = 1
+        return
+    }
+    if s.held > 1 && lightning_is_on_straight_run(s.window[s.held - 2], s.window[s.held - 1], point) {
+        s.window[s.held - 1] = point
+        return
+    }
+    if s.held < 3 {
+        s.window[s.held] = point
+        s.held += 1
+        return
+    }
+    let w0 = s.window[0]
+    let w1 = s.window[1]
+    let w2 = s.window[2]
+    corner_smoother_emit_corner(mut s, w0, w1, w2, mut out)
+    s.window[0] = w1
+    s.window[1] = w2
+    s.window[2] = point
+}
+
+priv fn corner_smoother_flush(mut s: LightningCornerSmoother, mut out: Vec<orca.core.Point>) {
+    if s.held > 2 {
+        let w0 = s.window[0]
+        let w1 = s.window[1]
+        let w2 = s.window[2]
+        corner_smoother_emit_corner(mut s, w0, w1, w2, mut out)
+    }
+    if s.held > 1 {
+        corner_smoother_emit_point(mut out, s.window[s.held - 1])
+    }
+    s.held = 0
+}
+
+priv fn lightning_smooth_polyline_corners(pl: Polyline, smoothing: CornerSmoothing, max_corner_distance: f64) -> Polyline {
+    let s = corner_smoother_new(smoothing, max_corner_distance)
+    if s.corner_distance_ratio <= 0.0 || pl.points.len() < 3 {
+        return pl.clone()
+    }
+    let out: Vec<orca.core.Point> = []
+    for p in pl.points {
+        corner_smoother_push(mut s, p, mut out)
+    }
+    corner_smoother_flush(mut s, mut out)
+    let cleaned: Vec<orca.core.Point> = []
+    for p in out {
+        if cleaned.len() == 0 || dist(cleaned[cleaned.len() - 1], p) > 0.0 {
+            cleaned.push(p)
+        }
+    }
+    Polyline { points: cleaned }
+}
+
+priv fn lightning_smooth_polylines_corners(polylines: Vec<Polyline>, smoothing: CornerSmoothing, max_corner_distance: f64) -> Vec<Polyline> {
+    if sanitize_smooth_factor(smoothing.factor) == 0.0 {
+        return polylines.clone()
+    }
+    let out: Vec<Polyline> = []
+    for pl in polylines {
+        out.push(lightning_smooth_polyline_corners(pl, smoothing, max_corner_distance))
     }
     out
 }
 
-pub fn diff_polygons_simple(a: Vec<Polygon>, b: Vec<Polygon>) -> Vec<Polygon> {
-    boolean_rings(a, b, 2)
-}
+// ---------------------------------------------------------------------------
+// FillBase helpers: multiline_fill (capsule-outline approximation).
+// ---------------------------------------------------------------------------
 
-pub fn dist_to_polygons_boundary(p: orca.core.Point, polys: Vec<Polygon>) -> f64 {
-    let best = 1e30
-    for r in polys {
-        let d = dist_to_ring(p, r.points)
-        if d < best { best = d }
+priv fn polyline_stroke_outline(pl: Polyline, delta: f64) -> Polygon {
+    let out: Vec<orca.core.Point> = []
+    let n = pl.points.len()
+    if n < 2 { return Polygon { points: out } }
+    let left = offset_polyline(pl, delta)
+    let right = offset_polyline(pl, -delta)
+    for q in left.points { out.push(q) }
+    let end_c = pl.points[n - 1]
+    let end_dir = normalize_vec(pt(pl.points[n - 1].x - pl.points[n - 2].x, pl.points[n - 1].y - pl.points[n - 2].y))
+    let end_left = pt(-end_dir.y, end_dir.x)
+    let cap_steps: u64 = 16
+    let k: u64 = 1
+    while k < cap_steps {
+        let ang = PI * k.to_f64() / cap_steps.to_f64()
+        let v = rot_point(pt(end_left.x * delta, end_left.y * delta), -ang)
+        out.push(pt(end_c.x + v.x, end_c.y + v.y))
+        k += 1
     }
-    best
+    let ri = right.points.len()
+    while ri > 0 {
+        ri -= 1
+        out.push(right.points[ri])
+    }
+    let start_c = pl.points[0]
+    let start_dir = normalize_vec(pt(pl.points[1].x - pl.points[0].x, pl.points[1].y - pl.points[0].y))
+    let start_right = pt(start_dir.y, -start_dir.x)
+    let k2: u64 = 1
+    while k2 < cap_steps {
+        let ang = PI * k2.to_f64() / cap_steps.to_f64()
+        let v = rot_point(pt(start_right.x * delta, start_right.y * delta), -ang)
+        out.push(pt(start_c.x + v.x, start_c.y + v.y))
+        k2 += 1
+    }
+    Polygon { points: out }
 }
 
-/// Convert the trees of one layer into polylines clipped to the expolygon.
-pub fn lightning_convert_to_lines(g: LightningGenerator, layer_id: u32, ex: ExPolygon, line_overlap: f64) -> Vec<Polyline> {
-    let out: Vec<Polyline> = []
-    if layer_id.to_u64() >= g.layers.len() { return out }
-    let roots = g.layers[layer_id.to_u64()].roots.clone()
-    for r in roots {
-        let lines: Vec<Polyline> = []
-        let cur = Polyline.new()
-        lightning_collect_lines(g, r, mut cur, mut lines)
-        for pl in move lines {
-            let mut_pl = move pl
-            if mut_pl.points.len() > 1 {
-                mut_pl.clip_end(line_overlap)
-            }
-            if mut_pl.points.len() >= 2 { out.push(move mut_pl) }
+priv fn lightning_multiline_fill(polylines_in: Vec<Polyline>, job: FillJob) -> Vec<Polyline> {
+    if job.multiline <= 1 { return polylines_in.clone() }
+    let n_lines = job.multiline
+    let spacing = job.spacing
+    let all: Vec<Polyline> = []
+    let rings = n_lines / 2
+    let offsets: Vec<f64> = []
+    if (n_lines % 2) != 0 {
+        offsets.push(0.0)
+        for i in 1..=rings {
+            offsets.push(i.to_f64() * spacing)
+        }
+    } else {
+        let start = 0.5 * spacing
+        for i in 0..rings {
+            offsets.push(start + i.to_f64() * spacing)
         }
     }
-    clip_polylines_to_expolygon(out, ex)
+    let valid: Vec<Polyline> = []
+    for p in polylines_in {
+        if p.points.len() >= 2 { valid.push(p.clone()) }
+    }
+    if valid.len() == 0 { return all }
+    for t in offsets {
+        if t == 0.0 {
+            for p in valid { all.push(p.clone()) }
+            continue
+        }
+        let outlines: Vec<Polygon> = []
+        for p in valid {
+            let outline = polyline_stroke_outline(p, t)
+            if outline.points.len() >= 3 { outlines.push(outline) }
+        }
+        if outlines.len() == 0 { continue }
+        let empty: Vec<Polygon> = []
+        let loops = boolean_rings(outlines, empty, 0)
+        for lp in loops {
+            if lp.points.len() >= 3 {
+                let pl = Polyline.new()
+                for q in lp.points { pl.points.push(q) }
+                pl.points.push(lp.points[0])
+                all.push(pl)
+            }
+        }
+    }
+    all
 }
 
-pub fn lightning_collect_lines(g: LightningGenerator, node: u64, mut cur: Polyline, mut lines: Vec<Polyline>) {
-    let n = g.nodes[node]
-    if n.children.len() == 0 {
-        cur.points.push(n.p)
-        lines.push(cur.clone())
-        return
+// ---------------------------------------------------------------------------
+// FillLightning::Filler::_fill_surface_single and public entry points.
+// ---------------------------------------------------------------------------
+
+pub fn fill_lightning_from_generator(g: LightningGenerator, layer_id: u32, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = lightning_offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    if expp.len() == 0 { return out }
+    for e in expp {
+        let limit = expolygon_rings(e)
+        let line_overlap = 0.5 * job.spacing - job.overlap
+        let fill_lines = layer_convert_to_lines(g, layer_id.to_u64(), limit, line_overlap)
+        let branch_width = job.spacing * job.multiline.to_f64()
+        let density_safe = if job.density > LIGHTNING_EPS_DIMLESS { job.density } else { LIGHTNING_EPS_DIMLESS }
+        let branch_spacing = branch_width / density_safe
+        let max_reach = 0.5 * (if job.multiline > 1 { branch_width } else { branch_spacing })
+        let smooth_factor = sanitize_smooth_factor(job.smooth_factor)
+        if smooth_factor > 0.0 {
+            let tolerance = corner_smoothing_tolerance(job.resolution)
+            let smoothing = CornerSmoothing { factor: smooth_factor, tolerance: tolerance }
+            fill_lines = lightning_smooth_polylines_corners(fill_lines, smoothing, max_reach)
+        }
+        fill_lines = lightning_multiline_fill(fill_lines, job)
+        fill_lines = clip_polylines_to_expolygon(fill_lines, e)
+        if job.multiline > 1 {
+            fill_lines = join_close_ends(fill_lines, LIGHTNING_SCALED_EPSILON, true)
+        }
+        let connected = chain_or_connect_infill(fill_lines, e, job)
+        for pl in move connected { out.push(move pl) }
     }
-    // Deterministic pick of the first child based on the node position.
-    let h = qkey(n.p)
-    let first = (h % n.children.len())
-    let c0 = n.children[first]
-    lightning_collect_lines(g, c0, mut cur, mut lines)
-    lines[lines.len() - 1].points.push(n.p)
-    for off in 1..n.children.len() {
-        let ci = n.children[(first + off) % n.children.len()]
-        let child_line = Polyline.new()
-        lightning_collect_lines(g, ci, mut child_line, mut lines)
-        lines[lines.len() - 1].points.push(n.p)
-    }
+    out
 }
 
 pub fn fill_lightning(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
-    // Single-layer fallback: build a generator for one layer with the expolygon
-    // as its contour and no overhang (lightning needs the full object stack).
-    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
-    if expp.len() == 0 { return [] }
-    let out: Vec<Polyline> = []
-    for e in expp {
-        let rings: Vec<Polygon> = expolygon_rings(e)
-        let contours: Vec<Vec<Polygon>> = [rings.clone()]
-        let overhangs: Vec<Vec<Polygon>> = [offset_polygons_simple(rings, -job.layer_height)]
-        let g = lightning_generate(contours, overhangs, job.spacing, job.density, job.layer_height)
-        let lines = lightning_convert_to_lines(g, 0, e, 0.5 * job.spacing - job.overlap)
-        for p in move lines { out.push(move p) }
+    let width = flow_width_from_spacing(job.spacing, job.layer_height)
+    let params = LightningParams {
+        infill_extrusion_width: width
+        fallback_width: job.nozzle_diameter
+        layer_height: job.layer_height
+        density: job.density
+        multiline: job.multiline
+        overhang_angle_deg: 45.0
+        prune_angle_deg: 45.0
+        straightening_angle_deg: 45.0
     }
-    out
+    let rings = expolygon_rings(ex)
+    let outlines: Vec<Vec<Polygon>> = [rings]
+    let g = lightning_generator_new(outlines, params)
+    fill_lightning_from_generator(g, 0u32, ex, job)
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+test "mt19937_64 known values" {
+    let rng = mt_seed(5489u64)
+    let a = mt_next(mut rng)
+    let b = mt_next(mut rng)
+    assert a == 14514284786278117030u64
+    assert b == 4620546740167642908u64
+}
+
+test "lightning params radii" {
+    let params = LightningParams {
+        infill_extrusion_width: 0.45
+        layer_height: 0.2
+        density: 0.15
+        multiline: 1
+        overhang_angle_deg: 45.0
+        prune_angle_deg: 45.0
+        straightening_angle_deg: 45.0
+    }
+    let r = lightning_params_radii(params)
+    assert std.f64.abs(r.0 - 3.0) < 1e-9
+    assert std.f64.abs(r.1 - 0.2) < 1e-9
+    assert std.f64.abs(r.2 - 0.2) < 1e-9
+    assert std.f64.abs(r.3 - 0.2) < 1e-9
+}
+
+test "edge grid visits line cells and detects boundary collisions" {
+    let sq: Vec<orca.core.Point> = [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0), pt(0.0, 20.0)]
+    let polys: Vec<Polygon> = [Polygon { points: sq }]
+    let g = edge_grid_new()
+    edge_grid_create(mut g, polys, 4.0)
+    assert g.cols > 0
+    assert g.rows > 0
+    assert g.cell_data.len() > 0
+    let buf: Vec<(i64, i64)> = []
+    edge_grid_visit_line_cells(g, to_ipoint(pt(1.0, 1.0)), to_ipoint(pt(19.0, 19.0)), mut buf)
+    assert buf.len() > 0
+    assert polygon_collides_with_line_segment(pt(-1.0, 10.0), pt(10.0, 10.0), g)
+    assert !polygon_collides_with_line_segment(pt(5.0, 5.0), pt(15.0, 15.0), g)
+}
+
+test "distance field samples overhang and erases a supported cell" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let rings = expolygon_rings(ex)
+    let bbox = lbbox_from_polygons(rings.clone())
+    let overhang = offset_expolygon(ex, -0.2)
+    let overhang_rings: Vec<Polygon> = []
+    for e in overhang {
+        for r in move expolygon_rings(e) { overhang_rings.push(move r) }
+    }
+    let df = distance_field_new(3.0, rings, bbox, overhang_rings)
+    assert df.unsupported_points.len() > 0
+    let next = distance_field_try_get_next_point(df, 0)
+    let found = match next {
+        .Some(f) => f
+        .None => { assert false; (pt(0.0, 0.0), 0u64) }
+    }
+    let leaf = found.0
+    distance_field_update(mut df, leaf, leaf)
+    assert df.unsupported_points_erased[found.1]
 }
 
 test "lightning generates lines for a square" {
@@ -449,4 +2543,47 @@ test "lightning generates lines for a square" {
     let total = 0.0
     for l in lines { total += l.length() }
     assert total > 10.0
+}
+
+test "lightning two-layer overhang propagates trees" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let rings = expolygon_rings(ex)
+    let outlines: Vec<Vec<Polygon>> = [rings.clone(), rings.clone()]
+    let params = LightningParams {
+        infill_extrusion_width: 0.45
+        layer_height: 0.2
+        density: 0.15
+        multiline: 1
+        overhang_angle_deg: 45.0
+        prune_angle_deg: 45.0
+        straightening_angle_deg: 45.0
+    }
+    let g = lightning_generator_new(outlines, params)
+    assert g.layers.len() == 2
+    assert g.layers[1].roots.len() > 0
+    assert g.layers[0].roots.len() > 0
+    let job = FillJob {
+        pattern: IP_LIGHTNING
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        layer_height: 0.2
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 0
+        has_layer_id: true
+    }
+    let top_lines = fill_lightning_from_generator(g, 1u32, ex, job)
+    assert top_lines.len() > 0
+    let bottom_lines = fill_lightning_from_generator(g, 0u32, ex, job)
+    assert bottom_lines.len() > 0
+}
+
+test "corner smoothing is a no-op at factor zero" {
+    let pl = Polyline.from_points([pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0)])
+    let sm = CornerSmoothing { factor: 0.0, tolerance: 0.005 }
+    let out = lightning_smooth_polylines_corners([pl], sm, 1.0)
+    assert out.len() == 1
+    assert out[0].points.len() == 3
 }

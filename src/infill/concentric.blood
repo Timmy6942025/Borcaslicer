@@ -1,12 +1,854 @@
-/// Concentric, contour concentric and spiral inset infill.
-/// Port of FillConcentric.cpp and FillSpiralInset.cpp.
+/// Concentric, contour concentric, spiral inset and concentric internal infill.
+/// Faithful Blood 0.0.23 port of OrcaSlicer nightly 2.6.0-dev:
+///   FillConcentric.cpp/.hpp, FillConcentricInternal.cpp,
+///   FillCornerSmoothing.cpp/.hpp, FillBase.cpp (multiline_fill),
+///   VariableWidth.cpp (to_thick_polyline / thick_polyline_to_extrusion_paths),
+///   ClipperUtils.cpp (union_pt_chained_outside_in / traverse_pt_outside_in),
+///   ShortestPath.cpp (chain_points / reorder_by_shortest_traverse),
+///   Arachne/WallToolPaths.cpp (via orca.arachne).
+///
+/// Coordinates are unscaled millimetres (f64); Arachne junctions are converted
+/// to/from orca.arachne.IPoint (1e-6 mm) at the boundary.
 namespace orca.infill
+
+// ---------------------------------------------------------------------------
+// Constants and small vector helpers
+// ---------------------------------------------------------------------------
+
+priv const CS_EPSILON: f64 = 1.0e-9
+/// C++ SCALED_EPSILON = 100 scaled units = 0.0001 mm.
+priv const SCALED_EPSILON_MM: f64 = 1.0e-4
+
+/// Blood fill-order convention used by the existing spiral inset port:
+/// 0 = Default, 1 = Inward, 2 = Outward. (C++ SurfaceFillOrder is
+/// Default=0, Outward=1, Inward=2; see NOTES.md for the config.blood mapping.)
+pub const FILL_ORDER_DEFAULT: u32 = 0
+pub const FILL_ORDER_INWARD: u32 = 1
+pub const FILL_ORDER_OUTWARD: u32 = 2
+
+/// OrcaSlicer ExtrusionRole numeric values (ExtrusionEntity.hpp).
+pub const ROLE_OVERHANG_PERIMETER: u32 = 3
+pub const ROLE_BRIDGE_INFILL: u32 = 9
+pub const ROLE_INTERNAL_BRIDGE_INFILL: u32 = 10
+
+pub fn is_bridge_role(role: u32) -> bool {
+    role == ROLE_BRIDGE_INFILL || role == ROLE_INTERNAL_BRIDGE_INFILL || role == ROLE_OVERHANG_PERIMETER
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn cross2(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn dot2(a: orca.core.Point, b: orca.core.Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+priv fn sub2(a: orca.core.Point, b: orca.core.Point) -> orca.core.Point {
+    pt(a.x - b.x, a.y - b.y)
+}
+
+priv fn add2(a: orca.core.Point, b: orca.core.Point) -> orca.core.Point {
+    pt(a.x + b.x, a.y + b.y)
+}
+
+priv fn mul2(a: orca.core.Point, k: f64) -> orca.core.Point {
+    pt(a.x * k, a.y * k)
+}
+
+priv fn norm2(a: orca.core.Point) -> f64 {
+    std.f64.hypot(a.x, a.y)
+}
+
+priv fn normalized(a: orca.core.Point) -> orca.core.Point {
+    let l = norm2(a)
+    if l < 1.0e-30 { pt(0.0, 0.0) } else { pt(a.x / l, a.y / l) }
+}
+
+/// C++ perp(v) = Vec2d(-v.y(), v.x()).
+priv fn perp2(a: orca.core.Point) -> orca.core.Point {
+    pt(-a.y, a.x)
+}
+
+priv fn point_eq(a: orca.core.Point, b: orca.core.Point) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+/// Round to the 1e-6 mm integer grid like C++ coord_t(std::floor(x + 0.5)).
+priv fn round_grid(p: orca.core.Point) -> orca.core.Point {
+    pt(std.f64.floor(p.x * 1_000_000.0 + 0.5) / 1_000_000.0, std.f64.floor(p.y * 1_000_000.0 + 0.5) / 1_000_000.0)
+}
+
+/// Truncate to the 1e-6 mm grid like C++ coord_t(x) (toward zero).
+priv fn trunc_grid(p: orca.core.Point) -> orca.core.Point {
+    pt((p.x * 1_000_000.0).to_i64().to_f64() / 1_000_000.0, (p.y * 1_000_000.0).to_i64().to_f64() / 1_000_000.0)
+}
+
+priv fn ring_length(pts: [orca.core.Point]) -> f64 {
+    let n = pts.len()
+    if n < 2 { return 0.0 }
+    let acc = 0.0
+    for i in 0..n {
+        acc += dist(pts[i], pts[(i + 1) % n])
+    }
+    acc
+}
+
+pub fn expolygons_bbox(exs: Vec<ExPolygon>) -> orca.core.BBox {
+    if exs.len() == 0 {
+        return orca.core.BBox { min: pt(0.0, 0.0), max: pt(0.0, 0.0) }
+    }
+    let bb = exs[0].bbox()
+    for i in 1..exs.len() {
+        bb = bbox_merge(bb, exs[i].bbox())
+    }
+    bb
+}
+
+pub fn polygons_bbox(polys: Vec<Polygon>) -> orca.core.BBox {
+    if polys.len() == 0 {
+        return orca.core.BBox { min: pt(0.0, 0.0), max: pt(0.0, 0.0) }
+    }
+    let bb = polys[0].bbox()
+    for i in 1..polys.len() {
+        bb = bbox_merge(bb, polys[i].bbox())
+    }
+    bb
+}
+
+/// Douglas-Peucker for a closed ring (C++ Polygon::douglas_peucker).
+priv fn simplify_ring_dp(pts: Vec<orca.core.Point>, tol: f64) -> Vec<orca.core.Point> {
+    let n = pts.len()
+    if n <= 3 || tol <= 0.0 { return pts.clone() }
+    let closed: Vec<orca.core.Point> = []
+    for p in pts { closed.push(p) }
+    closed.push(pts[0])
+    let simp = simplify_dp(closed, tol)
+    let m = simp.len()
+    if m <= 1 { return pts.clone() }
+    let out: Vec<orca.core.Point> = []
+    for i in 0..(m - 1) { out.push(simp[i]) }
+    if out.len() < 3 { return pts.clone() }
+    out
+}
+
+/// C++ ExPolygon::douglas_peucker(tolerance).
+pub fn expolygon_douglas_peucker(ex: ExPolygon, tol: f64) -> ExPolygon {
+    let contour = Polygon { points: simplify_ring_dp(ex.contour.points.clone(), tol) }
+    let holes: Vec<Polygon> = []
+    for h in ex.holes {
+        holes.push(Polygon { points: simplify_ring_dp(h.points.clone(), tol) })
+    }
+    ExPolygon { contour: contour, holes: holes }
+}
+
+// ---------------------------------------------------------------------------
+// Concentric outline squaring and spacing fit (FillConcentric.cpp)
+// ---------------------------------------------------------------------------
+
+priv fn c_offset_expolygons(exs: Vec<ExPolygon>, delta: f64) -> Vec<ExPolygon> {
+    from_geom_exs(orca.geom.offset_ex_expolygons(to_geom_exs(exs), delta, .Miter, 3.0))
+}
+
+priv fn c_offset_expolygons_round(exs: Vec<ExPolygon>, delta: f64, arc_tol: f64) -> Vec<ExPolygon> {
+    let gexs = to_geom_exs(exs)
+    let scaled = orca.geom.to_scaled_expolygons(gexs)
+    let res = orca.geom.offset_ex_expolygons_scaled(scaled, delta * 1000000.0, .Round, arc_tol * 1000000.0)
+    from_geom_exs(orca.geom.from_scaled_expolygons(res))
+}
+
+priv fn c_offset_expolygon(ex: ExPolygon, delta: f64) -> Vec<ExPolygon> {
+    c_offset_expolygons([ex.clone()], delta)
+}
+
+priv fn c_opening_expolygons(exs: Vec<ExPolygon>, r: f64) -> Vec<ExPolygon> {
+    let eroded = c_offset_expolygons(exs, -r)
+    if eroded.len() == 0 { return [] }
+    c_offset_expolygons(eroded, r)
+}
+
+/// Orca: walls round the corners of a hole by about their own width, and
+/// shrinking the surface back squares them. Also fills notches less than half
+/// a line deep. (C++ concentric_outline)
+pub fn concentric_outline(surface: Vec<ExPolygon>, width: f64) -> Vec<ExPolygon> {
+    if width <= 0.0 || surface.len() == 0 { return surface.clone() }
+    let reach = 3.0 * width
+    let squared = intersection_expolygons(surface.clone(), offset2_expolygons(surface.clone(), reach, -reach))
+    if squared.len() == 0 { return [] }
+    let core = c_opening_expolygons(squared.clone(), 0.45 * width)
+    // C++ uses jtRound with arc tolerance 0.02 * width here; geom.blood's
+    // offset only provides miter joins (miter limit 4.0). See NOTES.md.
+    let closed = c_offset_expolygons(c_offset_expolygons_round(core.clone(), reach, 0.02 * width), -reach)
+    let outline = union_expolygons(squared.clone(), intersection_expolygons(closed, c_offset_expolygons(core.clone(), 0.5 * width)))
+    let out: Vec<ExPolygon> = []
+    for ex in move outline {
+        out.push(expolygon_douglas_peucker(ex, 0.04 * width))
+    }
+    out
+}
+
+/// Orca: the loops of opposite edges meet where the surface is an odd number
+/// of spacings across. (C++ concentric_spacing)
+pub fn concentric_spacing(outline: Vec<ExPolygon>, spacing: f64) -> f64 {
+    if spacing <= 0.0 || outline.len() == 0 { return spacing }
+    let bb = expolygons_bbox(outline.clone())
+    let sx = bb.max.x - bb.min.x
+    let sy = bb.max.y - bb.min.y
+    let min_size = if sx < sy { sx } else { sy }
+    let mut_inner = outline.clone()
+    let mut_inset = 0.0
+    let mut_step = min_size / 4.0
+    let mut_guard: u64 = 0
+    while mut_step > 0.002 && mut_guard < 256 {
+        mut_guard += 1
+        let next = c_offset_expolygons(mut_inner.clone(), -mut_step)
+        if next.len() > 0 {
+            mut_inner = next
+            mut_inset += mut_step
+        }
+        mut_step = mut_step / 2.0
+    }
+    let fitted = 2.0 * mut_inset / (2.0 * (mut_inset / spacing) + 1.0)
+    if fitted > 0.8 * spacing && fitted < 1.2 * spacing { fitted } else { spacing }
+}
+
+// ---------------------------------------------------------------------------
+// Corner smoothing (FillCornerSmoothing.cpp / .hpp)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct CornerSmoothing {
+    pub factor: f64 = 0.0
+    pub tolerance: f64 = 0.0
+}
+
+/// NaN or infinite factors disable the smoothing, everything else is clamped
+/// to <0, 1>.
+pub fn sanitize_smooth_factor(smooth_factor: f64) -> f64 {
+    if std.f64.is_finite(smooth_factor) { clamp_f64(smooth_factor, 0.0, 1.0) } else { 0.0 }
+}
+
+/// The tolerance of rounded corners for a G-code resolution, both in mm: the
+/// resolution, down to 5 microns.
+pub fn corner_smoothing_tolerance(resolution: f64) -> f64 {
+    if resolution > 0.005 { resolution } else { 0.005 }
+}
+
+/// The control points of the quintic Bezier corner curve (6 points).
+priv fn bezier_control_points(reach: f64, outgoing: orca.core.Point) -> Vec<orca.core.Point> {
+    let spacing = 0.3 * reach
+    let out: Vec<orca.core.Point> = []
+    out.push(pt(-reach, 0.0))
+    out.push(pt(-(reach - spacing), 0.0))
+    out.push(pt(-(reach - 2.0 * spacing), 0.0))
+    out.push(pt((reach - 2.0 * spacing) * outgoing.x, (reach - 2.0 * spacing) * outgoing.y))
+    out.push(pt((reach - spacing) * outgoing.x, (reach - spacing) * outgoing.y))
+    out.push(pt(reach * outgoing.x, reach * outgoing.y))
+    out
+}
+
+/// First and second derivatives of the curve, by de Casteljau down to its
+/// last three points.
+priv fn bezier_derivatives(control: Vec<orca.core.Point>, t: f64) -> (orca.core.Point, orca.core.Point) {
+    let work: Vec<orca.core.Point> = []
+    for p in control { work.push(p) }
+    let mut_count = work.len()
+    while mut_count > 3 {
+        for i in 0..(mut_count - 1) {
+            let a = work[i]
+            let b = work[i + 1]
+            work[i] = pt((1.0 - t) * a.x + t * b.x, (1.0 - t) * a.y + t * b.y)
+        }
+        mut_count -= 1
+    }
+    let degree = (work.len() - 1).to_f64()
+    let d1 = pt(
+        degree * ((1.0 - t) * (work[1].x - work[0].x) + t * (work[2].x - work[1].x)),
+        degree * ((1.0 - t) * (work[1].y - work[0].y) + t * (work[2].y - work[1].y))
+    )
+    let d2 = pt(
+        degree * (degree - 1.0) * (work[2].x - 2.0 * work[1].x + work[0].x),
+        degree * (degree - 1.0) * (work[2].y - 2.0 * work[1].y + work[0].y)
+    )
+    (d1, d2)
+}
+
+priv fn bezier_point(control: Vec<orca.core.Point>, t: f64) -> orca.core.Point {
+    let work: Vec<orca.core.Point> = []
+    for p in control { work.push(p) }
+    let mut_count = work.len()
+    while mut_count > 1 {
+        for i in 0..(mut_count - 1) {
+            let a = work[i]
+            let b = work[i + 1]
+            work[i] = pt((1.0 - t) * a.x + t * b.x, (1.0 - t) * a.y + t * b.y)
+        }
+        mut_count -= 1
+    }
+    work[0]
+}
+
+/// Peak curvature of the corner curve times its reach, which depends on the
+/// turn only. (C++ caches this in a thread_local map; we recompute.)
+priv fn peak_curvature_by_reach(cosine: f64) -> f64 {
+    let turn = std.f64.acos(clamp_f64(cosine, -1.0, 1.0))
+    let control = bezier_control_points(1.0, pt(cosine, std.f64.sin(turn)))
+    let samples: u64 = 256
+    let mut_peak = 0.0
+    for i in 0..=samples {
+        let t = i.to_f64() / samples.to_f64()
+        let (first, second) = bezier_derivatives(control.clone(), t)
+        let speed = norm2(first)
+        if speed > CS_EPSILON {
+            let curv = std.f64.abs(cross2(first, second)) / (speed * speed * speed)
+            if curv > mut_peak { mut_peak = curv }
+        }
+    }
+    mut_peak
+}
+
+/// The polygon of `count` vertices of the corner of unit reach, and how far
+/// it strays from the curve. Vertices are in the (incoming, outgoing) basis.
+priv fn tangent_polygon(cosine: f64, count: u64) -> (Vec<orca.core.Point>, f64) {
+    let turn = std.f64.acos(clamp_f64(cosine, -1.0, 1.0))
+    let sine = std.f64.sin(turn)
+    let outgoing = pt(cosine, sine)
+
+    let tangents: Vec<(orca.core.Point, orca.core.Point)> = []
+    tangents.push((pt(-1.0, 0.0), pt(1.0, 0.0)))
+    let control = bezier_control_points(1.0, outgoing)
+    let mut_from = 0.0
+    for i in 1..(2 * count) {
+        let angle = 0.5 * turn * i.to_f64() / count.to_f64()
+        let mut_low: f64 = mut_from
+        let mut_high: f64 = 1.0
+        let mut_t = 0.5 * (mut_low + mut_high)
+        let mut_iter: u64 = 0
+        while mut_iter < 64 && mut_high - mut_low > 1.0e-15 {
+            mut_iter += 1
+            let (first, second) = bezier_derivatives(control.clone(), mut_t)
+            let error = std.f64.atan2(first.y, first.x) - angle
+            if std.f64.abs(error) < 1.0e-14 { break }
+            if error < 0.0 { mut_low = mut_t } else { mut_high = mut_t }
+            let rate = cross2(first, second) / dot2(first, first)
+            let next = if rate > 0.0 { mut_t - error / rate } else { mut_low }
+            mut_t = if next > mut_low && next < mut_high { next } else { 0.5 * (mut_low + mut_high) }
+        }
+        mut_from = mut_low
+        let (first, _) = bezier_derivatives(control.clone(), mut_t)
+        let dir = normalized(first)
+        tangents.push((bezier_point(control.clone(), mut_t), dir))
+    }
+    tangents.push((outgoing, outgoing))
+
+    let vertices: Vec<orca.core.Point> = []
+    let mut_deviation = 0.0
+    for i in 0..count {
+        let point = tangents[2 * i].0
+        let direction = tangents[2 * i].1
+        let next_point = tangents[2 * i + 2].0
+        let next_direction = tangents[2 * i + 2].1
+        let denom = cross2(direction, next_direction)
+        let factor = if std.f64.abs(denom) < 1.0e-30 { 0.0 } else { cross2(sub2(next_point, point), next_direction) / denom }
+        let vertex = add2(point, mul2(direction, factor))
+        let dev = norm2(sub2(vertex, tangents[2 * i + 1].0))
+        if dev > mut_deviation { mut_deviation = dev }
+        let along_outgoing = if std.f64.abs(sine) < 1.0e-30 { 0.0 } else { vertex.y / sine }
+        vertices.push(pt(vertex.x - along_outgoing * cosine, along_outgoing))
+    }
+    (vertices, mut_deviation)
+}
+
+/// Vertices of the rounded corner of unit reach in the (incoming, outgoing)
+/// basis, or None if the sharp corner keeps within the tolerance.
+priv fn corner_vertices(reach: f64, cosine: f64, tolerance: f64) -> Option<Vec<orca.core.Point>> {
+    let tol = if tolerance > 0.0 && std.f64.is_finite(tolerance) { tolerance } else { CS_EPSILON }
+    let turn = std.f64.acos(clamp_f64(cosine, -1.0, 1.0))
+    let curvature = peak_curvature_by_reach(cosine) / reach
+    if curvature <= 0.0 { return .None }
+    let most_f = turn / std.f64.sqrt(2.0 * curvature * tol)
+    let most = if most_f < 256.0 { most_f.to_u64() } else { 256u64 }
+    let count_f = std.f64.ceil(turn / std.f64.sqrt(8.0 * curvature * tol) - CS_EPSILON)
+    let mut_count = if count_f < most.to_f64() { count_f.to_u64() } else { most }
+    if mut_count < 2 { return .None }
+    let mut_verts: Vec<orca.core.Point> = []
+    let mut_guard: u64 = 0
+    while mut_guard < 1000 {
+        mut_guard += 1
+        let (verts, dev) = tangent_polygon(cosine, mut_count)
+        mut_verts = verts
+        let deviation = reach * dev
+        if deviation <= tol || mut_count >= most { break }
+        let ratio = std.f64.sqrt(deviation / tol)
+        let scaled = std.f64.ceil(mut_count.to_f64() * ratio)
+        let mut_next = if scaled > (mut_count + 1).to_f64() { scaled.to_u64() } else { mut_count + 1 }
+        if mut_next > most { mut_next = most }
+        mut_count = mut_next
+    }
+    return .Some(mut_verts)
+}
+
+priv fn is_on_straight_run(previous: orca.core.Point, vertex: orca.core.Point, next: orca.core.Point) -> bool {
+    let incoming_leg = sub2(vertex, previous)
+    let outgoing_leg = sub2(next, vertex)
+    let il = norm2(incoming_leg)
+    let ol = norm2(outgoing_leg)
+    if il < CS_EPSILON || ol < CS_EPSILON { return true }
+    let incoming = pt(incoming_leg.x / il, incoming_leg.y / il)
+    let outgoing = pt(outgoing_leg.x / ol, outgoing_leg.y / ol)
+    dot2(incoming, outgoing) > 0.0 && std.f64.abs(cross2(incoming, outgoing)) < CS_EPSILON
+}
+
+/// C++ corner_stays_inside lambda: the straight chord between the ends of the
+/// curve is the deepest the curve can cut. In Blood the contracted regions are
+/// passed in and containment is checked here.
+pub fn corner_stays_inside(from: orca.core.Point, to: orca.core.Point, contracted: Vec<ExPolygon>) -> bool {
+    let ts: Vec<f64> = [0.25, 0.5, 0.75]
+    for t in ts {
+        let sample = pt(from.x + t * (to.x - from.x), from.y + t * (to.y - from.y))
+        let point = trunc_grid(sample)
+        let inside = false
+        for reg in contracted {
+            if point_in_expolygon(point, reg) { inside = true }
+        }
+        if !inside { return false }
+    }
+    true
+}
+
+/// Replaces a corner vertex by the vertices of its rounded curve, or keeps
+/// the corner when it cannot be rounded or the curve would leave `contracted`.
+priv fn round_corner(
+    previous: orca.core.Point,
+    corner: orca.core.Point,
+    next: orca.core.Point,
+    smoothing: CornerSmoothing,
+    corner_distance_ratio: f64,
+    max_corner_distance: f64,
+    contracted: Vec<ExPolygon>
+) -> Vec<orca.core.Point> {
+    let incoming_leg = sub2(corner, previous)
+    let outgoing_leg = sub2(next, corner)
+    let il = norm2(incoming_leg)
+    let ol = norm2(outgoing_leg)
+    if il < CS_EPSILON || ol < CS_EPSILON {
+        let one: Vec<orca.core.Point> = []
+        one.push(corner)
+        return one
+    }
+    let incoming = pt(incoming_leg.x / il, incoming_leg.y / il)
+    let outgoing = pt(outgoing_leg.x / ol, outgoing_leg.y / ol)
+    let cross = cross2(incoming, outgoing)
+    let cosine = std.f64.round(dot2(incoming, outgoing) * 1.0e12) * 1.0e-12
+    if std.f64.abs(cross) < CS_EPSILON || cosine < -0.9 {
+        let one: Vec<orca.core.Point> = []
+        one.push(corner)
+        return one
+    }
+    let mut_reach = corner_distance_ratio * (if il < ol { il } else { ol })
+    if max_corner_distance > 0.0 && max_corner_distance < mut_reach { mut_reach = max_corner_distance }
+    let verts_opt = corner_vertices(mut_reach, cosine, smoothing.tolerance)
+    let verts: Vec<orca.core.Point> = verts_opt ?? []
+    if verts.len() == 0 {
+        let one: Vec<orca.core.Point> = []
+        one.push(corner)
+        return one
+    }
+    let from = sub2(corner, mul2(incoming, mut_reach))
+    let to = add2(corner, mul2(outgoing, mut_reach))
+    if !corner_stays_inside(from, to, contracted.clone()) {
+        let one: Vec<orca.core.Point> = []
+        one.push(corner)
+        return one
+    }
+    let out: Vec<orca.core.Point> = []
+    for v in verts {
+        let local = add2(mul2(incoming, v.x), mul2(outgoing, v.y))
+        out.push(add2(corner, mul2(local, mut_reach)))
+    }
+    out
+}
+
+/// Streaming corner smoother (C++ CornerSmoother). Points are pushed one by
+/// one; emitted points are rounded to the 1e-6 mm grid.
+priv struct CornerSmoother {
+    priv smoothing: CornerSmoothing
+    priv corner_distance_ratio: f64
+    priv max_corner_distance: f64
+    priv contracted: Vec<ExPolygon>
+    priv w0: orca.core.Point
+    priv w1: orca.core.Point
+    priv w2: orca.core.Point
+    priv held: i64
+    priv skip: u64
+    priv out: Vec<orca.core.Point>
+}
+
+priv fn CornerSmoother.new(smoothing: CornerSmoothing, max_corner_distance: f64, move contracted: Vec<ExPolygon>, skip: u64) -> CornerSmoother {
+    CornerSmoother {
+        smoothing: smoothing
+        corner_distance_ratio: 0.5 * sanitize_smooth_factor(smoothing.factor)
+        max_corner_distance: max_corner_distance
+        contracted: contracted
+        w0: pt(0.0, 0.0)
+        w1: pt(0.0, 0.0)
+        w2: pt(0.0, 0.0)
+        held: 0i64
+        skip: skip
+        out: Vec.new()
+    }
+}
+
+priv fn CornerSmoother.enabled(s: CornerSmoother) -> bool {
+    s.corner_distance_ratio > 0.0
+}
+
+priv fn CornerSmoother.emit_point(mut s: CornerSmoother, p: orca.core.Point) {
+    if s.skip > 0 {
+        s.skip -= 1
+        return
+    }
+    s.out.push(round_grid(p))
+}
+
+priv fn CornerSmoother.emit_corner(mut s: CornerSmoother, previous: orca.core.Point, corner: orca.core.Point, next: orca.core.Point) {
+    let pts = round_corner(previous, corner, next, s.smoothing, s.corner_distance_ratio, s.max_corner_distance, s.contracted.clone())
+    for p in pts {
+        s.emit_point(p)
+    }
+}
+
+priv fn CornerSmoother.push(mut s: CornerSmoother, point: orca.core.Point) {
+    if s.held == 0 {
+        s.emit_point(point)
+        s.w0 = point
+        s.held = 1
+        return
+    }
+    if s.held > 1 {
+        let prev = if s.held == 2 { s.w0 } else { s.w1 }
+        let vert = if s.held == 2 { s.w1 } else { s.w2 }
+        if is_on_straight_run(prev, vert, point) {
+            if s.held == 2 { s.w1 = point } else { s.w2 = point }
+            return
+        }
+    }
+    if s.held < 3 {
+        if s.held == 1 { s.w1 = point } else { s.w2 = point }
+        s.held += 1
+        return
+    }
+    s.emit_corner(s.w0, s.w1, s.w2)
+    s.w0 = s.w1
+    s.w1 = s.w2
+    s.w2 = point
+}
+
+priv fn CornerSmoother.flush(mut s: CornerSmoother) {
+    if s.held > 2 {
+        s.emit_corner(s.w0, s.w1, s.w2)
+    }
+    if s.held > 1 {
+        let last = if s.held == 2 { s.w1 } else { s.w2 }
+        s.emit_point(last)
+    }
+    s.held = 0
+}
+
+priv fn remove_duplicate_points(pts: Vec<orca.core.Point>) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    for p in pts {
+        if out.len() == 0 || !point_eq(out[out.len() - 1], p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Rounds the corners of a scaled point sequence. A polygon closes implicitly;
+/// a polyline keeps both ends.
+priv fn smooth_corners(points: Vec<orca.core.Point>, polygon: bool, smoothing: CornerSmoothing, max_corner_distance: f64, contracted: Vec<ExPolygon>) -> Vec<orca.core.Point> {
+    let skip: u64 = if polygon { 1 } else { 0 }
+    let s = CornerSmoother.new(smoothing, max_corner_distance, contracted.clone(), skip)
+    if polygon && points.len() > 0 {
+        s.push(points[points.len() - 1])
+    }
+    for p in points {
+        s.push(p)
+    }
+    if polygon && points.len() > 0 {
+        s.push(points[0])
+    }
+    s.flush()
+    if polygon && s.out.len() > 0 {
+        s.out.pop() ?? pt(0.0, 0.0)
+    }
+    s.out.clone()
+}
+
+pub fn smooth_polygons_corners(polygons: Vec<Polygon>, smoothing: CornerSmoothing, max_corner_distance: f64, contracted: Vec<ExPolygon>) -> Vec<Polygon> {
+    if sanitize_smooth_factor(smoothing.factor) == 0.0 { return polygons.clone() }
+    let out: Vec<Polygon> = []
+    for poly in polygons {
+        if poly.points.len() < 3 {
+            out.push(poly.clone())
+            continue
+        }
+        let pts = smooth_corners(poly.points.clone(), true, smoothing, max_corner_distance, contracted.clone())
+        let dedup = remove_duplicate_points(pts)
+        if dedup.len() > 1 && point_eq(dedup[0], dedup[dedup.len() - 1]) {
+            dedup.pop() ?? pt(0.0, 0.0)
+        }
+        out.push(Polygon { points: dedup })
+    }
+    out
+}
+
+pub fn smooth_polyline_corners(polyline: Polyline, smoothing: CornerSmoothing, max_corner_distance: f64, contracted: Vec<ExPolygon>) -> Polyline {
+    let s = CornerSmoother.new(smoothing, max_corner_distance, contracted.clone(), 0)
+    if !s.enabled() || polyline.points.len() < 3 { return polyline.clone() }
+    let pts = smooth_corners(polyline.points.clone(), false, smoothing, max_corner_distance, contracted)
+    Polyline { points: remove_duplicate_points(pts) }
+}
+
+pub fn smooth_polylines_corners(polylines: Vec<Polyline>, smoothing: CornerSmoothing, max_corner_distance: f64, contracted: Vec<ExPolygon>) -> Vec<Polyline> {
+    if sanitize_smooth_factor(smoothing.factor) == 0.0 { return polylines.clone() }
+    let out: Vec<Polyline> = []
+    for pl in polylines {
+        out.push(smooth_polyline_corners(pl, smoothing, max_corner_distance, contracted.clone()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shortest-path chaining and outside-in loop ordering
+// ---------------------------------------------------------------------------
+
+/// Greedy nearest-neighbour chain over points (ShortestPath.cpp chain_points
+/// with start_near == nullptr). C++ builds the chain by repeatedly joining the
+/// closest free ends of different chains; we do the same for <= 256 points and
+/// fall back to a nearest-neighbour walk above that.
+pub fn chain_points(points: Vec<orca.core.Point>) -> Vec<u64> {
+    let n = points.len()
+    if n == 0 { return [] }
+    if n == 1 {
+        let one: Vec<u64> = []
+        one.push(0u64)
+        return one
+    }
+    if n > 256 {
+        return chain_points_nearest(points)
+    }
+    let chains: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let c: Vec<u64> = []
+        c.push(i)
+        chains.push(c)
+    }
+    let active: Vec<bool> = []
+    for _ in 0..n { active.push(true) }
+    let mut_remaining = n
+    while mut_remaining > 1 {
+        let mut_best_a: i64 = -1
+        let mut_best_b: i64 = -1
+        let mut_best_ra = false
+        let mut_best_rb = false
+        let mut_best_d = 1.0e300
+        for a in 0..n {
+            if !active[a] { continue }
+            let ca = chains[a]
+            let a0 = points[ca[0]]
+            let a1 = points[ca[ca.len() - 1]]
+            for b in (a + 1)..n {
+                if !active[b] { continue }
+                let cb = chains[b]
+                let b0 = points[cb[0]]
+                let b1 = points[cb[cb.len() - 1]]
+                let d00 = dist2(a0, b0)
+                if d00 < mut_best_d {
+                    mut_best_d = d00
+                    mut_best_a = a.to_i64()
+                    mut_best_b = b.to_i64()
+                    mut_best_ra = false
+                    mut_best_rb = false
+                }
+                let d01 = dist2(a0, b1)
+                if d01 < mut_best_d {
+                    mut_best_d = d01
+                    mut_best_a = a.to_i64()
+                    mut_best_b = b.to_i64()
+                    mut_best_ra = false
+                    mut_best_rb = true
+                }
+                let d10 = dist2(a1, b0)
+                if d10 < mut_best_d {
+                    mut_best_d = d10
+                    mut_best_a = a.to_i64()
+                    mut_best_b = b.to_i64()
+                    mut_best_ra = true
+                    mut_best_rb = false
+                }
+                let d11 = dist2(a1, b1)
+                if d11 < mut_best_d {
+                    mut_best_d = d11
+                    mut_best_a = a.to_i64()
+                    mut_best_b = b.to_i64()
+                    mut_best_ra = true
+                    mut_best_rb = true
+                }
+            }
+        }
+        if mut_best_a < 0 || mut_best_b < 0 { break }
+        let ia = mut_best_a.to_u64()
+        let ib = mut_best_b.to_u64()
+        let mut_ca = chains[ia].clone()
+        if !mut_best_ra { mut_ca.reverse() }
+        let mut_cb = chains[ib].clone()
+        if mut_best_rb { mut_cb.reverse() }
+        for idx in mut_cb { mut_ca.push(idx) }
+        chains[ia] = mut_ca
+        active[ib] = false
+        mut_remaining -= 1
+    }
+    for i in 0..n {
+        if active[i] { return chains[i].clone() }
+    }
+    []
+}
+
+priv fn chain_points_nearest(points: Vec<orca.core.Point>) -> Vec<u64> {
+    let n = points.len()
+    let used: Vec<bool> = []
+    for _ in 0..n { used.push(false) }
+    let out: Vec<u64> = []
+    let mut_cur: u64 = 0
+    used[0] = true
+    out.push(0u64)
+    while out.len() < n {
+        let at = points[mut_cur]
+        let mut_best: i64 = -1
+        let mut_best_d = 1.0e300
+        for i in 0..n {
+            if used[i] { continue }
+            let d = dist2(at, points[i])
+            if d < mut_best_d {
+                mut_best_d = d
+                mut_best = i.to_i64()
+            }
+        }
+        if mut_best < 0 { break }
+        mut_cur = mut_best.to_u64()
+        used[mut_cur] = true
+        out.push(mut_cur)
+    }
+    out
+}
+
+/// Order sibling loops by the chain_points order of their first points.
+priv fn order_siblings(nodes: Vec<u64>, loops: Vec<Polygon>) -> Vec<u64> {
+    if nodes.len() <= 1 { return nodes.clone() }
+    let pts: Vec<orca.core.Point> = []
+    for idx in nodes {
+        let lp = loops[idx]
+        if lp.points.len() > 0 { pts.push(lp.points[0]) } else { pts.push(pt(0.0, 0.0)) }
+    }
+    let order = chain_points(pts)
+    let out: Vec<u64> = []
+    for oi in order { out.push(nodes[oi]) }
+    out
+}
+
+/// Port of ClipperUtils.cpp union_pt_chained_outside_in + traverse_pt_outside_in.
+/// Unions the loops with the even-odd rule, builds the containment tree and
+/// emits loops depth-first outside-in, holes reversed to CCW, siblings ordered
+/// by chain_points of their first points.
+pub fn union_pt_chained_outside_in(polygons: Vec<Polygon>) -> Vec<Polygon> {
+    if polygons.len() == 0 { return [] }
+    let exs = assemble_expolygons(boolean_rings(polygons.clone(), [], 0))
+    let loops: Vec<Polygon> = []
+    for ex in exs {
+        loops.push(Polygon { points: ex.contour.points.clone() })
+        for h in ex.holes {
+            loops.push(Polygon { points: h.points.clone() })
+        }
+    }
+    let n = loops.len()
+    if n == 0 { return [] }
+    let areas: Vec<f64> = []
+    for lp in loops { areas.push(ring_signed_area(lp.points)) }
+    let parent: Vec<i64> = []
+    for _ in 0..n { parent.push(-1i64) }
+    for i in 0..n {
+        let mut_best: i64 = -1
+        let mut_best_abs = 1.0e300
+        let probe = if loops[i].points.len() > 0 { loops[i].points[0] } else { pt(0.0, 0.0) }
+        let ai = std.f64.abs(areas[i])
+        for j in 0..n {
+            if i == j { continue }
+            let aj = std.f64.abs(areas[j])
+            if aj <= ai { continue }
+            if point_in_ring(probe, loops[j].points) && aj < mut_best_abs {
+                mut_best_abs = aj
+                mut_best = j.to_i64()
+            }
+        }
+        parent[i] = mut_best
+    }
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..n { children.push([]) }
+    let top: Vec<u64> = []
+    for i in 0..n {
+        if parent[i] < 0 {
+            top.push(i)
+        } else {
+            let pidx = parent[i].to_u64()
+            let mut_ch = children[pidx].clone()
+            mut_ch.push(i)
+            children[pidx] = mut_ch
+        }
+    }
+    let out: Vec<Polygon> = []
+    let stack: Vec<u64> = []
+    let ordered_top = order_siblings(top, loops.clone())
+    let mut_k = ordered_top.len()
+    while mut_k > 0 {
+        mut_k -= 1
+        stack.push(ordered_top[mut_k])
+    }
+    let mut_guard: u64 = 0
+    while stack.len() > 0 && mut_guard < 100000 {
+        mut_guard += 1
+        let idx = stack.pop() ?? 0u64
+        let lp = loops[idx]
+        if areas[idx] < 0.0 {
+            let rev = lp.clone()
+            rev.reverse()
+            out.push(rev)
+        } else {
+            out.push(lp.clone())
+        }
+        let ch = order_siblings(children[idx].clone(), loops.clone())
+        let mut_m = ch.len()
+        while mut_m > 0 {
+            mut_m -= 1
+            stack.push(ch[mut_m])
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Classic concentric loops (FillConcentric.cpp)
+// ---------------------------------------------------------------------------
 
 /// Offset an expolygon list by -a then +b (offset2_ex).
 pub fn offset2_expolygons(exs: Vec<ExPolygon>, a: f64, b: f64) -> Vec<ExPolygon> {
-    let eroded = offset_expolygons(exs, a)
+    let eroded = c_offset_expolygons(exs, a)
     if eroded.len() == 0 { return [] }
-    offset_expolygons(eroded, b)
+    c_offset_expolygons(eroded, b)
 }
 
 /// Collect the polygons (contours and holes) of a set of expolygons.
@@ -53,53 +895,85 @@ pub fn split_loop_at_index(lp: Polygon, idx: u64) -> Polyline {
     pl
 }
 
-/// Concentric loops of an expolygon (outside-in ordering).
-pub fn concentric_loops(ex: ExPolygon, job: FillJob) -> (Vec<Polygon>, f64) {
+/// C++ FillConcentric::_fill_surface_single loop generation for one already
+/// contracted expolygon list: optional outline squaring/spacing fit, offset
+/// loop stepping, corner smoothing and outside-in chaining.
+priv fn concentric_loops_for_contracted(contracted_in: Vec<ExPolygon>, job: FillJob, min_spacing: f64, distance_in: f64) -> (Vec<Polygon>, f64) {
+    let mut_contracted = contracted_in.clone()
+    let mut_distance = distance_in
+    if job.density <= 0.9999 && mut_contracted.len() == 1 && mut_contracted[0].holes.len() > 0 {
+        mut_contracted = concentric_outline(mut_contracted.clone(), min_spacing)
+        mut_distance = concentric_spacing(mut_contracted.clone(), mut_distance)
+    }
     let loops: Vec<Polygon> = []
-    let min_spacing = job.spacing * job.multiline.to_f64()
-    let mut_distance = min_spacing / job.density
-    if min_spacing <= 0.0 || mut_distance <= 0.0 { return (loops, mut_distance) }
-    if job.density > 0.9999 && !job.dont_adjust {
-        mut_distance = adjust_solid_spacing(ex.bbox().width(), mut_distance)
-    }
-    let contracted = offset_expolygon(ex, -0.5 * (job.multiline.to_f64() - 1.0) * job.spacing)
-    if contracted.len() == 0 { return (loops, mut_distance) }
-    let mut_last = contracted
-    for p in move expolygons_to_polygons(mut_last) { loops.push(move p) }
-    let mut_prev_area = 0.0
-    for e in mut_last { mut_prev_area = mut_prev_area + e.area() }
-    let guard: u64 = 0
-    while mut_last.len() > 0 && guard < 10000 {
-        guard += 1
-        let next = offset2_expolygons(mut_last, -(mut_distance + min_spacing * 0.5), min_spacing * 0.5)
-        if next.len() == 0 { break }
-        let mut_next_area = 0.0
-        for e in next { mut_next_area = mut_next_area + e.area() }
-        if mut_next_area < 1.0e-3 || mut_next_area >= mut_prev_area - 1.0e-6 { break }
-        for p in move expolygons_to_polygons(next) { loops.push(move p) }
-        mut_last = next
-        mut_prev_area = mut_next_area
-    }
-    // Outside-in: sort by absolute area descending.
-    loops.sort_by { a, b => b.area().cmp(a.area()) }
-    (loops, mut_distance)
-}
-
-pub fn fill_concentric(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
-    let out: Vec<Polyline> = []
-    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
-    if expp.len() == 0 { return out }
-    for e in expp {
-        let (loops, _) = concentric_loops(e, job)
-        let last_pos = pt(0.0, 0.0)
-        let mut_last = last_pos
-        for lp in loops {
-            let pl = split_loop_at_nearest(lp, mut_last)
-            mut_last = pl.last_point()
-            out.push(pl)
+    for e in mut_contracted.clone() {
+        loops.push(Polygon { points: e.contour.points.clone() })
+        for h in e.holes {
+            loops.push(Polygon { points: h.points.clone() })
         }
     }
-    let multi = multiline_fill(out, job)
+    let mut_last = mut_contracted.clone()
+    let mut_guard: u64 = 0
+    while mut_last.len() > 0 && mut_guard < 10000 {
+        mut_guard += 1
+        let next = offset2_expolygons(mut_last.clone(), -(mut_distance + min_spacing * 0.5), min_spacing * 0.5)
+        if next.len() == 0 { break }
+        for e in next.clone() {
+            loops.push(Polygon { points: e.contour.points.clone() })
+            for h in e.holes {
+                loops.push(Polygon { points: h.points.clone() })
+            }
+        }
+        mut_last = next
+    }
+    let smoothing = CornerSmoothing { factor: job.smooth_factor, tolerance: corner_smoothing_tolerance(job.resolution) }
+    let smoothed = smooth_polygons_corners(loops, smoothing, 0.5 * mut_distance, mut_contracted.clone())
+    let chained = union_pt_chained_outside_in(smoothed)
+    (chained, mut_distance)
+}
+
+/// Concentric loops of an expolygon (outside-in ordering).
+pub fn concentric_loops(ex: ExPolygon, job: FillJob) -> (Vec<Polygon>, f64) {
+    let min_spacing = job.spacing * job.multiline.to_f64()
+    let mut_distance = if job.density > 0.0 { min_spacing / job.density } else { 0.0 }
+    if min_spacing <= 0.0 || mut_distance <= 0.0 { return ([], mut_distance) }
+    let mut_spacing_eff = job.spacing
+    if job.density > 0.9999 && !job.dont_adjust {
+        mut_distance = adjust_solid_spacing(ex.bbox().width(), mut_distance)
+        mut_spacing_eff = mut_distance
+    }
+    let contracted = c_offset_expolygon(ex, -0.5 * (job.multiline.to_f64() - 1.0) * mut_spacing_eff)
+    if contracted.len() == 0 { return ([], mut_distance) }
+    concentric_loops_for_contracted(contracted, job, min_spacing, mut_distance)
+}
+
+/// Classic FillConcentric::_fill_surface_single on one already-offset expolygon.
+priv fn fill_concentric_single(e: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let min_spacing = job.spacing * job.multiline.to_f64()
+    let mut_distance = if job.density > 0.0 { min_spacing / job.density } else { 0.0 }
+    if min_spacing <= 0.0 || mut_distance <= 0.0 { return out }
+    let mut_spacing_eff = job.spacing
+    if job.density > 0.9999 && !job.dont_adjust {
+        mut_distance = adjust_solid_spacing(e.bbox().width(), mut_distance)
+        mut_spacing_eff = mut_distance
+    }
+    let contracted = c_offset_expolygon(e, -0.5 * (job.multiline.to_f64() - 1.0) * mut_spacing_eff)
+    if contracted.len() == 0 { return out }
+    let (loops, _) = concentric_loops_for_contracted(contracted, job.clone(), min_spacing, mut_distance)
+    let mut_loops = loops
+    if job.fill_order == FILL_ORDER_OUTWARD {
+        mut_loops.reverse()
+    }
+    let mut_last = pt(0.0, 0.0)
+    for lp in mut_loops {
+        let idx = nearest_point_index(lp.points, mut_last)
+        let pl = split_loop_at_index(lp, idx)
+        mut_last = pl.last_point()
+        out.push(pl)
+    }
+    let mut_job = FillJob { spacing: mut_spacing_eff, ..job.clone() }
+    let multi = multiline_fill(out, mut_job)
     let clipped: Vec<Polyline> = []
     for pl in move multi {
         let mut_pl = move pl
@@ -109,27 +983,51 @@ pub fn fill_concentric(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
     clipped
 }
 
+pub fn fill_concentric(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let expp = c_offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    for e in expp {
+        let parts = fill_concentric_single(e, job.clone())
+        for p in move parts { out.push(p) }
+    }
+    out
+}
+
 pub fn fill_contour_concentric(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
     let out: Vec<Polyline> = []
-    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    let expp = c_offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
     if expp.len() == 0 { return out }
     for e in expp {
         let contour_only = ExPolygon { contour: e.contour.clone(), holes: [] }
-        let (loops, _) = concentric_loops(contour_only, job)
-        let last_pos = pt(0.0, 0.0)
-        let mut_last = last_pos
+        let (loops, _) = concentric_loops(contour_only, job.clone())
+        let mut_loops = loops
+        if job.fill_order == FILL_ORDER_OUTWARD {
+            mut_loops.reverse()
+        }
+        let mut_last = pt(0.0, 0.0)
         let raw: Vec<Polyline> = []
-        for lp in loops {
+        for lp in mut_loops {
             let pl = split_loop_at_nearest(lp, mut_last)
             mut_last = pl.last_point()
             raw.push(pl)
         }
-        // Cut the loops at the holes.
+        // Cut the loops at the holes (C++ cut_at_holes uses Algorithm::split_line
+        // and end lengthening; here clip_polylines_to_expolygon keeps the pieces
+        // inside the region, i.e. outside the holes).
         let cut = clip_polylines_to_expolygon(raw, e)
-        for pl in move cut { out.push(move pl) }
+        if job.fill_order == FILL_ORDER_DEFAULT {
+            let chained = chain_polylines(cut)
+            for pl in move chained { out.push(move pl) }
+        } else {
+            for pl in move cut { out.push(move pl) }
+        }
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Spiral inset (FillSpiralInset.cpp) -- kept public, uses the new loop helpers
+// ---------------------------------------------------------------------------
 
 /// Index of the corner the spiral starts at (FillSpiralInset.cpp).
 pub fn find_spiral_start_corner(lp: Polygon) -> u64 {
@@ -186,10 +1084,10 @@ pub fn loop_clip_length(loop_path: Polyline, gap: f64) -> f64 {
 
 pub fn fill_spiral_inset(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
     let out: Vec<Polyline> = []
-    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    let expp = c_offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
     if expp.len() == 0 { return out }
     for e in expp {
-        let (loops, distance) = concentric_loops(e, job)
+        let (loops, distance) = concentric_loops(e, job.clone())
         if loops.len() == 0 || distance <= 0.0 { continue }
         let free_hop = 1.5 * distance
         let max_hop = 4.0 * distance
@@ -238,7 +1136,7 @@ pub fn fill_spiral_inset(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
             mut_pos = spiral.last_point()
         }
         flush_spiral(move spiral, mut spirals, mut_innermost, loops, distance, max_center_stub, e)
-        if job.fill_order != 2 {
+        if job.fill_order != FILL_ORDER_OUTWARD {
             for p in mut spirals { p.reverse() }
             let m = spirals.len()
             for k in 0..m {
@@ -277,79 +1175,898 @@ pub fn nearest_point_index(pts: [orca.core.Point], p: orca.core.Point) -> u64 {
     best
 }
 
-test "concentric fills a square with shrinking loops" {
-    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
-    let job = FillJob {
-        pattern: IP_CONCENTRIC
-        density: 1.0
-        spacing: 0.45
-        angle: 0.0
-        dont_adjust: true
-        layer_id: 0
-        has_layer_id: true
-    }
-    let lines = fill_surface(IP_CONCENTRIC, ex, job)
-    assert lines.len() > 10
-    // Outermost loop should be near the 20x20 boundary inset by half spacing.
-    let first = lines[0]
-    let bb = ring_bbox(first.points)
-    assert std.f64.abs(bb.width() - 19.55) < 0.05
-}
+// ---------------------------------------------------------------------------
+// Variable-width polyline output and conversions
+// ---------------------------------------------------------------------------
 
-test "spiral inset chains loops into spirals" {
-    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
-    let job = FillJob {
-        pattern: IP_SPIRAL_INSET
-        density: 1.0
-        spacing: 0.45
-        angle: 0.0
-        dont_adjust: true
-        layer_id: 0
-        has_layer_id: true
-    }
-    let lines = fill_surface(IP_SPIRAL_INSET, ex, job)
-    assert lines.len() > 0
-    let total = 0.0
-    for l in lines { total += l.length() }
-    assert total > 500.0
-}
-
-fn concentric_loops_outer(ex: ExPolygon, job: FillJob) -> (Vec<Polygon>, f64) {
-    let loops: Vec<Polygon> = []
-    let min_spacing = job.spacing * job.multiline.to_f64()
-    let mut_distance = min_spacing / job.density
-    if min_spacing <= 0.0 || mut_distance <= 0.0 { return (loops, mut_distance) }
-    let contracted = offset_expolygon(ex, -0.5 * (job.multiline.to_f64() - 1.0) * job.spacing)
-    if contracted.len() == 0 { return (loops, mut_distance) }
-    let mut_last = contracted
-    for e in mut_last {
-        loops.push(Polygon { points: e.contour.points.clone() })
-    }
-    let mut_prev_area = 0.0
-    for e in mut_last { mut_prev_area = mut_prev_area + e.area() }
-    let guard: u64 = 0
-    while mut_last.len() > 0 && guard < 10000 {
-        guard += 1
-        let next = offset2_expolygons(mut_last, -(mut_distance + min_spacing * 0.5), min_spacing * 0.5)
-        if next.len() == 0 { break }
-        let mut_next_area = 0.0
-        for e in next { mut_next_area = mut_next_area + e.area() }
-        if mut_next_area < 1.0e-3 || mut_next_area >= mut_prev_area - 1.0e-6 { break }
-        for e in next {
-            loops.push(Polygon { points: e.contour.points.clone() })
-        }
-        mut_last = next
-        mut_prev_area = mut_next_area
-    }
-    loops.sort_by { a, b => b.area().cmp(a.area()) }
-    (loops, mut_distance)
-}
-
-/// A variable-width polyline from the narrow-region concentric fill.
+/// A variable-width polyline from the concentric / narrow-region fill.
+/// `widths` holds one extrusion width (mm) per point; empty means uniform
+/// `spacing`. `spacing` is kept for compatibility with the existing pipeline.
 pub struct VWPolyline {
     pub points: Vec<orca.core.Point>
     pub spacing: f64
     pub closed: bool
+    pub widths: Vec<f64> = []
+    pub inset_idx: u32 = 0
+}
+
+/// Internal ThickPolyline-like path: `widths` has two entries per segment
+/// (a_width, b_width), matching C++ ThickPolyline.
+pub struct ThickPath {
+    pub points: Vec<orca.core.Point>
+    pub widths: Vec<f64>
+}
+
+pub fn ThickPath.new() -> ThickPath {
+    ThickPath { points: [], widths: [] }
+}
+
+pub fn ThickPath.first_point(t: ThickPath) -> orca.core.Point {
+    t.points[0]
+}
+
+pub fn ThickPath.last_point(t: ThickPath) -> orca.core.Point {
+    t.points[t.points.len() - 1]
+}
+
+pub fn ThickPath.is_valid(t: ThickPath) -> bool {
+    t.points.len() >= 2
+}
+
+pub fn ThickPath.reverse(mut t: ThickPath) {
+    t.points.reverse()
+    t.widths.reverse()
+}
+
+/// Port of Polyline::clip_end for ThickPolyline (widths truncated to the
+/// remaining segments).
+pub fn ThickPath.clip_end(mut t: ThickPath, distance: f64) {
+    let mut_d = distance
+    while mut_d > 0.0 && t.points.len() > 0 {
+        let last = t.points[t.points.len() - 1]
+        t.points.pop() ?? last
+        if t.points.len() == 0 {
+            t.widths.clear()
+            return
+        }
+        let prev = t.points[t.points.len() - 1]
+        let seg = dist(prev, last)
+        if seg * seg > mut_d * mut_d {
+            let ratio = mut_d / seg
+            t.points.push(pt(last.x + (prev.x - last.x) * ratio, last.y + (prev.y - last.y) * ratio))
+            break
+        }
+        mut_d -= seg
+    }
+    let keep = if t.points.len() >= 2 { 2 * (t.points.len() - 1) } else { 0 }
+    if t.widths.len() > keep { t.widths.truncate(keep) }
+}
+
+/// Port of ThickPolyline::start_at_index (closed loop rotation).
+pub fn ThickPath.start_at_index(mut t: ThickPath, index: u64) {
+    let n = t.points.len()
+    if n < 2 { return }
+    if index == 0 || index + 1 == n { return }
+    if !point_eq(t.points[0], t.points[n - 1]) { return }
+    if t.widths.len() < 2 || t.widths[0] != t.widths[t.widths.len() - 1] { return }
+    t.points.pop() ?? t.points[0]
+    let pn = t.points.len()
+    let new_pts: Vec<orca.core.Point> = []
+    for k in 0..pn {
+        new_pts.push(t.points[(index + k) % pn])
+    }
+    t.points = new_pts
+    let wn = t.widths.len()
+    let new_w: Vec<f64> = []
+    for k in 0..wn {
+        new_w.push(t.widths[(2 * index + k) % wn])
+    }
+    t.widths = new_w
+    t.points.push(t.points[0])
+}
+
+/// Port of Arachne::to_thick_polyline(ExtrusionLine).
+pub fn to_thick_polyline(extrusion: orca.arachne.ExtrusionLine) -> ThickPath {
+    let out = ThickPath.new()
+    let n = extrusion.junctions.len()
+    if n == 0 { return out }
+    let j0 = extrusion.junctions[0]
+    out.points.push(ipoint_to_point(j0.p))
+    out.widths.push(width_from_scaled(j0.w))
+    if n == 1 { return out }
+    let j1 = extrusion.junctions[1]
+    out.points.push(ipoint_to_point(j1.p))
+    out.widths.push(width_from_scaled(j1.w))
+    let mut_prev = j1
+    for i in 2..n {
+        let j = extrusion.junctions[i]
+        out.points.push(ipoint_to_point(j.p))
+        out.widths.push(width_from_scaled(mut_prev.w))
+        out.widths.push(width_from_scaled(j.w))
+        mut_prev = j
+    }
+    out
+}
+
+/// C++ to_thick_polylines(polylines, width): uniform width per segment.
+pub fn to_thick_polylines(polylines: Vec<Polyline>, width: f64) -> Vec<ThickPath> {
+    let out: Vec<ThickPath> = []
+    for pl in polylines {
+        if pl.points.len() < 2 { continue }
+        let widths: Vec<f64> = []
+        for _ in 0..(pl.points.len() - 1) {
+            widths.push(width)
+            widths.push(width)
+        }
+        out.push(ThickPath { points: pl.points.clone(), widths: widths })
+    }
+    out
+}
+
+/// Convert a ThickPath (2 widths per segment) to a VWPolyline (1 width per
+/// point, averaging the two widths at interior junctions).
+pub fn thick_to_vw(t: ThickPath, spacing: f64, closed: bool, inset_idx: u32) -> VWPolyline {
+    let n = t.points.len()
+    let ws: Vec<f64> = []
+    if n == 0 {
+        return VWPolyline { points: [], spacing: spacing, closed: closed, widths: ws, inset_idx: inset_idx }
+    }
+    if n == 1 {
+        ws.push(if t.widths.len() > 0 { t.widths[0] } else { spacing })
+    } else {
+        ws.push(if t.widths.len() > 0 { t.widths[0] } else { spacing })
+        for i in 1..(n - 1) {
+            let a = if 2 * i - 1 < t.widths.len() { t.widths[2 * i - 1] } else { spacing }
+            let b = if 2 * i < t.widths.len() { t.widths[2 * i] } else { spacing }
+            ws.push(0.5 * (a + b))
+        }
+        let last_idx = 2 * (n - 1) - 1
+        ws.push(if last_idx < t.widths.len() { t.widths[last_idx] } else { spacing })
+    }
+    VWPolyline { points: t.points.clone(), spacing: spacing, closed: closed, widths: ws, inset_idx: inset_idx }
+}
+
+/// Convert a VWPolyline (1 width per point) to orca.slice.ThickPolyline
+/// (2 widths per segment) for orca.slice.thick_polyline_to_extrusion_paths.
+pub fn vw_to_thick_polyline(vw: VWPolyline) -> orca.slice.ThickPolyline {
+    let n = vw.points.len()
+    let ws: Vec<f64> = []
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            let wa = if i < vw.widths.len() { vw.widths[i] } else { vw.spacing }
+            let wb = if i + 1 < vw.widths.len() { vw.widths[i + 1] } else { vw.spacing }
+            ws.push(wa)
+            ws.push(wb)
+        }
+    }
+    orca.slice.ThickPolyline { points: vw.points.clone(), widths: ws }
+}
+
+/// Convert VW polylines to variable-width orca.slice.ExtrusionPaths using the
+/// existing VariableWidth.cpp port (tolerance 0.05 mm).
+pub fn vw_to_extrusion_paths(vws: Vec<VWPolyline>, role: orca.slice.ExtrusionRole, flow: orca.slice.Flow) -> Vec<orca.slice.ExtrusionPath> {
+    let out: Vec<orca.slice.ExtrusionPath> = []
+    for vw in vws {
+        if vw.points.len() < 2 { continue }
+        let tp = vw_to_thick_polyline(vw)
+        let paths = orca.slice.thick_polyline_to_extrusion_paths(tp, role, flow, 0.05)
+        for p in move paths { out.push(p) }
+    }
+    out
+}
+
+/// Convert VW polylines to orca.slice.ExtrusionEntities (loops when closed).
+pub fn vw_to_extrusion_entities(vws: Vec<VWPolyline>, role: orca.slice.ExtrusionRole, flow: orca.slice.Flow) -> Vec<orca.slice.ExtrusionEntity> {
+    let tps: Vec<orca.slice.ThickPolyline> = []
+    for vw in vws {
+        if vw.points.len() < 2 { continue }
+        tps.push(vw_to_thick_polyline(vw))
+    }
+    orca.slice.variable_width(tps, role, flow)
+}
+
+// ---------------------------------------------------------------------------
+// Arachne concentric walls (FillConcentric.cpp: fit_walls, ring_walls,
+// ring_spokes, arachne_walls, closed_wall, inner_corners, concentric_walls)
+// ---------------------------------------------------------------------------
+
+priv fn point_to_ipoint(p: orca.core.Point) -> orca.arachne.IPoint {
+    orca.arachne.IPoint.new(orca.arachne.scaled_mm(p.x), orca.arachne.scaled_mm(p.y))
+}
+
+priv fn ipoint_to_point(p: orca.arachne.IPoint) -> orca.core.Point {
+    pt(p.x.to_f64() / 1_000_000.0, p.y.to_f64() / 1_000_000.0)
+}
+
+priv fn scaled_width(w: f64) -> i64 {
+    orca.arachne.scaled_mm(w)
+}
+
+priv fn width_from_scaled(w: i64) -> f64 {
+    w.to_f64() / 1_000_000.0
+}
+
+/// Whether an outline has inner corners, where Arachne's lines turn round, and
+/// whether all of their sides are long enough to stay sharp.
+pub fn inner_corners(outline: Vec<ExPolygon>, min_side: f64) -> (bool, bool) {
+    let mut_any = false
+    let mut_sharp = true
+    for polygon in expolygons_to_polygons(outline) {
+        let pts = polygon.points.clone()
+        let n = pts.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n]
+            let cur = pts[i]
+            let next = pts[(i + 1) % n]
+            let in_v = sub2(cur, prev)
+            let out_v = sub2(next, cur)
+            let turn = std.f64.atan2(cross2(in_v, out_v), dot2(in_v, out_v))
+            if turn < -PI / 4.5 {
+                mut_any = true
+                if norm2(in_v) < min_side || norm2(out_v) < min_side {
+                    mut_sharp = false
+                }
+            }
+        }
+    }
+    (mut_any, mut_sharp)
+}
+
+/// C++ closed_wall: a closed ExtrusionLine with one junction per point plus
+/// the repeated first point.
+pub fn closed_wall(points: Vec<orca.core.Point>, widths: Vec<f64>, inset: u64) -> orca.arachne.ExtrusionLine {
+    let wall = orca.arachne.ExtrusionLine.new(inset.to_u32(), false)
+    wall.is_closed = true
+    let n = points.len()
+    if n == 0 { return wall }
+    for i in 0..=n {
+        let idx = i % n
+        let p = point_to_ipoint(points[idx])
+        let w = scaled_width(widths[idx])
+        wall.junctions.push(orca.arachne.ExtrusionJunction.new(p, w, inset.to_u32()))
+    }
+    wall
+}
+
+/// C++ arachne_walls: Arachne WallToolPaths with concentric-infill parameters.
+pub fn arachne_walls(outline: Vec<Polygon>, spacing: f64, nozzle: f64, layer_height: f64) -> Vec<Vec<orca.arachne.ExtrusionLine>> {
+    if outline.len() == 0 || spacing <= 0.0 { return [] }
+    let bb = polygons_bbox(outline.clone())
+    let sx = bb.max.x - bb.min.x
+    let sy = bb.max.y - bb.min.y
+    let max_size = if sx > sy { sx } else { sy }
+    let count = (max_size / spacing).to_i64() + 1
+    let params = orca.arachne.WallToolPathsParams {
+        min_bead_width: scaled_width(0.85 * nozzle)
+        min_feature_size: scaled_width(0.25 * nozzle)
+        min_length_factor: 0.5
+        wall_transition_length: scaled_width(1.0 * nozzle)
+        wall_transition_angle: 10.0
+        wall_transition_filter_deviation: scaled_width(0.25 * nozzle)
+        wall_distribution_count: 1
+        is_top_or_bottom_layer: false
+        keep_last_printed_line: false
+        wall_maximum_resolution: scaled_width(0.5)
+        wall_maximum_deviation: scaled_width(0.025)
+    }
+    let rings: Vec<Vec<orca.arachne.IPoint>> = []
+    for poly in outline {
+        let ring: Vec<orca.arachne.IPoint> = []
+        for p in poly.points { ring.push(point_to_ipoint(p)) }
+        if ring.len() >= 3 { rings.push(ring) }
+    }
+    if rings.len() == 0 { return [] }
+    let w = orca.arachne.WallToolPaths.new(rings, scaled_width(spacing), scaled_width(spacing), count, 0i64, layer_height, params)
+    orca.arachne.WallToolPaths.generate(mut w)
+}
+
+/// A polygon's edge by the distance along it (C++ Edge in FillConcentric.cpp).
+priv struct Edge {
+    priv points: Vec<orca.core.Point>
+    priv at: Vec<f64>
+}
+
+priv fn Edge.new(move points: Vec<orca.core.Point>) -> Edge {
+    let at: Vec<f64> = []
+    at.push(0.0)
+    let n = points.len()
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        at.push(at[at.len() - 1] + dist(a, b))
+    }
+    Edge { points: points, at: at }
+}
+
+priv fn Edge.length(e: Edge) -> f64 {
+    e.at[e.at.len() - 1]
+}
+
+priv fn Edge.nearest(e: Edge, point: orca.core.Point) -> f64 {
+    let n = e.points.len()
+    if n == 0 { return 0.0 }
+    let mut_best_d = 1.0e300
+    let mut_best_idx: u64 = 0
+    let mut_best_foot = point
+    for i in 0..n {
+        let a = e.points[i]
+        let b = e.points[(i + 1) % n]
+        let (d, q) = closest_on_segment(point, a, b)
+        if d < mut_best_d {
+            mut_best_d = d
+            mut_best_idx = i
+            mut_best_foot = q
+        }
+    }
+    e.at[mut_best_idx] + dist(mut_best_foot, e.points[mut_best_idx])
+}
+
+priv fn Edge.point(e: Edge, along_in: f64) -> orca.core.Point {
+    let total = e.length()
+    if total <= 0.0 { return pt(0.0, 0.0) }
+    let mut_along = along_in - std.f64.floor(along_in / total) * total
+    let n = e.points.len()
+    let mut_idx: u64 = 0
+    for i in 1..e.at.len() {
+        if e.at[i] <= mut_along { mut_idx = i } else { break }
+    }
+    if mut_idx >= n { mut_idx = n - 1 }
+    let a = e.points[mut_idx]
+    let b = e.points[(mut_idx + 1) % n]
+    let seg_len = dist(a, b)
+    let denom = if seg_len > 1.0 { seg_len } else { 1.0 }
+    let t = (mut_along - e.at[mut_idx]) / denom
+    pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+priv fn turn_at(pts: [orca.core.Point], i: u64) -> f64 {
+    let n = pts.len()
+    let prev = pts[(i + n - 1) % n]
+    let cur = pts[i]
+    let next = pts[(i + 1) % n]
+    let in_v = sub2(cur, prev)
+    let out_v = sub2(next, cur)
+    std.f64.atan2(cross2(in_v, out_v), dot2(in_v, out_v))
+}
+
+/// Lines across a ring in order round it, as pairs of a point of its contour
+/// and the way to one of its hole.
+pub fn ring_spokes(ring: ExPolygon) -> Vec<(orca.core.Point, orca.core.Point)> {
+    if ring.holes.len() == 0 { return [] }
+    let hp = ring.holes[0].points.clone()
+    let hn = hp.len()
+    if hn < 3 || ring.contour.points.len() < 3 { return [] }
+    let hole_pts_rev: Vec<orca.core.Point> = []
+    for i in 0..hn { hole_pts_rev.push(hp[hn - 1 - i]) }
+    let contour = Edge.new(ring.contour.points.clone())
+    let hole = Edge.new(hole_pts_rev)
+
+    let corners: Vec<(f64, f64)> = []
+    let cn = contour.points.len()
+    for i in 0..cn {
+        if std.f64.abs(turn_at(contour.points, i)) > PI / 6.0 {
+            corners.push((contour.at[i], hole.nearest(contour.points[i])))
+        }
+    }
+    let hnn = hole.points.len()
+    for i in 0..hnn {
+        if std.f64.abs(turn_at(hole.points, i)) > PI / 6.0 {
+            let cur = hole.points[i]
+            let mut_dup = false
+            for c in corners {
+                if dist(hole.point(c.1), cur) < SCALED_EPSILON_MM { mut_dup = true }
+            }
+            if !mut_dup {
+                corners.push((contour.nearest(cur), hole.at[i]))
+            }
+        }
+    }
+    if corners.len() == 0 {
+        corners.push((0.0, hole.nearest(contour.points[0])))
+    }
+    corners.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+    let first = corners[0]
+    let clen = contour.length()
+    let hlen = hole.length()
+    corners.push((first.0 + clen, first.1 + hlen))
+    for k in 1..(corners.len() - 1) {
+        if corners[k].1 < corners[k - 1].1 {
+            let c = corners[k]
+            corners[k] = (c.0, c.1 + hlen)
+        }
+    }
+    for k in 1..corners.len() {
+        if corners[k].1 < corners[k - 1].1 { return [] }
+    }
+
+    let spokes: Vec<(orca.core.Point, orca.core.Point)> = []
+    for k in 0..(corners.len() - 1) {
+        let c0 = corners[k]
+        let c1 = corners[k + 1]
+        let stops: Vec<f64> = []
+        stops.push(0.0)
+        let mut_lap = 0.0
+        let mut_guard: u64 = 0
+        while mut_lap <= clen && mut_guard < 16 {
+            mut_guard += 1
+            for at in contour.at {
+                if at + mut_lap > c0.0 + SCALED_EPSILON_MM && at + mut_lap < c1.0 - SCALED_EPSILON_MM {
+                    stops.push((at + mut_lap - c0.0) / (c1.0 - c0.0))
+                }
+            }
+            if clen <= 0.0 { break }
+            mut_lap += clen
+        }
+        mut_lap = 0.0
+        mut_guard = 0
+        while mut_lap <= hlen && mut_guard < 16 {
+            mut_guard += 1
+            for at in hole.at {
+                if at + mut_lap > c0.1 + SCALED_EPSILON_MM && at + mut_lap < c1.1 - SCALED_EPSILON_MM {
+                    stops.push((at + mut_lap - c0.1) / (c1.1 - c0.1))
+                }
+            }
+            if hlen <= 0.0 { break }
+            mut_lap += hlen
+        }
+        stops.sort_by { a, b => a.cmp(b) }
+        for stop in stops {
+            let from = contour.point(c0.0 + stop * (c1.0 - c0.0))
+            let to = hole.point(c0.1 + stop * (c1.1 - c0.1))
+            spokes.push((from, sub2(to, from)))
+        }
+    }
+    spokes
+}
+
+/// Loops all the way round a surface with one hole, as wide as they are apart,
+/// or none.
+pub fn ring_walls(ring: ExPolygon, spacing: f64, nozzle: f64) -> Vec<Vec<orca.arachne.ExtrusionLine>> {
+    if ring.holes.len() == 0 || spacing <= 0.0 { return [] }
+    let spokes = ring_spokes(ring.clone())
+    if spokes.len() == 0 { return [] }
+    let contour_len = ring_length(ring.contour.points)
+    let hole_len = ring_length(ring.holes[0].points)
+    if contour_len + hole_len <= 0.0 { return [] }
+    let across = 2.0 * ring.area() / (contour_len + hole_len)
+    let slimmest = 0.85 * (if spacing < nozzle { spacing } else { nozzle })
+    let mut_count = std.f64.round(across / spacing).to_i64()
+    while mut_count > 0 {
+        let walls: Vec<Vec<orca.arachne.ExtrusionLine>> = []
+        for _ in 0..mut_count.to_u64() { walls.push([]) }
+        let mut_narrowest = 1.0e300
+        let mut_widest = 0.0
+        for k in 0..mut_count {
+            let points: Vec<orca.core.Point> = []
+            let widths: Vec<f64> = []
+            let mut_last_width = 0.0
+            for i in 0..spokes.len() {
+                let s0 = spokes[i]
+                let s1 = spokes[(i + 1) % spokes.len()]
+                let from0 = s0.0
+                let across0 = s0.1
+                let from1 = s1.0
+                let across1 = s1.1
+                let frac = (k.to_f64() + 0.5) / mut_count.to_f64()
+                let p0 = add2(from0, mul2(across0, frac))
+                let p1 = add2(from1, mul2(across1, frac))
+                if dist(p1, p0) < SCALED_EPSILON_MM { continue }
+                let step = mul2(normalized(perp2(sub2(p1, p0))), 1.0 / mut_count.to_f64())
+                let w0 = dot2(across0, step)
+                let w1 = dot2(across1, step)
+                points.push(p0)
+                widths.push(0.5 * (mut_last_width + w0))
+                mut_last_width = w1
+                if w0 < mut_narrowest { mut_narrowest = w0 }
+                if w1 < mut_narrowest { mut_narrowest = w1 }
+                if w0 > mut_widest { mut_widest = w0 }
+                if w1 > mut_widest { mut_widest = w1 }
+            }
+            if points.len() < 3 { return [] }
+            widths[0] = widths[0] + 0.5 * mut_last_width
+            let wall = closed_wall(points, widths, k.to_u64())
+            let mut_group = walls[k.to_u64()].clone()
+            mut_group.push(wall)
+            walls[k.to_u64()] = mut_group
+        }
+        if mut_narrowest >= slimmest {
+            if mut_widest <= 2.0 * slimmest { return walls } else { return [] }
+        }
+        let next_count = (mut_count.to_f64() * mut_narrowest / slimmest).to_i64()
+        let mut_next = if next_count < mut_count - 1 { next_count } else { mut_count - 1 }
+        mut_count = mut_next
+    }
+    []
+}
+
+/// C++ fit_walls: fitted concentric loops where the outline has sharp inner
+/// corners, ring walls for a single-hole ring, otherwise Arachne walls.
+pub fn fit_walls(surface: ExPolygon, outline: Vec<ExPolygon>, spacing: f64, nozzle: f64, layer_height: f64) -> Vec<Vec<orca.arachne.ExtrusionLine>> {
+    if spacing <= 0.0 { return [] }
+    let corners = inner_corners(outline.clone(), 5.0 * spacing)
+    let walls: Vec<Vec<orca.arachne.ExtrusionLine>> = []
+    let gaps: Vec<ExPolygon> = []
+    let mut_fitted = spacing
+    if corners.0 && corners.1 {
+        mut_fitted = concentric_spacing(outline.clone(), spacing)
+        let mut_rest = c_offset_expolygons(outline.clone(), 0.5 * mut_fitted)
+        let mut_guard: u64 = 0
+        while mut_rest.len() > 0 && mut_guard < 10000 {
+            mut_guard += 1
+            let loops = intersection_expolygons(
+                offset2_expolygons(mut_rest.clone(), -0.95 * mut_fitted, 0.45 * mut_fitted),
+                c_offset_expolygons(mut_rest.clone(), -0.45 * mut_fitted)
+            )
+            let gap_part = diff_expolygons(mut_rest.clone(), c_offset_expolygons(loops.clone(), 0.5 * mut_fitted))
+            for g in move gap_part { gaps.push(g) }
+            walls.push([])
+            let wall_idx = walls.len() - 1
+            let mut_group: Vec<orca.arachne.ExtrusionLine> = []
+            for lp in move expolygons_to_polygons(loops.clone()) {
+                let widths: Vec<f64> = []
+                for _ in 0..lp.points.len() { widths.push(mut_fitted) }
+                mut_group.push(closed_wall(lp.points, widths, wall_idx))
+            }
+            walls[wall_idx] = mut_group
+            mut_rest = c_offset_expolygons(loops, -0.5 * mut_fitted)
+        }
+        let opened_gaps = c_opening_expolygons(gaps.clone(), 0.125 * nozzle)
+        gaps = opened_gaps
+        if gaps.len() == 0 { return walls }
+    }
+    if corners.1 && outline.len() == 1 && outline[0].holes.len() == 1 {
+        let ring = c_offset_expolygons(outline.clone(), 0.5 * spacing)
+        if ring.len() == 1 && ring[0].holes.len() == 1 {
+            let loops = ring_walls(ring[0].clone(), spacing, nozzle)
+            if loops.len() > 0 { return loops }
+        }
+    }
+    if walls.len() == 0 {
+        let off = c_offset_expolygons([surface.clone()], 0.5 * spacing)
+        return arachne_walls(expolygons_to_polygons(off), spacing, nozzle, layer_height)
+    }
+    let gap_walls = arachne_walls(expolygons_to_polygons(gaps.clone()), mut_fitted, nozzle, layer_height)
+    let wall_count = walls.len().to_u32()
+    let last_idx = walls.len() - 1
+    let mut_group = walls[last_idx].clone()
+    for lines in gap_walls {
+        for line in lines {
+            let mut_line = line.clone()
+            mut_line.inset_idx += wall_count
+            mut_group.push(mut_line)
+        }
+    }
+    walls[last_idx] = mut_group
+    walls
+}
+
+/// C++ concentric_walls: fitted as if each line filled its share of the
+/// surface; density scales the junction widths.
+pub fn concentric_walls(surface: ExPolygon, spacing: f64, nozzle: f64, layer_height: f64, density: f64) -> Vec<Vec<orca.arachne.ExtrusionLine>> {
+    if spacing <= 0.0 || density <= 0.0 { return [] }
+    let outline = concentric_outline([surface.clone()], spacing)
+    let mut_walls = fit_walls(surface, outline, spacing / density, nozzle / density, layer_height)
+    if density != 1.0 {
+        for li in 0..mut_walls.len() {
+            let mut_group = mut_walls[li].clone()
+            for wi in 0..mut_group.len() {
+                let mut_line = mut_group[wi].clone()
+                let mut_js = mut_line.junctions.clone()
+                for ji in 0..mut_js.len() {
+                    let j = mut_js[ji]
+                    let nw = (j.w.to_f64() * density).to_i64()
+                    mut_js[ji] = orca.arachne.ExtrusionJunction.new(j.p, nw, j.perimeter_index)
+                }
+                mut_line.junctions = mut_js
+                mut_group[wi] = mut_line
+            }
+            mut_walls[li] = mut_group
+        }
+    }
+    mut_walls
+}
+
+// ---------------------------------------------------------------------------
+// FillConcentric::_fill_surface_single(ThickPolylines&) (Arachne path)
+// ---------------------------------------------------------------------------
+
+/// Where to start the loops of an external bridge, so that none starts in the
+/// air beside its open side (C++ BridgeLoopStart).
+priv struct BridgeLoopStart {
+    priv support_rings: Vec<Vec<orca.core.Point>>
+    priv tolerance: f64
+}
+
+priv fn BridgeLoopStart.new(surface: ExPolygon, job: FillJob, spacing: f64) -> BridgeLoopStart {
+    let tolerance = 0.5 * spacing
+    let rings: Vec<Vec<orca.core.Point>> = []
+    if job.extrusion_role == ROLE_BRIDGE_INFILL && job.has_lower_slices {
+        let bb = bbox_inflate(surface.bbox(), 5.0)
+        for ex in job.lower_slices {
+            let c = ex.contour.points.clone()
+            if c.len() >= 2 {
+                let rbb = ring_bbox(c)
+                if rbb.max.x >= bb.min.x && rbb.min.x <= bb.max.x && rbb.max.y >= bb.min.y && rbb.min.y <= bb.max.y {
+                    rings.push(c.clone())
+                }
+            }
+            for h in ex.holes {
+                let hp = h.points.clone()
+                if hp.len() >= 2 {
+                    let rbb = ring_bbox(hp)
+                    if rbb.max.x >= bb.min.x && rbb.min.x <= bb.max.x && rbb.max.y >= bb.min.y && rbb.min.y <= bb.max.y {
+                        rings.push(hp.clone())
+                    }
+                }
+            }
+        }
+    }
+    BridgeLoopStart { support_rings: rings, tolerance: tolerance }
+}
+
+priv fn BridgeLoopStart.distance_to_support(s: BridgeLoopStart, p: orca.core.Point) -> f64 {
+    let mut_best = 1.0e300
+    for ring in s.support_rings {
+        let d = dist_to_ring(p, ring)
+        if d < mut_best { mut_best = d }
+    }
+    if mut_best > 1.0e299 { 0.0 } else { mut_best }
+}
+
+priv fn BridgeLoopStart.start_index(s: BridgeLoopStart, lp: Vec<orca.core.Point>, nearest_to: orca.core.Point) -> u64 {
+    if s.support_rings.len() == 0 { return nearest_point_index(lp, nearest_to) }
+    let n = lp.len()
+    if n == 0 { return 0 }
+    let distances: Vec<f64> = []
+    let mut_min = 1.0e300
+    for p in lp {
+        let d = s.distance_to_support(p)
+        distances.push(d)
+        if d < mut_min { mut_min = d }
+    }
+    let limit = mut_min + s.tolerance
+    let mut_start: u64 = 0
+    let mut_best = 1.0e300
+    for i in 0..n {
+        if distances[i] <= limit {
+            let d = dist2(lp[i], nearest_to)
+            if d < mut_best {
+                mut_best = d
+                mut_start = i
+            }
+        }
+    }
+    mut_start
+}
+
+/// Stable sort of extrusion lines by inset index (C++ std::stable_sort).
+priv fn stable_sort_extrusions_by_inset(lines: Vec<orca.arachne.ExtrusionLine>, outward: bool) -> Vec<orca.arachne.ExtrusionLine> {
+    let n = lines.len()
+    if n <= 1 { return lines.clone() }
+    let out: Vec<orca.arachne.ExtrusionLine> = []
+    for line in lines {
+        let key = line.inset_idx
+        let mut_pos = out.len()
+        while mut_pos > 0 {
+            let prev = out[mut_pos - 1].inset_idx
+            let should_shift = if outward { prev < key } else { prev > key }
+            if !should_shift { break }
+            mut_pos -= 1
+        }
+        let new_out: Vec<orca.arachne.ExtrusionLine> = []
+        for i in 0..mut_pos { new_out.push(out[i].clone()) }
+        new_out.push(line.clone())
+        for i in mut_pos..out.len() { new_out.push(out[i].clone()) }
+        out = new_out
+    }
+    out
+}
+
+/// C++ reorder_by_shortest_traverse for ThickPolylines.
+pub fn reorder_thick_by_shortest_traverse(paths: Vec<ThickPath>) -> Vec<ThickPath> {
+    let n = paths.len()
+    if n <= 1 { return paths.clone() }
+    let starts: Vec<orca.core.Point> = []
+    for p in paths { starts.push(p.points[0]) }
+    let order = chain_points(starts)
+    let out: Vec<ThickPath> = []
+    for idx in order { out.push(paths[idx].clone()) }
+    out
+}
+
+/// FillConcentric::_fill_surface_single(ThickPolylines&) on one already-offset
+/// expolygon. Bridge or full-density surfaces use Arachne concentric walls;
+/// sparse surfaces fall back to the classic loops converted to thick paths.
+pub fn fill_concentric_arachne_single(ex: ExPolygon, job: FillJob) -> Vec<VWPolyline> {
+    let out: Vec<VWPolyline> = []
+    let min_spacing = job.spacing
+    if min_spacing <= 0.0 { return out }
+    let bridge = is_bridge_role(job.extrusion_role)
+    if bridge || (job.density > 0.9999 && !job.dont_adjust) {
+        let density = if bridge { job.density } else { 1.0 }
+        let loops = concentric_walls(ex.clone(), min_spacing, job.nozzle_diameter, job.layer_height, density)
+        let all_extrusions: Vec<orca.arachne.ExtrusionLine> = []
+        for lp in loops {
+            if lp.len() == 0 { continue }
+            for wall in lp {
+                all_extrusions.push(wall.clone())
+            }
+        }
+        let forced_fill_order = job.fill_order != FILL_ORDER_DEFAULT
+        let mut_ordered = all_extrusions
+        if forced_fill_order {
+            let outward = job.fill_order == FILL_ORDER_OUTWARD
+            let sorted = stable_sort_extrusions_by_inset(mut_ordered, outward)
+            mut_ordered = sorted
+        }
+        let start_index = BridgeLoopStart.new(ex, job.clone(), min_spacing)
+        let paths: Vec<ThickPath> = []
+        let mut_last = pt(0.0, 0.0)
+        for extrusion in mut_ordered {
+            if extrusion.junctions.len() == 0 { continue }
+            let mut_thick = to_thick_polyline(extrusion.clone())
+            if extrusion.is_closed {
+                let idx = start_index.start_index(mut_thick.points.clone(), mut_last)
+                mut_thick.start_at_index(idx)
+            }
+            mut_last = mut_thick.last_point()
+            paths.push(mut_thick)
+        }
+        let clipped: Vec<ThickPath> = []
+        for tp in move paths {
+            let mut_tp = tp
+            if job.loop_clipping > 0.0 { mut_tp.clip_end(job.loop_clipping) }
+            if mut_tp.is_valid() { clipped.push(mut_tp) }
+        }
+        let mut_final = clipped
+        if !forced_fill_order {
+            let reordered = reorder_thick_by_shortest_traverse(mut_final)
+            mut_final = reordered
+        }
+        for tp in move mut_final {
+            let closed = tp.points.len() >= 2 && point_eq(tp.points[0], tp.points[tp.points.len() - 1])
+            out.push(thick_to_vw(tp, min_spacing, closed, 0u32))
+        }
+    } else {
+        let polylines = fill_concentric_single(ex, job.clone())
+        let thick = to_thick_polylines(polylines, min_spacing)
+        for tp in move thick {
+            let closed = tp.points.len() >= 2 && point_eq(tp.points[0], tp.points[tp.points.len() - 1])
+            out.push(thick_to_vw(tp, min_spacing, closed, 0u32))
+        }
+    }
+    out
+}
+
+/// Fill::fill_surface_arachne for FillConcentric: offset by overlap - half
+/// spacing, then run _fill_surface_single on each island.
+pub fn fill_concentric_arachne(ex: ExPolygon, job: FillJob) -> Vec<VWPolyline> {
+    let out: Vec<VWPolyline> = []
+    let expp = c_offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    for e in expp {
+        let parts = fill_concentric_arachne_single(e, job.clone())
+        for p in move parts { out.push(p) }
+    }
+    out
+}
+
+/// FillContourConcentric::fill_surface_arachne: concentric walls of the outer
+/// contour alone, then cut at the holes. Widths are averaged per piece here
+/// (see NOTES.md for the C++ cut_loop end lengthening / loop closing).
+pub fn fill_contour_concentric_arachne(ex: ExPolygon, job: FillJob) -> Vec<VWPolyline> {
+    let out: Vec<VWPolyline> = []
+    let contour_only = ExPolygon { contour: ex.contour.clone(), holes: [] }
+    let loops = fill_concentric_arachne(contour_only, job.clone())
+    for vw in loops {
+        if vw.points.len() < 2 { continue }
+        let pl = Polyline { points: vw.points.clone() }
+        let pieces = clip_polyline_to_expolygon(pl, ex.clone())
+        let mut_w = vw.spacing
+        if vw.widths.len() > 0 {
+            let sum = 0.0
+            for w in vw.widths { sum += w }
+            mut_w = sum / vw.widths.len().to_f64()
+        }
+        for piece in move pieces {
+            if piece.points.len() < 2 { continue }
+            let ws: Vec<f64> = []
+            for _ in 0..piece.points.len() { ws.push(mut_w) }
+            let closed = piece.points.len() >= 2 && point_eq(piece.points[0], piece.points[piece.points.len() - 1])
+            out.push(VWPolyline { points: piece.points, spacing: mut_w, closed: closed, widths: ws, inset_idx: vw.inset_idx })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// FillConcentricInternal::fill_surface_extrusion (Arachne)
+// ---------------------------------------------------------------------------
+
+/// FillConcentricInternal::fill_surface_extrusion for one no-overlap
+/// expolygon. WallToolPaths with min_bead_width 0.85*nozzle, min_feature_size
+/// 0.25*nozzle, wall_transition_length 0.4, wall_transition_angle 10,
+/// wall_transition_filter_deviation 0.25*nozzle, wall_distribution_count 1;
+/// loops_count = max(bbox w,h)/min_spacing + 1; closed loops rotated to the
+/// nearest point; clip_end; reorder_by_shortest_traverse.
+pub fn fill_concentric_internal_arachne(ex: ExPolygon, job: FillJob) -> Vec<VWPolyline> {
+    let out: Vec<VWPolyline> = []
+    let min_spacing = job.spacing
+    if min_spacing <= 0.0 { return out }
+    let bb = ex.contour.bbox()
+    let sx = bb.max.x - bb.min.x
+    let sy = bb.max.y - bb.min.y
+    let max_size = if sx > sy { sx } else { sy }
+    let loops_count = (max_size / min_spacing).to_i64() + 1
+    let polygons = expolygons_to_polygons([ex.clone()])
+    let rings: Vec<Vec<orca.arachne.IPoint>> = []
+    for poly in polygons {
+        let ring: Vec<orca.arachne.IPoint> = []
+        for p in poly.points { ring.push(point_to_ipoint(p)) }
+        if ring.len() >= 3 { rings.push(ring) }
+    }
+    if rings.len() == 0 { return out }
+    let nozzle = job.nozzle_diameter
+    let params = orca.arachne.WallToolPathsParams {
+        min_bead_width: scaled_width(0.85 * nozzle)
+        min_feature_size: scaled_width(0.25 * nozzle)
+        min_length_factor: 0.5
+        wall_transition_length: scaled_width(0.4)
+        wall_transition_angle: 10.0
+        wall_transition_filter_deviation: scaled_width(0.25 * nozzle)
+        wall_distribution_count: 1
+        is_top_or_bottom_layer: false
+        keep_last_printed_line: false
+        wall_maximum_resolution: scaled_width(0.5)
+        wall_maximum_deviation: scaled_width(0.025)
+    }
+    let w = orca.arachne.WallToolPaths.new(rings, scaled_width(min_spacing), scaled_width(min_spacing), loops_count, 0i64, job.layer_height, params)
+    let loops = orca.arachne.WallToolPaths.generate(mut w)
+    let all_extrusions: Vec<orca.arachne.ExtrusionLine> = []
+    for lp in loops {
+        if lp.len() == 0 { continue }
+        for wall in lp { all_extrusions.push(wall.clone()) }
+    }
+    let paths: Vec<ThickPath> = []
+    let mut_last = pt(0.0, 0.0)
+    for extrusion in all_extrusions {
+        if extrusion.junctions.len() == 0 { continue }
+        let mut_thick = to_thick_polyline(extrusion.clone())
+        let n = mut_thick.points.len()
+        if extrusion.is_closed && n >= 2 && point_eq(mut_thick.points[0], mut_thick.points[n - 1]) && mut_thick.widths.len() >= 2 && mut_thick.widths[0] == mut_thick.widths[mut_thick.widths.len() - 1] {
+            mut_thick.points.pop() ?? mut_thick.points[0]
+            let nearest_idx = nearest_point_index(mut_thick.points, mut_last)
+            let pn = mut_thick.points.len()
+            let new_pts: Vec<orca.core.Point> = []
+            for k in 0..pn { new_pts.push(mut_thick.points[(nearest_idx + k) % pn]) }
+            mut_thick.points = new_pts
+            let wn = mut_thick.widths.len()
+            let new_w: Vec<f64> = []
+            for k in 0..wn { new_w.push(mut_thick.widths[(2 * nearest_idx + k) % wn]) }
+            mut_thick.widths = new_w
+            mut_thick.points.push(mut_thick.points[0])
+        }
+        paths.push(mut_thick)
+    }
+    let clipped: Vec<ThickPath> = []
+    for tp in move paths {
+        let mut_tp = tp
+        if job.loop_clipping > 0.0 { mut_tp.clip_end(job.loop_clipping) }
+        if mut_tp.is_valid() { clipped.push(mut_tp) }
+    }
+    let ordered = reorder_thick_by_shortest_traverse(clipped)
+    for tp in move ordered {
+        let closed = tp.points.len() >= 2 && point_eq(tp.points[0], tp.points[tp.points.len() - 1])
+        out.push(thick_to_vw(tp, min_spacing, closed, 0u32))
+    }
+    out
+}
+
+/// Arachne FillConcentricInternal port (variable-width concentric walls).
+pub fn fill_concentric_internal_vw_arachne(ex: ExPolygon, job: FillJob) -> Vec<VWPolyline> {
+    fill_concentric_internal_arachne(ex, job)
 }
 
 fn vw_ring_perimeter(pts: [orca.core.Point]) -> f64 {
@@ -441,21 +2158,57 @@ pub fn fill_concentric_internal_vw(ex: ExPolygon, job: FillJob) -> Vec<VWPolylin
     out
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Classic FillConcentricInternal fallback (kept for fill_surface callers)
+// ---------------------------------------------------------------------------
+
+priv fn concentric_loops_outer(ex: ExPolygon, job: FillJob) -> (Vec<Polygon>, f64) {
+    let loops: Vec<Polygon> = []
+    let min_spacing = job.spacing * job.multiline.to_f64()
+    let mut_distance = if job.density > 0.0 { min_spacing / job.density } else { 0.0 }
+    if min_spacing <= 0.0 || mut_distance <= 0.0 { return (loops, mut_distance) }
+    let contracted = c_offset_expolygon(ex, -0.5 * (job.multiline.to_f64() - 1.0) * job.spacing)
+    if contracted.len() == 0 { return (loops, mut_distance) }
+    let mut_last = contracted
+    for e in mut_last {
+        loops.push(Polygon { points: e.contour.points.clone() })
+    }
+    let mut_prev_area = 0.0
+    for e in mut_last { mut_prev_area = mut_prev_area + e.area() }
+    let guard: u64 = 0
+    while mut_last.len() > 0 && guard < 10000 {
+        guard += 1
+        let next = offset2_expolygons(mut_last, -(mut_distance + min_spacing * 0.5), min_spacing * 0.5)
+        if next.len() == 0 { break }
+        let mut_next_area = 0.0
+        for e in next { mut_next_area = mut_next_area + e.area() }
+        if mut_next_area < 1.0e-3 || mut_next_area >= mut_prev_area - 1.0e-6 { break }
+        for e in next {
+            loops.push(Polygon { points: e.contour.points.clone() })
+        }
+        mut_last = next
+        mut_prev_area = mut_next_area
+    }
+    loops.sort_by { a, b => b.area().cmp(a.area()) }
+    (loops, mut_distance)
+}
+
 pub fn fill_concentric_internal(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
     let out: Vec<Polyline> = []
-    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    let expp = c_offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
     if expp.len() == 0 { return out }
     for e in expp {
-        let (loops, _) = concentric_loops_outer(e, job)
-        let last_pos = pt(0.0, 0.0)
-        let mut_last = last_pos
+        let (loops, _) = concentric_loops_outer(e, job.clone())
+        let mut_last = pt(0.0, 0.0)
         for lp in loops {
             let pl = split_loop_at_nearest(lp, mut_last)
             mut_last = pl.last_point()
             out.push(pl)
         }
     }
-    let multi = multiline_fill(out, job)
+    let multi = multiline_fill(out, job.clone())
     let clipped: Vec<Polyline> = []
     for pl in move multi {
         let mut_pl = move pl
@@ -463,4 +2216,183 @@ pub fn fill_concentric_internal(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
         if mut_pl.is_valid() { clipped.push(move mut_pl) }
     }
     clipped
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "concentric outline squares a square with a hole" {
+    let ex = ExPolygon {
+        contour: Polygon { points: [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0), pt(0.0, 20.0)] }
+        holes: [Polygon { points: [pt(6.0, 6.0), pt(6.0, 14.0), pt(14.0, 14.0), pt(14.0, 6.0)] }]
+    }
+    let out = concentric_outline([ex], 0.45)
+    assert out.len() == 1
+    assert out[0].holes.len() == 1
+    assert std.f64.abs(out[0].area() - (400.0 - 64.0)) < 2.0
+}
+
+test "concentric spacing fits within 20 percent" {
+    let ex = ExPolygon {
+        contour: Polygon { points: [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0), pt(0.0, 20.0)] }
+        holes: [Polygon { points: [pt(7.0, 7.0), pt(7.0, 13.0), pt(13.0, 13.0), pt(13.0, 7.0)] }]
+    }
+    let spacing = 0.45
+    let fitted = concentric_spacing([ex], spacing)
+    assert fitted >= 0.8 * spacing
+    assert fitted <= 1.2 * spacing
+}
+
+test "corner smoothing rounds a right angle inside the region" {
+    let sq = Polygon { points: [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0)] }
+    let smoothing = CornerSmoothing { factor: 0.5, tolerance: 0.005 }
+    let reg = rect_expolygon(-1.0, -1.0, 11.0, 11.0)
+    let out = smooth_polygons_corners([sq.clone()], smoothing, 0.5, [reg])
+    assert out.len() == 1
+    assert out[0].points.len() > 4
+    for p in out[0].points {
+        assert point_in_expolygon(p, rect_expolygon(-1.0, -1.0, 11.0, 11.0))
+    }
+    // Without a containing region the corners must stay sharp.
+    let kept = smooth_polygons_corners([sq], smoothing, 0.5, [])
+    assert kept.len() == 1
+    assert kept[0].points.len() == 4
+}
+
+test "union_pt_chained_outside_in orders nested loops outside in" {
+    let outer = Polygon { points: [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0), pt(0.0, 20.0)] }
+    let middle = Polygon { points: [pt(5.0, 5.0), pt(15.0, 5.0), pt(15.0, 15.0), pt(5.0, 15.0)] }
+    let inner = Polygon { points: [pt(8.0, 8.0), pt(12.0, 8.0), pt(12.0, 12.0), pt(8.0, 12.0)] }
+    let out = union_pt_chained_outside_in([inner, outer, middle])
+    assert out.len() == 3
+    assert std.f64.abs(out[0].area() - 400.0) < 1.0
+    assert std.f64.abs(out[1].area() - 100.0) < 1.0
+    assert std.f64.abs(out[2].area() - 16.0) < 1.0
+    for lp in out { assert ring_is_ccw(lp.points) }
+}
+
+test "union_pt_chained_outside_in reverses a hole to ccw" {
+    let outer = Polygon { points: [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0), pt(0.0, 20.0)] }
+    let hole = Polygon { points: [pt(6.0, 6.0), pt(6.0, 14.0), pt(14.0, 14.0), pt(14.0, 6.0)] }
+    let out = union_pt_chained_outside_in([outer, hole])
+    assert out.len() == 2
+    assert std.f64.abs(out[0].area() - 400.0) < 1.0
+    assert std.f64.abs(out[1].area() - 64.0) < 1.0
+    assert ring_is_ccw(out[1].points)
+}
+
+test "concentric fills a square with shrinking loops" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_CONCENTRIC
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        layer_id: 0
+        has_layer_id: true
+    }
+    let lines = fill_concentric(ex, job)
+    assert lines.len() > 10
+    let first = lines[0]
+    let bb = ring_bbox(first.points)
+    assert std.f64.abs(bb.width() - 19.55) < 0.05
+}
+
+test "concentric outward fill order starts at the innermost loop" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_CONCENTRIC
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        layer_id: 0
+        has_layer_id: true
+        fill_order: FILL_ORDER_OUTWARD
+    }
+    let lines = fill_concentric(ex, job)
+    assert lines.len() > 10
+    let first_bb = ring_bbox(lines[0].points)
+    let last_bb = ring_bbox(lines[lines.len() - 1].points)
+    assert first_bb.width() < last_bb.width()
+}
+
+test "spiral inset chains loops into spirals" {
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_SPIRAL_INSET
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        layer_id: 0
+        has_layer_id: true
+    }
+    let lines = fill_spiral_inset(ex, job)
+    assert lines.len() > 0
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 500.0
+}
+
+test "concentric walls produce arachne junctions" {
+    let ex = rect_expolygon(0.0, 0.0, 10.0, 10.0)
+    let walls = concentric_walls(ex, 0.45, 0.4, 0.2, 1.0)
+    assert walls.len() >= 1
+    let mut_count: u64 = 0
+    for group in walls {
+        for line in group {
+            mut_count += line.junctions.len()
+        }
+    }
+    assert mut_count > 0
+}
+
+test "fill_concentric_arachne produces variable width paths" {
+    let ex = rect_expolygon(0.0, 0.0, 10.0, 10.0)
+    let job = FillJob {
+        pattern: IP_CONCENTRIC
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: false
+        layer_id: 0
+        has_layer_id: true
+        nozzle_diameter: 0.4
+        layer_height: 0.2
+        loop_clipping: 0.04
+    }
+    let vws = fill_concentric_arachne(ex, job)
+    assert vws.len() > 0
+    let total = 0.0
+    for vw in vws {
+        assert vw.points.len() >= 2
+        for i in 1..vw.points.len() {
+            total += dist(vw.points[i - 1], vw.points[i])
+        }
+    }
+    assert total > 10.0
+}
+
+test "fill_concentric_internal_arachne fills a narrow strip" {
+    let ex = rect_expolygon(0.0, 0.0, 10.0, 1.0)
+    let job = FillJob {
+        pattern: IP_CONCENTRIC_INTERNAL
+        density: 1.0
+        spacing: 0.45
+        angle: 0.0
+        dont_adjust: true
+        layer_id: 0
+        has_layer_id: true
+        nozzle_diameter: 0.4
+        layer_height: 0.2
+        loop_clipping: 0.04
+    }
+    let vws = fill_concentric_internal_arachne(ex, job)
+    assert vws.len() > 0
+    for vw in vws {
+        assert vw.points.len() >= 2
+    }
 }

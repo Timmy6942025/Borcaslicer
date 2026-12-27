@@ -35,11 +35,22 @@
   $("orca-wasm").textContent = "";
   var workerSrc = $("orca-worker-src").textContent;
   $("orca-worker-src").textContent = "";
-  // BORC-65: decode the Blood wasm once and drop the 3.65 MB base64 string (DOM text + closure var);
+  // BORC-65: decode the Blood wasm once and drop the base64 string (DOM text + closure var);
   // orca_blood_loader.js consumes __ORCA_BLOOD_WASM_U8 and clears it after compiling the module.
-  var bloodBytes = b64ToBytes(wasmBase64);
-  wasmBase64 = "";
-  globalThis.__ORCA_BLOOD_WASM_U8 = bloodBytes;
+  // BORC-95: ST embeds the Blood wasm brotli-compressed (build.wasmBrBytes) to stay under GitHub's
+  // 100 MiB file limit; bootGui decodes it asynchronously (chunked, yielding) before the GUI
+  // script runs, and the non-GUI probe decodes it synchronously at the bottom of this file.
+  var bloodBytes = null;
+  function decodeBloodSync() {
+    var raw = b64ToBytes(wasmBase64);
+    wasmBase64 = "";
+    return build.wasmBrBytes ? brotliDecompress(null, raw, build.wasmBytes) : raw;
+  }
+  async function decodeBloodAsync() {
+    var raw = await b64ToBytesAsync(wasmBase64);
+    wasmBase64 = "";
+    return build.wasmBrBytes ? await brotliDecompressAsync(null, raw, build.wasmBytes) : raw;
+  }
   globalThis.__ORCA_BLOOD_WASM_B64 = "";
 
   // BORC-89: Blood RPC worker. The heavy Blood calls (session create/upload/step/result/export,
@@ -48,8 +59,8 @@
   // GUI wasm stack, so the page's main thread stays responsive during slicing and export.
   // The worker also compiles the Blood module off the main thread and hands the compiled
   // WebAssembly.Module back for the synchronous probe/selftest instance.
-  function createBloodRpc(wasmBytes) {
-    var worker = null, workerSrcText = null, initBytes = wasmBytes, nextId = 1, pending = new Map(), initError = null;
+  function createBloodRpc() {
+    var worker = null, workerSrcText = null, initBytes = null, nextId = 1, pending = new Map(), initError = null;
     var liveSessions = new Set(), idleTimer = null;
     // BORC-90: the worker's Blood instance holds ~16 MB of wasm memory plus its own V8 isolate
     // (~48 MiB of renderer RSS) and is only needed while a session is open or a call is in
@@ -116,8 +127,12 @@
       };
       var mod = globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__;
       if (mod) w.postMessage({ type: "init", module: mod });
-      else if (initBytes) w.postMessage({ type: "init", bytes: initBytes });
-      else { worker = null; try { w.terminate(); } catch (e) {} return null; }
+      else if (initBytes || bloodBytes || globalThis.__ORCA_BLOOD_WASM_U8) {
+        // BORC-95: the main-realm Blood loader clears __ORCA_BLOOD_WASM_U8 after compiling its
+        // module, so keep the closure's bloodBytes (nulled once the worker posts the module).
+        if (!initBytes) initBytes = bloodBytes || globalThis.__ORCA_BLOOD_WASM_U8;
+        w.postMessage({ type: "init", bytes: initBytes });
+      } else { worker = null; try { w.terminate(); } catch (e) {} return null; }
       return w;
     }
     function call(op, args, transfers) {
@@ -144,7 +159,7 @@
     }
     return { call: call, ensure: ensure };
   }
-  var bloodRpc = createBloodRpc(bloodBytes);
+  var bloodRpc = createBloodRpc();
   window.__BORCA_BLOOD_RPC__ = bloodRpc;
 
   $("build-meta").textContent = "abi " + build.abi + " · wasm " + build.wasmBytes + " B · sha256 " + build.sha256.slice(0, 12) +
@@ -1196,6 +1211,9 @@
       var persist = preparePersist();
       var B = loadBrotliDecoder();
       T.decoderReady = Math.round(performance.now() - t0);
+      bloodBytes = await decodeBloodAsync();
+      globalThis.__ORCA_BLOOD_WASM_U8 = bloodBytes;
+      T.bloodReady = Math.round(performance.now() - t0);
 
       var jsBr = await b64ToBytesAsync($("orca-gui-js-br").textContent);
       $("orca-gui-js-br").textContent = "";
@@ -1354,6 +1372,10 @@
   // BORC-91: the GUI bundle does not need the Wave 1 Blood probe worker (a second 3.25 MB wasm compile
   // on the boot budget); its Blood is exercised by the selftest phase and by slicing. Non-GUI bundles
   // keep the probe.
-  if (!gui) runBloodProbe();
+  if (!gui) {
+    bloodBytes = decodeBloodSync();
+    globalThis.__ORCA_BLOOD_WASM_U8 = bloodBytes;
+    runBloodProbe();
+  }
   bootGui();
 })();

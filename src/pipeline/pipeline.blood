@@ -354,7 +354,13 @@ fn solid_job(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f6
 }
 
 fn fill_solid_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, pattern: u32, base_width: f64, angle_deg: f64) -> (Vec<orca.infill.Polyline>, f64) {
-    let job = solid_job(cfg, layer_idx, layer_height, print_z, pattern, base_width, angle_deg)
+    fill_solid_surface_order(cfg, layer_idx, layer_height, print_z, ex, pattern, base_width, angle_deg, 0u32)
+}
+
+fn fill_solid_surface_order(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, pattern: u32, base_width: f64, angle_deg: f64, fill_order: u32) -> (Vec<orca.infill.Polyline>, f64) {
+    let mut_job = solid_job(cfg, layer_idx, layer_height, print_z, pattern, base_width, angle_deg)
+    mut_job.fill_order = fill_order
+    let job = mut_job
     let layer_angle = if pattern == orca.infill.IP_ALIGNED_RECTILINEAR { 0.0 } else { orca.infill.default_layer_angle(layer_idx.to_u32()) }
     let width = if pattern == orca.infill.IP_CONCENTRIC_INTERNAL { base_width } else { solid_fill_width(ex, base_width, layer_height, job.angle, layer_angle) }
     let polylines = if pattern == orca.infill.IP_MONOTONIC_LINE {
@@ -369,7 +375,83 @@ fn fill_solid_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, pr
     (polylines, width)
 }
 
-fn fill_sparse_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, object_bbox: orca.core.BBox) -> Vec<orca.infill.Polyline> {
+pub struct InfillCtx {
+    pub lightning: Option<orca.infill.LightningGenerator>
+    pub adaptive: Option<orca.infill.AdaptiveOctree>
+    pub support_cubic: Option<orca.infill.AdaptiveOctree>
+}
+
+pub fn infill_ctx_none() -> InfillCtx {
+    InfillCtx { lightning: .None, adaptive: .None, support_cubic: .None }
+}
+
+fn build_infill_ctx(cfg: PipelineConfig, bridged: Vec<BridgeInfillLayer>, mesh: orca.slice.TriangleMesh) -> InfillCtx {
+    let lightning: Option<orca.infill.LightningGenerator> = .None
+    let adaptive: Option<orca.infill.AdaptiveOctree> = .None
+    let support_cubic: Option<orca.infill.AdaptiveOctree> = .None
+    if cfg.sparse_infill_pattern == orca.infill.IP_LIGHTNING {
+        let outlines: Vec<Vec<orca.infill.Polygon>> = []
+        for i in 0..bridged.len() {
+            let layer_polys: Vec<orca.infill.Polygon> = []
+            for surf in bridged[i].fill_surfaces {
+                match surf.surface_type {
+                    .Internal | .InternalVoid => {
+                        let ex = to_infill_ex(surf.expolygon)
+                        for r in orca.infill.expolygon_rings(ex) { layer_polys.push(r.clone()) }
+                    }
+                    _ => {}
+                }
+            }
+            outlines.push(layer_polys)
+        }
+        let lw = if cfg.sparse_infill_line_width > 0.0 { cfg.sparse_infill_line_width } else if cfg.line_width > 0.0 { cfg.line_width } else { cfg.nozzle_diameter * 1.05 }
+        let params = orca.infill.LightningParams {
+            infill_extrusion_width: lw
+            fallback_width: if cfg.line_width > 0.0 { cfg.line_width } else { cfg.nozzle_diameter }
+            layer_height: cfg.layer_height
+            density: cfg.gcode.sparse_infill_density
+            multiline: cfg.fill_multiline
+            overhang_angle_deg: cfg.lightning_overhang_angle
+            prune_angle_deg: cfg.lightning_prune_angle
+            straightening_angle_deg: cfg.lightning_straightening_angle
+        }
+        lightning = .Some(orca.infill.lightning_generator_new(outlines, params))
+    }
+    if cfg.sparse_infill_pattern == orca.infill.IP_ADAPTIVE_CUBIC {
+        let ls = orca.infill.adaptive_fill_line_spacing(cfg.sparse_infill_line_width, cfg.gcode.sparse_infill_density, cfg.fill_multiline, cfg.nozzle_diameter)
+        if ls > 0.0 {
+            adaptive = .Some(orca.infill.adaptive_build_octree_mesh(mesh, ls))
+        }
+    }
+    if cfg.sparse_infill_pattern == orca.infill.IP_SUPPORT_CUBIC {
+        let ls = orca.infill.adaptive_fill_line_spacing(cfg.sparse_infill_line_width, cfg.gcode.sparse_infill_density, cfg.fill_multiline, cfg.nozzle_diameter)
+        if ls > 0.0 {
+            let overhang_tris: Vec<orca.slice.Vec3> = []
+            for i in 0..bridged.len() {
+                for surf in bridged[i].fill_surfaces {
+                    if surf.surface_type is .InternalBridge {
+                        let ex = to_infill_ex(surf.expolygon)
+                        for ring in orca.infill.expolygon_rings(ex) {
+                            let pts = ring.points
+                            if pts.len() >= 3 {
+                                let z = bridged[i].print_z
+                                for k in 1..(pts.len() - 1) {
+                                    overhang_tris.push(orca.slice.Vec3 { x: pts[0].x, y: pts[0].y, z: z })
+                                    overhang_tris.push(orca.slice.Vec3 { x: pts[k].x, y: pts[k].y, z: z })
+                                    overhang_tris.push(orca.slice.Vec3 { x: pts[k + 1].x, y: pts[k + 1].y, z: z })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            support_cubic = .Some(orca.infill.adaptive_build_octree_with_overhangs(mesh.vertices.view_of(), mesh.indices.view_of(), overhang_tris, ls, true))
+        }
+    }
+    InfillCtx { lightning: lightning, adaptive: adaptive, support_cubic: support_cubic }
+}
+
+fn fill_sparse_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, ex: orca.infill.ExPolygon, object_bbox: orca.core.BBox, ctx: InfillCtx) -> Vec<orca.infill.Polyline> {
     let base_width = cfg.sparse_infill_line_width
     let spacing = orca.infill.flow_spacing(base_width, cfg.layer_height)
     let job = orca.infill.FillJob {
@@ -383,18 +465,34 @@ fn fill_sparse_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, p
         thickness_layers: 1u32
         z: print_z
         overlap: 0.0
-        multiline: 1u32
+        multiline: cfg.fill_multiline
         dont_adjust: true
         monotonic: false
         anchor_length: cfg.infill_anchor_mm
         anchor_length_max: cfg.infill_anchor_max_mm
         resolution: cfg.resolution
         layer_height: cfg.layer_height
+        gyroid_optimized: cfg.gyroid_optimized && cfg.sparse_infill_pattern == orca.infill.IP_GYROID && cfg.adaptive_infill_mode == 0u32
+        adaptive_infill_mode: cfg.adaptive_infill_mode
+        adaptive_infill_interior_density: cfg.adaptive_infill_interior_density
+        adaptive_infill_gradient: cfg.adaptive_infill_gradient
+        infill_strategy: cfg.sparse_infill_strategy
+        smooth_factor: cfg.sparse_infill_smooth_factor
+        nozzle_diameter: cfg.nozzle_diameter
         bbox_min_x: object_bbox.min.x
         bbox_min_y: object_bbox.min.y
         bbox_max_x: object_bbox.max.x
         bbox_max_y: object_bbox.max.y
         has_bbox: true
+    }
+    if cfg.sparse_infill_pattern == orca.infill.IP_LIGHTNING && ctx.lightning is .Some(g) {
+        return orca.infill.fill_lightning_from_generator(g, layer_idx.to_u32(), ex, job)
+    }
+    if cfg.sparse_infill_pattern == orca.infill.IP_ADAPTIVE_CUBIC && ctx.adaptive is .Some(o) {
+        return orca.infill.fill_adaptive_cubic_with_octree(o, ex, job)
+    }
+    if cfg.sparse_infill_pattern == orca.infill.IP_SUPPORT_CUBIC && ctx.support_cubic is .Some(o) {
+        return orca.infill.fill_support_cubic_with_octree(o, ex, job)
     }
     orca.infill.fill_surface(cfg.sparse_infill_pattern, ex, job)
 }
@@ -442,7 +540,7 @@ fn fill_bridge_surface(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, p
 }
 
 /// Convert one layer's fill surfaces to G-code extrusion paths.
-fn fill_layer(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, surfaces: Vec<orca.slice.Surface>, object_bbox: orca.core.BBox, first_layer: bool, fill_no_overlap: Vec<orca.geom.ExPolygon>) -> Vec<orca.gcode.ExtrusionPath> {
+fn fill_layer(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f64, surfaces: Vec<orca.slice.Surface>, object_bbox: orca.core.BBox, first_layer: bool, fill_no_overlap: Vec<orca.geom.ExPolygon>, ctx: InfillCtx) -> Vec<orca.gcode.ExtrusionPath> {
     let out: Vec<orca.gcode.ExtrusionPath> = []
     let base_ratio = base_flow_ratio(cfg, first_layer)
     for si in 0..surfaces.len() {
@@ -452,14 +550,16 @@ fn fill_layer(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f
             .Bottom => {
                 let pattern = cfg.bottom_surface_pattern
                 let base_width = if first_layer { cfg.initial_layer_line_width } else { cfg.line_width }
-                let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ex, pattern, base_width, cfg.solid_infill_direction_deg)
+                let fo = if pattern == orca.infill.IP_CONCENTRIC || pattern == orca.infill.IP_CONTOUR_CONCENTRIC || pattern == orca.infill.IP_SPIRAL_INSET { cfg.bottom_surface_fill_order } else { 0u32 }
+                let (pls, width) = fill_solid_surface_order(cfg, layer_idx, layer_height, print_z, ex, pattern, base_width, cfg.solid_infill_direction_deg, fo)
                 let ratio = base_ratio * cfg.bottom_solid_infill_flow_ratio
                 let paths = polylines_to_paths(pls, .BottomSurface, width, layer_height, ratio)
                 for p in move paths { out.push(p) }
             }
             .Top => {
                 let pattern = cfg.top_surface_pattern
-                let (pls, width) = fill_solid_surface(cfg, layer_idx, layer_height, print_z, ex, pattern, cfg.top_surface_line_width, cfg.solid_infill_direction_deg)
+                let fo = if pattern == orca.infill.IP_CONCENTRIC || pattern == orca.infill.IP_CONTOUR_CONCENTRIC || pattern == orca.infill.IP_SPIRAL_INSET { cfg.top_surface_fill_order } else { 0u32 }
+                let (pls, width) = fill_solid_surface_order(cfg, layer_idx, layer_height, print_z, ex, pattern, cfg.top_surface_line_width, cfg.solid_infill_direction_deg, fo)
                 let ratio = base_ratio * cfg.top_solid_infill_flow_ratio
                 let paths = polylines_to_paths(pls, .TopSolidInfill, width, layer_height, ratio)
                 for p in move paths { out.push(p) }
@@ -502,7 +602,7 @@ fn fill_layer(cfg: PipelineConfig, layer_idx: u64, layer_height: f64, print_z: f
                 }
             }
             .Internal => {
-                let pls = fill_sparse_surface(cfg, layer_idx, layer_height, print_z, ex, object_bbox)
+                let pls = fill_sparse_surface(cfg, layer_idx, layer_height, print_z, ex, object_bbox, ctx)
                 let paths = polylines_to_paths(pls, .InternalInfill, cfg.sparse_infill_line_width, layer_height, base_ratio)
                 for p in move paths { out.push(p) }
             }
@@ -858,11 +958,12 @@ pub fn run_pipeline_cfg_full_ext_fuzzy(cfg: PipelineConfig, mesh: orca.slice.Tri
         }
         apply_bridge_over_infill(cfg, mut bilayers, object_bbox)
         let bridged = bilayers
+        let ictx = build_infill_ctx(cfg, bridged.clone(), mesh)
         let ai: u64 = 0u64
         for lr in move alayers {
             let paths: Vec<orca.gcode.ExtrusionPath> = []
             for p in move lr.wall_paths { paths.push(p) }
-            let fills = fill_layer(cfg, ai, lr.height, lr.print_z, bridged[ai].fill_surfaces, object_bbox, ai == 0u64, lr.fill_no_overlap)
+            let fills = fill_layer(cfg, ai, lr.height, lr.print_z, bridged[ai].fill_surfaces, object_bbox, ai == 0u64, lr.fill_no_overlap, ictx)
             for p in move fills { paths.push(p) }
             let iron = make_ironing_paths(cfg, ai, lr.print_z, ai + 1u64 == mut_n, lr.slices, lr.typed_slices, bridged[ai].fill_surfaces, object_bbox)
             for p in move iron { paths.push(p) }
@@ -886,12 +987,13 @@ pub fn run_pipeline_cfg_full_ext_fuzzy(cfg: PipelineConfig, mesh: orca.slice.Tri
         }
         apply_bridge_over_infill(cfg, mut bilayers, object_bbox)
         let bridged = bilayers
+        let ictx = build_infill_ctx(cfg, bridged.clone(), mesh)
         for i in 0..mut_n {
             let lr = print.layers[i]
             let paths: Vec<orca.gcode.ExtrusionPath> = []
             let walls = layer_wall_paths(lr, seam_setup, enforcers, blockers, slice_cfg.nozzle_diameter)
             for p in move walls { paths.push(p) }
-            let fills = fill_layer(cfg, i, lr.height, lr.print_z, bridged[i].fill_surfaces, object_bbox, i == 0u64, lr.fill_no_overlap)
+            let fills = fill_layer(cfg, i, lr.height, lr.print_z, bridged[i].fill_surfaces, object_bbox, i == 0u64, lr.fill_no_overlap, ictx)
             for p in move fills { paths.push(p) }
             let iron = make_ironing_paths(cfg, i, lr.print_z, i + 1u64 == mut_n, lr.slices, lr.typed_slices, bridged[i].fill_surfaces, object_bbox)
             for p in move iron { paths.push(p) }

@@ -12,6 +12,18 @@ pub struct PipelineConfig {
     pub top_surface_pattern: u32
     pub bottom_surface_pattern: u32
     pub internal_solid_infill_pattern: u32
+    pub gyroid_optimized: bool
+    pub fill_multiline: u32
+    pub adaptive_infill_mode: u32
+    pub adaptive_infill_interior_density: f64
+    pub adaptive_infill_gradient: u32
+    pub lightning_overhang_angle: f64
+    pub lightning_prune_angle: f64
+    pub lightning_straightening_angle: f64
+    pub sparse_infill_smooth_factor: f64
+    pub top_surface_fill_order: u32
+    pub bottom_surface_fill_order: u32
+    pub sparse_infill_strategy: u32
     pub infill_direction_deg: f64
     pub solid_infill_direction_deg: f64
     pub infill_anchor_mm: f64
@@ -764,6 +776,39 @@ fn parse_infill_pattern(s: str) -> u32 {
     orca.infill.pattern_id_from_name(s.trim())
 }
 
+fn parse_adaptive_infill_mode(s: str) -> u32 {
+    let t = s.trim()
+    if t == "distance_warp" { return 1u32 }
+    if t == "smooth_blend" { return 2u32 }
+    if t == "stepped_shells" { return 3u32 }
+    if t == "lobes" { return 4u32 }
+    if t == "normal_z" { return 5u32 }
+    if t == "normal_y" { return 6u32 }
+    if t == "normal_x" { return 7u32 }
+    0u32
+}
+
+fn parse_adaptive_infill_gradient(s: str) -> u32 {
+    let t = s.trim()
+    if t == "quadratic" { return 1u32 }
+    if t == "exponential" { return 2u32 }
+    0u32
+}
+
+fn parse_surface_fill_order(s: str) -> u32 {
+    let t = s.trim()
+    if t == "outward" { return 1u32 }
+    if t == "inward" { return 2u32 }
+    0u32
+}
+
+fn parse_infill_strategy(s: str) -> u32 {
+    let t = s.trim()
+    if t == "crossing" { return 1u32 }
+    if t == "non_crossing" { return 2u32 }
+    0u32
+}
+
 fn parse_flavor(s: str) -> orca.gcode.GCodeFlavor {
     let t = s.trim()
     if t == "marlin2" { return .MarlinFirmware }
@@ -809,6 +854,18 @@ pub fn parse_config(config_json: [u8]) -> PipelineConfig {
         top_surface_pattern: orca.infill.IP_MONOTONIC_LINE
         bottom_surface_pattern: orca.infill.IP_MONOTONIC
         internal_solid_infill_pattern: orca.infill.IP_MONOTONIC
+        gyroid_optimized: false
+        fill_multiline: 1u32
+        adaptive_infill_mode: 0u32
+        adaptive_infill_interior_density: 0.05
+        adaptive_infill_gradient: 0u32
+        lightning_overhang_angle: 45.0
+        lightning_prune_angle: 45.0
+        lightning_straightening_angle: 45.0
+        sparse_infill_smooth_factor: 0.0
+        top_surface_fill_order: 0u32
+        bottom_surface_fill_order: 0u32
+        sparse_infill_strategy: 0u32
         infill_direction_deg: 45.0
         solid_infill_direction_deg: 45.0
         infill_anchor_mm: 1.6283185307179586
@@ -1252,6 +1309,11 @@ fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
     match cfg_str(root, "top_surface_pattern") { .Some(v) => cfg.top_surface_pattern = parse_infill_pattern(v), .None => {} }
     match cfg_str(root, "bottom_surface_pattern") { .Some(v) => cfg.bottom_surface_pattern = parse_infill_pattern(v), .None => {} }
     match cfg_str(root, "internal_solid_infill_pattern") { .Some(v) => cfg.internal_solid_infill_pattern = parse_infill_pattern(v), .None => {} }
+    match cfg_str(root, "adaptive_infill_mode") { .Some(v) => cfg.adaptive_infill_mode = parse_adaptive_infill_mode(v), .None => {} }
+    match cfg_str(root, "adaptive_infill_gradient") { .Some(v) => cfg.adaptive_infill_gradient = parse_adaptive_infill_gradient(v), .None => {} }
+    match cfg_str(root, "top_surface_fill_order") { .Some(v) => cfg.top_surface_fill_order = parse_surface_fill_order(v), .None => {} }
+    match cfg_str(root, "bottom_surface_fill_order") { .Some(v) => cfg.bottom_surface_fill_order = parse_surface_fill_order(v), .None => {} }
+    match cfg_str(root, "sparse_infill_strategy") { .Some(v) => cfg.sparse_infill_strategy = parse_infill_strategy(v), .None => {} }
     match cfg_str(root, "support_style") { .Some(v) => cfg.support_style = v, .None => {} }
     match cfg_str(root, "support_type") { .Some(v) => cfg.support_type = v, .None => {} }
     match cfg_str(root, "brim_type") { .Some(v) => cfg.brim_type = v, .None => {} }
@@ -1296,6 +1358,12 @@ fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
 
     // ---- scalar floats ----
     match cfg_f64(root, "sparse_infill_density") { .Some(v) => cfg.gcode.sparse_infill_density = v / 100.0, .None => {} }
+    match cfg_f64(root, "fill_multiline") { .Some(v) => cfg.fill_multiline = v.to_u32(), .None => {} }
+    match cfg_f64(root, "adaptive_infill_interior_density") { .Some(v) => cfg.adaptive_infill_interior_density = v / 100.0, .None => {} }
+    match cfg_f64(root, "lightning_overhang_angle") { .Some(v) => cfg.lightning_overhang_angle = v, .None => {} }
+    match cfg_f64(root, "lightning_prune_angle") { .Some(v) => cfg.lightning_prune_angle = v, .None => {} }
+    match cfg_f64(root, "lightning_straightening_angle") { .Some(v) => cfg.lightning_straightening_angle = v, .None => {} }
+    match cfg_f64(root, "sparse_infill_smooth_factor") { .Some(v) => cfg.sparse_infill_smooth_factor = v / 100.0, .None => {} }
     match cfg_f64(root, "infill_direction") { .Some(v) => cfg.infill_direction_deg = v, .None => {} }
     match cfg_f64(root, "solid_infill_direction") { .Some(v) => cfg.solid_infill_direction_deg = v, .None => {} }
     match cfg_str(root, "infill_anchor") { .Some(sv) => {
@@ -1547,6 +1615,7 @@ fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
 
     // ---- bools ----
     match cfg_bool(root, "detect_narrow_internal_solid_infill") { .Some(v) => cfg.detect_narrow_internal_solid_infill = v, .None => {} }
+    match cfg_bool(root, "gyroid_optimized") { .Some(v) => cfg.gyroid_optimized = v, .None => {} }
     match cfg_bool(root, "enable_support") { .Some(v) => cfg.enable_support = v, .None => {} }
     match cfg_str(root, "ironing_type") { .Some(v) => cfg.ironing_type = v, .None => {} }
     match cfg_str(root, "ironing_pattern") { .Some(v) => cfg.ironing_pattern = v, .None => {} }

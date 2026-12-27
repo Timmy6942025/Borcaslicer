@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Assemble the single-file index.html:
-//   - Blood wasm (Wave 1 spine) as base64 (#orca-wasm + globalThis.__ORCA_BLOOD_WASM_B64)
+//   - Blood wasm (Wave 1 spine) as base64 (#orca-wasm + globalThis.__ORCA_BLOOD_WASM_B64); ST embeds it
+//     brotli-compressed (BORC-95, build.wasmBrBytes) and the loader decompresses it at boot
 //   - OrcaSlicer Emscripten GUI (orcaslicer.js / orcaslicer.wasm / orcaslicer.data),
 //     brotli-compressed and base64-embedded, decompressed in the page with the vendored
 //     brotli-dec-wasm decoder and handed to the Emscripten loader via Module.wasmBinary,
@@ -84,7 +85,10 @@ const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 // Blood wasm (Wave 1 spine)
 // ---------------------------------------------------------------------------
 const bloodWasm = readFileSync(wasmPath);
-const bloodB64 = bloodWasm.toString("base64");
+// BORC-95: the Blood wasm grew to 3.78 MB (base64 5.04 MB), which pushed the ST bundle over
+// GitHub's 100 MiB file limit. In ST mode it is embedded brotli-compressed (base64 ~1.1 MB) and
+// the loader decompresses it with the vendored brotli decoder when build.wasmBrBytes is set.
+let bloodB64 = bloodWasm.toString("base64");
 const build = {
   abi: 1,
   module: "orca.wasm",
@@ -443,6 +447,14 @@ function brotliCached(name, raw) {
   return { raw, br, source: "zlib-q11" };
 }
 
+// BORC-95: ST embeds the Blood wasm brotli-compressed (see the bloodWasm block above); the
+// loader decodes it asynchronously in bootGui (chunked, yielding) before the GUI script runs.
+if (st) {
+  const bloodBr = brotliCached("orca_slicer.wasm", bloodWasm).br;
+  bloodB64 = bloodBr.toString("base64");
+  build.wasmBrBytes = bloodBr.length;
+}
+
 function transformDecoderJs(src) {
   let out = src;
   out = out.replace(/\bexport class /g, "class ");
@@ -611,7 +623,7 @@ if (/\{\{[A-Z0-9_]+\}\}/.test(html)) throw new Error("unreplaced template token 
 
 writeFileSync(outPath, html);
 const outSize = statSync(outPath).size;
-console.log(`embedded blood wasm ${bloodWasm.length} bytes (sha256 ${build.sha256.slice(0, 16)}…) -> ${outPath} (${outSize} bytes, ${(outSize / 1048576).toFixed(1)} MB)`);
+console.log(`embedded blood wasm ${bloodWasm.length} bytes (sha256 ${build.sha256.slice(0, 16)}…${build.wasmBrBytes ? `, brotli ${build.wasmBrBytes} B` : ""}) -> ${outPath} (${outSize} bytes, ${(outSize / 1048576).toFixed(1)} MB)`);
 
 const manifestPath = flags.manifest ? resolve(flags.manifest) : join(root, "build", st ? "bundle-manifest.json" : "bundle-manifest-mt.json");
 if (!flags.noManifest) {
@@ -621,7 +633,7 @@ writeFileSync(manifestPath, JSON.stringify({
   mode: st ? "st" : "mt",
   bytes: outSize,
   sha256: sha256(readFileSync(outPath)),
-  bloodWasm: { bytes: bloodWasm.length, sha256: build.sha256 },
+  bloodWasm: { bytes: bloodWasm.length, sha256: build.sha256, ...(build.wasmBrBytes ? { brBytes: build.wasmBrBytes } : {}) },
   gui: build.gui,
 }, null, 2) + "\n");
 console.log(`manifest -> ${manifestPath}`);

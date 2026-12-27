@@ -1,20 +1,2798 @@
 /// Adaptive cubic and support cubic infill (FillAdaptive.cpp).
-/// Simplified: cubic lines at the base density plus a densified cubic band
-/// near the surface boundary (the octree densification is approximated by a
-/// boundary band, since the mesh octree lives in the slice seam).
+/// Faithful port of OrcaSlicer's octree-based generator:
+///   - octree built once per print object from the mesh triangles
+///     (transform_to_octree, make_cubes_properties, insert_triangle)
+///   - per layer, three FillContexts traverse the octree and emit lines
+///   - lines are connected with connect_lines_using_hooks (crossing) or
+///     noncrossing::multiline_paths (non-crossing / multiline), clipped,
+///     multiline-filled, joined and chained/connected.
+/// Coordinates are unscaled millimetres (f64), matching geom.blood.
 namespace orca.infill
 
-pub fn fill_adaptive_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+priv const ADAPTIVE_EPSILON: f64 = 1e-4
+priv const ADAPTIVE_SCALED_EPSILON: f64 = 1e-4
+priv const ADAPTIVE_TJOINT_PROJ_EPS: f64 = 1e-10
+priv const ADAPTIVE_TJOINT_DIST2: f64 = 1e-6
+priv const ADAPTIVE_R2_CLOSE: f64 = 1.44e-6
+priv const ADAPTIVE_LINE_GAP: f64 = 0.001
+priv const ADAPTIVE_SWEEP_EPS: f64 = 0.002
+priv const ADAPTIVE_PROFILE_TOL: f64 = 1e-6
+priv const ADAPTIVE_SENTINEL: f64 = 1e30
+
+// ---------------------------------------------------------------------------
+// 3D vector and 3x3 matrix helpers (Eigen replacement)
+// ---------------------------------------------------------------------------
+
+priv fn adaptive_v3(x: f64, y: f64, z: f64) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: x, y: y, z: z }
+}
+
+priv fn adaptive_v3_add(a: orca.slice.Vec3, b: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn adaptive_v3_sub(a: orca.slice.Vec3, b: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn adaptive_v3_scale(a: orca.slice.Vec3, k: f64) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+priv fn adaptive_v3_dot(a: orca.slice.Vec3, b: orca.slice.Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn adaptive_v3_cross(a: orca.slice.Vec3, b: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+priv fn adaptive_v3_abs(a: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: std.f64.abs(a.x), y: std.f64.abs(a.y), z: std.f64.abs(a.z) }
+}
+
+priv fn adaptive_v3_min(a: orca.slice.Vec3, b: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y), z: std.f64.min(a.z, b.z) }
+}
+
+priv fn adaptive_v3_max(a: orca.slice.Vec3, b: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y), z: std.f64.max(a.z, b.z) }
+}
+
+priv fn adaptive_v3_norm(a: orca.slice.Vec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+priv fn adaptive_mat3_mul(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    [
+        a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+        a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+        a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+        a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+        a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+        a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+        a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+        a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+        a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+    ]
+}
+
+priv fn adaptive_mat3_mul_vec(m: [f64; 9], v: orca.slice.Vec3) -> orca.slice.Vec3 {
+    orca.slice.Vec3 {
+        x: m[0] * v.x + m[1] * v.y + m[2] * v.z
+        y: m[3] * v.x + m[4] * v.y + m[5] * v.z
+        z: m[6] * v.x + m[7] * v.y + m[8] * v.z
+    }
+}
+
+priv fn adaptive_rot_x(a: f64) -> [f64; 9] {
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c]
+}
+
+priv fn adaptive_rot_y(a: f64) -> [f64; 9] {
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c]
+}
+
+priv fn adaptive_rot_z(a: f64) -> [f64; 9] {
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]
+}
+
+priv fn adaptive_octree_rot() -> [f64; 3] {
+    [5.0 * PI / 4.0, 215.264 * PI / 180.0, PI / 6.0]
+}
+
+/// Rotation of the octree to world coordinates (transform_to_world).
+pub fn adaptive_transform_to_world_matrix() -> [f64; 9] {
+    let r = adaptive_octree_rot()
+    let rx = adaptive_rot_x(r[0])
+    let ry = adaptive_rot_y(r[1])
+    let rz = adaptive_rot_z(r[2])
+    adaptive_mat3_mul(rz, adaptive_mat3_mul(ry, rx))
+}
+
+/// Inverse rotation of the above (transform_to_octree).
+pub fn adaptive_transform_to_octree_matrix() -> [f64; 9] {
+    let r = adaptive_octree_rot()
+    let rx = adaptive_rot_x(-r[0])
+    let ry = adaptive_rot_y(-r[1])
+    let rz = adaptive_rot_z(-r[2])
+    adaptive_mat3_mul(rx, adaptive_mat3_mul(ry, rz))
+}
+
+// ---------------------------------------------------------------------------
+// Octree data structures and construction
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct AdaptiveCubeProperties {
+    pub edge_length: f64
+    pub height: f64
+    pub diagonal_length: f64
+    pub line_z_distance: f64
+    pub line_xy_distance: f64
+}
+
+@derive(Copy)
+pub struct AdaptiveCube {
+    pub center: orca.slice.Vec3
+    pub children: [i64; 8]
+}
+
+pub struct AdaptiveOctree {
+    pub cubes: Vec<AdaptiveCube>
+    pub root: i64
+    pub origin: orca.slice.Vec3
+    pub cubes_properties: Vec<AdaptiveCubeProperties>
+}
+
+priv fn adaptive_cube_new(center: orca.slice.Vec3) -> AdaptiveCube {
+    let ch: [i64; 8] = [-1, -1, -1, -1, -1, -1, -1, -1]
+    AdaptiveCube { center: center, children: ch }
+}
+
+priv fn adaptive_make_cubes_properties(max_cube_edge_length: f64, line_spacing: f64) -> Vec<AdaptiveCubeProperties> {
+    let out: Vec<AdaptiveCubeProperties> = []
+    if line_spacing <= 0.0 { return out }
+    let max_edge = max_cube_edge_length + ADAPTIVE_EPSILON
+    let edge = line_spacing * 2.0
+    let guard: u64 = 0
+    while guard < 1000u64 {
+        guard += 1u64
+        let p = AdaptiveCubeProperties {
+            edge_length: edge
+            height: edge * std.f64.sqrt(3.0)
+            diagonal_length: edge * std.f64.sqrt(2.0)
+            line_z_distance: edge / std.f64.sqrt(3.0)
+            line_xy_distance: edge / std.f64.sqrt(6.0)
+        }
+        out.push(p)
+        if edge > max_edge { break }
+        edge *= 2.0
+    }
+    if out.len() == 1u64 {
+        let p = out[0]
+        let e2 = p.edge_length * 2.0
+        out.push(AdaptiveCubeProperties {
+            edge_length: e2
+            height: e2 * std.f64.sqrt(3.0)
+            diagonal_length: e2 * std.f64.sqrt(2.0)
+            line_z_distance: e2 / std.f64.sqrt(3.0)
+            line_xy_distance: e2 / std.f64.sqrt(6.0)
+        })
+    }
+    out
+}
+
+/// SAT test of a triangle against an axis-aligned box (triangle_AABB_intersects).
+priv fn adaptive_triangle_aabb_intersects(a: orca.slice.Vec3, b: orca.slice.Vec3, c: orca.slice.Vec3, bmin: orca.slice.Vec3, bmax: orca.slice.Vec3) -> bool {
+    let tmin = adaptive_v3_min(a, adaptive_v3_min(b, c))
+    let tmax = adaptive_v3_max(a, adaptive_v3_max(b, c))
+    if tmin.x >= bmax.x || tmax.x <= bmin.x || tmin.y >= bmax.y || tmax.y <= bmin.y || tmin.z >= bmax.z || tmax.z <= bmin.z {
+        return false
+    }
+    let center = adaptive_v3_scale(adaptive_v3_add(bmin, bmax), 0.5)
+    let h = adaptive_v3_sub(bmax, center)
+    let t0 = adaptive_v3_sub(b, a)
+    let t1 = adaptive_v3_sub(c, a)
+    let t2 = adaptive_v3_sub(c, b)
+    let ac = adaptive_v3_sub(a, center)
+    let n = adaptive_v3_cross(t0, t1)
+    let s = adaptive_v3_dot(n, ac)
+    let r0 = std.f64.abs(adaptive_v3_dot(h, adaptive_v3_abs(n)))
+    if std.f64.abs(s) >= r0 { return false }
+    let at0 = adaptive_v3_abs(t0)
+    let at1 = adaptive_v3_abs(t1)
+    let at2 = adaptive_v3_abs(t2)
+    let bc = adaptive_v3_sub(b, center)
+    let cc = adaptive_v3_sub(c, center)
+
+    // eX x t[0]
+    let d1_x0 = t0.y * ac.z - t0.z * ac.y
+    let d2_x0 = t0.y * cc.z - t0.z * cc.y
+    let tc_x0 = (d1_x0 + d2_x0) * 0.5
+    let r_x0 = std.f64.abs(h.y * at0.z + h.z * at0.y)
+    if r_x0 + std.f64.abs(tc_x0 - d1_x0) < std.f64.abs(tc_x0) { return false }
+
+    // eX x t[1]
+    let d1_x1 = t1.y * ac.z - t1.z * ac.y
+    let d2_x1 = t1.y * bc.z - t1.z * bc.y
+    let tc_x1 = (d1_x1 + d2_x1) * 0.5
+    let r_x1 = std.f64.abs(h.y * at1.z + h.z * at1.y)
+    if r_x1 + std.f64.abs(tc_x1 - d1_x1) < std.f64.abs(tc_x1) { return false }
+
+    // eX x t[2]
+    let d1_x2 = t2.y * ac.z - t2.z * ac.y
+    let d2_x2 = t2.y * bc.z - t2.z * bc.y
+    let tc_x2 = (d1_x2 + d2_x2) * 0.5
+    let r_x2 = std.f64.abs(h.y * at2.z + h.z * at2.y)
+    if r_x2 + std.f64.abs(tc_x2 - d1_x2) < std.f64.abs(tc_x2) { return false }
+
+    // eY x t[0]
+    let d1_y0 = t0.z * ac.x - t0.x * ac.z
+    let d2_y0 = t0.z * cc.x - t0.x * cc.z
+    let tc_y0 = (d1_y0 + d2_y0) * 0.5
+    let r_y0 = std.f64.abs(h.x * at0.z + h.z * at0.x)
+    if r_y0 + std.f64.abs(tc_y0 - d1_y0) < std.f64.abs(tc_y0) { return false }
+
+    // eY x t[1]
+    let d1_y1 = t1.z * ac.x - t1.x * ac.z
+    let d2_y1 = t1.z * bc.x - t1.x * bc.z
+    let tc_y1 = (d1_y1 + d2_y1) * 0.5
+    let r_y1 = std.f64.abs(h.x * at1.z + h.z * at1.x)
+    if r_y1 + std.f64.abs(tc_y1 - d1_y1) < std.f64.abs(tc_y1) { return false }
+
+    // eY x t[2]
+    let d1_y2 = t2.z * ac.x - t2.x * ac.z
+    let d2_y2 = t2.z * bc.x - t2.x * bc.z
+    let tc_y2 = (d1_y2 + d2_y2) * 0.5
+    let r_y2 = std.f64.abs(h.x * at2.z + h.z * at2.x)
+    if r_y2 + std.f64.abs(tc_y2 - d1_y2) < std.f64.abs(tc_y2) { return false }
+
+    // eZ x t[0]
+    let d1_z0 = t0.x * ac.y - t0.y * ac.x
+    let d2_z0 = t0.x * cc.y - t0.y * cc.x
+    let tc_z0 = (d1_z0 + d2_z0) * 0.5
+    let r_z0 = std.f64.abs(h.y * at0.x + h.x * at0.y)
+    if r_z0 + std.f64.abs(tc_z0 - d1_z0) < std.f64.abs(tc_z0) { return false }
+
+    // eZ x t[1]
+    let d1_z1 = t1.x * ac.y - t1.y * ac.x
+    let d2_z1 = t1.x * bc.y - t1.y * bc.x
+    let tc_z1 = (d1_z1 + d2_z1) * 0.5
+    let r_z1 = std.f64.abs(h.y * at1.x + h.x * at1.y)
+    if r_z1 + std.f64.abs(tc_z1 - d1_z1) < std.f64.abs(tc_z1) { return false }
+
+    // eZ x t[2]
+    let d1_z2 = t2.x * ac.y - t2.y * ac.x
+    let d2_z2 = t2.x * bc.y - t2.y * bc.x
+    let tc_z2 = (d1_z2 + d2_z2) * 0.5
+    let r_z2 = std.f64.abs(h.y * at2.x + h.x * at2.y)
+    if r_z2 + std.f64.abs(tc_z2 - d1_z2) < std.f64.abs(tc_z2) { return false }
+
+    true
+}
+
+priv fn adaptive_child_center(i: u64) -> orca.slice.Vec3 {
+    match i {
+        0 => adaptive_v3(-1.0, -1.0, -1.0)
+        1 => adaptive_v3(1.0, -1.0, -1.0)
+        2 => adaptive_v3(-1.0, 1.0, -1.0)
+        3 => adaptive_v3(1.0, 1.0, -1.0)
+        4 => adaptive_v3(-1.0, -1.0, 1.0)
+        5 => adaptive_v3(1.0, -1.0, 1.0)
+        6 => adaptive_v3(-1.0, 1.0, 1.0)
+        _ => adaptive_v3(1.0, 1.0, 1.0)
+    }
+}
+
+priv fn adaptive_child_traversal_order(dir: u64, i: u64) -> u64 {
+    let o0: [u64; 8] = [2, 3, 0, 1, 6, 7, 4, 5]
+    let o1: [u64; 8] = [4, 0, 6, 2, 5, 1, 7, 3]
+    let o2: [u64; 8] = [1, 5, 0, 4, 3, 7, 2, 6]
+    if dir == 0u64 { o0[i] } else if dir == 1u64 { o1[i] } else { o2[i] }
+}
+
+priv fn adaptive_is_overhang_triangle(a: orca.slice.Vec3, b: orca.slice.Vec3, c: orca.slice.Vec3, up: orca.slice.Vec3) -> bool {
+    let n = adaptive_v3_cross(adaptive_v3_sub(b, a), adaptive_v3_sub(c, b))
+    adaptive_v3_dot(n, up) > 0.707 * adaptive_v3_norm(n)
+}
+
+@derive(Copy)
+priv struct AdaptiveInsertTask {
+    pub cube: i64
+    pub bmin: orca.slice.Vec3
+    pub bmax: orca.slice.Vec3
+    pub depth: i64
+}
+
+priv fn adaptive_insert_triangle(mut octree: AdaptiveOctree, a: orca.slice.Vec3, b: orca.slice.Vec3, c: orca.slice.Vec3, current_cube: i64, bmin: orca.slice.Vec3, bmax: orca.slice.Vec3, depth: i64) {
+    let stack: Vec<AdaptiveInsertTask> = []
+    stack.push(AdaptiveInsertTask { cube: current_cube, bmin: bmin, bmax: bmax, depth: depth })
+    while stack.len() > 0u64 {
+        let task = stack.pop() ?? AdaptiveInsertTask { cube: -1, bmin: bmin, bmax: bmax, depth: 0 }
+        if task.cube < 0 || task.depth <= 0 { continue }
+        let child_depth = task.depth - 1
+        let cube_center = octree.cubes[task.cube.to_u64()].center
+        let edge = octree.cubes_properties[child_depth.to_u64()].edge_length
+        for i in 0..8u64 {
+            let dir = adaptive_child_center(i)
+            let cmin = adaptive_v3(
+                if dir.x < 0.0 { task.bmin.x } else { cube_center.x - ADAPTIVE_EPSILON },
+                if dir.y < 0.0 { task.bmin.y } else { cube_center.y - ADAPTIVE_EPSILON },
+                if dir.z < 0.0 { task.bmin.z } else { cube_center.z - ADAPTIVE_EPSILON }
+            )
+            let cmax = adaptive_v3(
+                if dir.x < 0.0 { cube_center.x + ADAPTIVE_EPSILON } else { task.bmax.x },
+                if dir.y < 0.0 { cube_center.y + ADAPTIVE_EPSILON } else { task.bmax.y },
+                if dir.z < 0.0 { cube_center.z + ADAPTIVE_EPSILON } else { task.bmax.z }
+            )
+            let child_center = adaptive_v3_add(cube_center, adaptive_v3_scale(dir, edge * 0.5))
+            if adaptive_triangle_aabb_intersects(a, b, c, cmin, cmax) {
+                let mut_child = octree.cubes[task.cube.to_u64()].children[i]
+                if mut_child < 0 {
+                    let new_idx = octree.cubes.len().to_i64()
+                    octree.cubes.push(adaptive_cube_new(child_center))
+                    octree.cubes[task.cube.to_u64()].children[i] = new_idx
+                    mut_child = new_idx
+                }
+                if child_depth > 0 {
+                    stack.push(AdaptiveInsertTask { cube: mut_child, bmin: cmin, bmax: cmax, depth: child_depth })
+                }
+            }
+        }
+    }
+}
+
+/// Build the octree from mesh triangles and optional overhang triangles.
+/// All inputs are in world/object coordinates; the mesh is rotated to the
+/// octree frame internally, and cube centres are transformed back to world.
+pub fn adaptive_build_octree_with_overhangs(mesh_verts: [orca.slice.Vec3], mesh_indices: [u32], overhang_tris: [orca.slice.Vec3], line_spacing: f64, support_overhangs_only: bool) -> AdaptiveOctree {
+    let to_octree = adaptive_transform_to_octree_matrix()
+    let verts: Vec<orca.slice.Vec3> = Vec.with_capacity(mesh_verts.len())
+    for v in mesh_verts {
+        verts.push(adaptive_mat3_mul_vec(to_octree, v))
+    }
+    if verts.len() == 0u64 {
+        return AdaptiveOctree { cubes: [], root: -1, origin: adaptive_v3(0.0, 0.0, 0.0), cubes_properties: [] }
+    }
+    let bmin = adaptive_v3(1e30, 1e30, 1e30)
+    let bmax = adaptive_v3(-1e30, -1e30, -1e30)
+    for v in verts {
+        bmin.x = std.f64.min(bmin.x, v.x)
+        bmin.y = std.f64.min(bmin.y, v.y)
+        bmin.z = std.f64.min(bmin.z, v.z)
+        bmax.x = std.f64.max(bmax.x, v.x)
+        bmax.y = std.f64.max(bmax.y, v.y)
+        bmax.z = std.f64.max(bmax.z, v.z)
+    }
+    let cube_center = adaptive_v3_scale(adaptive_v3_add(bmin, bmax), 0.5)
+    let size = adaptive_v3_sub(bmax, bmin)
+    let max_size = std.f64.max(size.x, std.f64.max(size.y, size.z))
+    let props = adaptive_make_cubes_properties(max_size, line_spacing)
+    let octree = AdaptiveOctree {
+        cubes: [adaptive_cube_new(cube_center)]
+        root: 0
+        origin: cube_center
+        cubes_properties: props
+    }
+    if octree.cubes_properties.len() > 1u64 {
+        let edge_half = 0.5 * octree.cubes_properties[octree.cubes_properties.len() - 1u64].edge_length
+        let diag_half = adaptive_v3(edge_half, edge_half, edge_half)
+        let max_depth = octree.cubes_properties.len().to_i64() - 1
+        let root_min = adaptive_v3_sub(cube_center, diag_half)
+        let root_max = adaptive_v3_add(cube_center, diag_half)
+        let up = adaptive_mat3_mul_vec(to_octree, adaptive_v3(0.0, 0.0, 1.0))
+        let n_tris = mesh_indices.len() / 3u64
+        for t in 0..n_tris {
+            let i0 = mesh_indices[t * 3u64].to_u64()
+            let i1 = mesh_indices[t * 3u64 + 1u64].to_u64()
+            let i2 = mesh_indices[t * 3u64 + 2u64].to_u64()
+            let a = verts[i0]
+            let b = verts[i1]
+            let c = verts[i2]
+            if !support_overhangs_only || adaptive_is_overhang_triangle(a, b, c, up) {
+                adaptive_insert_triangle(mut octree, a, b, c, 0, root_min, root_max, max_depth)
+            }
+        }
+        let n_over = overhang_tris.len() / 3u64
+        for t in 0..n_over {
+            let a = adaptive_mat3_mul_vec(to_octree, overhang_tris[t * 3u64])
+            let b = adaptive_mat3_mul_vec(to_octree, overhang_tris[t * 3u64 + 1u64])
+            let c = adaptive_mat3_mul_vec(to_octree, overhang_tris[t * 3u64 + 2u64])
+            adaptive_insert_triangle(mut octree, a, b, c, 0, root_min, root_max, max_depth)
+        }
+        let to_world = adaptive_transform_to_world_matrix()
+        for i in 0..octree.cubes.len() {
+            let c = octree.cubes[i].center
+            octree.cubes[i].center = adaptive_mat3_mul_vec(to_world, c)
+        }
+        octree.origin = adaptive_mat3_mul_vec(to_world, octree.origin)
+    }
+    octree
+}
+
+/// Build the octree from a mesh (world/object coordinates).
+pub fn adaptive_build_octree(mesh_verts: [orca.slice.Vec3], mesh_indices: [u32], line_spacing: f64) -> AdaptiveOctree {
+    let empty: Vec<orca.slice.Vec3> = []
+    adaptive_build_octree_with_overhangs(mesh_verts, mesh_indices, empty, line_spacing, false)
+}
+
+/// Convenience wrapper for orca.slice.TriangleMesh.
+pub fn adaptive_build_octree_mesh(mesh: orca.slice.TriangleMesh, line_spacing: f64) -> AdaptiveOctree {
+    adaptive_build_octree(mesh.vertices.view_of(), mesh.indices.view_of(), line_spacing)
+}
+
+/// Line spacing of the adaptive/support cubic octree for a region
+/// (adaptive_fill_line_spacing). `density` is a fraction in (0, 1].
+pub fn adaptive_fill_line_spacing(extrusion_width: f64, density: f64, fill_multiline: u32, max_nozzle_diameter: f64) -> f64 {
+    if density <= 0.0 { return 0.0 }
+    let w = if extrusion_width > 0.0 { extrusion_width } else { 1.125 * max_nozzle_diameter }
+    if w <= 0.0 { return 0.0 }
+    w / (density * 0.333333333) * fill_multiline.to_f64()
+}
+
+pub fn adaptive_fill_line_spacing_for_job(job: FillJob, extrusion_width: f64, max_nozzle_diameter: f64) -> f64 {
+    adaptive_fill_line_spacing(extrusion_width, job.density, job.multiline, max_nozzle_diameter)
+}
+
+// ---------------------------------------------------------------------------
+// Per-layer line generation from the octree
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct AdaptiveLine {
+    pub a: orca.core.Point
+    pub b: orca.core.Point
+}
+
+pub struct AdaptiveFillContext {
+    pub z_position: f64
+    pub direction_idx: u64
+    pub cos_a: f64
+    pub sin_a: f64
+    pub temp_lines: Vec<AdaptiveLine>
+    pub output_lines: Vec<AdaptiveLine>
+}
+
+priv fn adaptive_fill_context_new(octree: AdaptiveOctree, z_position: f64, direction_idx: u64) -> AdaptiveFillContext {
+    let angles: [f64; 3] = [0.0, 2.0 * PI / 3.0, -2.0 * PI / 3.0]
+    let angle = angles[direction_idx]
+    let levels = octree.cubes_properties.len()
+    let n_temp = if levels > 0u64 && levels < 63u64 { (1u64 << levels) - 1u64 } else { 0u64 }
+    let temp: Vec<AdaptiveLine> = Vec.with_capacity(n_temp)
+    let sentinel = AdaptiveLine { a: pt(ADAPTIVE_SENTINEL, ADAPTIVE_SENTINEL), b: pt(ADAPTIVE_SENTINEL, ADAPTIVE_SENTINEL) }
+    for _ in 0..n_temp { temp.push(sentinel) }
+    AdaptiveFillContext {
+        z_position: z_position
+        direction_idx: direction_idx
+        cos_a: std.f64.cos(angle)
+        sin_a: std.f64.sin(angle)
+        temp_lines: temp
+        output_lines: []
+    }
+}
+
+priv fn adaptive_context_rotate(ctx: AdaptiveFillContext, v: orca.core.Point) -> orca.core.Point {
+    pt(ctx.cos_a * v.x - ctx.sin_a * v.y, ctx.sin_a * v.x + ctx.cos_a * v.y)
+}
+
+@derive(Copy)
+priv struct AdaptiveTraverseTask {
+    pub cube: i64
+    pub address: u64
+    pub depth: i64
+}
+
+/// Iterative form of generate_infill_lines_recursive: DFS in child_traversal_order.
+priv fn adaptive_generate_infill_lines_recursive(mut ctx: AdaptiveFillContext, octree: AdaptiveOctree, cube_idx: i64, address: u64, depth: i64) {
+    let stack: Vec<AdaptiveTraverseTask> = []
+    stack.push(AdaptiveTraverseTask { cube: cube_idx, address: address, depth: depth })
+    while stack.len() > 0u64 {
+        let task = stack.pop() ?? AdaptiveTraverseTask { cube: -1, address: 0u64, depth: 0 }
+        if task.cube < 0 || task.depth < 0 { continue }
+        let cube = octree.cubes[task.cube.to_u64()]
+        let props = octree.cubes_properties[task.depth.to_u64()]
+        let z_diff = ctx.z_position - cube.center.z
+        let z_diff_abs = std.f64.abs(z_diff)
+        if z_diff_abs > props.height / 2.0 { continue }
+        if z_diff_abs < props.line_z_distance {
+            let zdist = props.line_z_distance
+            let fx = 0.5 * props.diagonal_length * (zdist - z_diff_abs) / zdist
+            let fy = props.line_xy_distance - (zdist + z_diff) / std.f64.sqrt(2.0)
+            let from0 = pt(fx, fy)
+            let to0 = pt(-fx, fy)
+            let from1 = adaptive_context_rotate(ctx, from0)
+            let to1 = adaptive_context_rotate(ctx, to0)
+            let offset = pt(cube.center.x, cube.center.y)
+            let from = pt(from1.x + offset.x, from1.y + offset.y)
+            let to = pt(to1.x + offset.x, to1.y + offset.y)
+            if task.address < ctx.temp_lines.len() {
+                let last = ctx.temp_lines[task.address]
+                let new_line = AdaptiveLine { a: from, b: to }
+                let mut_last = last
+                if last.a.x > 1e29 {
+                    mut_last.a = new_line.a
+                } else {
+                    let dx = std.f64.abs(new_line.a.x - last.b.x)
+                    let dy = std.f64.abs(new_line.a.y - last.b.y)
+                    let md = if dx > dy { dx } else { dy }
+                    if md > ADAPTIVE_LINE_GAP {
+                        ctx.output_lines.push(last)
+                        mut_last.a = new_line.a
+                    }
+                }
+                mut_last.b = new_line.b
+                ctx.temp_lines[task.address] = mut_last
+            }
+        }
+        if task.depth <= 0 { continue }
+        let child_depth = task.depth - 1
+        let base_addr = task.address * 2u64 + 1u64
+        let i: u64 = 8u64
+        while i > 0u64 {
+            i -= 1u64
+            let child_idx = adaptive_child_traversal_order(ctx.direction_idx, i)
+            let child = cube.children[child_idx]
+            if child >= 0 {
+                let addr = base_addr + (if i >= 4u64 { 1u64 } else { 0u64 })
+                stack.push(AdaptiveTraverseTask { cube: child, address: addr, depth: child_depth })
+            }
+        }
+    }
+}
+
+/// Generate all infill lines for one layer z from the octree.
+pub fn adaptive_generate_lines(octree: AdaptiveOctree, z_position: f64) -> Vec<AdaptiveLine> {
+    let out: Vec<AdaptiveLine> = []
+    let levels = octree.cubes_properties.len()
+    if octree.root < 0 || levels == 0u64 { return out }
+    let depth = levels.to_i64() - 1
+    for dir in 0..3u64 {
+        let ctx = adaptive_fill_context_new(octree, z_position, dir)
+        adaptive_generate_infill_lines_recursive(mut ctx, octree, octree.root, 0u64, depth)
+        for l in ctx.output_lines { out.push(l) }
+        for l in ctx.temp_lines {
+            if l.a.x < 1e29 { out.push(l) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// connect_lines_using_hooks (FillAdaptive.cpp)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct AdaptiveIntersection {
+    pub closest_line_idx: u64
+    pub intersect_line_idx: u64
+    pub intersect_pl_idx: u64
+    pub intersect_point: orca.core.Point
+    pub front: bool
+    pub left: bool
+    pub used: bool
+    pub seq: u64
+}
+
+@derive(Copy)
+pub struct AdaptiveSegment {
+    pub a: orca.core.Point
+    pub b: orca.core.Point
+    pub owner: u64
+    pub removed: bool
+}
+
+/// line_alg::intersection: segment intersection with t in [0, 1].
+priv fn adaptive_line_intersection(l1a: orca.core.Point, l1b: orca.core.Point, l2a: orca.core.Point, l2b: orca.core.Point) -> Option<(orca.core.Point, f64, f64)> {
+    let v1x = l1b.x - l1a.x
+    let v1y = l1b.y - l1a.y
+    let v2x = l2b.x - l2a.x
+    let v2y = l2b.y - l2a.y
+    let denom = v1x * v2y - v1y * v2x
+    if std.f64.abs(denom) < 1e-16 { return .None }
+    let v12x = l1a.x - l2a.x
+    let v12y = l1a.y - l2a.y
+    let nume_a = v2x * v12y - v2y * v12x
+    let nume_b = v1x * v12y - v1y * v12x
+    let t1 = nume_a / denom
+    let t2 = nume_b / denom
+    if t1 >= 0.0 && t1 <= 1.0 && t2 >= 0.0 && t2 <= 1.0 {
+        .Some((pt(l1a.x + t1 * v1x, l1a.y + t1 * v1y), t1, t2))
+    } else {
+        .None
+    }
+}
+
+priv fn adaptive_on_segment(a: orca.core.Point, b: orca.core.Point, p: orca.core.Point) -> bool {
+    let minx = std.f64.min(a.x, b.x) - 1e-12
+    let maxx = std.f64.max(a.x, b.x) + 1e-12
+    let miny = std.f64.min(a.y, b.y) - 1e-12
+    let maxy = std.f64.max(a.y, b.y) + 1e-12
+    p.x >= minx && p.x <= maxx && p.y >= miny && p.y <= maxy
+}
+
+/// Inclusive segment intersection (boost::geometry::intersects semantics).
+priv fn adaptive_seg_intersects_inclusive(a: orca.core.Point, b: orca.core.Point, c: orca.core.Point, d: orca.core.Point) -> bool {
+    let o1 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    let o2 = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+    let o3 = (d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x)
+    let o4 = (d.x - c.x) * (b.y - c.y) - (d.y - c.y) * (b.x - c.x)
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return true
+    }
+    if std.f64.abs(o1) < 1e-12 && adaptive_on_segment(a, b, c) { return true }
+    if std.f64.abs(o2) < 1e-12 && adaptive_on_segment(a, b, d) { return true }
+    if std.f64.abs(o3) < 1e-12 && adaptive_on_segment(c, d, a) { return true }
+    if std.f64.abs(o4) < 1e-12 && adaptive_on_segment(c, d, b) { return true }
+    false
+}
+
+priv fn adaptive_dist2_point_segment(p: orca.core.Point, a: orca.core.Point, b: orca.core.Point) -> f64 {
+    let (d, _) = closest_on_segment(p, a, b)
+    d * d
+}
+
+/// Nearest non-removed segment to p (rtree nearest query).
+priv fn adaptive_nearest_segment(segments: Vec<AdaptiveSegment>, p: orca.core.Point) -> Option<u64> {
+    let best: i64 = -1
+    let best_d = 1e300
+    for i in 0..segments.len() {
+        let s = segments[i]
+        if s.removed { continue }
+        let d = adaptive_dist2_point_segment(p, s.a, s.b)
+        if d < best_d {
+            best_d = d
+            best = i.to_i64()
+        }
+    }
+    if best >= 0 { .Some(best.to_u64()) } else { .None }
+}
+
+/// Nearest segment whose owner line is not line_idx and onto which p projects
+/// strictly inside (has_tjoint filter).
+priv fn adaptive_nearest_tjoint_segment(segments: Vec<AdaptiveSegment>, p: orca.core.Point, line_idx: u64, lines_src: Vec<AdaptiveLine>) -> Option<u64> {
+    let best: i64 = -1
+    let best_d = 1e300
+    for i in 0..segments.len() {
+        let s = segments[i]
+        if s.removed { continue }
+        if s.owner == line_idx { continue }
+        if s.owner >= lines_src.len() { continue }
+        let line = lines_src[s.owner]
+        let vx = line.b.x - line.a.x
+        let vy = line.b.y - line.a.y
+        let l2 = vx * vx + vy * vy
+        if l2 <= 0.0 { continue }
+        let vax = p.x - line.a.x
+        let vay = p.y - line.a.y
+        let t = vax * vx + vay * vy
+        if !(t > ADAPTIVE_TJOINT_PROJ_EPS && t < l2 - ADAPTIVE_TJOINT_PROJ_EPS) { continue }
+        let d = adaptive_dist2_point_segment(p, s.a, s.b)
+        if d < best_d {
+            best_d = d
+            best = i.to_i64()
+        }
+    }
+    if best >= 0 { .Some(best.to_u64()) } else { .None }
+}
+
+/// All non-removed segments intersecting segment ab, excluding owners.
+priv fn adaptive_rtree_intersects(segments: Vec<AdaptiveSegment>, a: orca.core.Point, b: orca.core.Point, exclude1: i64, exclude2: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..segments.len() {
+        let s = segments[i]
+        if s.removed { continue }
+        if exclude1 >= 0 && s.owner == exclude1.to_u64() { continue }
+        if exclude2 >= 0 && s.owner == exclude2.to_u64() { continue }
+        if adaptive_seg_intersects_inclusive(a, b, s.a, s.b) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn adaptive_intersect_line_dir(it: AdaptiveIntersection, lines_src: Vec<AdaptiveLine>) -> orca.core.Point {
+    let l = lines_src[it.intersect_line_idx]
+    if it.intersect_point.x == l.a.x && it.intersect_point.y == l.a.y {
+        pt(l.b.x - l.a.x, l.b.y - l.a.y)
+    } else {
+        pt(l.a.x - l.b.x, l.a.y - l.b.y)
+    }
+}
+
+priv fn adaptive_other_hook(it: AdaptiveIntersection, lines: Vec<Polyline>) -> Option<AdaptiveLine> {
+    if it.intersect_pl_idx >= lines.len() { return .None }
+    let pl = lines[it.intersect_pl_idx]
+    let n = pl.points.len()
+    if n >= 3u64 {
+        if it.front {
+            .Some(AdaptiveLine { a: pl.points[1], b: pl.points[2] })
+        } else {
+            .Some(AdaptiveLine { a: pl.points[n - 2u64], b: pl.points[n - 3u64] })
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn adaptive_other_hook_intersects(it: AdaptiveIntersection, lines: Vec<Polyline>, l: AdaptiveLine) -> Option<orca.core.Point> {
+    if adaptive_other_hook(it, lines) is .Some(h) {
+        if adaptive_line_intersection(h.a, h.b, l.a, l.b) is .Some(hit) {
+            return .Some(hit.0)
+        }
+    }
+    .None
+}
+
+priv fn adaptive_create_offset_line(line_a: orca.core.Point, line_b: orca.core.Point, it: AdaptiveIntersection, closest_a: orca.core.Point, closest_b: orca.core.Point, scaled_offset: f64) -> AdaptiveLine {
+    let vx = closest_b.x - closest_a.x
+    let vy = closest_b.y - closest_a.y
+    let len = std.f64.hypot(vx, vy)
+    let mut_a = line_a
+    let mut_b = line_b
+    if len > 0.0 {
+        let sign = if it.left { 1.0 } else { -1.0 }
+        let ox = -vy / len * scaled_offset * sign
+        let oy = vx / len * scaled_offset * sign
+        mut_a = pt(line_a.x + ox, line_a.y + oy)
+        mut_b = pt(line_b.x + ox, line_b.y + oy)
+        let dx = mut_b.x - mut_a.x
+        let dy = mut_b.y - mut_a.y
+        let dl = std.f64.hypot(dx, dy)
+        if dl > 0.0 {
+            let ext = scaled_offset * 1.16
+            let ex = dx / dl * ext
+            let ey = dy / dl * ext
+            mut_a = pt(mut_a.x - ex, mut_a.y - ey)
+            mut_b = pt(mut_b.x + ex, mut_b.y + ey)
+        }
+    }
+    AdaptiveLine { a: mut_a, b: mut_b }
+}
+
+priv fn adaptive_shift_from_thick_line(dir: orca.core.Point, dir2: orca.core.Point, scaled_trim_distance: f64) -> f64 {
+    let l = std.f64.hypot(dir2.x, dir2.y)
+    if l <= 0.0 { return 0.0 }
+    let nx = dir2.x / l
+    let ny = dir2.y / l
+    scaled_trim_distance * std.f64.abs(dir.x * ny - dir.y * nx)
+}
+
+priv fn adaptive_max_hook_length(pt0: orca.core.Point, dir: orca.core.Point, hook_intersections: Vec<u64>, segments: Vec<AdaptiveSegment>, lines_src: Vec<AdaptiveLine>, self_intersection: bool, self_line: Option<AdaptiveLine>, self_point: orca.core.Point, hook_length: f64, scaled_trim_distance: f64) -> f64 {
+    let max_length = hook_length
+    for si in hook_intersections {
+        let seg = segments[si]
+        let pt2 = seg.a
+        let dir2 = pt(seg.b.x - seg.a.x, seg.b.y - seg.a.y)
+        let denom = dir.x * dir2.y - dir.y * dir2.x
+        if std.f64.abs(denom) < 1e-16 { continue }
+        let mut_t = ((pt2.x - pt0.x) * dir2.y - (pt2.y - pt0.y) * dir2.x) / denom
+        if seg.owner < lines_src.len() {
+            mut_t -= adaptive_shift_from_thick_line(dir, dir2, scaled_trim_distance)
+        }
+        if mut_t < max_length { max_length = mut_t }
+    }
+    if self_intersection {
+        if self_line is .Some(sl) {
+            let sv = pt(sl.b.x - sl.a.x, sl.b.y - sl.a.y)
+            let t = (self_point.x - pt0.x) * dir.x + (self_point.y - pt0.y) * dir.y - adaptive_shift_from_thick_line(dir, sv, scaled_trim_distance)
+            if t < max_length { max_length = t }
+        }
+    }
+    if max_length < 0.0 { 0.0 } else { max_length }
+}
+
+priv fn adaptive_add_hook(mut lines: Vec<Polyline>, it: AdaptiveIntersection, lines_src: Vec<AdaptiveLine>, segments: Vec<AdaptiveSegment>, scaled_offset: f64, hook_length: f64, scaled_trim_distance: f64) {
+    if hook_length < ADAPTIVE_SCALED_EPSILON { return }
+    let closest_line = lines_src[it.closest_line_idx]
+    let intersect_line = lines_src[it.intersect_line_idx]
+    let offset_line = adaptive_create_offset_line(closest_line.a, closest_line.b, it, closest_line.a, closest_line.b, scaled_offset)
+    let hook_start: orca.core.Point = if adaptive_line_intersection(offset_line.a, offset_line.b, intersect_line.a, intersect_line.b) is .Some(hit) {
+        hit.0
+    } else {
+        return
+    }
+    let other_hook = adaptive_other_hook(it, lines)
+    let cvx = closest_line.b.x - closest_line.a.x
+    let cvy = closest_line.b.y - closest_line.a.y
+    let clen = std.f64.hypot(cvx, cvy)
+    if clen <= 0.0 { return }
+    let hook_vector_norm = pt(cvx / clen, cvy / clen)
+    let hlen = hook_length + 1.16 * scaled_trim_distance
+    let hook_vector = pt(hlen * hook_vector_norm.x, hlen * hook_vector_norm.y)
+    let hook_forward = AdaptiveLine { a: hook_start, b: pt(hook_start.x + hook_vector.x, hook_start.y + hook_vector.y) }
+    let hook_intersections = adaptive_rtree_intersects(segments, hook_forward.a, hook_forward.b, it.intersect_line_idx.to_i64(), -1)
+    let self_intersection = false
+    let self_point = pt(0.0, 0.0)
+    if other_hook is .Some(oh) {
+        if adaptive_line_intersection(oh.a, oh.b, hook_forward.a, hook_forward.b) is .Some(hit) {
+            self_intersection = true
+            self_point = hit.0
+        }
+    }
+    let hook_forward_max_length = adaptive_max_hook_length(hook_start, hook_vector_norm, hook_intersections, segments, lines_src, self_intersection, other_hook, self_point, hook_length, scaled_trim_distance)
+    let hook_backward_max_length = 0.0
+    if hook_forward_max_length < hook_length - ADAPTIVE_SCALED_EPSILON {
+        let hook_backward = AdaptiveLine { a: hook_start, b: pt(hook_start.x - hook_vector.x, hook_start.y - hook_vector.y) }
+        let hook_intersections_b = adaptive_rtree_intersects(segments, hook_backward.a, hook_backward.b, it.intersect_line_idx.to_i64(), -1)
+        let self_intersection_b = false
+        let self_point_b = pt(0.0, 0.0)
+        if other_hook is .Some(oh) {
+            if adaptive_line_intersection(oh.a, oh.b, hook_backward.a, hook_backward.b) is .Some(hit) {
+                self_intersection_b = true
+                self_point_b = hit.0
+            }
+        }
+        let back_dir = pt(-hook_vector_norm.x, -hook_vector_norm.y)
+        hook_backward_max_length = adaptive_max_hook_length(hook_start, back_dir, hook_intersections_b, segments, lines_src, self_intersection_b, other_hook, self_point_b, hook_length, scaled_trim_distance)
+    }
+    let hook_dir = if hook_forward_max_length > hook_backward_max_length { hook_forward_max_length } else { -hook_backward_max_length }
+    let hook_end = pt(hook_start.x + hook_dir * hook_vector_norm.x, hook_start.y + hook_dir * hook_vector_norm.y)
+    if it.intersect_pl_idx >= lines.len() { return }
+    let old = lines[it.intersect_pl_idx].points.clone()
+    if old.len() == 0 { return }
+    let np: Vec<orca.core.Point> = Vec.with_capacity(old.len() + 1u64)
+    if it.front {
+        np.push(hook_end)
+        np.push(hook_start)
+        for i in 1..old.len() { np.push(old[i]) }
+    } else {
+        for i in 0..(old.len() - 1u64) { np.push(old[i]) }
+        np.push(hook_start)
+        np.push(hook_end)
+    }
+    lines[it.intersect_pl_idx].points = np
+}
+
+@derive(Copy)
+priv struct AdaptiveCollinearResult {
+    pub other: i64
+    pub second: bool
+}
+
+priv fn adaptive_collinear_segment(lines: Vec<Polyline>, mut segments: Vec<AdaptiveSegment>, mut lines_touching: Vec<(u64, u64)>, poly_idx: u64, pt0: orca.core.Point, pt_other: orca.core.Point) -> AdaptiveCollinearResult {
+    let nearest = adaptive_nearest_segment(segments, pt0)
+    if nearest is .None { return AdaptiveCollinearResult { other: -1, second: false } }
+    let si = nearest ?? 0u64
+    let other_idx = segments[si].owner
+    if other_idx >= lines.len() { return AdaptiveCollinearResult { other: -1, second: false } }
+    let other_pl = lines[other_idx]
+    if other_pl.points.len() < 2u64 { return AdaptiveCollinearResult { other: -1, second: false } }
+    let of = other_pl.points[0]
+    let ob = other_pl.points[other_pl.points.len() - 1u64]
+    let d2_front = dist2(of, pt0)
+    let d2_back = dist2(ob, pt0)
+    let d2_min = std.f64.min(d2_front, d2_back)
+    if d2_min < ADAPTIVE_R2_CLOSE {
+        let d2_min_other = std.f64.min(dist2(of, pt_other), dist2(ob, pt_other))
+        if d2_min_other > d2_min {
+            let v1x = pt_other.x - pt0.x
+            let v1y = pt_other.y - pt0.y
+            let v2x = ob.x - of.x
+            let v2y = ob.y - of.y
+            let l1 = std.f64.hypot(v1x, v1y)
+            let l2 = std.f64.hypot(v2x, v2y)
+            if l1 > 0.0 && l2 > 0.0 {
+                let d = (v1x / l1) * (v2x / l2) + (v1y / l1) * (v2y / l2)
+                if std.f64.abs(d) > 0.99 {
+                    segments[si].removed = true
+                    return AdaptiveCollinearResult { other: other_idx.to_i64(), second: d2_min == d2_front }
+                } else {
+                    let lo = if poly_idx < other_idx { poly_idx } else { other_idx }
+                    let hi = if poly_idx < other_idx { other_idx } else { poly_idx }
+                    lines_touching.push((lo, hi))
+                }
+            }
+        }
+    }
+    AdaptiveCollinearResult { other: -1, second: false }
+}
+
+priv fn adaptive_pair_in_sorted(pairs: Vec<(u64, u64)>, a: u64, b: u64) -> bool {
+    let lo: u64 = 0
+    let hi = pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let p = pairs[mid]
+        if p.0 < a || (p.0 == a && p.1 < b) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo < pairs.len() && pairs[lo].0 == a && pairs[lo].1 == b
+}
+
+priv fn adaptive_filter_end_point_connections(in_opt: Option<u64>, touching: Vec<(u64, u64)>, line_idx: u64) -> Option<u64> {
+    if in_opt is .Some(idx) {
+        let lo = if line_idx < idx { line_idx } else { idx }
+        let hi = if line_idx < idx { idx } else { line_idx }
+        if !adaptive_pair_in_sorted(touching, lo, hi) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn adaptive_has_tjoint(segments: Vec<AdaptiveSegment>, lines: Vec<Polyline>, lines_src: Vec<AdaptiveLine>, line_idx: u64, p: orca.core.Point) -> Option<u64> {
+    let nearest = adaptive_nearest_tjoint_segment(segments, p, line_idx, lines_src)
+    if nearest is .Some(si) {
+        let owner = segments[si].owner
+        if owner >= lines.len() { return .None }
+        let pl = lines[owner]
+        if pl.points.len() == 0u64 { return .None }
+        if pl.points.len() >= 2u64 {
+            let a = pl.points[0]
+            let b = pl.points[pl.points.len() - 1u64]
+            let d2 = adaptive_dist2_point_segment(p, a, b)
+            if d2 <= ADAPTIVE_TJOINT_DIST2 { return .Some(owner) }
+        }
+    }
+    .None
+}
+
+priv fn adaptive_merged_root(merged_with: Vec<u64>, idx: u64) -> u64 {
+    let cur = idx
+    let guard: u64 = 0
+    while merged_with[cur] != cur && guard < 1000000u64 {
+        cur = merged_with[cur]
+        guard += 1u64
+    }
+    cur
+}
+
+priv fn adaptive_intersection_fresh(it: AdaptiveIntersection, lines: Vec<Polyline>) -> bool {
+    if it.used { return false }
+    if it.intersect_pl_idx >= lines.len() { return false }
+    lines[it.intersect_pl_idx].points.len() > 0u64
+}
+
+priv fn adaptive_update_merged_polyline(mut intersections: Vec<AdaptiveIntersection>, idx: u64, lines: Vec<Polyline>, merged_with: Vec<u64>) {
+    let it = intersections[idx]
+    let new_pl = adaptive_merged_root(merged_with, it.intersect_pl_idx)
+    let mut_it = it
+    mut_it.intersect_pl_idx = new_pl
+    if adaptive_intersection_fresh(mut_it, lines) {
+        let pl = lines[new_pl]
+        if pl.points.len() > 0u64 {
+            let f = pl.points[0]
+            mut_it.front = f.x == mut_it.intersect_point.x && f.y == mut_it.intersect_point.y
+        }
+    }
+    intersections[idx] = mut_it
+}
+
+priv fn adaptive_get_nearest_intersection(intersect_line: Vec<(u64, f64)>, first_idx: u64, intersections: Vec<AdaptiveIntersection>, lines: Vec<Polyline>) -> u64 {
+    let n = intersect_line.len()
+    let take_next = false
+    if first_idx == 0u64 {
+        take_next = true
+    } else if first_idx + 1u64 == n {
+        take_next = false
+    } else {
+        let ithis = intersect_line[first_idx]
+        let iprev = intersect_line[first_idx - 1u64]
+        let inext = intersect_line[first_idx + 1u64]
+        let prev_fresh = adaptive_intersection_fresh(intersections[iprev.0], lines)
+        let next_fresh = adaptive_intersection_fresh(intersections[inext.0], lines)
+        if prev_fresh && next_fresh {
+            take_next = inext.1 - ithis.1 < ithis.1 - iprev.1
+        } else {
+            take_next = next_fresh
+        }
+    }
+    if take_next { intersect_line[first_idx + 1u64].0 } else { intersect_line[first_idx - 1u64].0 }
+}
+
+priv fn adaptive_reverse_points(mut pts: Vec<orca.core.Point>) {
+    let n = pts.len()
+    if n < 2u64 { return }
+    for i in 0..(n / 2u64) {
+        let j = n - 1u64 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+    }
+}
+
+priv fn adaptive_connect_lines_using_hooks(lines_in: Vec<Polyline>, boundary: ExPolygon, spacing: f64, hook_length: f64, hook_length_max: f64) -> Vec<Polyline> {
+    let lines = lines_in.clone()
+    let scaled_offset = spacing * 0.81
+    let scaled_trim_distance = spacing * 0.5 * 0.75
+    let segments: Vec<AdaptiveSegment> = []
+    let lines_touching: Vec<(u64, u64)> = []
+
+    // Insert infill lines, merge close collinear segments split by the boundary.
+    for pi in 0..lines.len() {
+        if pi != 0u64 && lines[pi].points.len() >= 2u64 {
+            let p_front = lines[pi].points[0]
+            let p_back = lines[pi].points[lines[pi].points.len() - 1u64]
+            let cf = adaptive_collinear_segment(lines, mut segments, mut lines_touching, pi, p_front, p_back)
+            let cb = adaptive_collinear_segment(lines, mut segments, mut lines_touching, pi, p_back, p_front)
+            if cf.other >= 0 {
+                let oi = cf.other.to_u64()
+                if lines[oi].points.len() >= 2u64 {
+                    let new_pt = if cf.second { lines[oi].points[lines[oi].points.len() - 1u64] } else { lines[oi].points[0] }
+                    lines[pi].points[0] = new_pt
+                    lines[oi].points.clear()
+                }
+            }
+            if cb.other >= 0 {
+                let oi = cb.other.to_u64()
+                if lines[oi].points.len() >= 2u64 {
+                    let new_pt = if cb.second { lines[oi].points[lines[oi].points.len() - 1u64] } else { lines[oi].points[0] }
+                    let last = lines[pi].points.len() - 1u64
+                    lines[pi].points[last] = new_pt
+                    lines[oi].points.clear()
+                }
+            }
+        }
+        if lines[pi].points.len() >= 2u64 {
+            let a = lines[pi].points[0]
+            let b = lines[pi].points[lines[pi].points.len() - 1u64]
+            segments.push(AdaptiveSegment { a: a, b: b, owner: pi, removed: false })
+        } else {
+            segments.push(AdaptiveSegment { a: pt(0.0, 0.0), b: pt(0.0, 0.0), owner: pi, removed: false })
+        }
+    }
+
+    let lines_src: Vec<AdaptiveLine> = Vec.with_capacity(lines.len())
+    for pl in lines {
+        if pl.points.len() == 0u64 {
+            lines_src.push(AdaptiveLine { a: pt(0.0, 0.0), b: pt(0.0, 0.0) })
+        } else {
+            lines_src.push(AdaptiveLine { a: pl.points[0], b: pl.points[pl.points.len() - 1u64] })
+        }
+    }
+
+    lines_touching.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c != .Equal { return c }
+        a.1.cmp(b.1)
+    }
+    let touching: Vec<(u64, u64)> = []
+    for p in lines_touching {
+        if touching.len() == 0u64 || touching[touching.len() - 1u64].0 != p.0 || touching[touching.len() - 1u64].1 != p.1 {
+            touching.push(p)
+        }
+    }
+
+    let raw_intersections: Vec<AdaptiveIntersection> = []
+    let seq: u64 = 0
+    let drop_both = scaled_offset * (2.0 / std.f64.cos(PI / 6.0) + 0.5) + ADAPTIVE_SCALED_EPSILON
+    let anchor_both = drop_both + scaled_offset
+    let drop_single = scaled_offset * (1.0 / std.f64.cos(PI / 6.0) + 1.5) + ADAPTIVE_SCALED_EPSILON
+    let anchor_single = drop_single + scaled_offset
+    for line_idx in 0..lines.len() {
+        if lines[line_idx].points.len() == 0u64 { continue }
+        let front_point = lines[line_idx].points[0]
+        let back_point = lines[line_idx].points[lines[line_idx].points.len() - 1u64]
+        let tf = adaptive_has_tjoint(segments, lines, lines_src, line_idx, front_point)
+        let tb = adaptive_has_tjoint(segments, lines, lines_src, line_idx, back_point)
+        let tjoint_front = adaptive_filter_end_point_connections(tf, touching, line_idx)
+        let tjoint_back = adaptive_filter_end_point_connections(tb, touching, line_idx)
+        let num_tjoints = (if tjoint_front is .Some(_) { 1u64 } else { 0u64 }) + (if tjoint_back is .Some(_) { 1u64 } else { 0u64 })
+        if num_tjoints > 0u64 {
+            let line_len = lines[line_idx].length()
+            let drop = false
+            let anchor = false
+            if num_tjoints == 1u64 {
+                drop = line_len < drop_single
+                anchor = line_len > anchor_single
+            } else {
+                drop = line_len < drop_both
+                anchor = line_len > anchor_both
+            }
+            if drop {
+                lines[line_idx].points.clear()
+            } else if anchor {
+                if tjoint_front is .Some(closest_idx) {
+                    let cl = lines_src[closest_idx]
+                    let v1x = cl.b.x - cl.a.x
+                    let v1y = cl.b.y - cl.a.y
+                    let mut_it = AdaptiveIntersection {
+                        closest_line_idx: closest_idx
+                        intersect_line_idx: line_idx
+                        intersect_pl_idx: line_idx
+                        intersect_point: front_point
+                        front: true
+                        left: false
+                        used: false
+                        seq: seq
+                    }
+                    let v2 = adaptive_intersect_line_dir(mut_it, lines_src)
+                    mut_it.left = v1x * v2.y - v1y * v2.x > 0.0
+                    raw_intersections.push(mut_it)
+                    seq += 1u64
+                }
+                if tjoint_back is .Some(closest_idx) {
+                    let cl = lines_src[closest_idx]
+                    let v1x = cl.b.x - cl.a.x
+                    let v1y = cl.b.y - cl.a.y
+                    let mut_it = AdaptiveIntersection {
+                        closest_line_idx: closest_idx
+                        intersect_line_idx: line_idx
+                        intersect_pl_idx: line_idx
+                        intersect_point: back_point
+                        front: false
+                        left: false
+                        used: false
+                        seq: seq
+                    }
+                    let v2 = adaptive_intersect_line_dir(mut_it, lines_src)
+                    mut_it.left = v1x * v2.y - v1y * v2.x > 0.0
+                    raw_intersections.push(mut_it)
+                    seq += 1u64
+                }
+            } else {
+                if tjoint_front is .Some(_) {
+                    let fp = lines[line_idx].points[0]
+                    let bp = lines[line_idx].points[lines[line_idx].points.len() - 1u64]
+                    let dx = bp.x - fp.x
+                    let dy = bp.y - fp.y
+                    let l = std.f64.hypot(dx, dy)
+                    if l > 0.0 {
+                        let k = scaled_trim_distance * 1.155 / l
+                        lines[line_idx].points[0] = pt(fp.x + dx * k, fp.y + dy * k)
+                    }
+                }
+                if tjoint_back is .Some(_) {
+                    let fp = lines[line_idx].points[0]
+                    let bp = lines[line_idx].points[lines[line_idx].points.len() - 1u64]
+                    let dx = fp.x - bp.x
+                    let dy = fp.y - bp.y
+                    let l = std.f64.hypot(dx, dy)
+                    if l > 0.0 {
+                        let k = scaled_trim_distance * 1.155 / l
+                        let last = lines[line_idx].points.len() - 1u64
+                        lines[line_idx].points[last] = pt(bp.x + dx * k, bp.y + dy * k)
+                    }
+                }
+            }
+        }
+    }
+
+    // Remove intersections pointing to a dropped line.
+    let kept_intersections: Vec<AdaptiveIntersection> = []
+    for it in raw_intersections {
+        if it.closest_line_idx < lines.len() && lines[it.closest_line_idx].points.len() > 0u64 {
+            kept_intersections.push(it)
+        }
+    }
+    let intersections = kept_intersections
+
+    intersections.sort_by { a, b =>
+        let c = a.closest_line_idx.cmp(b.closest_line_idx)
+        if c != .Equal { return c }
+        if a.left != b.left { return if !a.left { .Less } else { .Greater } }
+        a.seq.cmp(b.seq)
+    }
+
+    let merged_with: Vec<u64> = []
+    for i in 0..lines.len() { merged_with.push(i) }
+
+    // Append boundary contour and holes to the segment set.
+    let mut_poly_idx = lines.len()
+    let contour_pts = boundary.contour.points.clone()
+    if contour_pts.len() >= 2u64 {
+        let prev = contour_pts[contour_pts.len() - 1u64]
+        for point in contour_pts {
+            segments.push(AdaptiveSegment { a: prev, b: point, owner: mut_poly_idx, removed: false })
+            mut_poly_idx += 1u64
+            prev = point
+        }
+    }
+    for hole in boundary.holes {
+        let hpts = hole.points.clone()
+        if hpts.len() >= 2u64 {
+            let prev = hpts[hpts.len() - 1u64]
+            for point in hpts {
+                segments.push(AdaptiveSegment { a: prev, b: point, owner: mut_poly_idx, removed: false })
+                mut_poly_idx += 1u64
+                prev = point
+            }
+        }
+    }
+
+    // Merge polylines touching at their ends.
+    let ti = touching.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        let pair = touching[ti]
+        let pl1_idx = pair.0
+        let pl2_idx = adaptive_merged_root(merged_with, pair.1)
+        if pl1_idx != pl2_idx && lines[pl1_idx].points.len() > 0u64 && lines[pl2_idx].points.len() > 0u64 {
+            let a1 = lines[pl1_idx].points[0]
+            let b1 = lines[pl1_idx].points[lines[pl1_idx].points.len() - 1u64]
+            let a2 = lines[pl2_idx].points[0]
+            let b2 = lines[pl2_idx].points[lines[pl2_idx].points.len() - 1u64]
+            let d11 = dist2(a1, a2)
+            let d12 = dist2(a1, b2)
+            let d21 = dist2(b1, a2)
+            let d22 = dist2(b1, b2)
+            let d1min = std.f64.min(d11, d12)
+            let d2min = std.f64.min(d21, d22)
+            if d1min < d2min {
+                lines[pl1_idx].reverse()
+                if d12 == d1min { lines[pl2_idx].reverse() }
+            } else if d22 == d2min {
+                lines[pl2_idx].reverse()
+            }
+            let p1_last = lines[pl1_idx].points[lines[pl1_idx].points.len() - 1u64]
+            let p2_first = lines[pl2_idx].points[0]
+            let last1 = lines[pl1_idx].points.len() - 1u64
+            lines[pl1_idx].points[last1] = pt((p1_last.x + p2_first.x) * 0.5, (p1_last.y + p2_first.y) * 0.5)
+            let n2 = lines[pl2_idx].points.len()
+            for i in 1..n2 {
+                let q = lines[pl2_idx].points[i]
+                lines[pl1_idx].points.push(q)
+            }
+            lines[pl2_idx].points.clear()
+            merged_with[pl2_idx] = pl1_idx
+        }
+    }
+
+    // Process intersections.
+    let min_idx: u64 = 0
+    while min_idx < intersections.len() {
+        let intersect_line: Vec<(u64, f64)> = []
+        let cl = lines_src[intersections[min_idx].closest_line_idx]
+        let line_dir = pt(cl.b.x - cl.a.x, cl.b.y - cl.a.y)
+        let max_idx = min_idx
+        while max_idx < intersections.len() && intersections[min_idx].closest_line_idx == intersections[max_idx].closest_line_idx && intersections[min_idx].left == intersections[max_idx].left {
+            let ip = intersections[max_idx].intersect_point
+            let proj = line_dir.x * ip.x + line_dir.y * ip.y
+            intersect_line.push((max_idx, proj))
+            max_idx += 1u64
+        }
+        min_idx = max_idx
+        intersect_line.sort_by { a, b => a.1.cmp(b.1) }
+        if intersect_line.len() == 1u64 {
+            let fi_idx = intersect_line[0].0
+            adaptive_update_merged_polyline(mut intersections, fi_idx, lines, merged_with)
+            let fi = intersections[fi_idx]
+            if adaptive_intersection_fresh(fi, lines) {
+                adaptive_add_hook(mut lines, fi, lines_src, segments, scaled_offset, hook_length, scaled_trim_distance)
+            }
+            intersections[fi_idx].used = true
+            continue
+        }
+        for first_idx in 0..intersect_line.len() {
+            let fi_idx = intersect_line[first_idx].0
+            adaptive_update_merged_polyline(mut intersections, fi_idx, lines, merged_with)
+            let fi = intersections[fi_idx]
+            if !adaptive_intersection_fresh(fi, lines) { continue }
+            if first_idx > 0u64 {
+                adaptive_update_merged_polyline(mut intersections, intersect_line[first_idx - 1u64].0, lines, merged_with)
+            }
+            if first_idx + 1u64 < intersect_line.len() {
+                adaptive_update_merged_polyline(mut intersections, intersect_line[first_idx + 1u64].0, lines, merged_with)
+            }
+            let nearest_idx = adaptive_get_nearest_intersection(intersect_line, first_idx, intersections, lines)
+            let ni = intersections[nearest_idx]
+            let cl = lines_src[fi.closest_line_idx]
+            let offset_line = adaptive_create_offset_line(fi.intersect_point, ni.intersect_point, fi, cl.a, cl.b, scaled_offset)
+            let mut_first_point = pt(0.0, 0.0)
+            let mut_nearest_point = pt(0.0, 0.0)
+            let mut_could = false
+            if adaptive_intersection_fresh(ni, lines) {
+                let il = lines_src[fi.intersect_line_idx]
+                let nl = lines_src[ni.intersect_line_idx]
+                let h1 = adaptive_line_intersection(il.a, il.b, offset_line.a, offset_line.b)
+                let h2 = adaptive_line_intersection(nl.a, nl.b, offset_line.a, offset_line.b)
+                if h1 is .Some(x) {
+                    if h2 is .Some(y) {
+                        mut_could = true
+                        mut_first_point = x.0
+                        mut_nearest_point = y.0
+                    }
+                }
+            }
+            let ddx = mut_nearest_point.x - mut_first_point.x
+            let ddy = mut_nearest_point.y - mut_first_point.y
+            if mut_could && ddx * ddx + ddy * ddy > hook_length_max * hook_length_max {
+                mut_could = false
+            }
+            if mut_could {
+                let hits = adaptive_rtree_intersects(segments, mut_first_point, mut_nearest_point, fi.intersect_line_idx.to_i64(), ni.intersect_line_idx.to_i64())
+                if hits.len() > 0u64 { mut_could = false }
+            }
+            let mut_connected = false
+            if mut_could {
+                if fi.intersect_pl_idx == ni.intersect_pl_idx {
+                    let mut_fp = mut_first_point
+                    let mut_np = mut_nearest_point
+                    if !fi.front {
+                        let tmp = mut_fp
+                        mut_fp = mut_np
+                        mut_np = tmp
+                    }
+                    let old = lines[fi.intersect_pl_idx].points.clone()
+                    if old.len() >= 2u64 {
+                        let np: Vec<orca.core.Point> = []
+                        np.push(mut_np)
+                        np.push(mut_fp)
+                        for i in 1..(old.len() - 1u64) { np.push(old[i]) }
+                        np.push(mut_np)
+                        lines[fi.intersect_pl_idx].points = np
+                    }
+                } else {
+                    let clvx = cl.b.x - cl.a.x
+                    let clvy = cl.b.y - cl.a.y
+                    let cllen = std.f64.hypot(clvx, clvy)
+                    let mut_l = AdaptiveLine { a: mut_first_point, b: mut_nearest_point }
+                    if cllen > 0.0 {
+                        let sign = if fi.left { 1.0 } else { -1.0 }
+                        let ox = -clvy / cllen * scaled_trim_distance * sign
+                        let oy = clvx / cllen * scaled_trim_distance * sign
+                        mut_l.a = pt(mut_l.a.x + ox, mut_l.a.y + oy)
+                        mut_l.b = pt(mut_l.b.x + ox, mut_l.b.y + oy)
+                    }
+                    let trim_start = false
+                    let trim_end = false
+                    let ts_pt = pt(0.0, 0.0)
+                    let te_pt = pt(0.0, 0.0)
+                    if lines[fi.intersect_pl_idx].points.len() == 3u64 {
+                        if adaptive_other_hook_intersects(fi, lines, mut_l) is .Some(q) {
+                            trim_start = true
+                            ts_pt = q
+                        }
+                    }
+                    if lines[ni.intersect_pl_idx].points.len() == 3u64 {
+                        if adaptive_other_hook_intersects(ni, lines, mut_l) is .Some(q) {
+                            trim_end = true
+                            te_pt = q
+                        }
+                    }
+                    let fp = lines[fi.intersect_pl_idx].points.clone()
+                    let sp = lines[ni.intersect_pl_idx].points.clone()
+                    if fi.front { adaptive_reverse_points(mut fp) }
+                    if trim_start && fp.len() > 0u64 { fp[0] = ts_pt }
+                    if fp.len() > 0u64 {
+                        fp[fp.len() - 1u64] = mut_first_point
+                    } else {
+                        fp.push(mut_first_point)
+                    }
+                    fp.push(mut_nearest_point)
+                    if ni.front {
+                        if sp.len() >= 2u64 {
+                            for i in 1..sp.len() { fp.push(sp[i]) }
+                        }
+                    } else {
+                        if sp.len() >= 2u64 {
+                            for i in 0..(sp.len() - 1u64) {
+                                fp.push(sp[sp.len() - 2u64 - i])
+                            }
+                        }
+                    }
+                    if trim_end && fp.len() > 0u64 { fp[fp.len() - 1u64] = te_pt }
+                    if fi.intersect_pl_idx < ni.intersect_pl_idx {
+                        lines[fi.intersect_pl_idx].points = fp
+                        lines[ni.intersect_pl_idx].points.clear()
+                        merged_with[ni.intersect_pl_idx] = fi.intersect_pl_idx
+                    } else {
+                        lines[ni.intersect_pl_idx].points = fp
+                        lines[fi.intersect_pl_idx].points.clear()
+                        merged_with[fi.intersect_pl_idx] = ni.intersect_pl_idx
+                    }
+                }
+                intersections[nearest_idx].used = true
+                mut_connected = true
+            }
+            if !mut_connected {
+                adaptive_add_hook(mut lines, fi, lines_src, segments, scaled_offset, hook_length, scaled_trim_distance)
+            }
+            intersections[fi_idx].used = true
+        }
+    }
+
+    let out: Vec<Polyline> = []
+    for pl in move lines {
+        if pl.points.len() > 0u64 { out.push(pl) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// join_close_ends / join_cut_outlines / multiline_fill (FillBase.cpp)
+// ---------------------------------------------------------------------------
+
+priv fn adaptive_end_point(polylines: Vec<Polyline>, e: u64) -> orca.core.Point {
+    let pl = polylines[e / 2u64]
+    if (e & 1u64) == 1u64 {
+        pl.points[pl.points.len() - 1u64]
+    } else {
+        pl.points[0]
+    }
+}
+
+priv fn adaptive_cell_of(p: orca.core.Point, max_gap: f64) -> (i64, i64) {
+    (std.f64.floor(p.x / max_gap).to_i64(), std.f64.floor(p.y / max_gap).to_i64())
+}
+
+priv fn adaptive_cell_key(c: (i64, i64)) -> u64 {
+    (c.0.to_u64() << 32u64) ^ (c.1.to_u64() & 0xffffffffu64)
+}
+
+priv fn adaptive_trailing(e: u64, backwards: Vec<bool>) -> bool {
+    ((e & 1u64) == 1u64) != backwards[e / 2u64]
+}
+
+priv fn adaptive_join_walk(polylines: Vec<Polyline>, mut done: Vec<bool>, mut out: Vec<Polyline>, partner: Vec<i64>, first_end: u64) {
+    let joined = Polyline.new()
+    let e = first_end.to_i64()
+    let guard: u64 = 0
+    while e >= 0 && guard < 1000000u64 {
+        guard += 1u64
+        let idx = (e / 2i64).to_u64()
+        done[idx] = true
+        let pl = polylines[idx].clone()
+        if (e & 1i64) == 1i64 { pl.reverse() }
+        let start_i: u64 = if joined.points.len() > 0u64 && joined.points[joined.points.len() - 1u64].x == pl.points[0].x && joined.points[joined.points.len() - 1u64].y == pl.points[0].y { 1u64 } else { 0u64 }
+        for i in start_i..pl.points.len() {
+            joined.points.push(pl.points[i])
+        }
+        let next = partner[(e ^ 1i64).to_u64()]
+        e = next
+    }
+    out.push(joined)
+}
+
+priv fn adaptive_join_crosses(polylines: Vec<Polyline>, partner: Vec<i64>, grid: Map<u64, Vec<u64>>, near_lines: Vec<AdaptiveLine>, max_gap: f64, a: u64, b: u64) -> bool {
+    let p = adaptive_end_point(polylines, a)
+    let q = adaptive_end_point(polylines, b)
+    let length = dist(p, q)
+    if length <= 2.0 * ADAPTIVE_SCALED_EPSILON { return false }
+    let dir = pt((q.x - p.x) / length, (q.y - p.y) / length)
+    let inner_a = pt(p.x + ADAPTIVE_SCALED_EPSILON * dir.x, p.y + ADAPTIVE_SCALED_EPSILON * dir.y)
+    let inner_b = pt(q.x - ADAPTIVE_SCALED_EPSILON * dir.x, q.y - ADAPTIVE_SCALED_EPSILON * dir.y)
+    for nl in near_lines {
+        if adaptive_seg_intersects_inclusive(inner_a, inner_b, nl.a, nl.b) { return true }
+    }
+    let c = adaptive_cell_of(p, max_gap)
+    for dxi in 0..7u64 {
+        let dx = dxi.to_i64() - 3i64
+        for dyi in 0..7u64 {
+            let dy = dyi.to_i64() - 3i64
+            let nk = adaptive_cell_key((c.0 + dx, c.1 + dy))
+            if grid.contains(nk) {
+                let ends: Vec<u64> = grid.get(nk) ?? []
+                for e in ends {
+                    if partner[e] >= 0 {
+                        let pe = partner[e].to_u64()
+                        if adaptive_seg_intersects_inclusive(inner_a, inner_b, adaptive_end_point(polylines, e), adaptive_end_point(polylines, pe)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fill::join_close_ends: join polyline ends at most max_gap apart, shortest
+/// gaps first, without crossing a line or another join.
+pub fn adaptive_join_close_ends(polylines_in: Vec<Polyline>, max_gap: f64, can_reverse: bool) -> Vec<Polyline> {
+    let polylines = polylines_in.clone()
+    let n = polylines.len()
+    if n < 2u64 || max_gap <= 0.0 { return polylines }
+    let grid: Map<u64, Vec<u64>> = Map.new()
+    let keys: Vec<u64> = []
+    for e in 0..(2u64 * n) {
+        if polylines[e / 2u64].points.len() >= 2u64 {
+            let k = adaptive_cell_key(adaptive_cell_of(adaptive_end_point(polylines, e), max_gap))
+            let lst: Vec<u64> = grid.get(k) ?? []
+            lst.push(e)
+            if !grid.contains(k) { keys.push(k) }
+            grid.insert(k, lst)
+        }
+    }
+    let backwards: Vec<bool> = []
+    for i in 0..n {
+        if polylines[i].points.len() >= 2u64 {
+            let f = polylines[i].points[0]
+            let b = polylines[i].points[polylines[i].points.len() - 1u64]
+            let dx = b.x - f.x
+            let dy = b.y - f.y
+            let bw = if std.f64.abs(dx) >= std.f64.abs(dy) { dx < 0.0 } else { dy < 0.0 }
+            backwards.push(bw)
+        } else {
+            backwards.push(false)
+        }
+    }
+    let gaps: Vec<(bool, bool, f64, u64, u64)> = []
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        let ends: Vec<u64> = grid.get(k) ?? []
+        if ends.len() == 0u64 { continue }
+        let c = adaptive_cell_of(adaptive_end_point(polylines, ends[0]), max_gap)
+        for dxi in 0..3u64 {
+            let dx = dxi.to_i64() - 1i64
+            for dyi in 0..3u64 {
+                let dy = dyi.to_i64() - 1i64
+                let nk = adaptive_cell_key((c.0 + dx, c.1 + dy))
+                if grid.contains(nk) {
+                    let other_ends: Vec<u64> = grid.get(nk) ?? []
+                    for a in ends {
+                        for b in other_ends {
+                            if a < b && (a / 2u64) != (b / 2u64) && (can_reverse || ((a & 1u64) != (b & 1u64))) {
+                                let d = dist(adaptive_end_point(polylines, a), adaptive_end_point(polylines, b))
+                                if d <= max_gap {
+                                    let apart = d > ADAPTIVE_SCALED_EPSILON
+                                    let trail = apart && (adaptive_trailing(a, backwards) || adaptive_trailing(b, backwards))
+                                    gaps.push((apart, trail, d, a, b))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if gaps.len() == 0u64 { return polylines }
+    gaps.sort_by { a, b =>
+        if a.0 != b.0 { return if !a.0 { .Less } else { .Greater } }
+        if a.1 != b.1 { return if !a.1 { .Less } else { .Greater } }
+        let c = a.2.cmp(b.2)
+        if c != .Equal { return c }
+        let c2 = a.3.cmp(b.3)
+        if c2 != .Equal { return c2 }
+        a.4.cmp(b.4)
+    }
+    let partner: Vec<i64> = []
+    for _ in 0..(2u64 * n) { partner.push(-1) }
+    let parent: Vec<u64> = []
+    for i in 0..n { parent.push(i) }
+    let near_gaps: Set<u64> = Set.new()
+    for gap in gaps {
+        for e in [gap.3, gap.4] {
+            let c = adaptive_cell_of(adaptive_end_point(polylines, e), max_gap)
+            for dxi in 0..3u64 {
+                let dx = dxi.to_i64() - 1i64
+                for dyi in 0..3u64 {
+                    let dy = dyi.to_i64() - 1i64
+                    near_gaps.insert(adaptive_cell_key((c.0 + dx, c.1 + dy)))
+                }
+            }
+        }
+    }
+    let near_lines: Vec<AdaptiveLine> = []
+    for pl in polylines {
+        for i in 1..pl.points.len() {
+            let a = pl.points[i - 1u64]
+            let b = pl.points[i]
+            let c0 = adaptive_cell_of(a, max_gap)
+            let c1 = adaptive_cell_of(b, max_gap)
+            let lo_x = std.f64.min(c0.0.to_f64(), c1.0.to_f64()).to_i64()
+            let hi_x = std.f64.max(c0.0.to_f64(), c1.0.to_f64()).to_i64()
+            let lo_y = std.f64.min(c0.1.to_f64(), c1.1.to_f64()).to_i64()
+            let hi_y = std.f64.max(c0.1.to_f64(), c1.1.to_f64()).to_i64()
+            let mut_near = (hi_x - lo_x) > 3i64 || (hi_y - lo_y) > 3i64
+            if !mut_near {
+                let mut_x = lo_x
+                while mut_x <= hi_x && !mut_near {
+                    let mut_y = lo_y
+                    while mut_y <= hi_y && !mut_near {
+                        if near_gaps.contains(adaptive_cell_key((mut_x, mut_y))) { mut_near = true }
+                        mut_y += 1i64
+                    }
+                    mut_x += 1i64
+                }
+            }
+            if mut_near {
+                near_lines.push(AdaptiveLine { a: a, b: b })
+            }
+        }
+    }
+    for gap in gaps {
+        let a = gap.3
+        let b = gap.4
+        if partner[a] == -1 && partner[b] == -1 && find_root(parent, a / 2u64) != find_root(parent, b / 2u64) && !adaptive_join_crosses(polylines, partner, grid, near_lines, max_gap, a, b) {
+            partner[a] = b.to_i64()
+            partner[b] = a.to_i64()
+            let ra = find_root(parent, a / 2u64)
+            let rb = find_root(parent, b / 2u64)
+            union_root(mut parent, ra, rb)
+        }
+    }
+    let done: Vec<bool> = []
+    for _ in 0..n { done.push(false) }
+    let out: Vec<Polyline> = []
+    for i in 0..n {
+        if !done[i] && partner[2u64 * i] == -1 {
+            adaptive_join_walk(polylines, mut done, mut out, partner, 2u64 * i)
+        }
+    }
+    for i in 0..n {
+        if !done[i] && partner[2u64 * i + 1u64] == -1 {
+            adaptive_join_walk(polylines, mut done, mut out, partner, 2u64 * i + 1u64)
+        }
+    }
+    out
+}
+
+pub fn adaptive_join_cut_outlines(polylines: Vec<Polyline>, job: FillJob) -> Vec<Polyline> {
+    if job.multiline > 1u32 {
+        adaptive_join_close_ends(polylines, ADAPTIVE_SCALED_EPSILON, true)
+    } else {
+        polylines.clone()
+    }
+}
+
+priv fn adaptive_cap_segments(r: f64) -> u64 {
+    if r <= 0.0 { return 4u64 }
+    let theta = 2.0 * std.f64.acos(1.0 - 0.002)
+    let n = std.f64.ceil(PI / theta).to_u64()
+    if n < 4u64 { 4u64 } else if n > 32u64 { 32u64 } else { n }
+}
+
+priv fn adaptive_offset_side(pl: Polyline, nx: Vec<f64>, ny: Vec<f64>, delta: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let m = pl.points.len()
+    if m < 2u64 { return out }
+    out.push(pt(pl.points[0].x + nx[0] * delta, pl.points[0].y + ny[0] * delta))
+    for i in 1..(m - 1u64) {
+        let bx = nx[i - 1u64] + nx[i]
+        let by = ny[i - 1u64] + ny[i]
+        let bl = std.f64.hypot(bx, by)
+        if bl < 1e-9 {
+            out.push(pt(pl.points[i].x + nx[i - 1u64] * delta, pl.points[i].y + ny[i - 1u64] * delta))
+        } else {
+            let dot = bx * nx[i] + by * ny[i]
+            let k = if dot > 0.2 {
+                let kk = 1.0 / dot
+                if kk > 3.0 { 3.0 } else { kk }
+            } else {
+                1.0
+            }
+            out.push(pt(pl.points[i].x + bx * k * delta, pl.points[i].y + by * k * delta))
+        }
+    }
+    out.push(pt(pl.points[m - 1u64].x + nx[m - 2u64] * delta, pl.points[m - 1u64].y + ny[m - 2u64] * delta))
+    out
+}
+
+/// Closed outline around an open polyline at distance delta (miter joins,
+/// round caps), split at its first point like Polygon::split_at_first_point.
+pub fn adaptive_offset_polyline_outline(pl: Polyline, delta: f64) -> Polyline {
+    let n = pl.points.len()
+    if n < 2u64 { return Polyline.new() }
+    let tx: Vec<f64> = []
+    let ty: Vec<f64> = []
+    let nx: Vec<f64> = []
+    let ny: Vec<f64> = []
+    for i in 0..(n - 1u64) {
+        let a = pl.points[i]
+        let b = pl.points[i + 1u64]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l = std.f64.hypot(dx, dy)
+        if l < 1e-12 {
+            tx.push(0.0)
+            ty.push(0.0)
+            nx.push(0.0)
+            ny.push(0.0)
+        } else {
+            tx.push(dx / l)
+            ty.push(dy / l)
+            nx.push(-dy / l)
+            ny.push(dx / l)
+        }
+    }
+    let left = adaptive_offset_side(pl, nx, ny, delta)
+    let right = adaptive_offset_side(pl, nx, ny, -delta)
+    let ring: Vec<orca.core.Point> = []
+    for p in left { ring.push(p) }
+    let nseg = adaptive_cap_segments(delta)
+    let p_last = pl.points[n - 1u64]
+    let theta = std.f64.atan2(ty[n - 2u64], tx[n - 2u64])
+    for k in 1..nseg {
+        let a = theta + PI / 2.0 - k.to_f64() * PI / nseg.to_f64()
+        ring.push(pt(p_last.x + delta * std.f64.cos(a), p_last.y + delta * std.f64.sin(a)))
+    }
+    for i in 0..right.len() {
+        ring.push(right[right.len() - 1u64 - i])
+    }
+    let p0 = pl.points[0]
+    let theta0 = std.f64.atan2(ty[0], tx[0])
+    for k in 1..nseg {
+        let a = theta0 - PI / 2.0 - k.to_f64() * PI / nseg.to_f64()
+        ring.push(pt(p0.x + delta * std.f64.cos(a), p0.y + delta * std.f64.sin(a)))
+    }
+    ring.push(ring[0])
+    Polyline.from_points(ring)
+}
+
+/// Fill::multiline_fill: centerline for odd N, closed outlines at every
+/// spacing out to d1/2.
+pub fn adaptive_multiline_fill(polylines_in: Vec<Polyline>, job: FillJob) -> Vec<Polyline> {
+    if job.multiline <= 1u32 { return polylines_in.clone() }
+    let n_lines = job.multiline
+    let spacing = job.spacing
+    let polylines: Vec<Polyline> = []
+    for pl in polylines_in {
+        if pl.points.len() >= 2u64 { polylines.push(pl.clone()) }
+    }
+    if polylines.len() == 0u64 { return [] }
+    let rings = n_lines / 2u32
+    let offsets: Vec<f64> = []
+    if (n_lines % 2u32) != 0u32 {
+        offsets.push(0.0)
+        for i in 1..=rings {
+            offsets.push(i.to_f64() * spacing)
+        }
+    } else {
+        let start = 0.5 * spacing
+        for i in 0..rings {
+            offsets.push(start + i.to_f64() * spacing)
+        }
+    }
+    let all: Vec<Polyline> = []
+    for t in offsets {
+        if t == 0.0 {
+            for pl in polylines { all.push(pl.clone()) }
+            continue
+        }
+        for pl in polylines {
+            let outline = adaptive_offset_polyline_outline(pl, t)
+            if outline.points.len() >= 3u64 { all.push(outline) }
+        }
+    }
+    all
+}
+
+// ---------------------------------------------------------------------------
+// noncrossing::multiline_paths (FillAdaptive.cpp)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct AdaptiveLin {
+    pub m: f64
+    pub c: f64
+}
+
+@derive(Copy)
+pub struct AdaptivePiece {
+    pub c: f64
+    pub s0: f64
+    pub s1: f64
+}
+
+pub struct AdaptiveSweepLine {
+    pub a: orca.core.Point
+    pub b: orca.core.Point
+    pub family: u64
+    pub lin: AdaptiveLin
+    pub junctions: Vec<(f64, u64)>
+}
+
+pub struct AdaptiveJunction {
+    pub p: orca.core.Point
+    pub lines: Vec<u64>
+    pub pairs: Vec<(u64, u64)>
+    pub bends: Vec<(i64, i64)>
+}
+
+pub struct AdaptiveLevelPath {
+    pub verts: Vec<orca.core.Point>
+    pub lines: Vec<u64>
+    pub junctions: Vec<u64>
+    pub turn: Vec<i64>
+    pub cuts: Vec<Vec<AdaptiveLin>>
+    pub pushes: Vec<(AdaptiveLin, u64)>
+    pub start_term: i64
+    pub end_term: i64
+}
+
+@derive(Copy)
+pub struct AdaptiveHit {
+    pub p: orca.core.Point
+    pub i: u64
+    pub j: u64
+}
+
+@derive(Copy)
+pub struct AdaptiveDeadArm {
+    pub length: f64
+    pub at_b: bool
+    pub end: i64
+}
+
+priv fn adaptive_family_dir(f: u64) -> orca.core.Point {
+    if f == 0u64 {
+        pt(1.0, 0.0)
+    } else if f == 1u64 {
+        pt(0.5, 0.5 * std.f64.sqrt(3.0))
+    } else {
+        pt(0.5, -0.5 * std.f64.sqrt(3.0))
+    }
+}
+
+priv fn adaptive_along_vals(family: u64, a: orca.core.Point, p: orca.core.Point) -> f64 {
+    let d = adaptive_family_dir(family)
+    (p.x - a.x) * d.x + (p.y - a.y) * d.y
+}
+
+priv fn adaptive_along(l: AdaptiveSweepLine, p: orca.core.Point) -> f64 {
+    adaptive_along_vals(l.family, l.a, p)
+}
+
+priv fn adaptive_clip_side(p: f64, q: f64, t0_in: f64, t1_in: f64) -> (bool, f64, f64) {
+    let t0 = t0_in
+    let t1 = t1_in
+    if p == 0.0 {
+        if q < 0.0 { return (false, t0, t1) }
+        return (true, t0, t1)
+    }
+    let r = q / p
+    if p < 0.0 {
+        if r > t1 { return (false, t0, t1) }
+        if r > t0 { t0 = r }
+    } else {
+        if r < t0 { return (false, t0, t1) }
+        if r < t1 { t1 = r }
+    }
+    (true, t0, t1)
+}
+
+priv fn adaptive_liang_barsky(a: orca.core.Point, b: orca.core.Point, bbox: orca.core.BBox) -> Option<(orca.core.Point, orca.core.Point)> {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let r0 = adaptive_clip_side(-vx, -bbox.min.x + a.x, 0.0, 1.0)
+    if !r0.0 { return .None }
+    let r1 = adaptive_clip_side(vx, bbox.max.x - a.x, r0.1, r0.2)
+    if !r1.0 { return .None }
+    let r2 = adaptive_clip_side(-vy, -bbox.min.y + a.y, r1.1, r1.2)
+    if !r2.0 { return .None }
+    let r3 = adaptive_clip_side(vy, bbox.max.y - a.y, r2.1, r2.2)
+    if !r3.0 { return .None }
+    let t0 = r3.1
+    let t1 = r3.2
+    .Some((pt(a.x + t0 * vx, a.y + t0 * vy), pt(a.x + t1 * vx, a.y + t1 * vy)))
+}
+
+priv fn adaptive_detect_junctions(mut lines: Vec<AdaptiveSweepLine>, mut junctions: Vec<AdaptiveJunction>) {
+    let eps = ADAPTIVE_SWEEP_EPS
+    let hits: Vec<AdaptiveHit> = []
+    let order: Vec<u64> = []
+    for i in 0..lines.len() { order.push(i) }
+    order.sort_by { a, b => lines[a].a.x.cmp(lines[b].a.x) }
+    for oi in 0..order.len() {
+        let li_idx = order[oi]
+        let li_ax = lines[li_idx].a.x
+        let li_bx = lines[li_idx].b.x
+        let li_family = lines[li_idx].family
+        let li_lin = lines[li_idx].lin
+        let li_a = lines[li_idx].a
+        let li_b = lines[li_idx].b
+        let li_len = dist(li_a, li_b)
+        for oj in (oi + 1u64)..order.len() {
+            let lj_idx = order[oj]
+            if lines[lj_idx].a.x > li_bx + eps { break }
+            let lj_family = lines[lj_idx].family
+            if li_family == lj_family { continue }
+            let lj_lin = lines[lj_idx].lin
+            let lj_a = lines[lj_idx].a
+            let lj_b = lines[lj_idx].b
+            let lj_len = dist(lj_a, lj_b)
+            let denom = li_lin.m - lj_lin.m
+            if std.f64.abs(denom) < 1e-12 { continue }
+            let x = (lj_lin.c - li_lin.c) / denom
+            let p = pt(x, li_lin.m * x + li_lin.c)
+            let ti = adaptive_along_vals(li_family, li_a, p)
+            let tj = adaptive_along_vals(lj_family, lj_a, p)
+            if ti > -eps && ti < li_len + eps && tj > -eps && tj < lj_len + eps {
+                hits.push(AdaptiveHit { p: p, i: li_idx, j: lj_idx })
+            }
+        }
+    }
+    hits.sort_by { a, b => a.p.x.cmp(b.p.x) }
+    junctions.clear()
+    for hit in hits {
+        let found: i64 = -1
+        let k = junctions.len()
+        while k > 0u64 {
+            k -= 1u64
+            if junctions[k].p.x > hit.p.x - eps {
+                if std.f64.abs(junctions[k].p.y - hit.p.y) < eps {
+                    found = k.to_i64()
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if found < 0 {
+            found = junctions.len().to_i64()
+            junctions.push(AdaptiveJunction { p: hit.p, lines: [], pairs: [], bends: [] })
+        }
+        let fi = found.to_u64()
+        for li in [hit.i, hit.j] {
+            if !junctions[fi].lines.contains(li) {
+                junctions[fi].lines.push(li)
+            }
+        }
+    }
+    for l in mut lines { l.junctions.clear() }
+    for ji in 0..junctions.len() {
+        let jp = junctions[ji].p
+        let jlines = junctions[ji].lines.clone()
+        for li in jlines {
+            lines[li].junctions.push((jp.x, ji))
+        }
+    }
+    for l in mut lines {
+        l.junctions.sort_by { a, b =>
+            let c = a.0.cmp(b.0)
+            if c != .Equal { return c }
+            a.1.cmp(b.1)
+        }
+    }
+}
+
+priv fn adaptive_has_arm(ji: u64, li: u64, right: bool, lines: Vec<AdaptiveSweepLine>, junctions: Vec<AdaptiveJunction>) -> bool {
+    let t = adaptive_along(lines[li], junctions[ji].p)
+    let len = dist(lines[li].a, lines[li].b)
+    if right { t < len - ADAPTIVE_SWEEP_EPS } else { t > ADAPTIVE_SWEEP_EPS }
+}
+
+priv fn adaptive_crosses(ji: u64, li: u64, lines: Vec<AdaptiveSweepLine>, junctions: Vec<AdaptiveJunction>) -> bool {
+    adaptive_has_arm(ji, li, false, lines, junctions) && adaptive_has_arm(ji, li, true, lines, junctions)
+}
+
+priv fn adaptive_cut_lin(jp: orca.core.Point, n: orca.core.Point, offset: f64) -> AdaptiveLin {
+    let q = pt(jp.x + offset * n.x, jp.y + offset * n.y)
+    if std.f64.abs(n.y) < 1e-12 {
+        return AdaptiveLin { m: 0.0, c: q.y }
+    }
+    let s = -n.x / n.y
+    AdaptiveLin { m: s, c: q.y - s * q.x }
+}
+
+priv fn adaptive_room(paths: Vec<AdaptiveLevelPath>, pi: u64, b: i64, away: i64, sign: f64, sharp: bool, n: orca.core.Point, jp: orca.core.Point, junctions: Vec<AdaptiveJunction>) -> f64 {
+    let c = 1e300
+    let pj = paths[pi].junctions.clone()
+    let pturn = paths[pi].turn.clone()
+    let pverts = paths[pi].verts.clone()
+    let start_term = paths[pi].start_term
+    let end_term = paths[pi].end_term
+    for nb in [b - 1i64, b + 1i64] {
+        if sharp && nb >= 0 && nb.to_u64() < pj.len() && pturn[nb.to_u64()] == away {
+            let q = junctions[pj[nb.to_u64()]].p
+            let d = sign * (n.x * (q.x - jp.x) + n.y * (q.y - jp.y))
+            if d < c { c = d }
+        }
+    }
+    if b == 0i64 && start_term >= 0 {
+        let q = pverts[0]
+        let d = sign * (n.x * (q.x - jp.x) + n.y * (q.y - jp.y))
+        if d < c { c = d }
+    }
+    if b + 1i64 == pj.len().to_i64() && end_term >= 0 {
+        let q = pverts[pverts.len() - 1u64]
+        let d = sign * (n.x * (q.x - jp.x) + n.y * (q.y - jp.y))
+        if d < c { c = d }
+    }
+    if c < 0.0 { 0.0 } else { c }
+}
+
+priv fn adaptive_propagate(mut paths: Vec<AdaptiveLevelPath>, pi: u64, b: i64, away: i64, step: i64, offset: f64, junctions: Vec<AdaptiveJunction>, n: orca.core.Point, jp: orca.core.Point) {
+    let pj = paths[pi].junctions.clone()
+    let plines = paths[pi].lines.clone()
+    let pturn = paths[pi].turn.clone()
+    for nb in [b - 1i64, b + 1i64] {
+        if nb >= 0 && nb.to_u64() < pj.len() && pturn[nb.to_u64()] == away {
+            let wj = junctions[pj[nb.to_u64()]]
+            let wpairs = wj.pairs.clone()
+            let wbends = wj.bends.clone()
+            let k_idx: i64 = -1
+            for idx in 0..wpairs.len() {
+                if wpairs[idx].0 == plines[nb.to_u64()] {
+                    k_idx = idx.to_i64()
+                    break
+                }
+            }
+            if k_idx >= 0 {
+                let kk = k_idx + step
+                if kk >= 0 && kk.to_u64() < wbends.len() && wbends[kk.to_u64()].0 >= 0 {
+                    let target_path = wbends[kk.to_u64()].0.to_u64()
+                    let target_bend = wbends[kk.to_u64()].1.to_u64()
+                    let lin = adaptive_cut_lin(jp, n, offset)
+                    paths[target_path].pushes.push((lin, target_bend))
+                }
+            }
+        }
+    }
+}
+
+priv fn adaptive_path_sharp(path: AdaptiveLevelPath, lines: Vec<AdaptiveSweepLine>, b: u64) -> bool {
+    lines[path.lines[b]].family != 0u64 && lines[path.lines[b + 1u64]].family != 0u64
+}
+
+priv fn adaptive_path_window(path: AdaptiveLevelPath, b: u64, f: Vec<orca.core.Point>) -> (f64, f64) {
+    let nb = path.junctions.len()
+    let tb = path.turn[b]
+    let l = b.to_i64() - 1i64
+    let r = b + 1u64
+    while l >= 0 && path.turn[l.to_u64()] == tb {
+        l -= 1i64
+    }
+    while r < nb && path.turn[r] == tb {
+        r += 1u64
+    }
+    let w0 = if l >= 0 { path.verts[l.to_u64() + 1u64].x } else { f[0].x }
+    let w1 = if r < nb { path.verts[r + 1u64].x } else { f[f.len() - 1u64].x }
+    (w0, w1)
+}
+
+priv fn adaptive_interp(a: orca.core.Point, b: orca.core.Point, x: f64) -> f64 {
+    if b.x > a.x {
+        a.y + (x - a.x) / (b.x - a.x) * (b.y - a.y)
+    } else {
+        b.y
+    }
+}
+
+priv fn adaptive_profile_beyond(c: AdaptiveLin, side: i64, tol: f64, p: orca.core.Point) -> f64 {
+    side.to_f64() * (c.m * p.x + c.c - p.y) - tol
+}
+
+priv fn adaptive_add_stretch(mut stretches: Vec<(f64, f64)>, x0: f64, x1: f64) {
+    if stretches.len() > 0u64 && stretches[stretches.len() - 1u64].1 >= x0 {
+        stretches[stretches.len() - 1u64].1 = x1
+    } else {
+        stretches.push((x0, x1))
+    }
+}
+
+priv fn adaptive_y_local(local: Vec<orca.core.Point>, x: f64) -> f64 {
+    let i: u64 = 1u64
+    while i + 1u64 < local.len() && local[i].x < x {
+        i += 1u64
+    }
+    adaptive_interp(local[i - 1u64], local[i], x)
+}
+
+priv fn adaptive_push_profile(mut out: Vec<orca.core.Point>, x: f64, y: f64, tol: f64) {
+    if out.len() == 0u64 || x > out[out.len() - 1u64].x || std.f64.abs(y - out[out.len() - 1u64].y) > 2.0 * tol {
+        out.push(pt(x, y))
+    }
+}
+
+priv fn adaptive_clip_profile(f_in: Vec<orca.core.Point>, c: AdaptiveLin, side: i64, w0: f64, w1: f64, lim0: f64, lim1: f64, cut_at_window: bool, drop_past_limits: bool) -> Vec<orca.core.Point> {
+    let f = f_in.clone()
+    if f.len() < 2u64 { return f }
+    let r0 = std.f64.max(lim0, f[0].x)
+    let r1 = std.f64.min(lim1, f[f.len() - 1u64].x)
+    if r1 <= r0 { return f }
+    let ia: u64 = 0u64
+    while ia < f.len() && f[ia].x <= r0 {
+        ia += 1u64
+    }
+    if ia == 0u64 { ia = 1u64 }
+    if ia >= f.len() { return f }
+    let ib = ia
+    while ib < f.len() && f[ib].x < r1 {
+        ib += 1u64
+    }
+    if ib >= f.len() { ib = f.len() - 1u64 }
+    let local: Vec<orca.core.Point> = []
+    local.push(pt(r0, adaptive_interp(f[ia - 1u64], f[ia], r0)))
+    for i in ia..ib {
+        local.push(f[i])
+    }
+    local.push(pt(r1, adaptive_interp(f[ib - 1u64], f[ib], r1)))
+    let tol = ADAPTIVE_PROFILE_TOL
+    let stretches: Vec<(f64, f64)> = []
+    for i in 1..local.len() {
+        let p = local[i - 1u64]
+        let q = local[i]
+        if q.x <= p.x { continue }
+        let bp = adaptive_profile_beyond(c, side, tol, p)
+        let bq = adaptive_profile_beyond(c, side, tol, q)
+        if bp > 0.0 && bq > 0.0 {
+            adaptive_add_stretch(mut stretches, p.x, q.x)
+        } else if bp > 0.0 || bq > 0.0 {
+            let x = p.x + bp / (bp - bq) * (q.x - p.x)
+            if bp > 0.0 {
+                adaptive_add_stretch(mut stretches, p.x, x)
+            } else {
+                adaptive_add_stretch(mut stretches, x, q.x)
+            }
+        }
+    }
+    let keep: Vec<(f64, f64)> = []
+    for st in stretches {
+        let x0 = st.0
+        let x1 = st.1
+        if x1 < w0 || x0 > w1 { continue }
+        if drop_past_limits && ((x0 <= r0 && r0 == lim0) || (x1 >= r1 && r1 == lim1)) { continue }
+        let k0 = if cut_at_window { std.f64.max(x0, w0) } else { x0 }
+        let k1 = if cut_at_window { std.f64.min(x1, w1) } else { x1 }
+        keep.push((k0, k1))
+    }
+    if keep.len() == 0u64 { return f }
+    let out: Vec<orca.core.Point> = []
+    for i in 0..ia {
+        out.push(f[i])
+    }
+    let k: u64 = 0u64
+    for p in local {
+        while k < keep.len() && keep[k].1 < p.x {
+            let x0 = keep[k].0
+            let x1 = keep[k].1
+            adaptive_push_profile(mut out, x0, adaptive_y_local(local, x0), tol)
+            adaptive_push_profile(mut out, x0, c.m * x0 + c.c, tol)
+            adaptive_push_profile(mut out, x1, c.m * x1 + c.c, tol)
+            adaptive_push_profile(mut out, x1, adaptive_y_local(local, x1), tol)
+            k += 1u64
+        }
+        if k < keep.len() && keep[k].0 <= p.x && p.x <= keep[k].1 { continue }
+        adaptive_push_profile(mut out, p.x, p.y, tol)
+    }
+    while k < keep.len() {
+        let x0 = keep[k].0
+        let x1 = keep[k].1
+        adaptive_push_profile(mut out, x0, adaptive_y_local(local, x0), tol)
+        adaptive_push_profile(mut out, x0, c.m * x0 + c.c, tol)
+        adaptive_push_profile(mut out, x1, c.m * x1 + c.c, tol)
+        adaptive_push_profile(mut out, x1, adaptive_y_local(local, x1), tol)
+        k += 1u64
+    }
+    for i in ib..f.len() {
+        adaptive_push_profile(mut out, f[i].x, f[i].y, tol)
+    }
+    out
+}
+
+priv fn adaptive_path_points(path: AdaptiveLevelPath, lines: Vec<AdaptiveSweepLine>, reach: f64) -> Vec<orca.core.Point> {
+    let f = path.verts.clone()
+    let nb = path.junctions.len()
+    for b in 0..nb {
+        if !adaptive_path_sharp(path, lines, b) {
+            let (w0, w1) = adaptive_path_window(path, b, f)
+            let xb = path.verts[b + 1u64].x
+            let cuts = path.cuts[b].clone()
+            for c in cuts {
+                f = adaptive_clip_profile(f, c, path.turn[b], w0, w1, xb - reach, xb + reach, true, false)
+            }
+        }
+    }
+    for b in 0..nb {
+        if adaptive_path_sharp(path, lines, b) {
+            let xb = path.verts[b + 1u64].x
+            let cuts = path.cuts[b].clone()
+            for c in cuts {
+                f = adaptive_clip_profile(f, c, path.turn[b], xb, xb, xb - reach, xb + reach, false, true)
+            }
+        }
+    }
+    for item in path.pushes {
+        let c = item.0
+        let b = item.1
+        let (w0, w1) = adaptive_path_window(path, b, f)
+        let xb = path.verts[b + 1u64].x
+        f = adaptive_clip_profile(f, c, path.turn[b], w0, w1, xb - reach, xb + reach, true, true)
+    }
+    let pts: Vec<orca.core.Point> = []
+    for p in f {
+        while pts.len() >= 2u64 {
+            let a = pts[pts.len() - 2u64]
+            let b = pts[pts.len() - 1u64]
+            let cross = (b.x - a.x) * (p.y - b.y) - (b.y - a.y) * (p.x - b.x)
+            let l1 = std.f64.hypot(b.x - a.x, b.y - a.y)
+            let l2 = std.f64.hypot(p.x - b.x, p.y - b.y)
+            if std.f64.abs(cross) <= 1e-9 * l1 * l2 {
+                pts.pop() ?? a
+            } else {
+                break
+            }
+        }
+        pts.push(p)
+    }
+    pts
+}
+
+priv fn adaptive_polyline_length(pts: Vec<orca.core.Point>) -> f64 {
+    let len = 0.0
+    for i in 1..pts.len() {
+        len += dist(pts[i - 1u64], pts[i])
+    }
+    len
+}
+
+priv fn adaptive_point_along(pts: Vec<orca.core.Point>, t_in: f64) -> (orca.core.Point, u64) {
+    let t = t_in
+    for i in 1..pts.len() {
+        let len = dist(pts[i - 1u64], pts[i])
+        if t <= len {
+            let k = if len > 0.0 { t / len } else { 0.0 }
+            let a = pts[i - 1u64]
+            let b = pts[i]
+            return (pt(a.x + k * (b.x - a.x), a.y + k * (b.y - a.y)), i)
+        }
+        t -= len
+    }
+    (pts[pts.len() - 1u64], pts.len() - 1u64)
+}
+
+priv fn adaptive_clearance(pi: u64, q: orca.core.Point, segments: Vec<AdaptiveLine>, segment_start: Vec<(u64, f64)>, kept: Vec<(f64, f64)>, d1: f64) -> f64 {
+    let best = 1e300
+    for s in 0..segments.len() {
+        let seg = segments[s]
+        let (d, _) = closest_on_segment(q, seg.a, seg.b)
+        if d > d1 { continue }
+        let item = segment_start[s]
+        let pj = item.0
+        let start = item.1
+        let a = seg.a
+        let dx = seg.b.x - a.x
+        let dy = seg.b.y - a.y
+        let len = std.f64.hypot(dx, dy)
+        if len <= 0.0 { continue }
+        let kp = kept[pj]
+        let t0 = std.f64.max(0.0, kp.0 - start)
+        let t1 = std.f64.min(len, kp.1 - start)
+        if pj != pi && t0 <= t1 {
+            let sa = pt(a.x + t0 / len * dx, a.y + t0 / len * dy)
+            let sb = pt(a.x + t1 / len * dx, a.y + t1 / len * dy)
+            let (dd, _) = closest_on_segment(q, sa, sb)
+            if dd < best { best = dd }
+        }
+    }
+    best
+}
+
+priv fn adaptive_trim_front(pi: u64, pts_in: Vec<orca.core.Point>, segments: Vec<AdaptiveLine>, segment_start: Vec<(u64, f64)>, kept: Vec<(f64, f64)>, d1: f64, end_clearance: f64) -> (f64, Vec<orca.core.Point>) {
+    let pts = pts_in.clone()
+    if pts.len() < 2u64 { return (0.0, pts) }
+    let total = adaptive_polyline_length(pts)
+    let step = d1 / 32.0
+    let t = 0.0
+    while t <= total && adaptive_clearance(pi, adaptive_point_along(pts, t).0, segments, segment_start, kept, d1) < end_clearance {
+        t += step
+    }
+    if t > total {
+        let empty: Vec<orca.core.Point> = []
+        return (total, empty)
+    }
+    if t == 0.0 { return (0.0, pts) }
+    let lo = std.f64.max(0.0, t - step)
+    while t - lo > step / 256.0 {
+        let mid = 0.5 * (lo + t)
+        if adaptive_clearance(pi, adaptive_point_along(pts, mid).0, segments, segment_start, kept, d1) < end_clearance {
+            lo = mid
+        } else {
+            t = mid
+        }
+    }
+    let pa = adaptive_point_along(pts, t)
+    let q = pa.0
+    let seg = pa.1
+    let np: Vec<orca.core.Point> = []
+    if seg >= 1u64 {
+        for i in (seg - 1u64)..pts.len() {
+            np.push(pts[i])
+        }
+    }
+    if np.len() > 0u64 {
+        np[0] = q
+    } else {
+        np.push(q)
+    }
+    (t, np)
+}
+
+priv fn adaptive_trim_path(pi: u64, paths: Vec<AdaptiveLevelPath>, mut trimmed: Vec<Vec<orca.core.Point>>, mut kept: Vec<(f64, f64)>, segments: Vec<AdaptiveLine>, segment_start: Vec<(u64, f64)>, d1: f64, end_clearance: f64) {
+    let pts = trimmed[pi].clone()
+    if paths[pi].start_term >= 0 {
+        let res = adaptive_trim_front(pi, pts, segments, segment_start, kept, d1, end_clearance)
+        let kp = kept[pi]
+        kept[pi] = (kp.0 + res.0, kp.1)
+        pts = res.1
+    }
+    if paths[pi].end_term >= 0 && pts.len() > 0u64 {
+        adaptive_reverse_points(mut pts)
+        let res = adaptive_trim_front(pi, pts, segments, segment_start, kept, d1, end_clearance)
+        let kp = kept[pi]
+        kept[pi] = (kp.0, kp.1 - res.0)
+        pts = res.1
+        adaptive_reverse_points(mut pts)
+    }
+    if pts.len() < 2u64 || adaptive_polyline_length(pts) < d1 {
+        pts.clear()
+        kept[pi] = (0.0, -1.0)
+    }
+    trimmed[pi] = pts
+}
+
+/// Non-crossing centerlines for multiline adaptive cubic (multiline_paths).
+pub fn adaptive_multiline_paths(lines_in: Vec<AdaptiveLine>, d1: f64, end_overlap: f64, sweep: u64, cover: orca.core.BBox) -> Vec<Polyline> {
+    let eps = ADAPTIVE_SWEEP_EPS
+    let sweep_angle = -sweep.to_f64() * PI / 3.0
+    let box = cover
+    let pieces: Vec<Vec<AdaptivePiece>> = []
+    for _ in 0..3u64 { pieces.push([]) }
+    for line in lines_in {
+        let clipped = adaptive_liang_barsky(line.a, line.b, box)
+        if clipped is .None { continue }
+        let pair = clipped ?? (line.a, line.b)
+        let ca = pair.0
+        let cb = pair.1
+        if dist(ca, cb) < 10.0 * eps { continue }
+        let a = rot_point(ca, sweep_angle)
+        let b = rot_point(cb, sweep_angle)
+        let angle = std.f64.atan2(b.y - a.y, b.x - a.x) / (PI / 3.0)
+        if std.f64.abs(angle - std.f64.round(angle)) > 0.01 {
+            return []
+        }
+        let f = ((std.f64.round(angle).to_i64() % 3i64) + 3i64) % 3i64
+        let fu = f.to_u64()
+        let d = adaptive_family_dir(fu)
+        let n = pt(-d.y, d.x)
+        let c = n.x * a.x + n.y * a.y
+        let da = d.x * a.x + d.y * a.y
+        let db = d.x * b.x + d.y * b.y
+        let s0 = std.f64.min(da, db)
+        let s1 = std.f64.max(da, db)
+        pieces[fu].push(AdaptivePiece { c: c, s0: s0, s1: s1 })
+    }
+    let lines: Vec<AdaptiveSweepLine> = []
+    for f in 0..3u64 {
+        pieces[f].sort_by { a, b => a.c.cmp(b.c) }
+        let i: u64 = 0u64
+        while i < pieces[f].len() {
+            let j = i + 1u64
+            while j < pieces[f].len() && pieces[f][j].c - pieces[f][i].c < eps {
+                j += 1u64
+            }
+            let group: Vec<AdaptivePiece> = []
+            for k in i..j { group.push(pieces[f][k]) }
+            group.sort_by { a, b => a.s0.cmp(b.s0) }
+            let c_avg = 0.0
+            for p in group { c_avg += p.c }
+            c_avg /= (j - i).to_f64()
+            let s0 = group[0].s0
+            let s1 = group[0].s1
+            let d = adaptive_family_dir(f)
+            let n = pt(-d.y, d.x)
+            let slope = d.y / d.x
+            let k: u64 = 1u64
+            while k <= group.len() {
+                if k < group.len() && group[k].s0 <= s1 + eps {
+                    if group[k].s1 > s1 { s1 = group[k].s1 }
+                    k += 1u64
+                    continue
+                }
+                let a_pt = pt(s0 * d.x + c_avg * n.x, s0 * d.y + c_avg * n.y)
+                let b_pt = pt(s1 * d.x + c_avg * n.x, s1 * d.y + c_avg * n.y)
+                let lin = AdaptiveLin { m: slope, c: a_pt.y - slope * a_pt.x }
+                lines.push(AdaptiveSweepLine { a: a_pt, b: b_pt, family: f, lin: lin, junctions: [] })
+                if k < group.len() {
+                    s0 = group[k].s0
+                    s1 = group[k].s1
+                }
+                k += 1u64
+            }
+            i = j
+        }
+    }
+
+    let junctions: Vec<AdaptiveJunction> = []
+    adaptive_detect_junctions(mut lines, mut junctions)
+
+    // A line ending on another just past a crossing stops at the crossing.
+    for pass in 0..3u64 {
+        let touched: Vec<bool> = []
+        for _ in 0..lines.len() { touched.push(false) }
+        let changed = false
+        for ji in 0..junctions.len() {
+            let jlines = junctions[ji].lines.clone()
+            if jlines.len() != 2u64 { continue }
+            let l0 = jlines[0]
+            let l1 = jlines[1]
+            if touched[l0] || touched[l1] { continue }
+            if !adaptive_crosses(ji, l0, lines, junctions) || !adaptive_crosses(ji, l1, lines, junctions) { continue }
+            let dead: Vec<AdaptiveDeadArm> = []
+            dead.push(AdaptiveDeadArm { length: 1e300, at_b: false, end: -1 })
+            dead.push(AdaptiveDeadArm { length: 1e300, at_b: false, end: -1 })
+            for k in 0..2u64 {
+                let li = jlines[k]
+                let la = lines[li].a
+                let lb = lines[li].b
+                let lfam = lines[li].family
+                let lj = lines[li].junctions.clone()
+                let jp = junctions[ji].p
+                let at: i64 = -1
+                for idx in 0..lj.len() {
+                    if lj[idx].1 == ji { at = idx.to_i64() }
+                }
+                let t = adaptive_along_vals(lfam, la, jp)
+                let len = dist(la, lb)
+                if at >= 0 {
+                    let atu = at.to_u64()
+                    if atu + 1u64 < lj.len() {
+                        let next_j = lj[atu + 1u64].1
+                        let next_p = junctions[next_j].p
+                        let next_t = adaptive_along_vals(lfam, la, next_p)
+                        if len - next_t < eps {
+                            dead[k] = AdaptiveDeadArm { length: len - t, at_b: true, end: next_j.to_i64() }
+                        }
+                    }
+                    if atu > 0u64 {
+                        let prev_j = lj[atu - 1u64].1
+                        let prev_p = junctions[prev_j].p
+                        let prev_t = adaptive_along_vals(lfam, la, prev_p)
+                        if prev_t < eps && t < dead[k].length {
+                            dead[k] = AdaptiveDeadArm { length: t, at_b: false, end: prev_j.to_i64() }
+                        }
+                    }
+                }
+            }
+            let k = if dead[0].length <= dead[1].length { 0u64 } else { 1u64 }
+            if dead[k].length >= 2.0 * d1 { continue }
+            let li = jlines[k]
+            let jp = junctions[ji].p
+            if dead[k].at_b {
+                lines[li].b = jp
+            } else {
+                lines[li].a = jp
+            }
+            let end_j = dead[k].end
+            if end_j >= 0 {
+                let end_lines = junctions[end_j.to_u64()].lines.clone()
+                for el in end_lines { touched[el] = true }
+            }
+            changed = true
+        }
+        if !changed { break }
+        adaptive_detect_junctions(mut lines, mut junctions)
+    }
+
+    // At every crossing the lines bounce off each other.
+    for ji in 0..junctions.len() {
+        let jlines = junctions[ji].lines.clone()
+        let left: Vec<u64> = []
+        for li in jlines {
+            if adaptive_has_arm(ji, li, false, lines, junctions) && adaptive_has_arm(ji, li, true, lines, junctions) {
+                left.push(li)
+            }
+        }
+        let right = left.clone()
+        left.sort_by { a, b => lines[b].lin.m.cmp(lines[a].lin.m) }
+        right.sort_by { a, b => lines[a].lin.m.cmp(lines[b].lin.m) }
+        let pairs: Vec<(u64, u64)> = []
+        for k in 0..left.len() { pairs.push((left[k], right[k])) }
+        let bends: Vec<(i64, i64)> = []
+        for _ in 0..pairs.len() { bends.push((-1, -1)) }
+        junctions[ji].pairs = pairs
+        junctions[ji].bends = bends
+    }
+
+    // Build level paths.
+    let paths: Vec<AdaptiveLevelPath> = []
+    for li in 0..lines.len() {
+        let la = lines[li].a
+        let lb = lines[li].b
+        let lj = lines[li].junctions.clone()
+        let start: i64 = if lj.len() > 0u64 && !adaptive_has_arm(lj[0].1, li, false, lines, junctions) { lj[0].1.to_i64() } else { -1 }
+        let path = AdaptiveLevelPath { verts: [], lines: [], junctions: [], turn: [], cuts: [], pushes: [], start_term: start, end_term: -1 }
+        if start >= 0 {
+            path.verts.push(junctions[start.to_u64()].p)
+        } else {
+            path.verts.push(la)
+        }
+        path.lines.push(li)
+        let cur = li
+        let x = path.verts[0].x
+        let guard: u64 = 0u64
+        while guard < 100000u64 {
+            guard += 1u64
+            let js = lines[cur].junctions.clone()
+            let it_idx: i64 = -1
+            for idx in 0..js.len() {
+                if js[idx].0 > x + 0.25 * eps {
+                    it_idx = idx.to_i64()
+                    break
+                }
+            }
+            if it_idx < 0 {
+                path.verts.push(lines[cur].b)
+                break
+            }
+            let jidx = js[it_idx.to_u64()].1
+            let jp = junctions[jidx].p
+            let jpairs = junctions[jidx].pairs.clone()
+            let k_idx: i64 = -1
+            for idx in 0..jpairs.len() {
+                if jpairs[idx].0 == cur {
+                    k_idx = idx.to_i64()
+                    break
+                }
+            }
+            if k_idx < 0 {
+                path.verts.push(jp)
+                path.end_term = jidx.to_i64()
+                break
+            }
+            let next = jpairs[k_idx.to_u64()].1
+            if next != cur {
+                let path_idx = paths.len().to_i64()
+                let bend_idx = path.junctions.len().to_i64()
+                junctions[jidx].bends[k_idx.to_u64()] = (path_idx, bend_idx)
+                path.verts.push(jp)
+                path.lines.push(next)
+                path.junctions.push(jidx)
+                path.turn.push(if lines[next].lin.m > lines[cur].lin.m { 1 } else { -1 })
+                cur = next
+            }
+            x = js[it_idx.to_u64()].0
+        }
+        let cuts: Vec<Vec<AdaptiveLin>> = []
+        for _ in 0..path.junctions.len() { cuts.push([]) }
+        path.cuts = cuts
+        paths.push(path)
+    }
+
+    // Cut the two bends of a crossing d1 apart.
+    for ji in 0..junctions.len() {
+        let jpairs = junctions[ji].pairs.clone()
+        let jbends = junctions[ji].bends.clone()
+        let jp = junctions[ji].p
+        if jpairs.len() < 2u64 || jbends[0].0 < 0 || jbends[jbends.len() - 1u64].0 < 0 { continue }
+        let last_pair = jpairs[jpairs.len() - 1u64]
+        let first_pair = jpairs[0]
+        let dir_hi = adaptive_family_dir(lines[last_pair.1].family)
+        let dir_lo = adaptive_family_dir(lines[first_pair.0].family)
+        let nvx = dir_hi.x - dir_lo.x
+        let nvy = dir_hi.y - dir_lo.y
+        let nl = std.f64.hypot(nvx, nvy)
+        if nl <= 0.0 { continue }
+        let n = pt(nvx / nl, nvy / nl)
+        let lo_idx = jbends[0].0.to_u64()
+        let hi_idx = jbends[jbends.len() - 1u64].0.to_u64()
+        let lb = jbends[0].1
+        let hb = jbends[jbends.len() - 1u64].1
+        if jpairs.len() == 3u64 {
+            paths[lo_idx].cuts[lb.to_u64()].push(adaptive_cut_lin(jp, n, -d1))
+            paths[hi_idx].cuts[hb.to_u64()].push(adaptive_cut_lin(jp, n, d1))
+            continue
+        }
+        let sharp = lines[first_pair.0].family != 0u64 && lines[first_pair.1].family != 0u64
+        let c_lo = adaptive_room(paths, lo_idx, lb, 1i64, -1.0, sharp, n, jp, junctions)
+        let c_hi = adaptive_room(paths, hi_idx, hb, -1i64, 1.0, sharp, n, jp, junctions)
+        let d_lo = 0.5 * d1
+        if d1 - c_hi <= c_lo {
+            d_lo = std.f64.clamp(d_lo, d1 - c_hi, c_lo)
+        } else if c_lo + c_hi > 0.0 {
+            d_lo = d1 * c_lo / (c_lo + c_hi)
+        }
+        let d_hi = d1 - d_lo
+        paths[lo_idx].cuts[lb.to_u64()].push(adaptive_cut_lin(jp, n, -d_lo))
+        paths[hi_idx].cuts[hb.to_u64()].push(adaptive_cut_lin(jp, n, d_hi))
+        if sharp {
+            adaptive_propagate(mut paths, lo_idx, lb, 1i64, -1i64, -d_lo - d1, junctions, n, jp)
+            adaptive_propagate(mut paths, hi_idx, hb, -1i64, 1i64, d_hi + d1, junctions, n, jp)
+        }
+    }
+
+    // Geometry of each path and its segments.
+    let geometry: Vec<Vec<orca.core.Point>> = []
+    let segments: Vec<AdaptiveLine> = []
+    let segment_start: Vec<(u64, f64)> = []
+    let kept: Vec<(f64, f64)> = []
+    for pi in 0..paths.len() {
+        let geom: Vec<orca.core.Point> = if paths[pi].junctions.len() == 0u64 {
+            let v: Vec<orca.core.Point> = [paths[pi].verts[0], paths[pi].verts[paths[pi].verts.len() - 1u64]]
+            v
+        } else {
+            adaptive_path_points(paths[pi], lines, 4.0 * d1)
+        }
+        geometry.push(geom.clone())
+        let along_path: f64 = 0.0
+        for i in 1..geom.len() {
+            let a = geom[i - 1u64]
+            let b = geom[i]
+            segments.push(AdaptiveLine { a: a, b: b })
+            segment_start.push((pi, along_path))
+            along_path += dist(a, b)
+        }
+        kept.push((0.0, along_path))
+    }
+
+    // A path ending on another line stops end_overlap inside the walls of the others.
+    let end_clearance = d1 - end_overlap
+    let carried: Vec<Vec<(f64, f64, u64)>> = []
+    for _ in 0..lines.len() { carried.push([]) }
+    for pi in 0..paths.len() {
+        for i in 0..paths[pi].lines.len() {
+            let li = paths[pi].lines[i]
+            let x0 = paths[pi].verts[i].x
+            let x1 = paths[pi].verts[i + 1u64].x
+            carried[li].push((x0, x1, pi))
+        }
+    }
+    let stopping_on: Vec<Vec<u64>> = []
+    for _ in 0..paths.len() { stopping_on.push([]) }
+    for pi in 0..paths.len() {
+        let starts: Vec<(i64, u64)> = [(paths[pi].start_term, paths[pi].lines[0]), (paths[pi].end_term, paths[pi].lines[paths[pi].lines.len() - 1u64])]
+        for pair in starts {
+            let ji = pair.0
+            let own = pair.1
+            if ji >= 0 {
+                let jlines = junctions[ji.to_u64()].lines.clone()
+                let jpx = junctions[ji.to_u64()].p.x
+                for li in jlines {
+                    if li != own {
+                        let cl = carried[li].clone()
+                        for item in cl {
+                            let x0 = item.0
+                            let x1 = item.1
+                            let pj = item.2
+                            if pj != pi && x0 - eps <= jpx && jpx <= x1 + eps {
+                                stopping_on[pj].push(pi)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    let visited: Vec<bool> = []
+    for _ in 0..paths.len() { visited.push(false) }
+    for root in 0..paths.len() {
+        if visited[root] { continue }
+        let stack: Vec<(u64, u64)> = []
+        visited[root] = true
+        stack.push((root, 0u64))
+        while stack.len() > 0u64 {
+            let top = stack[stack.len() - 1u64]
+            let u = top.0
+            let ci = top.1
+            if ci < stopping_on[u].len() {
+                stack[stack.len() - 1u64] = (u, ci + 1u64)
+                let child = stopping_on[u][ci]
+                if !visited[child] {
+                    visited[child] = true
+                    stack.push((child, 0u64))
+                }
+            } else {
+                stack.pop() ?? (0u64, 0u64)
+                order.push(u)
+            }
+        }
+    }
+    let trimmed: Vec<Vec<orca.core.Point>> = []
+    for _ in 0..paths.len() { trimmed.push([]) }
+    for pass in 0..3u64 {
+        for oi in 0..order.len() {
+            let pi = order[oi]
+            if pass < 2u64 {
+                trimmed[pi] = geometry[pi].clone()
+                kept[pi] = (0.0, adaptive_polyline_length(geometry[pi]))
+            } else if trimmed[pi].len() == 0u64 {
+                continue
+            }
+            adaptive_trim_path(pi, paths, mut trimmed, mut kept, segments, segment_start, d1, end_clearance)
+        }
+    }
+    let out: Vec<Polyline> = []
+    for pts in trimmed {
+        if pts.len() == 0u64 { continue }
+        let pl = Polyline.new()
+        for p in pts {
+            pl.points.push(rot_point(p, -sweep_angle))
+        }
+        out.push(pl)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Filler::_fill_surface_single and public entry points
+// ---------------------------------------------------------------------------
+
+priv fn adaptive_fill_single(octree: AdaptiveOctree, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    let lines = adaptive_generate_lines(octree, job.z)
+    let all_polylines: Vec<Polyline> = []
+    for line in lines {
+        all_polylines.push(Polyline.from_points([line.a, line.b]))
+    }
+    if job.non_crossing() {
+        let d1 = job.spacing * job.multiline.to_f64()
+        let cover = bbox_inflate(ex.bbox(), 4.0 * d1)
+        let tl = if job.thickness_layers > 0u32 { job.thickness_layers } else { 1u32 }
+        let sweep = ((job.layer_id / tl) % 3u32).to_u64()
+        let paths = adaptive_multiline_paths(lines, d1, 0.5 * job.spacing, sweep, cover)
+        if paths.len() > 0u64 {
+            all_polylines = paths
+        }
+        all_polylines = adaptive_multiline_fill(all_polylines, job)
+    } else if job.multiline > 1u32 {
+        all_polylines.clear()
+        for line in lines {
+            let vx = line.b.x - line.a.x
+            let vy = line.b.y - line.a.y
+            let len = std.f64.hypot(vx, vy)
+            if len <= 0.0 { continue }
+            let nx = -vy / len
+            let ny = vx / len
+            let n = job.multiline.to_u64()
+            for i in 0..n {
+                let shift = (i.to_f64() - 0.5 * (job.multiline.to_f64() - 1.0)) * job.spacing
+                let a = pt(line.a.x + nx * shift, line.a.y + ny * shift)
+                let b = pt(line.b.x + nx * shift, line.b.y + ny * shift)
+                all_polylines.push(Polyline.from_points([a, b]))
+            }
+        }
+    }
+    let clipped = clip_polylines_to_expolygon(all_polylines, ex)
+    let joined = adaptive_join_cut_outlines(clipped, job)
+    if job.multiline == 1u32 && !job.non_crossing() {
+        for pl in mut joined {
+            if pl.points.len() > 2u64 {
+                let first = pl.points[0]
+                let last = pl.points[pl.points.len() - 1u64]
+                let np: Vec<orca.core.Point> = [first, last]
+                pl.points = np
+            }
+        }
+        let with_hooks = if joined.len() > 1u64 {
+            adaptive_connect_lines_using_hooks(joined, ex, job.spacing, job.anchor_length, job.anchor_length_max)
+        } else {
+            joined
+        }
+        chain_or_connect_infill(with_hooks, ex, job)
+    } else {
+        chain_or_connect_infill(joined, ex, job)
+    }
+}
+
+/// Fill one expolygon with adaptive cubic infill using a prebuilt octree.
+pub fn fill_adaptive_cubic_with_octree(octree: AdaptiveOctree, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    if octree.root < 0 || octree.cubes.len() == 0u64 || octree.cubes_properties.len() == 0u64 {
+        return fill_adaptive_cubic_fallback(ex, job)
+    }
+    let out: Vec<Polyline> = []
+    let expp = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
+    for e in expp {
+        let parts = adaptive_fill_single(octree, e, job)
+        for p in move parts { out.push(move p) }
+    }
+    out
+}
+
+/// Fill one expolygon with support cubic infill using a prebuilt octree.
+/// The octree should be built with support_overhangs_only = true and the
+/// internal bridge overhang triangles.
+pub fn fill_support_cubic_with_octree(octree: AdaptiveOctree, ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_adaptive_cubic_with_octree(octree, ex, job)
+}
+
+/// Fallback when no octree is available (unit tests / degenerate meshes):
+/// cubic lines at the base density plus a densified boundary band.
+pub fn fill_adaptive_cubic_fallback(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
     let out: Vec<Polyline> = []
     let dx = std.f64.sqrt(0.5) * job.z
     let sweeps: Vec<(f64, f64)> = [(0.0, dx), (PI / 3.0, -dx), (2.0 * PI / 3.0, dx)]
     let base = fill_surface_by_multilines(ex, job, sweeps.clone(), 0.0)
     for p in move base { out.push(move p) }
-    // Densified band near the boundary: cubic at 3x density clipped to the band.
     let band_outer = offset_expolygon(ex, job.overlap - 0.5 * job.spacing)
     let band_inner = offset_expolygon(ex, job.overlap - 0.5 * job.spacing - 2.0 * job.spacing)
     let band = diff_expolygons(band_outer, band_inner)
-    if band.len() > 0 {
+    if band.len() > 0u64 {
         let j2 = FillJob { density: job.density * 3.0, ..job.clone() }
         let dense = fill_surface_by_multilines(ex, j2, sweeps, 0.0)
         for e in band {
@@ -25,8 +2803,40 @@ pub fn fill_adaptive_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
     out
 }
 
+/// Public entry kept for fill_surface dispatch and unit tests (no octree).
+pub fn fill_adaptive_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
+    fill_adaptive_cubic_fallback(ex, job)
+}
+
+/// Public entry kept for fill_surface dispatch and unit tests (no octree).
 pub fn fill_support_cubic(ex: ExPolygon, job: FillJob) -> Vec<Polyline> {
-    fill_adaptive_cubic(ex, job)
+    fill_adaptive_cubic_fallback(ex, job)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn adaptive_test_cube_mesh() -> orca.slice.TriangleMesh {
+    let vs: Vec<orca.slice.Vec3> = [
+        orca.slice.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        orca.slice.Vec3 { x: 20.0, y: 0.0, z: 0.0 },
+        orca.slice.Vec3 { x: 20.0, y: 20.0, z: 0.0 },
+        orca.slice.Vec3 { x: 0.0, y: 20.0, z: 0.0 },
+        orca.slice.Vec3 { x: 0.0, y: 0.0, z: 20.0 },
+        orca.slice.Vec3 { x: 20.0, y: 0.0, z: 20.0 },
+        orca.slice.Vec3 { x: 20.0, y: 20.0, z: 20.0 },
+        orca.slice.Vec3 { x: 0.0, y: 20.0, z: 20.0 },
+    ]
+    let idx: Vec<u32> = [
+        0, 2, 1, 0, 3, 2,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        1, 2, 6, 1, 6, 5,
+        2, 3, 7, 2, 7, 6,
+        3, 0, 4, 3, 4, 7,
+    ]
+    orca.slice.TriangleMesh.new(move vs, move idx)
 }
 
 test "adaptive cubic fills a square" {
@@ -40,12 +2850,158 @@ test "adaptive cubic fills a square" {
         dont_adjust: true
         anchor_length: 0.0
         anchor_length_max: 0.0
-        layer_id: 5
+        layer_id: 5u32
         has_layer_id: true
     }
     let lines = fill_surface(IP_ADAPTIVE_CUBIC, ex, job)
-    assert lines.len() > 0
+    assert lines.len() > 0u64
     let total = 0.0
     for l in lines { total += l.length() }
     assert total > 100.0
+}
+
+test "adaptive fill line spacing" {
+    let s = adaptive_fill_line_spacing(0.42, 0.15, 1u32, 0.4)
+    assert std.f64.abs(s - 0.42 / (0.15 * 0.333333333)) < 1e-9
+    assert adaptive_fill_line_spacing(0.42, 0.0, 1u32, 0.4) == 0.0
+    let s2 = adaptive_fill_line_spacing(0.0, 0.15, 1u32, 0.4)
+    assert std.f64.abs(s2 - 1.125 * 0.4 / (0.15 * 0.333333333)) < 1e-9
+}
+
+test "adaptive transform matrices are inverse" {
+    let to_oct = adaptive_transform_to_octree_matrix()
+    let to_world = adaptive_transform_to_world_matrix()
+    let v = orca.slice.Vec3 { x: 3.0, y: -2.0, z: 5.0 }
+    let a = adaptive_mat3_mul_vec(to_oct, v)
+    let b = adaptive_mat3_mul_vec(to_world, a)
+    assert std.f64.abs(b.x - v.x) < 1e-9
+    assert std.f64.abs(b.y - v.y) < 1e-9
+    assert std.f64.abs(b.z - v.z) < 1e-9
+}
+
+test "adaptive make cubes properties" {
+    let p = adaptive_make_cubes_properties(20.0, 8.4)
+    assert p.len() == 2u64
+    assert std.f64.abs(p[0].edge_length - 16.8) < 1e-9
+    assert std.f64.abs(p[1].edge_length - 33.6) < 1e-9
+    let p2 = adaptive_make_cubes_properties(5.0, 8.4)
+    assert p2.len() == 2u64
+    assert std.f64.abs(p2[1].edge_length - 33.6) < 1e-9
+}
+
+test "adaptive triangle AABB intersects" {
+    let a = adaptive_v3(0.0, 0.0, 0.0)
+    let b = adaptive_v3(1.0, 0.0, 0.0)
+    let c = adaptive_v3(0.0, 1.0, 0.0)
+    assert adaptive_triangle_aabb_intersects(a, b, c, adaptive_v3(-0.5, -0.5, -0.5), adaptive_v3(0.5, 0.5, 0.5))
+    assert !adaptive_triangle_aabb_intersects(a, b, c, adaptive_v3(2.0, 2.0, 2.0), adaptive_v3(3.0, 3.0, 3.0))
+}
+
+test "adaptive octree builds from cube mesh" {
+    let mesh = adaptive_test_cube_mesh()
+    let octree = adaptive_build_octree_mesh(mesh, 8.4)
+    assert octree.root == 0
+    assert octree.cubes.len() > 1u64
+    assert octree.cubes_properties.len() >= 2u64
+}
+
+test "adaptive cubic with octree fills a square" {
+    let mesh = adaptive_test_cube_mesh()
+    let octree = adaptive_build_octree_mesh(mesh, 8.4)
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_ADAPTIVE_CUBIC
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5u32
+        has_layer_id: true
+        thickness_layers: 1u32
+        overlap: 0.0
+        multiline: 1u32
+    }
+    let lines = fill_adaptive_cubic_with_octree(octree, ex, job)
+    assert lines.len() > 0u64
+    let total = 0.0
+    for l in lines { total += l.length() }
+    assert total > 10.0
+}
+
+test "support cubic with overhang octree fills a square" {
+    let mesh = adaptive_test_cube_mesh()
+    let over: Vec<orca.slice.Vec3> = [
+        orca.slice.Vec3 { x: 0.0, y: 0.0, z: 5.0 },
+        orca.slice.Vec3 { x: 20.0, y: 0.0, z: 5.0 },
+        orca.slice.Vec3 { x: 20.0, y: 20.0, z: 5.0 },
+        orca.slice.Vec3 { x: 0.0, y: 0.0, z: 5.0 },
+        orca.slice.Vec3 { x: 20.0, y: 20.0, z: 5.0 },
+        orca.slice.Vec3 { x: 0.0, y: 20.0, z: 5.0 },
+    ]
+    let octree = adaptive_build_octree_with_overhangs(mesh.vertices.view_of(), mesh.indices.view_of(), over.view_of(), 8.4, true)
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_SUPPORT_CUBIC
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5u32
+        has_layer_id: true
+        thickness_layers: 1u32
+        overlap: 0.0
+        multiline: 1u32
+    }
+    let lines = fill_support_cubic_with_octree(octree, ex, job)
+    assert lines.len() > 0u64
+}
+
+test "adaptive non-crossing multiline fills a square" {
+    let mesh = adaptive_test_cube_mesh()
+    let octree = adaptive_build_octree_mesh(mesh, 8.4)
+    let ex = rect_expolygon(0.0, 0.0, 20.0, 20.0)
+    let job = FillJob {
+        pattern: IP_ADAPTIVE_CUBIC
+        density: 0.15
+        spacing: 0.45
+        angle: 0.0
+        z: 1.0
+        dont_adjust: true
+        anchor_length: 0.0
+        anchor_length_max: 0.0
+        layer_id: 5u32
+        has_layer_id: true
+        thickness_layers: 1u32
+        overlap: 0.0
+        multiline: 2u32
+        infill_strategy: 2u32
+    }
+    let lines = fill_adaptive_cubic_with_octree(octree, ex, job)
+    assert lines.len() > 0u64
+}
+
+test "adaptive join close ends joins collinear gap" {
+    let a = Polyline.from_points([pt(0.0, 0.0), pt(5.0, 0.0)])
+    let b = Polyline.from_points([pt(5.001, 0.0), pt(10.0, 0.0)])
+    let ps: Vec<Polyline> = [a, b]
+    let joined = adaptive_join_close_ends(ps, 0.01, true)
+    assert joined.len() == 1u64
+    assert joined[0].points.len() >= 2u64
+}
+
+test "adaptive multiline fill outline is closed" {
+    let pl = Polyline.from_points([pt(0.0, 0.0), pt(10.0, 0.0)])
+    let job = FillJob { multiline: 3u32, spacing: 0.45 }
+    let ps: Vec<Polyline> = [pl]
+    let out = adaptive_multiline_fill(ps, job)
+    assert out.len() == 2u64
+    assert out[1].points.len() >= 3u64
+    assert out[1].first_point().x == out[1].last_point().x
+    assert out[1].first_point().y == out[1].last_point().y
 }

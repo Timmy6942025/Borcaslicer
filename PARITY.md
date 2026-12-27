@@ -1,4 +1,4 @@
-# Borcaslicer parity tracker (final wave: BORC-137 Blood parity merge + BORC-90 loader/RAM + BORC-138 GUI merge + BORC-99 harness, 2026-12-27)
+# Borcaslicer parity tracker (final wave: BORC-137 Blood parity merge + BORC-90 loader/RAM + BORC-138 GUI merge + BORC-99 harness + BORC-139 viewport fix + BORC-95 infill/Arachne parity, 2026-12-27)
 
 Final combined build: all landed work (BORC-24…79) merged into one Blood wasm (v0.0.23), one
 slim LTO GUI wasm, single-file `index.html` repackaged and verified in headless Chrome.
@@ -68,6 +68,44 @@ errors, baseline vs away 1 px (delta 3), tooltip visible; idleGc largest rendere
 497.1 MiB; the previous 739ce4a `index.html` measured 497.6 / 497.5 / 498.5 MiB in the same
 session — the fix adds no measurable RAM; loaded machine) — under the 500 MiB goal. Report:
 `reports/borc139.md`.
+
+**BORC-95 (2026-12-27): infill/Arachne parity merge; Blood wasm rebuilt, `index.html`
+re-embedded.** Blood patch 15 files, +8,816/−794: full `FillAdaptive` octree port
+(`src/infill/adaptive.blood`), full `FillLightning` port (`src/infill/lightning.blood`),
+Arachne `FillConcentricInternal` variable-width concentric (`src/infill/concentric.blood`,
+`fill_concentric_internal_vw_arachne`; the classic `fill_concentric_internal_vw` stays for
+pipeline parity), `gyroid_optimized` + TPMS-FK rings (`src/infill/gyroid.blood`), wave
+medial-axis gap lines (`src/infill/medial.blood`, `src/infill/wave.blood`), new config keys
+(`gyroid_optimized`, `fill_multiline`, `adaptive_infill_mode/interior_density/gradient`,
+`lightning_*_angle`, `sparse_infill_smooth_factor`, `top/bottom_surface_fill_order`,
+`sparse_infill_strategy`), and Arachne robustness (binary min-heap + caps in
+`st_get_nearest_beading`, `work_budget` guards in the transition/rib passes, `sort_by` edge
+compare, `st_connect_junctions` guards, Voronoi `same_t` cascade guard). Wasm **3,783,388 B
+`7196a1fd…`** (0 imports, 40/40 bridge+wasm tests, 18,924 ABI checks, 2,472 glue checks,
+probe verifier ok; ABI header unchanged 94/23/33). The larger wasm pushed the raw-base64
+bundle over GitHub's 100 MiB limit, so ST now embeds the Blood wasm brotli-compressed
+(831,027 B → base64 1,108,036 B; `build.wasmBrBytes`; `web/loader.js` decodes it
+asynchronously in `bootGui` with the vendored brotli decoder; the RPC worker gets the bytes
+lazily from the loader closure). `index.html` re-embedded: **101,349,853 B `c2a6a2f3…`**
+(96.65 MB, 3,507,747 B under the 100 MiB limit; 45 patches, jsRaw 569,403 → jsBr 105,998,
+lazy 213 chunks). Parity: standard 46-run sweep 45 measured, 0 failed, 1 skipped — every row
+identical to the BORC-137 table (non-BBL 28/29 in tolerance; `sphere30__snug` support +5.1%
+pre-existing); 21 new-pattern oracle runs 17/21 within ±1% volume (was 13/21): adaptivecubic
++30.7% → +0.29% (cube20), +15.9% → +0.08% (overhang_step), +31.5% → +0.07% (sphere30);
+lightning +20.0% → +0.03% (cube20), +6.96% → +1.83% (overhang_step), +39.9% → −1.61%
+(sphere30); gyroid_optimized +1.91% → +0.26%; tpmsfk +5.22% → +2.64%; remaining residuals
+cube20__crosshatch −1.24% (unchanged, BORC-86 fix intact), cube20__tpmsfk +2.64%,
+overhang_step__lightning +1.83% vol / +10.36% time, sphere30__lightning −1.61%. Arachne
+robustness: 5/5 calibration capture tests (freq arachne/classic, vfa 426 layers, maxflow,
+damp), ringing notch test pass; src/infill + src/arachne 95/95, BORC-58 golden 12/12,
+test_features 12/12. Verification on the re-embedded `index.html`: `test_file_url.mjs`
+**6/6 PASS** (30.7 s; cube20 G-code 246,317 B `37f7be4c…` both CLI phases);
+`test_gui_file_url.mjs` **42/42 PASS** in one full run (946 s; all G-code sizes unchanged);
+longtask 1x max 170 ms boot / 385 open3mf / 327 slice-cube20 / 327 slice-medium / 710
+preview / 324 export / 370 wizard (0 tasks > 2 s); 20x 2990 / 3780 / 3690 / 3133 / 3762 /
+3754 / 3240 ms (all flows ok; load avg 7–8); idleGc largest renderer 499.0 / 497.6 / 499.0
+MiB → **mean 498.6 MiB** (under the 500 MiB goal; loaded machine). Report:
+`reports/BORC-95.md`.
 
 **BORC-88/89 (2026-12-26): merged the responsiveness fixes into the canonical deliverable.**
 BORC-88: `W/orca/src/slic3r/GUI/GLTexture.cpp` allocates the scene-cache capture texture
@@ -286,15 +324,18 @@ their scripts and message the GUI. `test_file_url.mjs` 6/6, `test_gui_file_url.m
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix) | 104,818,906 B (99.96 MB) | `b5fcdde31bfbf7e31315ed413188a44f66963a5c713f27c23cf468f80df39b93` |
-| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix + BORC-137 merge) | 3,433,684 B | `283fdf8805845ff1a0d8a3617717fd6db6443beed6757a9739cb7172deea2544` |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix + BORC-95 infill/Arachne parity) | 101,349,853 B (96.65 MB) | `c2a6a2f357e25d66b299e533f6b6a0b8a84fd6858e0ec300390766dfa7fa8310` |
+| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix + BORC-137 merge + BORC-95 infill/Arachne parity) | 3,783,388 B | `7196a1fd0275e762eeae944635fa01c5ba5c58add2432ca13798d58170c4bad9` |
 | ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; manifest records the patched JS `6d951ade…`) |
 | mt GUI package `2.6.0-dev-1` (`orcaslicer.js` / `.wasm` / `.data`) — reference only, `index-mt.html` is **not in this repo** (127.5 MB > GitHub's 100 MB limit) | 5,835,181 / 72,227,929 / 212,782,657 B | `5047dcc5…` / `2f807873…` / `42d493bf…` (see `build/bundle-manifest-mt.json`) |
 
 The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, **38 exports**
 (33 `orca_*` functions + `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`,
 `__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`; it is
-embedded unchanged in `index.html` (the mt bundle's older Blood wasm is a different build).
+embedded in `index.html` brotli-compressed (BORC-95: `bloodWasm` 3,783,388 B `7196a1fd…`,
+`brBytes` 831,027, base64 1,108,036 B; `build.wasmBrBytes`; the loader decodes it
+asynchronously in `bootGui` with the vendored brotli decoder) (the mt bundle's older Blood
+wasm is a different build).
 `build/bundle-manifest.json` records the embedded Blood wasm sha256, the GUI version and the
 brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 569,403 = patched
 JS → `jsBrBytes` 105,998, `wasmRawBytes` 36,152,922 → `wasmBrBytes` 10,092,746,
@@ -591,7 +632,7 @@ Extrusion E summed per feature section; ours from result `feature_e`, golden par
 | Overhang tree time +1.78% (was +10.64%; fixed by BORC-136) | Support / G-code | simplified organic tree path ordering | later wave | closed |
 | Tree-support retraction frequency (overhang tree retract E 437 vs golden 429; total E 3544.63 vs 3525.86; fixed by BORC-136) | G-code | retraction on travel inside tree support body | later wave | closed |
 | BBL overhang tree arcs 2251 vs 5378 (was 444; improved 5× by BORC-136) | G-code | tree-support path arc fitting not matched | later wave | open |
-| Gyroid optimized branch, wave medial-axis gap lines, adaptive octree, lightning EdgeGrid/multi-layer, concentric outline squaring, Arachne variable-width concentric | Infill | simplified pattern implementations | later wave | open |
+| Gyroid optimized branch, wave medial-axis gap lines, adaptive octree, lightning EdgeGrid/multi-layer, concentric outline squaring, Arachne variable-width concentric | Infill | simplified pattern implementations | BORC-95 | done — adaptive cubic, lightning, gyroid_optimized, TPMS-FK and wave gap lines ported (17/21 new-pattern runs within ±1% volume; residuals cube20__crosshatch −1.24%, cube20__tpmsfk +2.64%, overhang_step__lightning +1.83% vol / +10.36% time, sphere30__lightning −1.61%); Arachne variable-width concentric as `fill_concentric_internal_vw_arachne` |
 | Seam alignment linear fit, simplified pressure equalizer, simplified cooling, no wipe-tower purge G-code, partial multi-nozzle tool ordering | G-code | simplified models | later wave | open |
 | No JPG thumbnails, no Wasm postprocessor execution, config block BBL-only (807 vs 810 keys; non-BBL stays byte-identical) | G-code | not ported / gated | later wave | open |
 | Pipeline working `Vec` memory not counted in `session_memory_stats` (only `RawBuf`s budget-checked) | Bridge / memory | accounting gap; big_sphere_1m uses 156,827,648 B (149.56 MiB) of the 256 MiB cap on the merged build (was 262,799,360 B before the BORC-86 crosshatch fix) | later wave | open |

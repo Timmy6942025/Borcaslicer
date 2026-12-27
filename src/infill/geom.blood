@@ -1138,6 +1138,15 @@ pub fn offset_expolygons(exs: Vec<ExPolygon>, delta: f64) -> Vec<ExPolygon> {
     out
 }
 
+pub fn offset_polygons_simple(polys: Vec<Polygon>, delta: f64) -> Vec<Polygon> {
+    let out: Vec<Polygon> = []
+    for p in polys {
+        let res = offset_ring(p.points, delta, 4.0)
+        for r in move res { out.push(move r) }
+    }
+    out
+}
+
 pub fn opening_expolygons(exs: Vec<ExPolygon>, r: f64) -> Vec<ExPolygon> {
     let eroded = offset_expolygons(exs, -r)
     if eroded.len() == 0 { return [] }
@@ -1176,4 +1185,72 @@ test "offset expolygon with hole" {
     let shrunk = offset_expolygon(ex, -1.0)
     assert shrunk.len() == 1
     assert std.f64.abs(shrunk[0].area() - (18.0 * 18.0 - 6.0 * 6.0)) < 1e-6
+}
+
+// ---------------------------------------------------------------------------
+// Conversions to/from orca.geom (Clipper2 port) types.
+// ---------------------------------------------------------------------------
+
+pub fn to_geom_polygon(p: Polygon) -> orca.geom.Polygon {
+    orca.geom.Polygon { points: p.points.clone() }
+}
+
+pub fn from_geom_polygon(p: orca.geom.Polygon) -> Polygon {
+    Polygon { points: p.points.clone() }
+}
+
+pub fn to_geom_polygons(ps: Vec<Polygon>) -> Vec<orca.geom.Polygon> {
+    let out: Vec<orca.geom.Polygon> = []
+    for p in ps { out.push(to_geom_polygon(p)) }
+    out
+}
+
+pub fn from_geom_polygons(ps: Vec<orca.geom.Polygon>) -> Vec<Polygon> {
+    let out: Vec<Polygon> = []
+    for p in ps { out.push(from_geom_polygon(p)) }
+    out
+}
+
+pub fn to_geom_ex(e: ExPolygon) -> orca.geom.ExPolygon {
+    let holes: Vec<orca.geom.Polygon> = []
+    for h in e.holes { holes.push(to_geom_polygon(h)) }
+    orca.geom.ExPolygon { contour: to_geom_polygon(e.contour), holes: holes }
+}
+
+pub fn from_geom_ex(e: orca.geom.ExPolygon) -> ExPolygon {
+    let holes: Vec<Polygon> = []
+    for h in e.holes { holes.push(from_geom_polygon(h)) }
+    ExPolygon { contour: from_geom_polygon(e.contour), holes: holes }
+}
+
+pub fn to_geom_exs(es: Vec<ExPolygon>) -> Vec<orca.geom.ExPolygon> {
+    let out: Vec<orca.geom.ExPolygon> = []
+    for e in es { out.push(to_geom_ex(e)) }
+    out
+}
+
+pub fn from_geom_exs(es: Vec<orca.geom.ExPolygon>) -> Vec<ExPolygon> {
+    let out: Vec<ExPolygon> = []
+    for e in es { out.push(from_geom_ex(e)) }
+    out
+}
+
+pub fn to_geom_polyline(pl: Polyline) -> orca.geom.Polyline {
+    orca.geom.Polyline { points: pl.points.clone() }
+}
+
+pub fn from_geom_polyline(pl: orca.geom.Polyline) -> Polyline {
+    Polyline { points: pl.points.clone() }
+}
+
+pub fn to_geom_polylines(pls: Vec<Polyline>) -> Vec<orca.geom.Polyline> {
+    let out: Vec<orca.geom.Polyline> = []
+    for pl in pls { out.push(to_geom_polyline(pl)) }
+    out
+}
+
+pub fn from_geom_polylines(pls: Vec<orca.geom.Polyline>) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    for pl in pls { out.push(from_geom_polyline(pl)) }
+    out
 }
