@@ -1,0 +1,56 @@
+--- a/slic3r/Utils/UndoRedo.cpp	2026-12-23 20:25:44
++++ b/slic3r/Utils/UndoRedo.cpp	2026-12-26 08:24:41
+@@ -985,24 +985,38 @@
+ {
+ 	// Preceding snapshot must be a "leave gizmo" snapshot.
+ 	assert(! m_snapshots.empty() && m_snapshots.back().is_topmost() && m_snapshots.back().timestamp == m_active_snapshot_time);
++	if (m_snapshots.size() < 2)
++		return;
+ 	auto it_last = m_snapshots.end();
+ 	-- it_last; -- it_last;
+-	assert(it_last != m_snapshots.begin() && (it_last->snapshot_data.snapshot_type == SnapshotType::LeavingGizmoNoAction || it_last->snapshot_data.snapshot_type == SnapshotType::LeavingGizmoWithAction));
+-	if (it_last->snapshot_data.snapshot_type == SnapshotType::LeavingGizmoWithAction) {
+-		for (-- it_last; it_last->snapshot_data.snapshot_type != SnapshotType::EnteringGizmo; -- it_last) {
+-			if (it_last->snapshot_data.snapshot_type == SnapshotType::GizmoAction) {
+-                it_last->name = new_name;
+-                auto it = it_last;
+-				for (-- it; it->snapshot_data.snapshot_type == SnapshotType::GizmoAction; -- it) ;
+-				if (++ it < it_last) {
+-					// Drop (it, it_last>
+-					for (auto &kvp : m_objects)
+-						// Drop products of <it + 1, it_last + 1>
+-						kvp.second->release_between_timestamps(it->timestamp, (it_last + 1)->timestamp);
+-					it_last = this->release_snapshots(it + 1, it_last + 1);
+-				}
++	if (it_last == m_snapshots.begin() || it_last->snapshot_data.snapshot_type != SnapshotType::LeavingGizmoWithAction)
++		return;
++	// Walk back to the EnteringGizmo snapshot of this gizmo session. A gizmo may be opened
++	// without one (the emboss gizmo is opened by the job that creates its volume, and the
++	// single-threaded build runs that job inside the mouse event whose SingleSnapshot guard
++	// suppresses the EnteringGizmo snapshot), and the stack may hold no EnteringGizmo at all:
++	// stop at the beginning instead of walking off it.
++	while (it_last != m_snapshots.begin()) {
++		-- it_last;
++		if (it_last->snapshot_data.snapshot_type == SnapshotType::EnteringGizmo)
++			break;
++		if (it_last->snapshot_data.snapshot_type == SnapshotType::GizmoAction) {
++			it_last->name = new_name;
++			auto it = it_last;
++			while (it != m_snapshots.begin()) {
++				-- it;
++				if (it->snapshot_data.snapshot_type != SnapshotType::GizmoAction)
++					break;
+ 			}
+-			assert(it_last != m_snapshots.begin());
++			if (it->snapshot_data.snapshot_type != SnapshotType::GizmoAction)
++				++ it;
++			if (it < it_last) {
++				// Drop (it, it_last>
++				for (auto &kvp : m_objects)
++					// Drop products of <it + 1, it_last + 1>
++					kvp.second->release_between_timestamps(it->timestamp, (it_last + 1)->timestamp);
++				it_last = this->release_snapshots(it + 1, it_last + 1);
++			}
+ 		}
+ 	}
+ }

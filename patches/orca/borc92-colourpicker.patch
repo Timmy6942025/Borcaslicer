@@ -1,0 +1,60 @@
+--- a/slic3r/GUI/Field.hpp	2026-12-23 20:25:44
++++ b/slic3r/GUI/Field.hpp	2026-12-26 05:30:04
+@@ -653,6 +653,8 @@
+     void draw_bmp_btn();
+     void on_button_click(wxCommandEvent& event);
+     wxColour m_colour = wxTransparentColour;
++    bool     m_drawing_bmp { false };
++    wxSize   m_bmp_size { wxDefaultSize };
+ };
+ 
+ class PointCtrl : public Field {
+--- a/slic3r/GUI/Field.cpp	2026-12-23 20:25:44
++++ b/slic3r/GUI/Field.cpp	2026-12-26 05:30:04
+@@ -2765,7 +2765,8 @@
+     });
+     // Native layouts may assign the final field size after construction.
+     button->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+-        draw_bmp_btn();
++        if (!m_drawing_bmp && event.GetSize() != m_bmp_size)
++            draw_bmp_btn();
+         event.Skip();
+     });
+     button->SetToolTip(get_tooltip_text(clr_str));
+@@ -2773,13 +2774,17 @@
+ 
+ void ColourPicker::draw_bmp_btn()
+ {
+-    if (!window) return;
++    if (!window || m_drawing_bmp) return;
+     auto* btn = static_cast<wxButton*>(window);
+-    if (btn->GetSize().x <= 0 || btn->GetSize().y <= 0) return;
+-    wxGetApp().UpdateDarkUI(btn);
+-    auto create_bitmap = [btn](const wxColour& picker_color,const wxColour& bg_color, bool focus) -> wxBitmap {
+-        wxSize  btn_sz = btn->GetSize();
++    const wxSize btn_sz = btn->GetSize();
++    if (btn_sz.x <= 0 || btn_sz.y <= 0) return;
++    // A broken layout must not turn into a huge bitmap allocation.
++    if (static_cast<int64_t>(btn_sz.x) * btn_sz.y > 16 * 1024 * 1024) return;
++    m_drawing_bmp = true;
++    wxGetApp().UpdateDarkUI(btn);
++    auto create_bitmap = [btn, btn_sz](const wxColour& picker_color,const wxColour& bg_color, bool focus) -> wxBitmap {
+         wxImage image(btn_sz);
++        if (!image.IsOk()) return wxNullBitmap;
+         image.InitAlpha();
+         memset(image.GetAlpha(), 0, image.GetWidth() * image.GetHeight());
+         wxBitmap   bmp(std::move(image));
+@@ -2811,6 +2816,13 @@
+     btn->SetBitmap(        create_bitmap(m_colour, wxColour("#DFDFDF"), false)); // Normal
+     btn->SetBitmapFocus(   create_bitmap(m_colour, wxColour("#DFDFDF"), true )); // Focus
+     btn->SetBitmapCurrent( create_bitmap(m_colour, wxColour("#D4D4D4"), false)); // Hover
++    // wxUniv's wxButton::DoSetBitmap calls SetBitmapMargins -> SetInitialSize(wxDefaultSize),
++    // which resizes the button to the bitmap size + margins and fires wxEVT_SIZE. Restore the
++    // size the layout gave the button so repeated redraws cannot grow it without bound.
++    if (btn->GetSize() != btn_sz) btn->SetSize(btn_sz);
++    btn->SetMinSize(btn_sz);
++    m_bmp_size = btn_sz;
++    m_drawing_bmp = false;
+ }
+ 
+ void ColourPicker::set_value(const std::string& value, bool change_event)

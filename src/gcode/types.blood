@@ -226,6 +226,13 @@ pub struct GCodeConfig {
     exclude_object: bool = false
     enable_power_loss_recovery: u32 = 0
     enable_pre_heating: bool = false
+    disable_m73: bool = false
+    preheat_time: f64 = 0.0
+    preheat_steps: u64 = 1
+    ooze_prevention: bool = false
+    filament_preheat_temperature_delta: Vec<f64> = [10.0]
+    time_cost: f64 = 0.0
+    machine_max_printed_mass: f64 = 0.0
     support_air_filtration: bool = false
     activate_chamber_temp_control: bool = false
     chamber_temperature: Vec<f64> = [0.0]
@@ -307,7 +314,9 @@ pub struct GCodeConfig {
     small_support_perimeter_threshold: Vec<f64> = [0.0]
     enable_overhang_speed: Vec<bool> = [true]
     allow_overhang_speedup: Vec<bool> = [true]
+    overhang_0_4_speed: Vec<f64> = [0.0]
     overhang_1_4_speed: Vec<f64> = [0.0]
+    slowdown_for_curled_perimeters: Vec<bool> = [false]
     overhang_2_4_speed: Vec<f64> = [20.0]
     overhang_3_4_speed: Vec<f64> = [15.0]
     overhang_4_4_speed: Vec<f64> = [10.0]
@@ -431,6 +440,8 @@ pub struct GCodeConfig {
     sparse_infill_density: f64 = 0.15
     sparse_infill_pattern: InfillPattern = .Grid
     wall_generator: u32 = 0
+    wall_maximum_deviation: f64 = 0.025
+    raft_layers: u64 = 0
     wall_sequence: WallSequence = .InnerOuter
     wall_loops: u32 = 2
     wall_direction: WallDirection = .CounterClockwise
@@ -548,6 +559,7 @@ pub fn GCodeConfig.cube20_standard() -> GCodeConfig {
         use_firmware_retraction: false
         emit_machine_limits_to_gcode: true
         gcode_label_objects: true
+        disable_m73: true
         single_extruder_multi_material: true
         manual_filament_change: true
         filament_map: [1]
@@ -607,7 +619,9 @@ pub fn GCodeConfig.cube20_standard() -> GCodeConfig {
         support_interface_speed: [80.0]
         enable_overhang_speed: [true]
         allow_overhang_speedup: [false]
+        overhang_0_4_speed: [0.0]
         overhang_1_4_speed: [0.0]
+        slowdown_for_curled_perimeters: [false]
         overhang_2_4_speed: [20.0]
         overhang_3_4_speed: [15.0]
         overhang_4_4_speed: [10.0]
@@ -711,6 +725,8 @@ pub fn GCodeConfig.cube20_standard() -> GCodeConfig {
         filament_shrink: [100.0]
         sparse_infill_pattern: .Grid
         wall_generator: 0
+        wall_maximum_deviation: 0.025
+        raft_layers: 0
         wall_sequence: .InnerOuter
         wall_loops: 2
         wall_direction: .CounterClockwise

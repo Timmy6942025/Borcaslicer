@@ -234,7 +234,9 @@ pub struct PipelineConfig {
     pub filament_shrink: f64
     pub enable_overhang_speed: bool
     pub allow_overhang_speedup: bool
+    pub overhang_0_4_speed: f64
     pub overhang_1_4_speed: f64
+    pub slowdown_for_curled_perimeters: bool
     pub overhang_2_4_speed: f64
     pub overhang_3_4_speed: f64
     pub overhang_4_4_speed: f64
@@ -361,6 +363,13 @@ pub struct PipelineConfig {
     pub exclude_object: bool
     pub enable_power_loss_recovery: u64
     pub enable_pre_heating: bool
+    pub disable_m73: bool
+    pub preheat_time: f64
+    pub preheat_steps: u64
+    pub ooze_prevention: bool
+    pub filament_preheat_temperature_delta: Vec<f64>
+    pub time_cost: f64
+    pub machine_max_printed_mass: f64
     pub support_air_filtration: bool
     pub activate_chamber_temp_control: bool
     pub auxiliary_fan: bool
@@ -1022,7 +1031,9 @@ pub fn parse_config(config_json: [u8]) -> PipelineConfig {
         filament_shrink: 100.0
         enable_overhang_speed: true
         allow_overhang_speedup: false
+        overhang_0_4_speed: 0.0
         overhang_1_4_speed: 0.0
+        slowdown_for_curled_perimeters: false
         overhang_2_4_speed: 20.0
         overhang_3_4_speed: 15.0
         overhang_4_4_speed: 10.0
@@ -1149,6 +1160,13 @@ pub fn parse_config(config_json: [u8]) -> PipelineConfig {
         exclude_object: false
         enable_power_loss_recovery: 0u64
         enable_pre_heating: false
+        disable_m73: false
+        preheat_time: 0.0
+        preheat_steps: 1u64
+        ooze_prevention: false
+        filament_preheat_temperature_delta: [10.0]
+        time_cost: 0.0
+        machine_max_printed_mass: 0.0
         support_air_filtration: false
         activate_chamber_temp_control: false
         auxiliary_fan: false
@@ -1444,6 +1462,7 @@ fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
     match cfg_f64_over(root, "small_support_perimeter_speed", cfg.support_speed) { .Some(v) => cfg.small_support_perimeter_speed = v, .None => {} }
     match cfg_f64(root, "small_support_perimeter_threshold") { .Some(v) => cfg.small_support_perimeter_threshold = v, .None => {} }
     match cfg_f64(root, "filament_shrink") { .Some(v) => { cfg.filament_shrink = v; cfg.filament_shrink_set = true }, .None => {} }
+    match cfg_f64(root, "overhang_0_4_speed") { .Some(v) => cfg.overhang_0_4_speed = v, .None => {} }
     match cfg_f64(root, "overhang_1_4_speed") { .Some(v) => cfg.overhang_1_4_speed = v, .None => {} }
     match cfg_f64(root, "overhang_2_4_speed") { .Some(v) => cfg.overhang_2_4_speed = v, .None => {} }
     match cfg_f64(root, "overhang_3_4_speed") { .Some(v) => cfg.overhang_3_4_speed = v, .None => {} }
@@ -1567,6 +1586,7 @@ fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
     match cfg_bool(root, "accel_to_decel_enable") { .Some(v) => cfg.accel_to_decel_enable = v, .None => {} }
     match cfg_bool(root, "enable_overhang_speed") { .Some(v) => cfg.enable_overhang_speed = v, .None => {} }
     match cfg_bool(root, "allow_overhang_speedup") { .Some(v) => cfg.allow_overhang_speedup = v, .None => {} }
+    match cfg_bool(root, "slowdown_for_curled_perimeters") { .Some(v) => cfg.slowdown_for_curled_perimeters = v, .None => {} }
     match cfg_bool(root, "retract_when_changing_layer") { .Some(v) => cfg.retract_when_changing_layer = v, .None => {} }
     match cfg_bool(root, "wipe") { .Some(v) => cfg.wipe = v, .None => {} }
     match cfg_bool(root, "wipe_on_loops") { .Some(v) => cfg.wipe_on_loops = v, .None => {} }
@@ -1593,6 +1613,13 @@ fn apply_config(mut cfg: PipelineConfig, root: std.json.Cursor) {
     match cfg_bool(root, "gcode_skip_config_block") { .Some(v) => cfg.gcode_skip_config_block = v, .None => {} }
     match cfg_bool(root, "exclude_object") { .Some(v) => cfg.exclude_object = v, .None => {} }
     match cfg_bool(root, "enable_pre_heating") { .Some(v) => cfg.enable_pre_heating = v, .None => {} }
+    match cfg_bool(root, "disable_m73") { .Some(v) => cfg.disable_m73 = v, .None => {} }
+    match cfg_bool(root, "ooze_prevention") { .Some(v) => cfg.ooze_prevention = v, .None => {} }
+    match cfg_f64(root, "preheat_time") { .Some(v) => cfg.preheat_time = v, .None => {} }
+    match cfg_u64(root, "preheat_steps") { .Some(v) => cfg.preheat_steps = v, .None => {} }
+    match cfg_f64(root, "time_cost") { .Some(v) => cfg.time_cost = v, .None => {} }
+    match cfg_f64(root, "machine_max_printed_mass") { .Some(v) => cfg.machine_max_printed_mass = v, .None => {} }
+    match cfg_f64_vec(root, "filament_preheat_temperature_delta") { .Some(v) => cfg.filament_preheat_temperature_delta = v, .None => {} }
     match cfg_bool(root, "support_air_filtration") { .Some(v) => cfg.support_air_filtration = v, .None => {} }
     match cfg_bool(root, "activate_chamber_temp_control") { .Some(v) => cfg.activate_chamber_temp_control = v, .None => {} }
     match cfg_bool(root, "auxiliary_fan") { .Some(v) => cfg.auxiliary_fan = v, .None => {} }
@@ -1915,6 +1942,13 @@ pub fn gcode_config(move cfg: PipelineConfig) -> orca.gcode.GCodeConfig {
     gc.exclude_object = cfg.exclude_object
     gc.enable_power_loss_recovery = cfg.enable_power_loss_recovery.to_u32()
     gc.enable_pre_heating = cfg.enable_pre_heating
+    gc.disable_m73 = cfg.disable_m73
+    gc.preheat_time = cfg.preheat_time
+    gc.preheat_steps = cfg.preheat_steps
+    gc.ooze_prevention = cfg.ooze_prevention
+    gc.filament_preheat_temperature_delta = cfg.filament_preheat_temperature_delta
+    gc.time_cost = cfg.time_cost
+    gc.machine_max_printed_mass = cfg.machine_max_printed_mass
     gc.support_air_filtration = cfg.support_air_filtration
     gc.activate_chamber_temp_control = cfg.activate_chamber_temp_control
     gc.chamber_temperature = [cfg.chamber_temperature]
@@ -1990,7 +2024,9 @@ pub fn gcode_config(move cfg: PipelineConfig) -> orca.gcode.GCodeConfig {
     gc.filament_shrink = [cfg.filament_shrink]
     gc.enable_overhang_speed = [cfg.enable_overhang_speed]
     gc.allow_overhang_speedup = [cfg.allow_overhang_speedup]
+    gc.overhang_0_4_speed = [cfg.overhang_0_4_speed]
     gc.overhang_1_4_speed = [cfg.overhang_1_4_speed]
+    gc.slowdown_for_curled_perimeters = [cfg.slowdown_for_curled_perimeters]
     gc.overhang_2_4_speed = [cfg.overhang_2_4_speed]
     gc.overhang_3_4_speed = [cfg.overhang_3_4_speed]
     gc.overhang_4_4_speed = [cfg.overhang_4_4_speed]
@@ -2102,6 +2138,8 @@ pub fn gcode_config(move cfg: PipelineConfig) -> orca.gcode.GCodeConfig {
     gc.sparse_infill_density = gc.sparse_infill_density
     gc.sparse_infill_pattern = parse_gcode_pattern(cfg.sparse_infill_pattern)
     gc.wall_generator = if cfg.wall_generator == "arachne" { 1u32 } else { 0u32 }
+    gc.wall_maximum_deviation = cfg.wall_maximum_deviation
+    gc.raft_layers = cfg.raft_layers
     gc.wall_sequence = parse_wall_sequence(if cfg.wall_sequence_inner_outer { "inner wall/outer wall" } else { "outer wall/inner wall" })
     gc.wall_loops = cfg.wall_loops.to_u32()
     gc.wall_direction = parse_wall_direction(cfg.wall_direction)

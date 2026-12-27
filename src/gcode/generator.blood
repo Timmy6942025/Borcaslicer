@@ -31,6 +31,11 @@ pub struct ExtrusionPath {
     comment: str = ""
 }
 
+pub struct IslandPoly {
+    /// Outer contour followed by holes.
+    rings: Vec<Vec<PathPoint>> = []
+}
+
 pub struct LayerPlan {
     print_z: f64
     height: f64 = 0.2
@@ -39,6 +44,9 @@ pub struct LayerPlan {
     copy_id: u32 = 0
     paths: Vec<ExtrusionPath> = []
     custom_gcode: str = ""
+    lower_slices: Vec<orca.geom.ExPolygon> = []
+    internal_regions: Vec<orca.geom.ExPolygon> = []
+    support_islands: Vec<IslandPoly> = []
 }
 
 pub struct PrintMeta {
@@ -255,11 +263,14 @@ pub struct GCodeGenerator {
     layer_started: bool = false
     layer_z: f64 = 0.0
     layer_height: f64 = 0.2
+    support_islands: Vec<IslandPoly> = []
     total_layers: u64 = 0
     calib: CalibParams = CalibParams {}
     calib_active: bool = false
     raw_body: str = ""
     has_raw_body: bool = false
+    lower_outline: Outline = Outline { lines: [], cell: 0.5, min_x: 0.0, min_y: 0.0, nx: 0u64, ny: 0u64, cell_start: [], cell_items: [] }
+    internal_regions: Vec<orca.geom.ExPolygon> = []
 }
 
 pub fn GCodeGenerator.new(cfg: GCodeConfig) -> GCodeGenerator {
@@ -334,11 +345,23 @@ pub fn GCodeGenerator.set_travel_accel(mut g: GCodeGenerator, accel: f64) -> str
 }
 
 /// Set print speed (G1 F) with the cooling marker used by CoolingBuffer.
-pub fn GCodeGenerator.set_speed(mut g: GCodeGenerator, speed_mm_s: f64, role: ExtrusionRole) -> str {
-    let f = speed_mm_s * 60.0
+pub fn GCodeGenerator.set_speed_f(mut g: GCodeGenerator, f: f64, role: ExtrusionRole) -> str {
     g.current_speed = f
     let marker = if role is .ExternalPerimeter { ";_EXTRUDE_SET_SPEED;_EXTERNAL_PERIMETER" } else { ";_EXTRUDE_SET_SPEED" }
     g.writer.set_speed(f, "", marker)
+}
+
+pub fn GCodeGenerator.set_speed(mut g: GCodeGenerator, speed_mm_s: f64, role: ExtrusionRole) -> str {
+    g.set_speed_f(speed_mm_s * 60.0, role)
+}
+
+fn overhang_fan_overlap_threshold(threshold: u32) -> f64 {
+    if threshold == 10u32 { return 0.9 }
+    if threshold == 25u32 { return 0.75 }
+    if threshold == 50u32 { return 0.5 }
+    if threshold == 75u32 { return 0.25 }
+    if threshold == 95u32 { return 0.05 }
+    -1.0
 }
 
 /// Emit `;TYPE:`, `;WIDTH:`, `;HEIGHT:` when they change.
@@ -346,15 +369,15 @@ pub fn GCodeGenerator.set_role(mut g: GCodeGenerator, role: ExtrusionRole, width
     let out = ""
     if role.to_string() != g.current_role.to_string() {
         g.current_role = role
-        std.text.push(mut out, role_tag(g.cfg.clone(), role.to_string()))
+        std.text.push(mut out, role_tag(g.cfg, role.to_string()))
     }
     if std.f64.abs(width - g.current_width) > 1e-9 {
         g.current_width = width
-        std.text.push(mut out, width_tag(g.cfg.clone(), width))
+        std.text.push(mut out, width_tag(g.cfg, width))
     }
     if std.f64.abs(height - g.current_height) > 1e-9 {
         g.current_height = height
-        std.text.push(mut out, height_tag(g.cfg.clone(), height))
+        std.text.push(mut out, height_tag(g.cfg, height))
     }
     out
 }
@@ -485,7 +508,7 @@ pub fn GCodeGenerator.wipe(mut g: GCodeGenerator, length: f64, is_last: bool) ->
         k = k + 1
     }
     if clipped.len() < 2 { return out }
-    std.text.push(mut out, wipe_start_tag(g.cfg.clone()))
+    std.text.push(mut out, wipe_start_tag(g.cfg))
     let marker = if !is_last { ";_WIPE" } else { "" }
     std.text.push(mut out, g.writer.set_speed(wipe_speed * 60.0, "", marker))
     k = 1
@@ -497,7 +520,7 @@ pub fn GCodeGenerator.wipe(mut g: GCodeGenerator, length: f64, is_last: bool) ->
         std.text.push(mut out, g.writer.extrude_to_xy(clipped[k].x, clipped[k].y, -d_e, "wipe and retract", false))
         k = k + 1
     }
-    std.text.push(mut out, wipe_end_tag(g.cfg.clone()))
+    std.text.push(mut out, wipe_end_tag(g.cfg))
     let lastp = clipped[clipped.len() - 1]
     g.last_x = lastp.x
     g.last_y = lastp.y
@@ -513,13 +536,135 @@ pub fn GCodeGenerator.unretract(mut g: GCodeGenerator) -> str {
     out
 }
 
-fn GCodeGenerator.needs_retraction(g: GCodeGenerator, role: ExtrusionRole, dist: f64, force_after_outer: bool, leaving_external: bool) -> bool {
+fn orient2(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn segments_cross(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool {
+    let d1 = orient2(ax, ay, bx, by, cx, cy)
+    let d2 = orient2(ax, ay, bx, by, dx, dy)
+    let d3 = orient2(cx, cy, dx, dy, ax, ay)
+    let d4 = orient2(cx, cy, dx, dy, bx, by)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+fn segment_inside_expolygon(ex: orca.geom.ExPolygon, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    if !ex.contains_point(orca.core.Point.new(ax, ay), true) || !ex.contains_point(orca.core.Point.new(bx, by), true) { return false }
+    let rings: Vec<Vec<orca.core.Point>> = []
+    rings.push(ex.contour.points.clone())
+    for h in ex.holes { rings.push(h.points.clone()) }
+    for ring in rings {
+        let n = ring.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            if segments_cross(ax, ay, bx, by, a.x, a.y, b.x, b.y) { return false }
+        }
+    }
+    true
+}
+
+fn seg_orient(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn seg_on_segment(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> bool {
+    let minx = std.f64.min(ax, bx) - 1.0e-9
+    let maxx = std.f64.max(ax, bx) + 1.0e-9
+    let miny = std.f64.min(ay, by) - 1.0e-9
+    let maxy = std.f64.max(ay, by) + 1.0e-9
+    px >= minx && px <= maxx && py >= miny && py <= maxy
+}
+
+fn segs_intersect(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool {
+    let d1 = seg_orient(cx, cy, dx, dy, ax, ay)
+    let d2 = seg_orient(cx, cy, dx, dy, bx, by)
+    let d3 = seg_orient(ax, ay, bx, by, cx, cy)
+    let d4 = seg_orient(ax, ay, bx, by, dx, dy)
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return true
+    }
+    if std.f64.abs(d1) < 1.0e-12 && seg_on_segment(cx, cy, dx, dy, ax, ay) { return true }
+    if std.f64.abs(d2) < 1.0e-12 && seg_on_segment(cx, cy, dx, dy, bx, by) { return true }
+    if std.f64.abs(d3) < 1.0e-12 && seg_on_segment(ax, ay, bx, by, cx, cy) { return true }
+    if std.f64.abs(d4) < 1.0e-12 && seg_on_segment(ax, ay, bx, by, dx, dy) { return true }
+    false
+}
+
+fn point_in_ring_xy(px: f64, py: f64, ring: Vec<PathPoint>) -> bool {
+    let n = ring.len()
+    if n < 3u64 { return false }
+    let inside = false
+    let j = n - 1u64
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[j]
+        if ((a.y > py) != (b.y > py)) && (px < (b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x) {
+            inside = !inside
+        }
+        j = i
+    }
+    inside
+}
+
+fn island_contains_segment(isl: IslandPoly, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    if isl.rings.len() == 0u64 { return false }
+    let outer = isl.rings[0].clone()
+    if !point_in_ring_xy(x0, y0, outer.clone()) || !point_in_ring_xy(x1, y1, outer.clone()) {
+        return false
+    }
+    for hi in 1..isl.rings.len() {
+        let hole = isl.rings[hi].clone()
+        if point_in_ring_xy(x0, y0, hole.clone()) || point_in_ring_xy(x1, y1, hole.clone()) {
+            return false
+        }
+    }
+    for ri in 0..isl.rings.len() {
+        let ring = isl.rings[ri].clone()
+        let n = ring.len()
+        if n < 2u64 { continue }
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            if segs_intersect(x0, y0, x1, y1, a.x, a.y, b.x, b.y) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn GCodeGenerator.travel_inside_internal_regions(g: GCodeGenerator, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    for i in 0..g.internal_regions.len() {
+        if segment_inside_expolygon(g.internal_regions[i], x0, y0, x1, y1) { return true }
+    }
+    false
+}
+
+fn GCodeGenerator.travel_inside_support_island(g: GCodeGenerator, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    for i in 0..g.support_islands.len() {
+        if island_contains_segment(g.support_islands[i].clone(), x0, y0, x1, y1) {
+            return true
+        }
+    }
+    false
+}
+
+fn GCodeGenerator.needs_retraction(g: GCodeGenerator, role: ExtrusionRole, dist: f64, force_after_outer: bool, leaving_external: bool, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
     if !force_after_outer && dist < g.cfg.eff_retraction_minimum_travel(0) {
         return false
     }
     if leaving_external { return true }
+    if role is .SupportMaterial || role is .SupportTransition {
+        if g.travel_inside_support_island(x0, y0, x1, y1) {
+            return false
+        }
+        return true
+    }
     if !role.is_perimeter() && g.cfg.reduce_infill_retraction && g.cfg.sparse_infill_density > 0.0 {
-        return false
+        if role is .SupportMaterial || role is .SupportMaterialInterface || role is .SupportTransition { return false }
+        if g.travel_inside_internal_regions(x0, y0, x1, y1) { return false }
     }
     true
 }
@@ -534,7 +679,7 @@ pub fn GCodeGenerator.travel_to(mut g: GCodeGenerator, x: f64, y: f64, z: f64, r
     let min_travel = g.cfg.eff_retraction_minimum_travel(ci)
     let leaving_external = g.last_processor_role.is_perimeter() && !(g.last_processor_role is .Perimeter)
     let force_after_outer = g.retract_after_last_path && dist > EPSILON
-    let needs = g.needs_retraction(role, dist, force_after_outer, leaving_external)
+    let needs = g.needs_retraction(role, dist, force_after_outer, leaving_external, g.last_x, g.last_y, x, y)
     let lift_type = g.cfg.eff_z_hop_type(ci).to_lift_type()
     // Travel acceleration is set before the retract (GCode.cpp:11140).
     let travel_accel = at_f64(g.cfg.travel_acceleration, 0)
@@ -572,7 +717,7 @@ pub fn GCodeGenerator.extrude_path(mut g: GCodeGenerator, path: ExtrusionPath) -
     let area = filament_area(g.cfg)
     let mm3 = mm3_per_mm(width, height)
     let e_per_mm = mm3 * flow / area
-    let comment = if path.comment.len() > 0 { path.comment.clone() } else { role_comment(role) }
+    let comment = if path.comment.len() > 0 { path.comment } else { role_comment(role) }
     // Volumetric speed cap (GCode.cpp:volumetric_speed_limit).
     let max_vol = at_f64(g.cfg.filament_max_volumetric_speed, 0)
     if max_vol > 0.0 && mm3 * flow > 0.0 {
@@ -581,36 +726,30 @@ pub fn GCodeGenerator.extrude_path(mut g: GCodeGenerator, path: ExtrusionPath) -
     }
     // Build emission points: rotate closed loop to seam, apply seam gap on closing segment.
     let pts: Vec<PathPoint> = []
-    let i: u64 = 0
-    while i < path.points.len() {
-        pts.push(path.points[i].clone())
-        i = i + 1
-    }
+    let npts = path.points.len()
     if path.closed {
         let seam_idx: u64 = 0
         if path.has_seam {
             let best = 1.0e30
             let k: u64 = 0
-            while k < pts.len() {
-                let dx = pts[k].x - path.seam_x
-                let dy = pts[k].y - path.seam_y
+            while k < npts {
+                let dx = path.points[k].x - path.seam_x
+                let dy = path.points[k].y - path.seam_y
                 let d = dx * dx + dy * dy
                 if d < best { best = d; seam_idx = k }
                 k = k + 1
             }
         }
-        let rot: Vec<PathPoint> = []
         let k = seam_idx
-        while k < pts.len() {
-            rot.push(pts[k].clone())
+        while k < npts {
+            pts.push(path.points[k].clone())
             k = k + 1
         }
         k = 0
         while k < seam_idx {
-            rot.push(pts[k].clone())
+            pts.push(path.points[k].clone())
             k = k + 1
         }
-        pts = rot
         let first = pts[0].clone()
         let last = pts[pts.len() - 1].clone()
         let gap = if path.seam_gap >= 0.0 { path.seam_gap } else { g.cfg.seam_gap }
@@ -622,6 +761,12 @@ pub fn GCodeGenerator.extrude_path(mut g: GCodeGenerator, path: ExtrusionPath) -
             pts.push(PathPoint { x: last.x + dx * t, y: last.y + dy * t })
         } else {
             pts.push(first)
+        }
+    } else {
+        let i: u64 = 0
+        while i < npts {
+            pts.push(path.points[i].clone())
+            i = i + 1
         }
     }
     // Travel to first point.
@@ -647,14 +792,78 @@ pub fn GCodeGenerator.extrude_path(mut g: GCodeGenerator, path: ExtrusionPath) -
     if g.writer.get_extruder_retracted_length(0) > EPSILON {
         std.text.push(mut out, g.unretract())
     }
+    // Overhang speed estimator (GCode.cpp:_extrude_piece).
+    let is_perim = role is .Perimeter || role is .ExternalPerimeter || role is .OverhangPerimeter
+    let is_bridge_role = role is .BridgeInfill || role is .InternalBridgeInfill || role is .OverhangPerimeter
+    let enable_overhang_speed = at_bool(g.cfg.enable_overhang_speed, 0)
+    let need_overhang = (enable_overhang_speed || g.cfg.enable_overhang_bridge_fan) && !g.first_layer && !(g.layer_id > 0u64 && g.layer_id == g.cfg.raft_layers) && (is_bridge_role || is_perim)
+    let mut_segmented = false
+    let mut_new_points: Vec<ProcessedPoint> = []
+    if need_overhang {
+        let is_external = role is .ExternalPerimeter
+        let mut_ref_speed = if is_external { at_f64(g.cfg.outer_wall_speed, 0) } else { at_f64(g.cfg.inner_wall_speed, 0) }
+        let mm3_eff = mm3 * flow
+        if mut_ref_speed == 0.0 && max_vol > 0.0 && mm3_eff > 0.0 { mut_ref_speed = max_vol / mm3_eff }
+        if max_vol > 0.0 && mm3_eff > 0.0 { mut_ref_speed = std.f64.min(mut_ref_speed, max_vol / mm3_eff) }
+        let bridge_speed = at_f64(g.cfg.bridge_speed, 0)
+        let slow_curled = at_bool(g.cfg.slowdown_for_curled_perimeters, 0)
+        let mut_fan_threshold = -1.0
+        if g.cfg.enable_overhang_bridge_fan && !(role is .BridgeInfill) && !(role is .OverhangPerimeter) {
+            mut_fan_threshold = overhang_fan_overlap_threshold(g.cfg.overhang_fan_threshold)
+        }
+        let allow_speedup = enable_overhang_speed && at_bool(g.cfg.allow_overhang_speedup, 0) && std.f64.abs(speed - mut_ref_speed) <= EPSILON
+        let mut_wall_error = g.cfg.resolution
+        if g.cfg.wall_generator == 1u32 { mut_wall_error = std.f64.max(mut_wall_error, g.cfg.wall_maximum_deviation) }
+        let contour_error = mut_wall_error + 0.0025
+        let input_pts: Vec<PathPoint> = []
+        for k in 0..pts.len() { input_pts.push(pts[k].clone()) }
+        mut_new_points = estimate_extrusion_quality(input_pts, g.lower_outline, width, role, speed, mut_ref_speed, bridge_speed, at_f64(g.cfg.overhang_1_4_speed, 0), at_f64(g.cfg.overhang_2_4_speed, 0), at_f64(g.cfg.overhang_3_4_speed, 0), at_f64(g.cfg.overhang_4_4_speed, 0), at_f64(g.cfg.overhang_0_4_speed, 0), enable_overhang_speed, allow_speedup, slow_curled, mut_fan_threshold, max_vol, mm3_eff, contour_error)
+        if !enable_overhang_speed {
+            for k in 0..mut_new_points.len() { mut_new_points[k].speed = speed }
+        }
+        for k in 0..mut_new_points.len() {
+            if std.f64.abs(mut_new_points[k].speed - speed) > 1.0 { mut_segmented = true }
+        }
+    }
     // Print acceleration and role/type/width/speed.
     std.text.push(mut out, g.set_print_accel(accel))
     std.text.push(mut out, g.set_role(role, width, height))
-    std.text.push(mut out, g.set_speed(speed, role))
+    if mut_segmented {
+        std.text.push(mut out, g.set_speed_f(mut_new_points[0].speed * 60.0, role))
+    } else {
+        std.text.push(mut out, g.set_speed(speed, role))
+    }
     // Extrude segments (arc-fitted when enabled; GCode.cpp:_extrude).
     let use_arcs = g.cfg.enable_arc_fitting && !g.cfg.spiral_mode && pts.len() >= 3 && !(role is .Brim) && !(role is .Skirt)
-    if use_arcs {
-        let tol = if role is .InternalInfill { 0.04 } else { g.cfg.resolution }
+    if mut_segmented {
+        let last_set_speed = mut_new_points[0].speed * 60.0
+        let f_path = speed * 60.0
+        let prev = mut_new_points[0]
+        let i: u64 = 1u64
+        while i < mut_new_points.len() {
+            let p = mut_new_points[i]
+            let dx = p.x - prev.x
+            let dy = p.y - prev.y
+            let seg_len = std.f64.sqrt(dx * dx + dy * dy)
+            if seg_len > EPSILON {
+                let new_speed = prev.speed * 60.0
+                if std.f64.abs(last_set_speed - new_speed) > 60.0 {
+                    std.text.push(mut out, g.set_speed_f(new_speed, role))
+                    last_set_speed = new_speed
+                } else if std.f64.abs(f_path - new_speed) <= 60.0 && last_set_speed != f_path {
+                    std.text.push(mut out, g.set_speed_f(f_path, role))
+                    last_set_speed = f_path
+                }
+                let d_e = e_per_mm * seg_len
+                std.text.push(mut out, g.writer.extrude_to_xy(p.x, p.y, d_e, comment, false))
+                g.last_x = p.x
+                g.last_y = p.y
+                prev = p
+            }
+            i = i + 1u64
+        }
+    } else if use_arcs {
+        let tol = if role is .InternalInfill { 0.04 } else if role is .SupportMaterial || role is .SupportMaterialInterface || role is .SupportTransition { 0.0375 } else { g.cfg.resolution }
         let segs = fit_arcs(pts.clone(), tol)
         let any_arc = false
         for seg in segs {
@@ -704,21 +913,19 @@ pub fn GCodeGenerator.extrude_path(mut g: GCodeGenerator, path: ExtrusionPath) -
     std.text.push(mut out, ";_EXTRUDE_END\n")
     // Store wipe path: closed loops keep print order, open paths are reversed.
     if g.cfg.eff_wipe(0) && path.wipe {
-        let wp: Vec<PathPoint> = []
-        if path.closed {
+        if !path.closed {
+            let nw = pts.len()
+            let half = nw / 2
             let k2: u64 = 0
-            while k2 < pts.len() {
-                wp.push(pts[k2].clone())
+            while k2 < half {
+                let j2 = nw - 1 - k2
+                let tmp = pts[k2]
+                pts[k2] = pts[j2]
+                pts[j2] = tmp
                 k2 = k2 + 1
             }
-        } else {
-            let k2: i64 = pts.len().to_i64() - 1
-            while k2 >= 0 {
-                wp.push(pts[k2.to_u64()].clone())
-                k2 = k2 - 1
-            }
         }
-        g.wipe_path = wp
+        g.wipe_path = pts
         g.wipe_enabled = true
     } else {
         g.wipe_path = []
@@ -736,11 +943,14 @@ pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> 
     let out = ""
     g.layer_z = layer.print_z
     g.layer_height = layer.height
+    g.lower_outline = Outline.build(layer.lower_slices)
+    g.internal_regions = layer.internal_regions.clone()
     g.first_layer = g.layer_id == 0
     g.writer.set_is_first_layer(g.first_layer)
     g.current_height = layer.height
+    g.support_islands = layer.support_islands.clone()
     // Layer change header.
-    if is_bbl_cfg(g.cfg.clone()) {
+    if is_bbl_cfg(g.cfg) {
         std.text.push(mut out, "; CHANGE_LAYER\n; Z_HEIGHT: ")
         std.text.push(mut out, format_g(layer.print_z))
         std.text.push(mut out, "\n; LAYER_HEIGHT: ")
@@ -754,30 +964,34 @@ pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> 
         std.text.push(mut out, format_g(layer.height))
         std.text.push(mut out, "\n")
     }
-    let ctx = layer_context(g, layer)
-    let bbl_layer = is_bbl_cfg(g.cfg.clone())
+    let bbl_layer = is_bbl_cfg(g.cfg)
     if bbl_layer {
         // BBL order: retract/wipe, close the previous object label, then layer_change_gcode.
         if g.cfg.eff_retract_when_changing_layer(0) && g.writer.will_move_z(layer.print_z) && !g.cfg.spiral_mode {
-            let lift_type = layer_change_lift_type(g.cfg.clone())
+            let lift_type = layer_change_lift_type(g.cfg)
             std.text.push(mut out, g.retract(false, false, lift_type))
         }
         if g.cfg.gcode_label_objects && g.layer_id > 0 {
             std.text.push(mut out, "; stop printing object, unique label id: 1\nM625\n")
         }
         if g.cfg.layer_change_gcode.len() > 0 {
-            let lc = process_template(g.cfg.layer_change_gcode.clone(), ctx)
+            let ctx = layer_context(g, layer)
+            let lc = process_template(g.cfg.layer_change_gcode, ctx)
             std.text.push(mut out, lc)
             if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
         }
     } else {
-        let blc = process_template(g.cfg.before_layer_change_gcode.clone(), ctx.clone())
-        if blc.len() > 0 {
-            std.text.push(mut out, blc)
-            if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+        if g.cfg.before_layer_change_gcode.len() > 0 {
+            let ctx = layer_context(g, layer)
+            let blc = process_template(g.cfg.before_layer_change_gcode, ctx)
+            if blc.len() > 0 {
+                std.text.push(mut out, blc)
+                if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
+            }
         }
         if g.cfg.layer_change_gcode.len() > 0 {
-            let lc = process_template(g.cfg.layer_change_gcode.clone(), ctx)
+            let ctx = layer_context(g, layer)
+            let lc = process_template(g.cfg.layer_change_gcode, ctx)
             std.text.push(mut out, lc)
             if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
         }
@@ -791,7 +1005,7 @@ pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> 
     g.need_change_layer_lift_z = true
     g.writer.set_position(g.last_x, g.last_y, layer.print_z)
     if g.calib_active && g.calib.mode != CALIB_NONE {
-        let cr = calib_layer_gcode(g.calib.clone(), g.cfg.clone(), g.layer_id, g.total_layers, layer.print_z, layer.print_z, mut g.writer)
+        let cr = calib_layer_gcode(g.calib.clone(), g.cfg, g.layer_id, g.total_layers, layer.print_z, layer.print_z, mut g.writer)
         std.text.push(mut out, cr.gcode)
         if cr.outer_wall_speed >= 0.0 { g.cfg.outer_wall_speed = [cr.outer_wall_speed] }
         if cr.retraction_length >= 0.0 {
@@ -827,13 +1041,11 @@ pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> 
     }
     let pi: u64 = 0
     let tl_done = false
-    let bbl_layer = is_bbl_cfg(g.cfg.clone())
     while pi < layer.paths.len() {
-        let cur_path = layer.paths[pi].clone()
-        std.text.push(mut out, g.extrude_path(cur_path.clone()))
-        if bbl_layer && !tl_done && g.cfg.time_lapse_gcode.len() > 0 && cur_path.role is .ExternalPerimeter {
-            let tctx = layer_context(g, layer.clone())
-            let tl = process_template(g.cfg.time_lapse_gcode.clone(), tctx)
+        std.text.push(mut out, g.extrude_path(layer.paths[pi]))
+        if bbl_layer && !tl_done && g.cfg.time_lapse_gcode.len() > 0 && layer.paths[pi].role is .ExternalPerimeter {
+            let tctx = layer_context(g, layer)
+            let tl = process_template(g.cfg.time_lapse_gcode, tctx)
             std.text.push(mut out, tl)
             if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
             if g.cfg.timelapse_type == 1 { g.writer.set_current_position_clear(false) }
@@ -842,8 +1054,8 @@ pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> 
         pi = pi + 1
     }
     if bbl_layer && !tl_done && g.cfg.time_lapse_gcode.len() > 0 && g.layer_id > 0 {
-        let tctx = layer_context(g, layer.clone())
-        let tl = process_template(g.cfg.time_lapse_gcode.clone(), tctx)
+        let tctx = layer_context(g, layer)
+        let tl = process_template(g.cfg.time_lapse_gcode, tctx)
         std.text.push(mut out, tl)
         if !std.text.ends_with(out, "\n") { std.text.push(mut out, "\n") }
     }
@@ -856,7 +1068,10 @@ pub fn GCodeGenerator.process_layer(mut g: GCodeGenerator, layer: LayerPlan) -> 
         std.text.push_u64(mut out, layer.copy_id.to_u64())
         std.text.push(mut out, "\n")
     }
-    let cooled = g.cooling.process_layer(out, g.layer_id, true)
+    g.spiral.set_layer_params(g.cfg.spiral_mode_smooth, g.cfg.spiral_mode_max_xy_smoothing, g.cfg.spiral_starting_flow_ratio, g.cfg.spiral_finishing_flow_ratio, g.cfg.spiral_mode_filter_short_extrusions)
+    g.spiral.enable(g.cfg.spiral_mode)
+    let spiraled = g.spiral.process_layer(out, g.layer_id + 1 == g.total_layers)
+    let cooled = g.cooling.process_layer(spiraled, g.layer_id, true)
     g.layer_id = g.layer_id + 1
     cooled
 }
@@ -883,7 +1098,7 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     g.total_layers = layers.len()
     // Executable body.
     let body = ""
-    let bbl = is_bbl_cfg(g.cfg.clone())
+    let bbl = is_bbl_cfg(g.cfg)
     // Machine limits envelope.
     std.text.push(mut body, g.writer.machine_limits())
     // Disable fan before the start G-code when the first layers run without cooling.
@@ -894,11 +1109,11 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     // Start gcode.
     let start_ctx = start_context(g, meta)
     if layers.len() > 0 {
-        let fb = first_layer_bounds(layers.clone())
+        let fb = first_layer_bounds(layers)
         start_ctx.set_f64s("first_layer_print_min", [fb.0, fb.1])
         start_ctx.set_f64s("first_layer_print_size", [fb.2, fb.3])
     }
-    let start_gcode = process_template(g.cfg.machine_start_gcode.clone(), start_ctx.clone())
+    let start_gcode = process_template(g.cfg.machine_start_gcode, start_ctx)
     if bbl {
         std.text.push(mut body, "; FEATURE: Custom\n")
     } else {
@@ -933,7 +1148,7 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     } else {
         let i: u64 = 0
         while i < layers.len() {
-            let lg = g.process_layer(layers[i].clone())
+            let lg = g.process_layer(layers[i])
             std.text.push(mut body, lg)
             i = i + 1
         }
@@ -952,17 +1167,18 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
         std.text.push(mut body, ";TYPE:Custom\n")
     }
     let end_ctx = end_context(g, meta)
-    let feg = process_template(at_str(g.cfg.filament_end_gcode, 0), end_ctx.clone())
+    let feg = process_template(at_str(g.cfg.filament_end_gcode, 0), end_ctx)
     if feg.len() > 0 {
         std.text.push(mut body, feg)
         if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
     }
-    let meg = process_template(g.cfg.machine_end_gcode.clone(), end_ctx)
+    let meg = process_template(g.cfg.machine_end_gcode, end_ctx)
     std.text.push(mut body, meg)
     if !std.text.ends_with(body, "\n") { std.text.push(mut body, "\n") }
-    std.text.push(mut body, "; EXECUTABLE_BLOCK_END\n")
+    std.text.push(mut body, "; _GP_LAST_LINE_M73_PLACEHOLDER\n")
+    std.text.push(mut body, "; EXECUTABLE_BLOCK_END\n\n")
     // Stats from the generated body.
-    let stats = compute_stats(body.clone(), g.cfg.clone())
+    let stats = compute_stats(body, g.cfg)
     let time_est = if meta.time_estimate_override >= 0.0 { meta.time_estimate_override } else { stats.time_estimate_s }
     let filament_len = if meta.filament_length_override >= 0.0 { meta.filament_length_override } else { stats.filament_length_mm }
     // Header.
@@ -970,7 +1186,7 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     let hctx = start_context(g, meta)
     hctx.set_str("print_time_total_sec", format_fixed(time_est, 2))
     hctx.set_str("used_filament_length", format_fixed(filament_len / 1000.0, 2))
-    let file_start = process_template(g.cfg.file_start_gcode.clone(), hctx)
+    let file_start = process_template(g.cfg.file_start_gcode, hctx)
     if file_start.len() > 0 {
         std.text.push(mut header, file_start)
         if !std.text.ends_with(header, "\n") { std.text.push(mut header, "\n") }
@@ -981,9 +1197,13 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     std.text.push(mut header, " on ")
     std.text.push(mut header, meta.generated_at)
     std.text.push(mut header, "\n")
-    std.text.push(mut header, "; total layer number: ")
-    std.text.push_u64(mut header, meta.total_layers.to_u64())
-    std.text.push(mut header, "\n")
+    if bbl {
+        std.text.push(mut header, "; _GP_ESTIMATED_PRINTING_TIME_PLACEHOLDER\n")
+    }
+    std.text.push(mut header, "; _GP_TOTAL_LAYER_NUMBER_PLACEHOLDER\n")
+    if bbl {
+        std.text.push(mut header, "; model label id: 1\n")
+    }
     std.text.push(mut header, "; filament_density: ")
     std.text.push(mut header, format_g(meta.filament_density))
     std.text.push(mut header, "\n; filament_diameter: ")
@@ -993,7 +1213,7 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     std.text.push(mut header, "\n; filament: ")
     std.text.push_u64(mut header, meta.filament_count.to_u64())
     std.text.push(mut header, "\n; HEADER_BLOCK_END\n\n")
-    let cfg_block = if meta.config_block.len() > 0 { meta.config_block.clone() } else { render_config_block(g.cfg.clone()) }
+    let cfg_block = if meta.config_block.len() > 0 { meta.config_block.clone() } else { render_config_block(g.cfg) }
     if bbl {
         std.text.push(mut header, "; CONFIG_BLOCK_START\n")
         std.text.push(mut header, cfg_block.clone())
@@ -1018,7 +1238,7 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
     // Stats block.
     let stats_block = ""
     if !bbl {
-        std.text.push(mut stats_block, "\n; CONFIG_BLOCK_START\n")
+        std.text.push(mut stats_block, "; CONFIG_BLOCK_START\n")
         std.text.push(mut stats_block, cfg_block)
         if !std.text.ends_with(stats_block, "\n") { std.text.push(mut stats_block, "\n") }
         std.text.push(mut stats_block, "; CONFIG_BLOCK_END\n\n")
@@ -1048,18 +1268,15 @@ pub fn GCodeGenerator.generate(mut g: GCodeGenerator, layers: Vec<LayerPlan>, me
         std.text.push(mut stats_block, format_duration(stats.first_layer_time_s))
         std.text.push(mut stats_block, "\n\n\n")
     } else {
-        std.text.push(mut stats_block, "\n")
+        std.text.push(mut stats_block, "\n; _GP_ESTIMATED_PRINTING_TIME_PLACEHOLDER\n\n\n")
     }
     let exe_body = if bbl {
-        let mins = std.f64.floor((time_est + 0.5) / 60.0).to_u64()
-        let pre = "M73 P0 R"
-        std.text.push_u64(mut pre, mins)
-        std.text.push(mut pre, "\n")
-        "${pre}${body}"
+        "; _GP_FIRST_LINE_M73_PLACEHOLDER\n"
     } else {
-        body
+        ""
     }
-    "${header}${exe_body}${stats_block}"
+    let raw = "${header}${exe_body}${body}${stats_block}"
+    finalize_post_process(raw, g.cfg.clone(), meta.total_layers.to_u64())
 }
 
 fn first_layer_bounds(layers: Vec<LayerPlan>) -> (f64, f64, f64, f64) {
@@ -1631,10 +1848,11 @@ pub fn compute_stats(gcode: str, cfg: GCodeConfig) -> GCodeStats {
     let g29_time_added = false
     let current_filament: i64 = -1
     let is_bambu = cfg.is_bbl_machine
-    let lines = std.text.split(gcode, "\n")
     let li: u64 = 0
-    while li < lines.len() {
-        let line = lines[li].trim()
+    let gcode_len = gcode.len()
+    while li < gcode_len {
+        let le = std.text.find_from(gcode, "\n", li) ?? gcode_len
+        let line = gcode[li..le].trim()
         if std.text.starts_with(line, ";TYPE:") || std.text.starts_with(line, "; FEATURE: ") {
             current_feature = if std.text.starts_with(line, ";TYPE:") { line[6..line.len()].clone() } else { line[11..line.len()].clone() }
             prepare_stage = current_feature == "Custom" && g1_line_id == 0
@@ -1926,7 +2144,7 @@ pub fn compute_stats(gcode: str, cfg: GCodeConfig) -> GCodeStats {
             y = ty
             z = tz
         }
-        li = li + 1
+        li = le + 1
     }
     if cur_move.has {
         let dt = move_time(cur_move, 0.0)
@@ -1979,8 +2197,7 @@ fn extract_axis(line: str, axis: u8) -> Option<f64> {
                 k = k + 1
             }
             if k > start {
-                let tok = line[start..k].clone()
-                let v = std.num.parse_f64(tok) ?? 0.0
+                let v = std.num.parse_f64(line[start..k]) ?? 0.0
                 return .Some(v)
             }
         }
@@ -2176,10 +2393,22 @@ pub fn cube20_layer_plan(layer_index: u64, cfg: GCodeConfig) -> LayerPlan {
         let sp = sparse_grid_path(.InternalInfill, infill_lo, infill_hi, 0.45, height, 7.676)
         paths.push(sp)
     }
+    let sq_pts: Vec<orca.core.Point> = []
+    sq_pts.push(orca.core.Point.new(20.0, 20.0))
+    sq_pts.push(orca.core.Point.new(40.0, 20.0))
+    sq_pts.push(orca.core.Point.new(40.0, 40.0))
+    sq_pts.push(orca.core.Point.new(20.0, 40.0))
+    let square = orca.geom.ExPolygon { contour: orca.geom.Polygon { points: sq_pts }, holes: [] }
+    let lower: Vec<orca.geom.ExPolygon> = []
+    if layer_index > 0u64 { lower.push(square.clone()) }
+    let internal: Vec<orca.geom.ExPolygon> = []
+    if layer_index >= 1u64 && layer_index <= 98u64 { internal.push(square.clone()) }
     LayerPlan {
         print_z: z
         height: height
         paths: paths
+        lower_slices: lower
+        internal_regions: internal
     }
 }
 

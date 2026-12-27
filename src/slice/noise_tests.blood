@@ -1,0 +1,80 @@
+namespace orca.slice
+
+fn noise_near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1.0e-9 * (1.0 + b.abs())
+}
+
+test "libnoise perlin matches reference" {
+    assert noise_near(noise_perlin(20.0, 30.0, 0.1, 1.0, 4u64, 0.5), 0.4288557468768)
+    assert noise_near(noise_perlin(25.5, 27.25, 4.3, 1.0, 4u64, 0.5), 0.71952877431674989)
+    assert noise_near(noise_perlin(-3.7, 12.9, 19.8, 1.0, 4u64, 0.5), 0.077466155845999002)
+    assert noise_near(noise_perlin(0.0, 0.0, 0.0, 1.0, 4u64, 0.5), 0.0)
+    assert noise_near(noise_perlin(39.75, 20.25, 20.0, 1.0, 4u64, 0.5), 0.09509592518066412)
+}
+
+test "libnoise billow matches reference" {
+    assert noise_near(noise_billow(20.0, 30.0, 0.1, 1.0, 4u64, 0.5), -0.51728850624639988)
+    assert noise_near(noise_billow(25.5, 27.25, 4.3, 1.0, 4u64, 0.5), 0.29891727967349968)
+    assert noise_near(noise_billow(-3.7, 12.9, 19.8, 1.0, 4u64, 0.5), -0.90441150416710325)
+    assert noise_near(noise_billow(0.0, 0.0, 0.0, 1.0, 4u64, 0.5), -1.375)
+    assert noise_near(noise_billow(39.75, 20.25, 20.0, 1.0, 4u64, 0.5), -0.04561729863867181)
+}
+
+test "libnoise ridgedmulti matches reference" {
+    assert noise_near(noise_ridged_multi(20.0, 30.0, 0.1, 1.0, 4u64), 0.38253310598116214)
+    assert noise_near(noise_ridged_multi(25.5, 27.25, 4.3, 1.0, 4u64), -0.57732114249254241)
+    assert noise_near(noise_ridged_multi(-3.7, 12.9, 19.8, 1.0, 4u64), 0.83111905136657094)
+    assert noise_near(noise_ridged_multi(0.0, 0.0, 0.0, 1.0, 4u64), 1.34375)
+    assert noise_near(noise_ridged_multi(39.75, 20.25, 20.0, 1.0, 4u64), -0.25220836320996098)
+}
+
+test "libnoise voronoi matches reference" {
+    assert noise_near(noise_voronoi(20.0, 30.0, 0.1, 1.0), 0.18094649072736502)
+    assert noise_near(noise_voronoi(25.5, 27.25, 4.3, 1.0), 0.77745214011520147)
+    assert noise_near(noise_voronoi(-3.7, 12.9, 19.8, 1.0), -0.64182855281978846)
+    assert noise_near(noise_voronoi(0.0, 0.0, 0.0, 1.0), 0.37672762479633093)
+    assert noise_near(noise_voronoi(39.75, 20.25, 20.0, 1.0), 0.20823704544454813)
+}
+
+test "fuzzy_polyline uses libnoise noise types" {
+    let poly: Vec<orca.core.Point> = [
+        orca.core.Point.new(20.0, 20.0), orca.core.Point.new(40.0, 20.0),
+        orca.core.Point.new(40.0, 40.0), orca.core.Point.new(20.0, 40.0),
+    ]
+    let base = FuzzySkinConfig { skin_type: "external", thickness: 0.3, point_distance: 0.8, first_layer: true, layer_id: 1i64 }
+    let classic = fuzzy_polyline(poly.clone(), true, 0.3, base.clone())
+    let perlin_cfg = FuzzySkinConfig { noise_type: "perlin", noise_scale: 1.0, noise_octaves: 4u64, noise_persistence: 0.5, ..base.clone() }
+    let billow_cfg = FuzzySkinConfig { noise_type: "billow", noise_scale: 1.0, noise_octaves: 4u64, noise_persistence: 0.5, ..base.clone() }
+    let ridged_cfg = FuzzySkinConfig { noise_type: "ridgedmulti", noise_scale: 1.0, noise_octaves: 4u64, ..base.clone() }
+    let voronoi_cfg = FuzzySkinConfig { noise_type: "voronoi", noise_scale: 1.0, ..base.clone() }
+    let perlin = fuzzy_polyline(poly.clone(), true, 0.3, perlin_cfg.clone())
+    let billow = fuzzy_polyline(poly.clone(), true, 0.3, billow_cfg)
+    let ridged = fuzzy_polyline(poly.clone(), true, 0.3, ridged_cfg)
+    let voronoi = fuzzy_polyline(poly.clone(), true, 0.3, voronoi_cfg)
+    assert perlin.len() > 50u64
+    assert billow.len() > 50u64
+    assert ridged.len() > 50u64
+    assert voronoi.len() > 50u64
+    let mut_dp = 0.0
+    let mut_db = 0.0
+    let mut_dr = 0.0
+    let mut_dv = 0.0
+    for i in 0..perlin.len() { mut_dp += (perlin[i].x - 20.0).abs() + (perlin[i].y - 20.0).abs() }
+    for i in 0..billow.len() { mut_db += (billow[i].x - 20.0).abs() + (billow[i].y - 20.0).abs() }
+    for i in 0..ridged.len() { mut_dr += (ridged[i].x - 20.0).abs() + (ridged[i].y - 20.0).abs() }
+    for i in 0..voronoi.len() { mut_dv += (voronoi[i].x - 20.0).abs() + (voronoi[i].y - 20.0).abs() }
+    assert mut_dp > 1.0
+    assert mut_db > 1.0
+    assert mut_dr > 1.0
+    assert mut_dv > 1.0
+    let mut_same = true
+    let n_cmp = if perlin.len() < classic.len() { perlin.len() } else { classic.len() }
+    for i in 0..n_cmp {
+        if perlin[i].x != classic[i].x || perlin[i].y != classic[i].y { mut_same = false }
+    }
+    assert !mut_same
+    let perlin2 = fuzzy_polyline(poly.clone(), true, 0.3, perlin_cfg)
+    for i in 0..perlin.len() {
+        assert perlin[i].x == perlin2[i].x && perlin[i].y == perlin2[i].y
+    }
+}

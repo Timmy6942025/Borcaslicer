@@ -1,0 +1,47 @@
+--- a/wxwidgets-drawing/js/graphics-context.js
++++ b/wxwidgets-drawing/js/graphics-context.js
+@@ -174,11 +174,25 @@
+ var wxgcPathContains = function (ptr, n, x, y, evenOdd) {
+   offscreenContext.setTransform(1, 0, 0, 1, 0, 0);
+   return offscreenContext.isPointInPath(wxgcReadPath(ptr, n), x, y, evenOdd ? 'evenodd' : 'nonzero') ? 1 : 0;
++};
++
++// BORC-98: the bundled CJK/Korean/Thai faces are fallbacks for every wx font string (as in wx.js),
++// so text naming Noto Sans draws CJK/Korean/Thai with the app's own fonts instead of the browser's
++// system fallback.
++var wxgcFontFallback = function (font) {
++  if (typeof font !== 'string') return font;
++  var extra = '';
++  if (font.indexOf('HarmonyOS Sans SC') < 0) extra += ', "HarmonyOS Sans SC"';
++  if (font.indexOf('NanumGothic') < 0) extra += ', "NanumGothic"';
++  if (font.indexOf('Sarabun') < 0) extra += ', "Sarabun"';
++  if (!extra) return font;
++  var m = /^(.*?)(,\s*(?:sans-serif|serif|monospace|cursive)\s*)$/.exec(font);
++  return m ? m[1] + extra + m[2] : font + extra;
+ };
+ 
+ // width, ascent, descent of one line in the font's own metrics
+ var wxgcTextMetrics = function (text, font) {
+-  offscreenContext.font = font;
++  offscreenContext.font = wxgcFontFallback(font);
+   var m = offscreenContext.measureText(text);
+   var ascent = m.fontBoundingBoxAscent !== undefined ? m.fontBoundingBoxAscent : m.actualBoundingBoxAscent;
+   var descent = m.fontBoundingBoxDescent !== undefined ? m.fontBoundingBoxDescent : m.actualBoundingBoxDescent;
+@@ -192,7 +206,7 @@
+ 
+ // the width up to and including each character (wxString counts code points)
+ var wxgcPartialExtents = function (text, font, out, n) {
+-  offscreenContext.font = font;
++  offscreenContext.font = wxgcFontFallback(font);
+   var chars = Array.from(text);
+   var prefix = '';
+   var widths = new Float64Array(n);
+@@ -209,7 +223,7 @@
+   var ctx = wxgcBegin(g);
+   if (!ctx) return;
+   ctx.transform(g.m[0], g.m[1], g.m[2], g.m[3], g.m[4], g.m[5]);
+-  ctx.font = font;
++  ctx.font = wxgcFontFallback(font);
+   ctx.textBaseline = 'alphabetic';
+   ctx.textAlign = 'left';
+   var style = makeColorString(colour);

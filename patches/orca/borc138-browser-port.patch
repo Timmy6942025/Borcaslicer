@@ -1,0 +1,249 @@
+--- a/browser-build/CMakeLists.txt
++++ b/browser-build/CMakeLists.txt
+@@ -833,7 +833,133 @@
+     m_atlas_pixels = nullptr;
+     s_borc_icon_rgba.clear();
+     s_borc_icon_rgba.shrink_to_fit();
++}"
++    FIND "// BORC-80: RGBA pixels of the SVG icons drawn into the alpha8 atlas (uploaded into the RGBA32 texture).
++struct BorcIconRgba { int x, y, w, h; std::vector<unsigned char> rgba; };
++static std::vector<BorcIconRgba> s_borc_icon_rgba;"
++    REPLACE "// BORC-80: RGBA pixels of the SVG icons drawn into the alpha8 atlas (uploaded into the RGBA32 texture).
++struct BorcIconRgba { int x, y, w, h; std::vector<unsigned char> rgba; };
++static std::vector<BorcIconRgba> s_borc_icon_rgba;
++
++// BORC-91: glyphs outside the built ranges are added on demand (the atlas no longer rasterizes every CJK
++// ideograph at boot). ImFont::FindGlyph reports a missing codepoint; the next new_frame() rebuilds the atlas
++// with the reported glyphs added.
++extern \"C\" void (*ImFontAtlasMissingGlyphCallback)(ImWchar c);
++static std::vector<ImWchar> s_borc_extra_glyphs;
++static std::vector<ImWchar> s_borc_pending_glyphs;
++static bool s_borc_glyph_rebuild = false;
++static void borc_missing_glyph(ImWchar c) {
++    if (c < 0x20) return;
++    for (ImWchar g : s_borc_extra_glyphs) if (g == c) return;
++    for (ImWchar g : s_borc_pending_glyphs) if (g == c) return;
++    if (s_borc_pending_glyphs.size() < 4096) { s_borc_pending_glyphs.push_back(c); s_borc_glyph_rebuild = true; }
+ }"
++    FIND "ImGuiWrapper::ImGuiWrapper()
++{
++    ImGui::CreateContext();
++
++    init_input();
++    init_style();
++
++    ImGui::GetIO().IniFilename = nullptr;
++}"
++    REPLACE "ImGuiWrapper::ImGuiWrapper()
++{
++    ImGui::CreateContext();
++    ImFontAtlasMissingGlyphCallback = borc_missing_glyph;
++
++    init_input();
++    init_style();
++
++    ImGui::GetIO().IniFilename = nullptr;
++}"
++    FIND "    ImFontAtlas::GlyphRangesBuilder builder;
++    builder.AddRanges(m_glyph_ranges);
++    builder.AddRanges(ImGui::GetIO().Fonts->GetGlyphRangesDefault());
++    builder.AddRanges(ranges_language_independent);
++#ifdef __APPLE__
++    if (m_font_cjk)
++        // Apple keyboard shortcuts are only contained in the CJK fonts.
++        builder.AddRanges(ranges_keyboard_shortcuts);
++#endif
++    builder.BuildRanges(&ranges); // Build the final result (ordered ranges with all the unique characters submitted)"
++    REPLACE "    ImFontAtlas::GlyphRangesBuilder builder;
++    builder.AddRanges(m_glyph_ranges);
++    // BORC-90: Latin-only atlas at boot (subset TTFs ~82 KB each, ~0.5 MB atlas) unless the language
++    // or a requested glyph needs CJK; a CJK glyph request rebuilds with the full HarmonyOS atlas.
++    const bool borc_cjk_atlas = m_atlas_cjk || m_font_cjk || m_glyph_ranges == ImGui::GetIO().Fonts->GetGlyphRangesKorean() || m_glyph_ranges == ImGui::GetIO().Fonts->GetGlyphRangesThai();
++    static const ImWchar borc_ranges_latin_default[] = {
++        0x0020, 0x00FF, // Basic Latin + Latin Supplement
++        0x2000, 0x206F, // General Punctuation
++        0x2103, 0x2103, // Celsius symbol
++        0xFF00, 0xFFEF, // Half-width characters
++        0,
++    };
++    // BORC-91: the CJK ideographs of GetGlyphRangesDefault() (20,912 codepoints) and the alphabetic
++    // language-independent ranges are no longer rasterized at boot; any glyph drawn outside the built
++    // ranges is reported by ImFont::FindGlyph and added on demand (see new_frame()).
++    for (ImWchar g : s_borc_extra_glyphs) builder.AddChar(g);
++    builder.AddRanges(borc_cjk_atlas ? ImGui::GetIO().Fonts->GetGlyphRangesDefault() : borc_ranges_latin_default);
++#ifdef __APPLE__
++    if (m_font_cjk)
++        // Apple keyboard shortcuts are only contained in the CJK fonts.
++        builder.AddRanges(ranges_keyboard_shortcuts);
++#endif
++    builder.BuildRanges(&ranges); // Build the final result (ordered ranges with all the unique characters submitted)"
++    FIND "void ImGuiWrapper::new_frame()
++{
++    if (m_new_frame_open) {
++        return;
++    }
++
++    if (m_font_texture == 0) {
++        init_font(true);
++    }"
++    REPLACE "void ImGuiWrapper::new_frame()
++{
++    if (m_new_frame_open) {
++        return;
++    }
++
++    if (!m_atlas_cjk && ImGui::BorcCjkGlyphRequested) {
++        m_atlas_cjk = true;
++        ImGui::BorcCjkGlyphRequested = false;
++        destroy_font();
++    }
++
++    if (s_borc_glyph_rebuild) {
++        s_borc_glyph_rebuild = false;
++        const size_t added = s_borc_pending_glyphs.size();
++        for (ImWchar g : s_borc_pending_glyphs) s_borc_extra_glyphs.push_back(g);
++        s_borc_pending_glyphs.clear();
++        BOOST_LOG_TRIVIAL(info) << \"BORC-91 font atlas rebuild: \" << added << \" new glyphs, \" << s_borc_extra_glyphs.size() << \" extra total\";
++        init_font(true);
++    }
++
++    if (m_font_texture == 0) {
++        init_font(true);
++    }"
++    FIND "    auto font_name_regular = \"HarmonyOS_Sans_SC_Regular.ttf\";
++    auto font_name_bold = \"HarmonyOS_Sans_SC_Bold.ttf\";"
++    REPLACE "    auto font_name_regular = borc_cjk_atlas ? \"HarmonyOS_Sans_SC_Regular.ttf\" : \"HarmonyOS_Sans_SC_Regular-Latin.ttf\";
++    auto font_name_bold = borc_cjk_atlas ? \"HarmonyOS_Sans_SC_Bold.ttf\" : \"HarmonyOS_Sans_SC_Bold-Latin.ttf\";"
++    FIND "    m_font_cjk = false;
++    m_is_korean = false;"
++    REPLACE "    m_font_cjk = false;
++    m_is_korean = false;
++    m_atlas_cjk = false;
++    ImGui::BorcCjkGlyphRequested = false;"
++    FIND "    if (ranges != m_glyph_ranges) {
++        m_glyph_ranges = ranges;
++        //destroy_fonts_texture();
++        destroy_font();
++    }"
++    REPLACE "    if (lang == \"ja\" || lang == \"ko\" || lang == \"zh\" || lang == \"th\") m_atlas_cjk = true;
++    if (ranges != m_glyph_ranges) {
++        m_glyph_ranges = ranges;
++        //destroy_fonts_texture();
++        destroy_font();
++    }"
+     FIND "    io.Fonts->Build();
+     GLint gl_max_tex_size = 0;"
+     REPLACE "#ifdef __EMSCRIPTEN__
+@@ -871,6 +997,44 @@
+             orca_yield_async();
+ #endif
+         }")
++
++# BORC-91: report glyphs missing from the built atlas so ImGuiWrapper can rebuild it with them on demand.
++# BORC-90's BorcCjkGlyphRequested flag is already in the source's FindGlyph/FindGlyphNoFallback.
++orca_gui_patch(imgui ../deps_src/imgui/imgui_draw.cpp
++    FIND "const ImFontGlyph* ImFont::FindGlyph(ImWchar c) const
++{
++    if (c >= (size_t)IndexLookup.Size) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
++        return FallbackGlyph;
++    }
++    const ImWchar i = IndexLookup.Data[c];
++    if (i == (ImWchar)-1) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
++        return FallbackGlyph;
++    }
++    return &Glyphs.Data[i];
++}"
++    REPLACE "// BORC-91: glyphs outside the built ranges are reported so the atlas can be rebuilt with them on demand.
++extern \"C\" void (*ImFontAtlasMissingGlyphCallback)(ImWchar c) = NULL;
++const ImFontGlyph* ImFont::FindGlyph(ImWchar c) const
++{
++    if (c >= (size_t)IndexLookup.Size)
++    {
++        if (ImFontAtlasMissingGlyphCallback != NULL && c >= 0x20)
++            ImFontAtlasMissingGlyphCallback(c);
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
++        return FallbackGlyph;
++    }
++    const ImWchar i = IndexLookup.Data[c];
++    if (i == (ImWchar)-1)
++    {
++        if (ImFontAtlasMissingGlyphCallback != NULL && c >= 0x20)
++            ImFontAtlasMissingGlyphCallback(c);
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
++        return FallbackGlyph;
++    }
++    return &Glyphs.Data[i];
++}")
+ # Resources: Orca's resources/ preloaded at /orca/resources (see start-up.js; with a start list the package fetches
+ # each file when first read). resources/web is in the program's files too: dialogs check a page exists before
+ # loading it (WipingDialog: "Flushing volumes" stayed blank without it), as Bambu Studio's list has it.
+--- a/browser-build/cmake/PatchedCopies.cmake
++++ b/browser-build/cmake/PatchedCopies.cmake
+@@ -6,6 +6,7 @@
+ # orca_gui_patch(<target> <path relative to ORCA_SRC/src> FIND <text> REPLACE <text> [...])
+ function(orca_gui_patch target rel_path)
+     set(orca_file "${ORCA_SRC}/src/${rel_path}")
++    cmake_path(NORMAL_PATH orca_file)
+     set(out_file "${CMAKE_BINARY_DIR}/gui-patched/${rel_path}")
+     file(READ "${orca_file}" text)
+     math(EXPR n_pairs "(${ARGC} - 2) / 4")
+--- a/shared/js/app-fonts.js
++++ b/shared/js/app-fonts.js
+@@ -50,6 +50,33 @@
+   };
+   Module.preRun = Module.preRun || [];
+   if (!Array.isArray(Module.preRun)) Module.preRun = [Module.preRun];
++  // BORC-91: the Korean (NanumGothic) and Thai (Sarabun) faces are only referenced by the ko/th UI;
++  // loading them for every other language costs ~1.5 s at 20x (brotli + FontFace parse) and ~8 MB raw.
++  // Load them on demand with Module.wxLoadFaces([...]) when the language switches to ko/th.
++  Module.wxLoadFaces = function (names) {
++    var jobs = [];
++    var st = !!(Module.wxPage && Module.wxPage.st && Module.wxPage.st());
++    var dirs = ['/wx-fonts'];
++    FS.readdir('/').forEach(function (top) { dirs.push('/' + top + '/resources/fonts'); });
++    (names || []).forEach(function (n) {
++      var f = FACES[n];
++      if (!f) return;
++      var style = f[2] || 'normal';
++      if (Module.wxFontFaces.some(function (x) { return x.family === f[0] && x.weight === f[1] && x.style === style; })) return;
++      dirs.forEach(function (dir) {
++        var path = dir + '/' + n;
++        try {
++          if (!FS.analyzePath(path).exists) return;
++          var bytes = FS.readFile(path);
++          var face = new FontFace(f[0], bytes, { weight: f[1], style: style });
++          document.fonts.add(face);
++          if (!st) Module.wxFontFaces.push({ family: f[0], weight: f[1], style: style, data: bytes });
++          jobs.push(face.load().catch(function (e) { console.error('font ' + n + ': ' + e); }));
++        } catch (e) { console.error('font ' + n + ': ' + e); }
++      });
++    });
++    return Promise.all(jobs);
++  };
+   Module.preRun.push(function () {
+     addRunDependency('app-fonts');
+     var started = false;
+@@ -60,12 +87,21 @@
+       var dirs = ['/wx-fonts'];
+       FS.readdir('/').forEach(function (top) { dirs.push('/' + top + '/resources/fonts'); });
+       var st = !!(Module.wxPage && Module.wxPage.st && Module.wxPage.st());
++      var lang = '';
++      try {
++        var conf = JSON.parse(new TextDecoder().decode(FS.readFile('/home/web_user/.OrcaSlicer/OrcaSlicer.conf')));
++        lang = String((conf.app && conf.app.language) || '');
++      } catch (e) {}
++      if (!lang) lang = String((typeof navigator !== 'undefined' && navigator.language) || 'en');
++      lang = lang.toLowerCase();
+       dirs.forEach(function (dir) {
+         var names;
+         try { names = FS.readdir(dir); } catch (e) { return; }
+         names.forEach(function (n) {
+           var f = FACES[n];
+           if (!f) return;
++          if (n.indexOf('NanumGothic-') === 0 && lang.indexOf('ko') !== 0) return;
++          if (n.indexOf('Sarabun-') === 0 && lang.indexOf('th') !== 0) return;
+           try {
+             var path = dir + '/' + n;
+             var bytes;

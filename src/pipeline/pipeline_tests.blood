@@ -315,3 +315,31 @@ test "support preview returns support layers for overhang step" {
 }
 
 
+
+test "painted support enforcer produces support geometry" {
+    provide { std.sys.SystemFs } {
+        let verts: [f32; 24] = [
+            0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 10.0, 0.0,
+            0.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0,
+        ]
+        let idx: [u32; 36] = [
+            0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7,
+        ]
+        let cfg_bytes = std.sys.Fs.read("${CONFIGS}cube20__grid.json")?
+        let tris: Vec<f64> = []
+        for i in 20..41 {
+            tris.push(0.0); tris.push(-0.73); tris.push(4.0)
+            tris.push(10.0); tris.push(-0.73); tris.push(4.0)
+            tris.push(10.0); tris.push(-0.73); tris.push(8.0)
+        }
+        let res = run_pipeline_full_ext(cfg_bytes.view_of(), verts, idx, "cube", [], [], [], tris.view_of(), [], [], [])
+        assert res.support_layer_count > 0u64
+        assert res.support_volume_mm3 > 10.0
+        assert res.gcode.contains(";TYPE:Support")
+        let plain = run_pipeline_full_ext(cfg_bytes.view_of(), verts, idx, "cube", [], [], [], [], [], [], [])
+        assert plain.support_layer_count == 0u64
+        ()
+    }
+}

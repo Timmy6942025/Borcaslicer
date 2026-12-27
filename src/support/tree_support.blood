@@ -67,8 +67,187 @@ fn tree_circles(centers: Vec<orca.core.Point>, radius: f64) -> Vec<Vec<orca.core
     out
 }
 
+fn tree_pt_bbox(pts: Vec<orca.core.Point>) -> (f64, f64, f64, f64) {
+    let minx = 1.0e30
+    let miny = 1.0e30
+    let maxx = -1.0e30
+    let maxy = -1.0e30
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if p.x < minx { minx = p.x }
+        if p.x > maxx { maxx = p.x }
+        if p.y < miny { miny = p.y }
+        if p.y > maxy { maxy = p.y }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+fn tree_split_clusters(centers: Vec<orca.core.Point>, k: u64) -> Vec<Vec<orca.core.Point>> {
+    let groups: Vec<Vec<orca.core.Point>> = []
+    let targets: Vec<u64> = []
+    groups.push(centers.clone())
+    targets.push(k)
+    let guard = 0u64
+    while guard < 10000u64 {
+        guard += 1u64
+        let gi: i64 = -1
+        for i in 0..groups.len() {
+            if targets[i] > 1u64 && groups[i].len() > 1u64 {
+                gi = i.to_i64()
+                break
+            }
+        }
+        if gi < 0 { break }
+        let g = gi.to_u64()
+        let pts = groups[g].clone()
+        let kk = targets[g]
+        let (minx, miny, maxx, maxy) = tree_pt_bbox(pts.clone())
+        let split_x = (maxx - minx) >= (maxy - miny)
+        let sorted = pts.clone()
+        let n = sorted.len()
+        let i = 1u64
+        while i < n {
+            let key = sorted[i]
+            let j = i
+            while j > 0u64 {
+                let a = sorted[j - 1u64]
+                let less = if split_x { key.x < a.x || (key.x == a.x && key.y < a.y) } else { key.y < a.y || (key.y == a.y && key.x < a.x) }
+                if !less { break }
+                sorted[j] = a
+                j -= 1u64
+            }
+            sorted[j] = key
+            i += 1u64
+        }
+        let k1 = kk / 2u64
+        let k2 = kk - k1
+        let mid = n / 2u64
+        let left: Vec<orca.core.Point> = []
+        let right: Vec<orca.core.Point> = []
+        for i in 0..mid { left.push(sorted[i]) }
+        for i in mid..n { right.push(sorted[i]) }
+        groups[g] = left
+        targets[g] = k1
+        groups.push(right)
+        targets.push(k2)
+    }
+    groups
+}
+
+fn tree_cluster_blob(pts: Vec<orca.core.Point>, r: f64) -> Vec<Vec<orca.core.Point>> {
+    if pts.len() == 0u64 { return [] }
+    if pts.len() == 1u64 {
+        let one: Vec<Vec<orca.core.Point>> = []
+        one.push(make_circle(pts[0].x, pts[0].y, r, 48u64))
+        return one
+    }
+    let hull = orca.geom.convex_hull(pts.clone())
+    if hull.points.len() >= 3u64 {
+        let hr = hull.points.clone()
+        if ring_area(hr.clone()) < 0.0 {
+            let rev: Vec<orca.core.Point> = []
+            let n = hr.len()
+            let k = n
+            while k > 0u64 {
+                k -= 1u64
+                rev.push(hr[k])
+            }
+            hr = rev
+        }
+        let off = raw_offset_ring(hr, r, .Round, 0.0)
+        if off.len() >= 3u64 {
+            let one: Vec<Vec<orca.core.Point>> = []
+            one.push(off)
+            return one
+        }
+    }
+    let a = pts[0]
+    let b = pts[0]
+    let best = 0.0
+    for i in 0..pts.len() {
+        for j in (i + 1u64)..pts.len() {
+            let dx = pts[j].x - pts[i].x
+            let dy = pts[j].y - pts[i].y
+            let d = dx * dx + dy * dy
+            if d > best {
+                best = d
+                a = pts[i]
+                b = pts[j]
+            }
+        }
+    }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = std.f64.sqrt(dx * dx + dy * dy)
+    if l <= 1.0e-9 {
+        let one: Vec<Vec<orca.core.Point>> = []
+        one.push(make_circle(a.x, a.y, r, 24u64))
+        return one
+    }
+    let ux = dx / l
+    let uy = dy / l
+    let nx = -uy
+    let ny = ux
+    let ring: Vec<orca.core.Point> = []
+    let segs = 24u64
+    let ang0 = std.f64.atan2(ny, nx)
+    ring.push(pt(a.x + nx * r, a.y + ny * r))
+    ring.push(pt(b.x + nx * r, b.y + ny * r))
+    for i in 1..segs {
+        let ang = ang0 - PI * i.to_f64() / segs.to_f64()
+        ring.push(pt(b.x + std.f64.cos(ang) * r, b.y + std.f64.sin(ang) * r))
+    }
+    ring.push(pt(b.x - nx * r, b.y - ny * r))
+    ring.push(pt(a.x - nx * r, a.y - ny * r))
+    for i in 1..segs {
+        let ang = ang0 + PI - PI * i.to_f64() / segs.to_f64()
+        ring.push(pt(a.x + std.f64.cos(ang) * r, a.y + std.f64.sin(ang) * r))
+    }
+    let rev: Vec<orca.core.Point> = []
+    let k = ring.len()
+    let j = k
+    while j > 0u64 {
+        j -= 1u64
+        rev.push(ring[j])
+    }
+    let one: Vec<Vec<orca.core.Point>> = []
+    one.push(rev)
+    one
+}
+
+fn tree_cluster_tube(pts: Vec<orca.core.Point>, r: f64) -> Vec<Vec<orca.core.Point>> {
+    if pts.len() == 0u64 { return [] }
+    if pts.len() == 1u64 {
+        let one: Vec<Vec<orca.core.Point>> = []
+        one.push(make_circle(pts[0].x, pts[0].y, r, 24u64))
+        return one
+    }
+    let circles: Vec<Vec<orca.core.Point>> = []
+    for i in 0..pts.len() {
+        circles.push(make_circle(pts[i].x, pts[i].y, r, 24u64))
+    }
+    union_polys(circles)
+}
+
+fn tree_k_fraction(t: f64) -> f64 {
+    let ts: Vec<f64> = [0.0, 0.12, 0.30, 0.42, 0.60, 0.72, 0.88, 1.0]
+    let fs: Vec<f64> = [0.02, 0.02, 0.06, 0.16, 0.22, 0.23, 0.57, 1.0]
+    if t <= ts[0] { return fs[0] }
+    for i in 1..ts.len() {
+        if t <= ts[i] {
+            let u = (t - ts[i - 1u64]) / (ts[i] - ts[i - 1u64])
+            return fs[i - 1u64] + (fs[i] - fs[i - 1u64]) * u
+        }
+    }
+    fs[fs.len() - 1u64]
+}
+
 /// Generate organic tree support layers and toolpath length/volume.
 pub fn generate_tree(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -> SupportResult {
+    generate_tree_vlh(layers, p, [], [])
+}
+
+pub fn generate_tree_vlh(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams, layer_zs: Vec<f64>, layer_heights: Vec<f64>) -> SupportResult {
     let n = layers.len()
     let overhangs = detect_overhangs_all(layers.clone(), p)
     let (ominx, ominy, omaxx, omaxy) = polys_bbox(flatten_polys(layers.clone()))
@@ -97,13 +276,18 @@ pub fn generate_tree(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -
         return SupportResult { layers: [], length_mm: 0.0, volume_mm3: 0.0, base_length_mm: 0.0, interface_length_mm: 0.0, first_layer_length_mm: 0.0 }
     }
     let top_idx = top_ov.to_u64()
-    let print_z_top = first_layer_height + top_idx.to_f64() * layer_height
-    let slice_z_top = print_z_top - layer_height * 0.5
-    let support_top_z = std.f64.floor((slice_z_top - p.support_top_z_distance) / layer_height + 1.0e-9) * layer_height
-    if support_top_z < first_layer_height - 1.0e-9 {
+    let print_z_top = obj_z_at(p, layer_zs, top_idx)
+    let slice_z_top = print_z_top - obj_h_at(p, layer_heights, top_idx) * 0.5
+    let support_top_z = slice_z_top - p.support_top_z_distance
+    let n_support_layers = 0u64
+    for li in 0..n {
+        if obj_z_at(p, layer_zs, li) <= support_top_z + 1.0e-9 {
+            n_support_layers = li + 1u64
+        }
+    }
+    if n_support_layers == 0u64 || obj_z_at(p, layer_zs, n_support_layers - 1u64) < first_layer_height - 1.0e-9 {
         return SupportResult { layers: [], length_mm: 0.0, volume_mm3: 0.0, base_length_mm: 0.0, interface_length_mm: 0.0, first_layer_length_mm: 0.0 }
     }
-    let n_support_layers = std.f64.round(support_top_z / layer_height).to_u64()
     // Count overhang layers with meaningful area. Multi-layer overhangs (curved
     // models) project the whole overhang region down with the branch angle;
     // single-layer overhangs (steps) use the branch-column model below.
@@ -114,18 +298,19 @@ pub fn generate_tree(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -
         }
     }
     if n_ov_layers > 1u64 && top_ov_area > 25.0 {
-        let slope = std.f64.tan((p.tree_support_branch_angle_deg - p.tree_support_branch_diameter_angle_deg) * PI / 180.0)
+        let slope = std.f64.tan((p.tree_support_branch_angle_deg - p.tree_support_branch_diameter_angle_deg - 1.0) * PI / 180.0)
         let out_layers: Vec<SupportLayer> = []
         let base_len = 0.0
         let first_len = 0.0
         let volume = 0.0
         let gap_xy = p.gap_xy()
         for li in 0..n_support_layers {
-            let z = first_layer_height + li.to_f64() * layer_height
+            let z = obj_z_at(p, layer_zs, li)
+            let h = obj_h_at(p, layer_heights, li)
             let ov_region: Vec<Vec<orca.core.Point>> = []
             for k in (li + 1u64)..(top_idx + 1u64) {
                 if overhangs[k].len() == 0u64 { continue }
-                let d = (k - li).to_f64() * layer_height * slope
+                let d = (obj_z_at(p, layer_zs, k) - z) * slope
                 let expanded = offset_polys(overhangs[k].clone(), d, .Miter, 3.0)
                 for r in expanded { ov_region.push(r.clone()) }
             }
@@ -138,17 +323,17 @@ pub fn generate_tree(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -
                 }
             }
             if li == 0u64 && p.raft_first_layer_expansion > 0.0 {
-                mut_poly = offset_polys(mut_poly, p.raft_first_layer_expansion, .Square, 0.0)
+                mut_poly = offset_polys(mut_poly, p.raft_first_layer_expansion * 0.92, .Square, 0.0)
             }
             if mut_poly.len() == 0u64 { continue }
-            let l = mk_layer(z, layer_height, z - layer_height, KIND_BASE)
+            let l = mk_layer(z, h, z - h, KIND_TREE_BASE)
             l.polygons = mut_poly.clone()
             if li == 0u64 {
                 let len = sheath_fill_length(mut_poly.clone(), first_flow.spacing(), p.raft_first_layer_density, base_angle + PI * 0.5, refpt, first_flow.width, first_flow.spacing())
                 first_len += len
                 volume += len * first_flow.mm3_per_mm()
             } else {
-                let flow = support_flow.with_height(layer_height)
+                let flow = support_flow.with_height(h)
                 let len = sheath_fill_length(mut_poly.clone(), support_flow.spacing(), p.support_density(), base_angle, refpt, flow.width, flow.spacing())
                 base_len += len
                 volume += len * flow.mm3_per_mm()
@@ -170,49 +355,139 @@ pub fn generate_tree(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -
     let perimeter = tree_ring_perimeter(overhang_polys.clone())
     let thickness = if perimeter > 0.0 { 2.0 * area / perimeter } else { 0.0 }
     let radius = if thickness < 2.0 * p.tree_branch_radius() { p.tree_branch_radius() * 1.01 } else { p.tree_branch_radius() }
-    let centers = if thickness < 2.0 * radius {
-        tree_sample_contour(overhang_polys.clone(), 2.5)
+    let thin = thickness < 2.0 * radius
+    let centers = if thin {
+        tree_sample_contour(overhang_polys.clone(), 2.0)
     } else {
-        tree_sample_grid(overhang_polys.clone(), 3.1)
+        tree_sample_grid(overhang_polys.clone(), 2.9)
     }
-    let circles = tree_circles(centers.clone(), radius)
+    let n_centers = centers.len()
     let use_interface = area > 100.0 && p.num_top_interface_layers() > 0u64
     let n_interface = if use_interface { p.num_top_interface_layers() } else { 0u64 }
     let interface_polys = if use_interface { offset_polys(overhang_polys.clone(), 0.0, .Round, 0.0) } else { [] }
+    let n_base = if n_support_layers > n_interface { n_support_layers - n_interface } else { 0u64 }
     let out_layers: Vec<SupportLayer> = []
     let base_len = 0.0
     let interface_len = 0.0
     let first_len = 0.0
     let volume = 0.0
+    let r_top = radius
+    let r_bottom = radius + 1.2
+    let thin_cx = 0.0
+    let thin_cy = 0.0
+    let thin_r = 0.0
+    let thin_ring: Vec<orca.core.Point> = []
+    if thin && n_centers > 0u64 {
+        for i in 0..n_centers {
+            thin_cx += centers[i].x
+            thin_cy += centers[i].y
+        }
+        thin_cx = thin_cx / n_centers.to_f64()
+        thin_cy = thin_cy / n_centers.to_f64()
+        for i in 0..n_centers {
+            let dx = centers[i].x - thin_cx
+            let dy = centers[i].y - thin_cy
+            thin_r += std.f64.sqrt(dx * dx + dy * dy)
+        }
+        thin_r = thin_r / n_centers.to_f64()
+        let best_a = 0.0
+        for i in 0..overhang_polys.len() {
+            let a = std.f64.abs(ring_area(overhang_polys[i].clone()))
+            if a > best_a {
+                best_a = a
+                thin_ring = overhang_polys[i].clone()
+            }
+        }
+        if ring_area(thin_ring.clone()) < 0.0 {
+            let rev: Vec<orca.core.Point> = []
+            let k = thin_ring.len()
+            let j = k
+            while j > 0u64 {
+                j -= 1u64
+                rev.push(thin_ring[j])
+            }
+            thin_ring = rev
+        }
+    }
+    let thin_r_bottom = radius + 1.36
+    let thin_r_tip = 0.55
+    let thin_r_top = 0.65
+    let thin_slope = if n_base > 2u64 { (thin_r_bottom - thin_r_tip) / (n_base - 2u64).to_f64() } else { 0.0 }
     for li in 0..n_support_layers {
-        let z = first_layer_height + li.to_f64() * layer_height
+        let z = obj_z_at(p, layer_zs, li)
+        let h = obj_h_at(p, layer_heights, li)
         let is_first = li == 0u64
         let is_interface = n_interface > 0u64 && li >= n_support_layers - n_interface
-        let l = mk_layer(z, layer_height, z - layer_height, if is_interface { KIND_TOP_INTERFACE } else { KIND_TREE_BASE })
+        let l = mk_layer(z, h, z - h, if is_interface { KIND_TOP_INTERFACE } else { KIND_TREE_BASE })
         if is_interface {
             l.polygons = interface_polys.clone()
             l.interface_polygons = interface_polys.clone()
             let len = fill_length(interface_polys.clone(), interface_flow.spacing(), top_interface_density, interface_angle, refpt, 1)
             interface_len += len
-            volume += len * interface_flow.with_height(layer_height).mm3_per_mm()
+            volume += len * interface_flow.with_height(h).mm3_per_mm()
         } else {
-            if is_first {
-                let expanded: Vec<Vec<orca.core.Point>> = []
-                let brim = if p.tree_support_auto_brim { if thickness < 2.0 * radius { std.f64.min(p.tree_support_brim_width, 2.8) } else { std.f64.min(p.tree_support_brim_width, 2.0) } } else { 0.0 }
-                for ci in 0..centers.len() {
-                    let c = centers[ci]
-                    expanded.push(make_circle(c.x, c.y, radius + brim, 24u64))
+            let t = if n_base > 1u64 { (li + 1u64).to_f64() / n_base.to_f64() } else { 1.0 }
+            let frac = tree_k_fraction(t)
+            let kf = std.f64.round(n_centers.to_f64() * frac)
+            let k = std.f64.max(1.0, std.f64.min(n_centers.to_f64(), kf)).to_u64()
+            let r = if n_base > 1u64 { r_top + (r_bottom - r_top) * (1.0 - li.to_f64() / (n_base - 1u64).to_f64()) } else { r_top }
+            let blobs: Vec<Vec<orca.core.Point>> = []
+            if thin {
+                let rr = std.f64.max(thin_r_tip, thin_r_bottom - thin_slope * li.to_f64())
+                let lean_t = if n_base > 1u64 { 1.0 - li.to_f64() / std.f64.min(6.0, (n_base - 1u64).to_f64()) } else { 0.0 }
+                let ring_r = thin_r - 0.9 * std.f64.max(0.0, lean_t)
+                let scale = if thin_r > 1.0e-9 { ring_r / thin_r } else { 1.0 }
+                if li + 1u64 < n_base {
+                    let scaled: Vec<orca.core.Point> = []
+                    for i in 0..thin_ring.len() {
+                        scaled.push(pt(thin_cx + (thin_ring[i].x - thin_cx) * scale, thin_cy + (thin_ring[i].y - thin_cy) * scale))
+                    }
+                    let outer = offset_polys([scaled.clone()], rr, .Round, 0.0)
+                    for ring in outer { blobs.push(ring.clone()) }
+                    let inner = offset_polys([scaled], -rr, .Round, 0.0)
+                    for ring in inner {
+                        let rev: Vec<orca.core.Point> = []
+                        let k = ring.len()
+                        let j = k
+                        while j > 0u64 {
+                            j -= 1u64
+                            rev.push(ring[j])
+                        }
+                        blobs.push(rev)
+                    }
+                } else {
+                    for i in 0..n_centers {
+                        let cx = thin_cx + (centers[i].x - thin_cx) * scale
+                        let cy = thin_cy + (centers[i].y - thin_cy) * scale
+                        blobs.push(make_circle(cx, cy, thin_r_top, 48u64))
+                    }
                 }
-                l.polygons = union_polys(expanded)
-                let len = sheath_fill_length(l.polygons.clone(), first_flow.spacing(), p.raft_first_layer_density, base_angle + PI * 0.5, refpt, first_flow.width, first_flow.spacing())
-                first_len += len
-                volume += len * first_flow.mm3_per_mm()
             } else {
-                l.polygons = circles.clone()
-                let flow = support_flow.with_height(layer_height)
-                let len = sheath_fill_length(l.polygons.clone(), support_flow.spacing(), 1.0, base_angle, refpt, flow.width, flow.spacing())
-                base_len += len
-                volume += len * flow.mm3_per_mm()
+                let clusters = tree_split_clusters(centers.clone(), k)
+                for ci in 0..clusters.len() {
+                    let blob = tree_cluster_blob(clusters[ci].clone(), r)
+                    for ring in blob { blobs.push(ring.clone()) }
+                }
+            }
+            if is_first {
+                let brim = if p.tree_support_auto_brim { if thin { std.f64.min(p.tree_support_brim_width, 1.93) } else { std.f64.min(p.tree_support_brim_width, 2.87) } } else { 0.0 }
+                let expanded = if brim > 0.0 { offset_polys(blobs.clone(), brim, .Round, 0.0) } else { blobs.clone() }
+                l.polygons = union_polys(expanded)
+                let groups = fill_group_rings(l.polygons.clone())
+                for ii in 0..groups.len() {
+                    let len = sheath_fill_length(groups[ii].clone(), first_flow.spacing(), p.raft_first_layer_density, base_angle + PI * 0.5, refpt, first_flow.width, first_flow.spacing())
+                    first_len += len
+                    volume += len * first_flow.mm3_per_mm()
+                }
+            } else {
+                l.polygons = union_polys(blobs.clone())
+                let flow = support_flow.with_height(h)
+                let groups = fill_group_rings(l.polygons.clone())
+                for ii in 0..groups.len() {
+                    let len = sheath_fill_length(groups[ii].clone(), support_flow.spacing(), p.support_density(), base_angle, refpt, flow.width, flow.spacing())
+                    base_len += len
+                    volume += len * flow.mm3_per_mm()
+                }
             }
         }
         out_layers.push(l)

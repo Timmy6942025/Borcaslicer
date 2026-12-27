@@ -1,0 +1,50 @@
+--- a/build/wasm/wx.js
++++ b/build/wasm/wx.js
+@@ -286,6 +286,20 @@
+   // In a worker that is self.fonts; single-threaded, on the page thread, it is document.fonts (self.fonts is undefined in a window).
+   var wxFontSet = function () {
+     return (typeof document !== 'undefined' && document.fonts) ? document.fonts : self.fonts;
++  };
++  // BORC-98: the bundled CJK/Korean/Thai faces are fallbacks for every wx font string, so text naming
++  // Noto Sans (or another face) draws CJK/Korean/Thai with the app's own fonts instead of relying on
++  // the browser's system fallback (a stock Chromebook may lack them). app-fonts.js registers all of
++  // them before main() runs.
++  var wxFontFallback = function (font) {
++    if (typeof font !== 'string') return font;
++    var extra = '';
++    if (font.indexOf('HarmonyOS Sans SC') < 0) extra += ', "HarmonyOS Sans SC"';
++    if (font.indexOf('NanumGothic') < 0) extra += ', "NanumGothic"';
++    if (font.indexOf('Sarabun') < 0) extra += ', "Sarabun"';
++    if (!extra) return font;
++    var m = /^(.*?)(,\s*(?:sans-serif|serif|monospace|cursive)\s*)$/.exec(font);
++    return m ? m[1] + extra + m[2] : font + extra;
+   };
+   // the families of the fonts the page registered (app-fonts.js): wxFontEnumerator::EnumerateFacenames
+   var wxFontFamilies = function () {
+@@ -890,7 +904,7 @@
+ 
+   var setFont = function (id, font) {
+     var ctx = getContext(id);
+-    ctx.font = font;
++    ctx.font = wxFontFallback(font);
+   };
+ 
+   var createPattern = function (contextId, bitmapId) {
+@@ -1288,7 +1302,7 @@
+   var wxFontMetric = function (font, which) {
+     var m = fontMetricCache.get(font);
+     if (m === undefined) {
+-      offscreenContext.font = font;
++      offscreenContext.font = wxFontFallback(font);
+       var t = offscreenContext.measureText('Mg');
+       m = [t.fontBoundingBoxAscent !== undefined ? t.fontBoundingBoxAscent : t.actualBoundingBoxAscent,
+            t.fontBoundingBoxDescent !== undefined ? t.fontBoundingBoxDescent : t.actualBoundingBoxDescent];
+@@ -1298,7 +1312,7 @@
+   };
+ 
+   var measureText = function (text, font) {
+-    offscreenContext.font = font;
++    offscreenContext.font = wxFontFallback(font);
+ 
+     var textMetrics = offscreenContext.measureText(text);
+     return Math.round(textMetrics.width);

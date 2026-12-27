@@ -1,0 +1,237 @@
+--- a/src/slic3r/GUI/Gizmos/GLGizmoEmboss.cpp	2026-12-24 17:58:17
++++ b/src/slic3r/GUI/Gizmos/GLGizmoEmboss.cpp	2026-12-26 01:34:51
+@@ -1136,8 +1136,8 @@
+                 return true;        
+         }
+ 
+-        // Check that exsit valid TrueType Font for wx font
+-        return WxFontUtils::create_font_file(wx_font) == nullptr;
++        // Check that exsit valid TrueType Font for wx font (BORC-90: header check, no full TTF read)
++        return !WxFontUtils::is_valid_font_file(wx_font);
+         }),styles.end()
+     );
+ 
+
+--- a/src/slic3r/GUI/IdleScheduler.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/IdleScheduler.cpp	2026-12-26 05:48:25
+@@ -3,6 +3,7 @@
+ #include <chrono>
+ 
+ #include <boost/log/trivial.hpp>
++#include <malloc.h>
+ #include <functional>
+ #include <utility>
+ #include <string>
+@@ -94,9 +95,14 @@
+     {
+         ScopeGuard in_slice([this] { m_in_slice = false; });
+         slice = m_queue.run_slice(slice_ms, now_ms, input_pending, [fn](const std::string& name, long long ms) {
+-            BOOST_LOG_TRIVIAL(debug) << fn << ": " << name << ": unit took " << ms << " ms";
++            struct mallinfo mi = mallinfo();
++            BOOST_LOG_TRIVIAL(info) << "BORC90 unit " << name << " ms=" << ms << " arena=" << (unsigned long)mi.arena << " uord=" << (unsigned long)mi.uordblks;
+         });
+     }
++    {
++        struct mallinfo mi = mallinfo();
++        BOOST_LOG_TRIVIAL(info) << "BORC90 prebuild " << slice.name << " units=" << slice.units << " completed=" << slice.completed << " arena=" << (unsigned long)mi.arena << " uordblks=" << (unsigned long)mi.uordblks;
++    }
+     if (slice.completed)
+         BOOST_LOG_TRIVIAL(info) << fn << ": task complete: " << slice.name << ", " << slice.units << " unit(s) in " << slice.ms << " ms this slice";
+     else
+
+--- a/src/slic3r/GUI/ImGuiWrapper.hpp	2026-12-23 20:27:39
++++ b/src/slic3r/GUI/ImGuiWrapper.hpp	2026-12-26 01:34:51
+@@ -103,6 +103,9 @@
+     std::thread m_atlas_thread;
+     std::mutex m_atlas_mutex;
+     bool m_atlas_ready{ false };
++    // BORC-90: the boot atlas is Latin-only (small subset TTFs, ~0.5 MB); a CJK glyph request or a
++    // CJK/Korean/Thai language switches to the full HarmonyOS atlas.
++    bool m_atlas_cjk{ false };
+     float m_atlas_font_size{ 0 };
+     const ImWchar* m_atlas_ranges{ nullptr };
+     unsigned char* m_atlas_pixels{ nullptr };
+
+--- a/src/slic3r/GUI/PartPlate.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/PartPlate.cpp	2026-12-26 12:44:47
+@@ -9153,7 +9153,10 @@
+ 		const std::string filename = resources_dir() + "/images/" + part.filename;
+ 		if (boost::filesystem::exists(filename)) {
+ 			part.texture = new GLTexture();
+-			if (!part.texture->load_from_svg_file(filename, true, compress_and_filter, compress_and_filter, logo_texture_size()))
++			// BORC-90: the bed/calibration/extruder textures are drawn on the 3D plate at a few hundred
++			// pixels; rasterizing them at 2048 px allocated a 16 MB RGBA buffer in the wasm heap whose
++			// high-water stayed in the arena. 1024 px is still above the on-screen size with mipmaps.
++			if (!part.texture->load_from_svg_file(filename, true, compress_and_filter, compress_and_filter, std::min<GLint>(logo_texture_size(), 1024)))
+ 				BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": load texture from %1% failed!") % filename;
+ 		} else {
+ 			BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": load texture from %1% failed!") % filename;
+@@ -9197,7 +9200,10 @@
+ 	m_logo_texture.reset();
+ 	// starts generating the main texture, compression will run asynchronously
+ 	if (boost::algorithm::iends_with(m_logo_texture_filename, ".svg")) {
+-		if (!m_logo_texture.load_from_svg_file(m_logo_texture_filename, true, true, true, logo_texture_size())) {
++		// BORC-90: the printer's build plate texture is drawn on the 3D plate at a few hundred pixels;
++		// rasterizing it at 2048 px allocated a 16 MB RGBA buffer in the wasm heap whose high-water
++		// stayed in the arena. 1024 px is still above the on-screen size with mipmaps.
++		if (!m_logo_texture.load_from_svg_file(m_logo_texture_filename, true, true, true, std::min<GLint>(logo_texture_size(), 1024))) {
+ 			BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": load logo texture from %1% failed!") % m_logo_texture_filename;
+ 			return false;
+ 		}
+
+--- a/src/slic3r/Utils/WxFontUtils.cpp	2026-12-24 18:58:20
++++ b/src/slic3r/Utils/WxFontUtils.cpp	2026-12-26 01:34:51
+@@ -11,6 +11,7 @@
+ #include <wx/dc.h>
+ #include <vector>
+ #include "libslic3r/Utils.hpp"
++#include <cstdio>
+ 
+ #if defined(__APPLE__)
+ #include <CoreText/CTFont.h>
+@@ -92,6 +93,48 @@
+     return false;
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++static std::string borc_font_path(const wxFont &font)
++{
++    const std::string face((const char *) font.GetFaceName().ToUTF8());
++    const bool bold   = font.GetNumericWeight() >= 600;
++    const bool italic = font.GetStyle() != wxFONTSTYLE_NORMAL;
++    const std::string fonts_dir = Slic3r::resources_dir() + "/fonts/";
++    if (face == "Noto Sans")
++        return std::string("/wx-fonts/") + (bold ? (italic ? "NotoSans-BoldItalic.ttf" : "NotoSans-Bold.ttf")
++                                                  : (italic ? "NotoSans-Italic.ttf" : "NotoSans-Regular.ttf"));
++    if (face == "HarmonyOS Sans SC")
++        return fonts_dir + (bold ? "HarmonyOS_Sans_SC_Bold.ttf" : "HarmonyOS_Sans_SC_Regular.ttf");
++    if (face == "NanumGothic")
++        return fonts_dir + (bold ? "NanumGothic-Bold.ttf" : "NanumGothic-Regular.ttf");
++    if (face == "Sarabun" || face == "Sarabun Medium")
++        return fonts_dir + (bold ? "Sarabun-SemiBold.ttf" : "Sarabun-Medium.ttf");
++    if (face == "Sarabun SemiBold")
++        return fonts_dir + "Sarabun-SemiBold.ttf";
++    return fonts_dir + "HarmonyOS_Sans_SC_Regular.ttf";
++}
++#endif
++
++bool WxFontUtils::is_valid_font_file(const wxFont &font)
++{
++#if defined(__EMSCRIPTEN__)
++    const std::string path = borc_font_path(font);
++    FILE *f = std::fopen(path.c_str(), "rb");
++    if (f == nullptr) return false;
++    unsigned char hdr[12] = {0};
++    const size_t n = std::fread(hdr, 1, sizeof(hdr), f);
++    std::fclose(f);
++    if (n < 12) return false;
++    if (hdr[0] == 0x00 && hdr[1] == 0x01 && hdr[2] == 0x00 && hdr[3] == 0x00) return true; // TrueType
++    if (hdr[0] == 't' && hdr[1] == 'r' && hdr[2] == 'u' && hdr[3] == 'e') return true;
++    if (hdr[0] == 'O' && hdr[1] == 'T' && hdr[2] == 'T' && hdr[3] == 'O') return true;
++    if (hdr[0] == 't' && hdr[1] == 't' && hdr[2] == 'c' && hdr[3] == 'f') return true;
++    return false;
++#else
++    return create_font_file(font) != nullptr;
++#endif
++}
++
+ std::unique_ptr<Emboss::FontFile> WxFontUtils::create_font_file(const wxFont &font)
+ {
+ #ifdef _WIN32
+@@ -114,25 +157,7 @@
+     return Emboss::create_font_file(font_path.c_str());
+ #elif defined(__EMSCRIPTEN__)
+     // The browser build has no system font files: map the wx face name to the bundled TTF.
+-    const std::string face((const char *) font.GetFaceName().ToUTF8());
+-    const bool bold   = font.GetNumericWeight() >= 600;
+-    const bool italic = font.GetStyle() != wxFONTSTYLE_NORMAL;
+-    const std::string fonts_dir = Slic3r::resources_dir() + "/fonts/";
+-    std::string font_path;
+-    if (face == "Noto Sans")
+-        font_path = std::string("/wx-fonts/") + (bold ? (italic ? "NotoSans-BoldItalic.ttf" : "NotoSans-Bold.ttf")
+-                                                       : (italic ? "NotoSans-Italic.ttf" : "NotoSans-Regular.ttf"));
+-    else if (face == "HarmonyOS Sans SC")
+-        font_path = fonts_dir + (bold ? "HarmonyOS_Sans_SC_Bold.ttf" : "HarmonyOS_Sans_SC_Regular.ttf");
+-    else if (face == "NanumGothic")
+-        font_path = fonts_dir + (bold ? "NanumGothic-Bold.ttf" : "NanumGothic-Regular.ttf");
+-    else if (face == "Sarabun" || face == "Sarabun Medium")
+-        font_path = fonts_dir + (bold ? "Sarabun-SemiBold.ttf" : "Sarabun-Medium.ttf");
+-    else if (face == "Sarabun SemiBold")
+-        font_path = fonts_dir + "Sarabun-SemiBold.ttf";
+-    else
+-        font_path = fonts_dir + "HarmonyOS_Sans_SC_Regular.ttf";
+-    return Emboss::create_font_file(font_path.c_str());
++    return Emboss::create_font_file(borc_font_path(font).c_str());
+ #else
+     // HERE is place to add implementation for another platform
+     // to convert wxFont to font data as windows or font file path as linux
+
+--- a/src/slic3r/Utils/WxFontUtils.hpp	2026-12-23 20:25:44
++++ b/src/slic3r/Utils/WxFontUtils.hpp	2026-12-26 01:34:51
+@@ -29,6 +29,9 @@
+     // os specific load of wxFont
+     static std::unique_ptr<Slic3r::Emboss::FontFile> create_font_file(const wxFont &font);
+ 
++    // BORC-90: cheap existence/header check (does not read the whole TTF into memory)
++    static bool is_valid_font_file(const wxFont &font);
++
+     static EmbossStyle::Type get_current_type();
+     static EmbossStyle create_emboss_style(const wxFont &font, const std::string& name = "");
+ 
+
+--- a/deps_src/imgui/imgui.h	2026-12-23 20:25:42
++++ b/deps_src/imgui/imgui.h	2026-12-26 01:34:51
+@@ -932,6 +932,9 @@
+     //BBS: add api to clear initial value for text
+     IMGUI_API void          ClearInputTextInitialData(const char* label, double new_value);
+ 
++    // BORC-90: set when a glyph >= U+2E80 (CJK/kana/Hangul) is requested but missing from the atlas.
++    extern bool BorcCjkGlyphRequested;
++
+ } // namespace ImGui
+ 
+ //-----------------------------------------------------------------------------
+
+--- a/deps_src/imgui/imgui_draw.cpp	2026-12-23 20:25:42
++++ b/deps_src/imgui/imgui_draw.cpp	2026-12-26 01:34:51
+@@ -3329,24 +3329,34 @@
+     IndexLookup[dst] = (src < index_size) ? IndexLookup.Data[src] : (ImWchar)-1;
+     IndexAdvanceX[dst] = (src < index_size) ? IndexAdvanceX.Data[src] : 1.0f;
+ }
++
++namespace ImGui { bool BorcCjkGlyphRequested = false; }
+ 
+ const ImFontGlyph* ImFont::FindGlyph(ImWchar c) const
+ {
+-    if (c >= (size_t)IndexLookup.Size)
++    if (c >= (size_t)IndexLookup.Size) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return FallbackGlyph;
+-    const ImWchar i = IndexLookup.Data[c];
+-    if (i == (ImWchar)-1)
++    }
++    const ImWchar i = IndexLookup.Data[c];
++    if (i == (ImWchar)-1) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return FallbackGlyph;
++    }
+     return &Glyphs.Data[i];
+ }
+ 
+ const ImFontGlyph* ImFont::FindGlyphNoFallback(ImWchar c) const
+ {
+-    if (c >= (size_t)IndexLookup.Size)
++    if (c >= (size_t)IndexLookup.Size) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return NULL;
++    }
+     const ImWchar i = IndexLookup.Data[c];
+-    if (i == (ImWchar)-1)
++    if (i == (ImWchar)-1) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return NULL;
++    }
+     return &Glyphs.Data[i];
+ }
+ 
+

@@ -49,23 +49,53 @@
   // The worker also compiles the Blood module off the main thread and hands the compiled
   // WebAssembly.Module back for the synchronous probe/selftest instance.
   function createBloodRpc(wasmBytes) {
-    var worker = null, nextId = 1, pending = new Map(), initError = null;
+    var worker = null, workerSrcText = null, initBytes = wasmBytes, nextId = 1, pending = new Map(), initError = null;
+    var liveSessions = new Set(), idleTimer = null;
+    // BORC-90: the worker's Blood instance holds ~16 MB of wasm memory plus its own V8 isolate
+    // (~48 MiB of renderer RSS) and is only needed while a session is open or a call is in
+    // flight. Terminate it a couple of seconds after the last call once no session is live, and
+    // recreate it on demand from the precompiled module (the worker's Blood memory never
+    // shrinks, so this also releases the slicing high-water between slices).
+    var IDLE_MS = 2000;
+    function clearIdle() {
+      if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+    }
+    function scheduleIdle() {
+      clearIdle();
+      if (pending.size || liveSessions.size || !worker) return;
+      idleTimer = setTimeout(function () {
+        idleTimer = null;
+        if (pending.size || liveSessions.size || !worker) return;
+        var w = worker;
+        worker = null;
+        try { w.terminate(); } catch (e) {}
+      }, IDLE_MS);
+    }
     function ensure() {
       if (worker) return worker;
-      var el = $("orca-blood-rpc-worker-src");
-      var src = el ? el.textContent : "";
-      if (el) el.textContent = "";
-      if (!src) return null;
-      var url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
-      worker = new Worker(url);
-      worker.onmessage = function (ev) {
+      if (workerSrcText === null) {
+        var el = $("orca-blood-rpc-worker-src");
+        workerSrcText = el ? el.textContent : "";
+        if (el) el.textContent = "";
+      }
+      if (!workerSrcText) return null;
+      initError = null;
+      var url = URL.createObjectURL(new Blob([workerSrcText], { type: "text/javascript" }));
+      var w = new Worker(url);
+      URL.revokeObjectURL(url);
+      worker = w;
+      w.onmessage = function (ev) {
+        if (worker !== w) return;
         var m = ev.data || {};
         if (m.type === "module") {
           globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__ = m.module;
+          globalThis.__ORCA_BLOOD_WASM_U8 = null;
+          initBytes = null;
+          bloodBytes = null;
           return;
         }
         if (m.type === "init-error") { initError = m.error || "init failed"; return; }
-        if (m.type === "ready") return;
+        if (m.type === "ready") { scheduleIdle(); return; }
         if (m.type === "reply" && m.id && pending.has(m.id)) {
           var p = pending.get(m.id);
           pending.delete(m.id);
@@ -74,27 +104,36 @@
             if (m.result && m.result.error) console.error("[borca] blood rpc error: " + m.result.error);
             p.resolve(m.result);
           }
+          scheduleIdle();
         }
       };
-      worker.onerror = function (ev) {
+      w.onerror = function (ev) {
         var err = new Error("blood rpc worker error: " + (ev.message || "unknown"));
         pending.forEach(function (p) { p.reject(err); });
         pending.clear();
+        liveSessions.clear();
+        if (worker === w) { worker = null; try { w.terminate(); } catch (e) {} }
       };
-      worker.postMessage({ type: "init", bytes: wasmBytes });
-      return worker;
+      var mod = globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__;
+      if (mod) w.postMessage({ type: "init", module: mod });
+      else if (initBytes) w.postMessage({ type: "init", bytes: initBytes });
+      else { worker = null; try { w.terminate(); } catch (e) {} return null; }
+      return w;
     }
     function call(op, args, transfers) {
       return new Promise(function (resolve, reject) {
         try {
+          clearIdle();
           var w = ensure();
-          if (!w) { reject(new Error("blood rpc worker source missing")); return; }
+          if (!w) { reject(new Error("blood rpc worker unavailable")); return; }
           var id = nextId++;
           var t0 = performance.now();
           pending.set(id, {
             resolve: function (r) {
               var ms = performance.now() - t0;
               if (ms > 20) console.log("[borca] blood rpc " + op + " " + ms.toFixed(1) + " ms");
+              if (op === "session_create") { if (r && typeof r.res === "number" && r.res >= 0) liveSessions.add(r.res); }
+              else if (op === "destroy" || op === "cancel") liveSessions.delete(args && args[0]);
               resolve(r);
             },
             reject: reject
@@ -107,7 +146,6 @@
   }
   var bloodRpc = createBloodRpc(bloodBytes);
   window.__BORCA_BLOOD_RPC__ = bloodRpc;
-  try { bloodRpc.ensure(); } catch (e) { console.warn("[borca] blood rpc worker failed: " + e); }
 
   $("build-meta").textContent = "abi " + build.abi + " · wasm " + build.wasmBytes + " B · sha256 " + build.sha256.slice(0, 12) +
     (build.gui ? " · gui " + build.gui.version : "");
@@ -183,6 +221,7 @@
         fail("worker error: " + (ev.message || "unknown"));
       };
       worker.postMessage({ type: "probe", wasmBytes: bloodBytes });
+      bloodBytes = null;
     } catch (err) {
       fail(String((err && err.stack) || err));
     }
@@ -229,37 +268,45 @@
   }
 
   function brotliDecompress(B, compressed, rawSize, onProgress) {
-    var out = new Uint8Array(rawSize);
-    var stream = new B.BrotliDecStream();
-    // BORC-76: smaller decoder input buffer: the decoder's wasm memory never shrinks, so its high-water is
-    // the ring buffer + the input and output buffers allocated inside it.
-    var IN = 512 * 1024;
-    var OUT = 1024 * 1024;
-    var ip = 0, op = 0;
+    if (!B) B = loadBrotliDecoder();
+    brotliLastUse = performance.now();
+    brotliActive++;
+    scheduleBrotliRelease();
     try {
-      while (true) {
-        var chunk = ip < compressed.length
-          ? compressed.subarray(ip, Math.min(compressed.length, ip + IN))
-          : new Uint8Array(0);
-        var r = stream.dec(chunk, OUT);
-        var code = r.code;
-        var buf = r.buf;
-        var got = buf.length;
-        var consumed = r.input_offset;
-        if (got) { out.set(buf, op); op += got; }
-        ip += consumed;
-        r.free();
-        if (onProgress) onProgress(op / rawSize);
-        if (code === 1) break;
-        if (code === 2 && chunk.length === 0) throw new Error("brotli: needs more input at end");
-        if (code !== 2 && code !== 3) throw new Error("brotli: unexpected result code " + code);
-        if (code === 3 && got === 0 && consumed === 0) throw new Error("brotli: stalled");
+      var out = new Uint8Array(rawSize);
+      var stream = new B.BrotliDecStream();
+      // BORC-76: smaller decoder input buffer: the decoder's wasm memory never shrinks, so its high-water is
+      // the ring buffer + the input and output buffers allocated inside it.
+      var IN = 512 * 1024;
+      var OUT = 1024 * 1024;
+      var ip = 0, op = 0;
+      try {
+        while (true) {
+          var chunk = ip < compressed.length
+            ? compressed.subarray(ip, Math.min(compressed.length, ip + IN))
+            : new Uint8Array(0);
+          var r = stream.dec(chunk, OUT);
+          var code = r.code;
+          var buf = r.buf;
+          var got = buf.length;
+          var consumed = r.input_offset;
+          if (got) { out.set(buf, op); op += got; }
+          ip += consumed;
+          r.free();
+          if (onProgress) onProgress(op / rawSize);
+          if (code === 1) break;
+          if (code === 2 && chunk.length === 0) throw new Error("brotli: needs more input at end");
+          if (code !== 2 && code !== 3) throw new Error("brotli: unexpected result code " + code);
+          if (code === 3 && got === 0 && consumed === 0) throw new Error("brotli: stalled");
+        }
+      } finally {
+        try { stream.free(); } catch (e) {}
       }
+      if (op !== rawSize) throw new Error("brotli: decoded " + op + " bytes, expected " + rawSize);
+      return out;
     } finally {
-      try { stream.free(); } catch (e) {}
+      brotliActive--;
     }
-    if (op !== rawSize) throw new Error("brotli: decoded " + op + " bytes, expected " + rawSize);
-    return out;
   }
 
   // BORC-89: chunked, yielding variants. The decode loop yields to the browser whenever a slice
@@ -282,48 +329,72 @@
   }
 
   async function brotliDecompressAsync(B, compressed, rawSize, onProgress, outChunk) {
-    var out = new Uint8Array(rawSize);
-    var stream = new B.BrotliDecStream();
-    var IN = 512 * 1024;
-    var OUT = outChunk || 512 * 1024;
-    var ip = 0, op = 0, last = performance.now();
+    if (!B) B = loadBrotliDecoder();
+    brotliLastUse = performance.now();
+    brotliActive++;
+    scheduleBrotliRelease();
     try {
-      while (true) {
-        var chunk = ip < compressed.length
-          ? compressed.subarray(ip, Math.min(compressed.length, ip + IN))
-          : new Uint8Array(0);
-        var r = stream.dec(chunk, OUT);
-        var code = r.code;
-        var buf = r.buf;
-        var got = buf.length;
-        var consumed = r.input_offset;
-        if (got) { out.set(buf, op); op += got; }
-        ip += consumed;
-        r.free();
-        if (onProgress) onProgress(op / rawSize);
-        if (code === 1) break;
-        if (code === 2 && chunk.length === 0) throw new Error("brotli: needs more input at end");
-        if (code !== 2 && code !== 3) throw new Error("brotli: unexpected result code " + code);
-        if (code === 3 && got === 0 && consumed === 0) throw new Error("brotli: stalled");
-        if (performance.now() - last > 6) { await yieldToBrowser(); last = performance.now(); }
+      var out = new Uint8Array(rawSize);
+      var stream = new B.BrotliDecStream();
+      var IN = 512 * 1024;
+      var OUT = outChunk || 1024 * 1024;
+      var ip = 0, op = 0, last = performance.now();
+      try {
+        while (true) {
+          var chunk = ip < compressed.length
+            ? compressed.subarray(ip, Math.min(compressed.length, ip + IN))
+            : new Uint8Array(0);
+          var r = stream.dec(chunk, OUT);
+          var code = r.code;
+          var buf = r.buf;
+          var got = buf.length;
+          var consumed = r.input_offset;
+          if (got) { out.set(buf, op); op += got; }
+          ip += consumed;
+          r.free();
+          if (onProgress) onProgress(op / rawSize);
+          if (code === 1) break;
+          if (code === 2 && chunk.length === 0) throw new Error("brotli: needs more input at end");
+          if (code !== 2 && code !== 3) throw new Error("brotli: unexpected result code " + code);
+          if (code === 3 && got === 0 && consumed === 0) throw new Error("brotli: stalled");
+          if (performance.now() - last > 6) { await yieldToBrowser(); last = performance.now(); }
+        }
+      } finally {
+        try { stream.free(); } catch (e) {}
       }
+      if (op !== rawSize) throw new Error("brotli: decoded " + op + " bytes, expected " + rawSize);
+      return out;
     } finally {
-      try { stream.free(); } catch (e) {}
+      brotliActive--;
     }
-    if (op !== rawSize) throw new Error("brotli: decoded " + op + " bytes, expected " + rawSize);
-    return out;
   }
 
+  // BORC-90: the decoder's wasm memory grows to ~10.5 MB while decompressing the GUI wasm and never
+  // shrinks. Keep the small source/wasm/module and drop the decoder instance when no chunk has been
+  // decompressed for a while; the next lazy chunk load recreates it (a fresh glue closure + instance).
+  var brotliSrc = null, brotliWasmBytes = null, brotliModule = null, brotliLastUse = 0, brotliReleaseTimer = null, brotliActive = 0, brotliBootDone = false;
   function loadBrotliDecoder() {
-    var wasmBytes = b64ToBytes($("orca-brotli-dec-wasm").textContent);
-    $("orca-brotli-dec-wasm").textContent = "";
-    var src = $("orca-brotli-dec-js").textContent;
-    $("orca-brotli-dec-js").textContent = "";
-    (new Function(src))();
+    if (globalThis.__BrotliDecWasm) return globalThis.__BrotliDecWasm;
+    if (brotliSrc === null) {
+      brotliWasmBytes = b64ToBytes($("orca-brotli-dec-wasm").textContent);
+      $("orca-brotli-dec-wasm").textContent = "";
+      brotliSrc = $("orca-brotli-dec-js").textContent;
+      $("orca-brotli-dec-js").textContent = "";
+    }
+    (new Function(brotliSrc))();
     var B = globalThis.__BrotliDecWasm;
     if (!B) throw new Error("brotli decoder did not initialize");
-    B.initSync({ module: new WebAssembly.Module(wasmBytes) });
+    if (!brotliModule) brotliModule = new WebAssembly.Module(brotliWasmBytes);
+    B.initSync({ module: brotliModule });
     return B;
+  }
+  function scheduleBrotliRelease() {
+    if (!brotliBootDone || brotliReleaseTimer !== null) return;
+    brotliReleaseTimer = setTimeout(function () {
+      brotliReleaseTimer = null;
+      if (brotliActive > 0 || performance.now() - brotliLastUse < 500) { scheduleBrotliRelease(); return; }
+      globalThis.__BrotliDecWasm = null;
+    }, 600);
   }
 
   // ---------------------------------------------------------------------------
@@ -337,7 +408,7 @@
   // suspends under main()'s promising wrapper). If IndexedDB is unavailable the loader
   // falls back to keeping the compressed ArrayBuffers in memory as before.
   // ---------------------------------------------------------------------------
-  function prepareLazy(B, cfg, onProgress) {
+  function prepareLazy(cfg, onProgress) {
     var metaEl = $("orca-lazy-meta");
     var meta = JSON.parse(metaEl.textContent);
     metaEl.textContent = "";
@@ -417,7 +488,7 @@
       if (ch.raw) return;
       if (!ch.br) throw new Error("lazy chunk not resident: " + ch.name);
       var t0 = performance.now();
-      var raw = brotliDecompress(B, ch.br, ch.rawSize);
+      var raw = brotliDecompress(null, ch.br, ch.rawSize);
       if (idbState.ok || !ch.unloadable) ch.br = null;
       ch.raw = raw;
       ch.loadedOnce = true;
@@ -443,7 +514,7 @@
       if (ch.raw) return;
       if (!ch.br) throw new Error("lazy chunk not resident: " + ch.name);
       var t0 = performance.now();
-      var raw = await brotliDecompressAsync(B, ch.br, ch.rawSize);
+      var raw = await brotliDecompressAsync(null, ch.br, ch.rawSize);
       if (idbState.ok || !ch.unloadable) ch.br = null;
       ch.raw = raw;
       ch.loadedOnce = true;
@@ -499,7 +570,7 @@
           }
           if (ch.br && !ch.raw) {
             var t0 = performance.now();
-            var raw = await brotliDecompressAsync(B, ch.br, ch.rawSize);
+            var raw = await brotliDecompressAsync(null, ch.br, ch.rawSize);
             if (idbState.ok || !ch.unloadable) ch.br = null;
             ch.raw = raw;
             ch.loadedOnce = true;
@@ -544,9 +615,12 @@
       if (pending) scheduleUnload();
     }
 
+    var unloadTimerAt = 0;
     function scheduleUnload() {
+      var now = performance.now();
       if (unloadTimer !== null) return;
-      unloadTimer = setTimeout(function () { unloadTimer = null; maybeUnload(); }, IDLE_MS);
+      unloadTimerAt = now + IDLE_MS;
+      unloadTimer = setTimeout(function () { unloadTimer = null; unloadTimerAt = 0; maybeUnload(); }, IDLE_MS);
     }
 
     function entryFor(FS, path) {
@@ -554,7 +628,8 @@
       if (e !== undefined) return e;
       if (path.charCodeAt(0) !== 47 || path.indexOf("//") >= 0 || path.indexOf("/.") >= 0) {
         try {
-          var lk = FS.lookupPath(path, { follow: false, noent_okay: true });
+          // BORC-90: follow symlinks (the system preset dir links to the lazy resource files)
+          var lk = FS.lookupPath(path, { follow: true });
           if (lk && lk.node && lk.node.__orcaLazy) return lk.node.__orcaLazy;
         } catch (err) {}
       }
@@ -689,6 +764,45 @@
       }
       return items;
     }
+    // BORC-90: spill the compressed chunks in small batches so the decoded ArrayBuffers of the
+    // whole bundle (63 MB) are never alive at once; each batch is freed once the next batch's
+    // transaction commits (the previous batch stays resident until then, so a failed put leaves
+    // every chunk readable either from IndexedDB or from memory).
+    async function spillAll(db) {
+      var BATCH = 8;
+      var last = performance.now();
+      var first = true, committed = 0, prev = null;
+      for (var i = 0; i < chunks.length; i += BATCH) {
+        var batch = [];
+        var end = Math.min(chunks.length, i + BATCH);
+        for (var j = i; j < end; j++) {
+          var ch = chunks[j];
+          var b64 = ch.el.textContent;
+          ch.el.textContent = "";
+          ch.br = b64ToBytes(b64);
+          batch.push([ch.key, ch.br.buffer]);
+          if (onProgress) onProgress((j + 1) / chunks.length);
+        }
+        var ok = await idbPut(db, batch, first);
+        first = false;
+        if (!ok) {
+          if (committed > 0) { idbState.ok = true; stats.idb = "partial"; }
+          for (var m = i; m < chunks.length; m++) {
+            var c = chunks[m];
+            if (!c.br && !c.raw && c.el.textContent.length) { c.br = b64ToBytes(c.el.textContent); c.el.textContent = ""; }
+          }
+          return false;
+        }
+        committed++;
+        if (prev) for (var k = 0; k < prev.length; k++) { if (!prev[k].raw) prev[k].br = null; }
+        prev = [];
+        for (var k2 = i; k2 < end; k2++) prev.push(chunks[k2]);
+        batch = null;
+        if (performance.now() - last > 6) { await yieldToBrowser(); last = performance.now(); }
+      }
+      if (prev) for (var k3 = 0; k3 < prev.length; k3++) { if (!prev[k3].raw) prev[k3].br = null; }
+      return await idbPut(db, [[bundleId + ":meta", { count: chunks.length, totalBr: totalBr, at: Date.now() }]], false);
+    }
     var ready = idbOpen().then(async function (db) {
       if (!db) { await decodeAll(); idbState.error = "indexedDB unavailable"; stats.idb = "unavailable"; return false; }
       idbState.db = db;
@@ -706,9 +820,7 @@
         }));
         return true;
       }
-      var items = await decodeAll();
-      items.push([bundleId + ":meta", { count: chunks.length, totalBr: totalBr, at: Date.now() }]);
-      var ok = await idbPut(db, items, true);
+      var ok = await spillAll(db);
       if (!ok) { idbState.error = "idb put failed"; stats.idb = "put-failed"; return false; }
       idbState.ok = true;
       stats.idb = "spilled";
@@ -741,7 +853,7 @@
   // on first use; we decompress and instantiate synchronously (each module is
   // <= 8 MB, Chrome's main-thread sync WebAssembly.Module limit) and cache it.
   // ---------------------------------------------------------------------------
-  function prepareSplit(B, cfg) {
+  function prepareSplit(cfg) {
     var mods = [];
     var byId = {};
     var totalRaw = 0, totalBr = 0;
@@ -768,7 +880,7 @@
       if (mod.loaded) return mod.instance;
       var t0 = performance.now();
       if (window.__BORCA_SPLIT_TRACE) console.log("[borca] split load stack: " + String(new Error().stack || "").split("\n").slice(1, 9).join(" | "));
-      var raw = brotliDecompress(B, mod.br, mod.rawSize);
+      var raw = brotliDecompress(null, mod.br, mod.rawSize);
       var wasmMod = new WebAssembly.Module(raw);
       var inst = new WebAssembly.Instance(wasmMod, imports);
       mod.instance = inst;
@@ -1109,7 +1221,7 @@
       var lazy = null;
       if (gui.lazy && gui.lazy.chunks && gui.lazy.chunks.length) {
         overlay("Preparing on-demand resources…", 0.45);
-        lazy = prepareLazy(B, gui.lazy, function (f) { overlay("Preparing on-demand resources…", 0.45 + f * 0.5); });
+        lazy = prepareLazy(gui.lazy, function (f) { overlay("Preparing on-demand resources…", 0.45 + f * 0.5); });
         T.lazyReady = Math.round(performance.now() - t0);
         guiState.bytes.lazyBr = lazy.stats.totalBr;
         guiState.bytes.lazyRaw = lazy.stats.totalRaw;
@@ -1122,12 +1234,16 @@
 
       var split = null;
       if (gui.split && gui.split.modules && gui.split.modules.length) {
-        split = prepareSplit(B, gui.split);
+        split = prepareSplit(gui.split);
         T.splitReady = Math.round(performance.now() - t0);
         guiState.bytes.splitBr = split.stats.totalBr;
         guiState.bytes.splitRaw = split.stats.totalRaw;
         guiState.split = split.stats;
       }
+
+      brotliBootDone = true;
+      brotliLastUse = performance.now();
+      scheduleBrotliRelease();
 
       await persist.ready;
       T.persistReady = Math.round(performance.now() - t0);
@@ -1235,6 +1351,9 @@
     }
   }
 
-  runBloodProbe();
+  // BORC-91: the GUI bundle does not need the Wave 1 Blood probe worker (a second 3.25 MB wasm compile
+  // on the boot budget); its Blood is exercised by the selftest phase and by slicing. Non-GUI bundles
+  // keep the probe.
+  if (!gui) runBloodProbe();
   bootGui();
 })();

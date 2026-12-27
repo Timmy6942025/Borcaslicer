@@ -1242,7 +1242,32 @@ fn extract_support_style(support: Vec<Vec<orca.core.Point>>, trimming: Vec<Vec<o
 /// trim_support_layers_by_object: trim support layer polygons by the object
 /// layers overlapping them (plus gap_extra_above/below), with gap_xy for
 /// overlapping layers and no_overlap_xy_gap (0.2) otherwise.
-fn trim_support_layers_by_object(support_layers: Vec<SupportLayer>, object_layers: Vec<Vec<Vec<orca.core.Point>>>, gap_extra_above: f64, gap_extra_below: f64, gap_xy: f64) -> Vec<SupportLayer> {
+pub fn obj_z_at(p: SupportParams, layer_zs: Vec<f64>, k: u64) -> f64 {
+    if layer_zs.len() > k { layer_zs[k] } else { p.first_layer_height + k.to_f64() * p.layer_height }
+}
+
+pub fn obj_h_at(p: SupportParams, layer_heights: Vec<f64>, k: u64) -> f64 {
+    if layer_heights.len() > k { layer_heights[k] } else { if k == 0u64 { p.first_layer_height } else { p.layer_height } }
+}
+
+fn sync_gap_top_layer(p: SupportParams, layer_zs: Vec<f64>, layer_heights: Vec<f64>, layer_id: u64, gap: f64) -> (f64, f64) {
+    let lower = layer_id - 1u64
+    let last_valid = lower
+    let gap_synced = 0.0
+    while lower > 0u64 && gap_synced < gap {
+        last_valid = lower
+        gap_synced += obj_h_at(p, layer_heights, lower)
+        lower -= 1u64
+    }
+    if std.f64.abs(gap_synced - obj_h_at(p, layer_heights, last_valid) - gap) < std.f64.abs(gap_synced - gap) {
+        gap_synced -= obj_h_at(p, layer_heights, last_valid)
+        last_valid += 1u64
+    }
+    let res = if last_valid > 0u64 { last_valid - 1u64 } else { last_valid }
+    (obj_z_at(p, layer_zs, res), obj_h_at(p, layer_heights, res))
+}
+
+fn trim_support_layers_by_object(support_layers: Vec<SupportLayer>, object_layers: Vec<Vec<Vec<orca.core.Point>>>, gap_extra_above: f64, gap_extra_below: f64, gap_xy: f64, p: SupportParams, layer_zs: Vec<f64>, layer_heights: Vec<f64>) -> Vec<SupportLayer> {
     let out: Vec<SupportLayer> = []
     let n = object_layers.len()
     for si in 0..support_layers.len() {
@@ -1254,15 +1279,16 @@ fn trim_support_layers_by_object(support_layers: Vec<SupportLayer>, object_layer
         let z_threshold = (layer.print_z - layer.height) - gap_extra_below + 1e-9
         let trimming: Vec<Vec<orca.core.Point>> = []
         for k in 0..n {
-            let obj_print_z = 0.2 + k.to_f64() * 0.2
-            let obj_bottom_z = k.to_f64() * 0.2
+            let obj_print_z = obj_z_at(p, layer_zs, k)
+            let obj_h = obj_h_at(p, layer_heights, k)
+            let obj_bottom_z = obj_print_z - obj_h
             if obj_print_z < z_threshold {
                 continue
             }
             if obj_bottom_z > layer.print_z + gap_extra_above - 1e-9 {
                 break
             }
-            let is_overlap = std.f64.abs(layer.print_z - obj_print_z) < 1e-9 || (layer.print_z < obj_print_z && layer.print_z > obj_print_z - 0.2) || (layer.print_z > obj_print_z && layer.bottom_z < obj_print_z - 1e-9)
+            let is_overlap = std.f64.abs(layer.print_z - obj_print_z) < 1e-9 || (layer.print_z < obj_print_z && layer.print_z > obj_print_z - obj_h) || (layer.print_z > obj_print_z && layer.bottom_z < obj_print_z - 1e-9)
             let trim_source = if layer.kind == KIND_TOP_CONTACT && k > 0u64 && k >= layer.idx_object_layer_above && obj_bottom_z > layer.print_z + 1e-9 {
                 intersect_polys(object_layers[k].clone(), object_layers[k - 1u64].clone())
             } else {
@@ -1284,13 +1310,27 @@ fn trim_support_layers_by_object(support_layers: Vec<SupportLayer>, object_layer
 }
 
 /// Generate normal (snug / grid) support layers and toolpath length/volume.
-pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams) -> SupportResult {
+pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams, sup_enforcers: Vec<Vec<Vec<orca.core.Point>>> = [], sup_blockers: Vec<Vec<Vec<orca.core.Point>>> = []) -> SupportResult {
+    generate_normal_vlh(layers, p, [], [], sup_enforcers, sup_blockers)
+}
+
+pub fn generate_normal_vlh(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams, layer_zs: Vec<f64>, layer_heights: Vec<f64>, sup_enforcers: Vec<Vec<Vec<orca.core.Point>>> = [], sup_blockers: Vec<Vec<Vec<orca.core.Point>>> = []) -> SupportResult {
     let n = layers.len()
     let empty: Vec<Vec<orca.core.Point>> = []
     // Object bbox center (fill pattern reference point).
     let (ominx, ominy, omaxx, omaxy) = polys_bbox(flatten_polys(layers.clone()))
     let refpt = pt(0.5 * (ominx + omaxx), 0.5 * (ominy + omaxy))
     let overhangs = detect_overhangs_all(layers.clone(), p)
+    for i in 0..n {
+        if i < sup_enforcers.len() && sup_enforcers[i].len() > 0u64 {
+            let en = union_polys(sup_enforcers[i].clone())
+            overhangs[i] = union2(overhangs[i].clone(), en)
+        }
+        if i < sup_blockers.len() && sup_blockers[i].len() > 0u64 {
+            let bl = union_polys(sup_blockers[i].clone())
+            overhangs[i] = diff_polys(overhangs[i].clone(), bl)
+        }
+    }
     let support_flow = p.support_flow()
     let spacing = support_flow.spacing()
     let expansion_to_slice = spacing * 0.5 + 0.000005
@@ -1312,9 +1352,15 @@ pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams)
         if contact.len() == 0 {
             continue
         }
-        let print_z = layer_id.to_f64() * 0.2 - 0.15
+        let print_z = obj_z_at(p, layer_zs, layer_id) - obj_h_at(p, layer_heights, layer_id) - p.support_top_z_distance
         let bottom_z = print_z
         let height = 0.0
+        if !p.independent_support_layer_height {
+            let (sz, sh) = sync_gap_top_layer(p, layer_zs.clone(), layer_heights.clone(), layer_id, p.support_top_z_distance)
+            print_z = sz
+            bottom_z = sz - sh
+            height = sh
+        }
         if print_z < first_layer_height - 1e-9 {
             continue
         }
@@ -1361,7 +1407,7 @@ pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams)
         merged.push(dst)
         i = jj
     }
-    let top_contacts = trim_support_layers_by_object(merged, layers.clone(), p.support_top_z_distance, p.support_bottom_z_distance, gap_xy)
+    let top_contacts = trim_support_layers_by_object(merged, layers.clone(), p.support_top_z_distance, p.support_bottom_z_distance, gap_xy, p, layer_zs.clone(), layer_heights.clone())
 
     // 3) layer_support_areas projection.
     let layer_support_areas: Vec<Vec<Vec<orca.core.Point>>> = []
@@ -1373,7 +1419,7 @@ pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams)
     let layer_id = n.to_i64() - 2
     while layer_id >= 0 {
         let li = layer_id.to_u64()
-        let layer_print_z = 0.2 + li.to_f64() * 0.2
+        let layer_print_z = obj_z_at(p, layer_zs, li)
         let polygons_new: Vec<Vec<orca.core.Point>> = []
         while contact_idx >= 0 && top_contacts[contact_idx.to_u64()].print_z > layer_print_z - 1e-9 {
             let tc = top_contacts[contact_idx.to_u64()]
@@ -1491,7 +1537,7 @@ pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams)
         // idx_lower_or_equal: last object layer with print_z <= layer.print_z + eps.
         let idx_obj: i64 = -1
         for k in 0..n {
-            if 0.2 + k.to_f64() * 0.2 <= layer.print_z + 1e-9 {
+            if obj_z_at(p, layer_zs, k) <= layer.print_z + 1e-9 {
                 idx_obj = k.to_i64()
             }
         }
@@ -1510,7 +1556,7 @@ pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams)
         let polygons_new: Vec<Vec<orca.core.Point>> = []
         if idx_obj < 0 {
             polygons_new = layer_support_areas[0].clone()
-            let first_layer_z = 0.2
+            let first_layer_z = obj_z_at(p, layer_zs, 0u64)
             for k in 0..top_contacts.len() {
                 let tc = top_contacts[k]
                 if tc.print_z > first_layer_z + 1e-9 {
@@ -1532,7 +1578,7 @@ pub fn generate_normal(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportParams)
     }
 
     // 6) trim_support_layers_by_object on intermediate layers.
-    let intermediate = trim_support_layers_by_object(intermediate, layers.clone(), p.support_top_z_distance, p.support_bottom_z_distance, gap_xy)
+    let intermediate = trim_support_layers_by_object(intermediate, layers.clone(), p.support_top_z_distance, p.support_bottom_z_distance, gap_xy, p, layer_zs.clone(), layer_heights.clone())
 
     // 7) generate_interface_layers.
     let num_top_interface = if top_contacts.len() > 0 { p.num_top_interface_layers() - 1 } else { 0 }

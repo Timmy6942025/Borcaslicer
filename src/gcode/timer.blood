@@ -49,14 +49,15 @@ pub fn timer_acceleration_time_from_distance(initial_feedrate: f64, distance: f6
     (timer_speed_from_distance(initial_feedrate, distance, acceleration) - initial_feedrate) / acceleration
 }
 
+@derive(Copy)
 pub struct TimerState {
     feedrate: f64
     safe_feedrate: f64
-    axis_feedrate: Vec<f64>
-    abs_axis_feedrate: Vec<f64>
-    enter_direction: Vec<f64>
-    exit_direction: Vec<f64>
-    jd_unit_vec: Vec<f64>
+    axis_feedrate: [f64; 4]
+    abs_axis_feedrate: [f64; 4]
+    enter_direction: [f64; 3]
+    exit_direction: [f64; 3]
+    jd_unit_vec: [f64; 4]
 }
 
 pub fn TimerState.new() -> TimerState {
@@ -89,6 +90,8 @@ pub struct TimerBlock {
     prepare_stage: bool
     extrusion_role: str
     move_id: u32
+    g1_line_id: u64
+    remaining_internal_g1_lines: u64
 }
 
 pub fn TimerBlock.new() -> TimerBlock {
@@ -110,7 +113,18 @@ pub fn TimerBlock.new() -> TimerBlock {
         prepare_stage: false
         extrusion_role: ""
         move_id: 0
+        g1_line_id: 0
+        remaining_internal_g1_lines: 0
     }
+}
+
+/// Per-G1 elapsed time entry recorded by `calculate_time` when `record_g1_times` is set
+/// (GCodeProcessor::TimeMachine::g1_times_cache).
+@derive(Copy)
+pub struct G1TimeItem {
+    pub id: u64
+    pub remaining_internal: u64
+    pub elapsed: f64
 }
 
 /// Per-block timing snapshot recorded for the G-code preview extractor when
@@ -187,7 +201,6 @@ pub struct TimerLine {
 }
 
 pub struct LayerTimer {
-    cfg: GCodeConfig
     is_bambu: bool
     flavor: GCodeFlavor
     acc_x: Vec<f64>
@@ -225,9 +238,9 @@ pub struct LayerTimer {
     prev: TimerState
     blocks: Vec<TimerBlock>
     additional_buffer: Vec<(u32, f64)>
-    start_pos: Vec<f64>
-    end_pos: Vec<f64>
-    origin: Vec<f64>
+    start_pos: [f64; 4]
+    end_pos: [f64; 4]
+    origin: [f64; 4]
     global_rel: bool
     e_rel: bool
     feedrate: f64
@@ -249,8 +262,8 @@ pub struct LayerTimer {
     filament_map: Vec<i64>
     smooth_arc: bool
     smooth_arc_radius: f64
-    smooth_arc_start_tangent: Vec<f64>
-    smooth_arc_end_tangent: Vec<f64>
+    smooth_arc_start_tangent: [f64; 3]
+    smooth_arc_end_tangent: [f64; 3]
     smooth_arc_first_chord: bool
     smooth_arc_last_chord: bool
     total_time: f64
@@ -261,6 +274,9 @@ pub struct LayerTimer {
     next_move_id: u32
     block_times: Vec<f32>
     processed: Vec<ProcessedBlock>
+    record_g1_times: bool
+    pending_remaining_internal: u64
+    g1_times_cache: Vec<G1TimeItem>
 }
 
 fn lim_vec(v: Vec<f64>, fallback: f64) -> Vec<f64> {
@@ -307,8 +323,7 @@ fn parse_number_at(s: str, start: u64) -> (f64, u64, bool) {
             if ed > 0 { i = j }
         }
     }
-    let tok = s[start..i].clone()
-    let v = std.num.parse_f64(tok) ?? 0.0
+    let v = std.num.parse_f64(s[start..i]) ?? 0.0
     (v, i, true)
 }
 
@@ -347,14 +362,22 @@ fn timer_raw_value(line: str, ch: u8) -> (f64, bool) {
 }
 
 pub fn LayerTimer.new(cfg: GCodeConfig) -> LayerTimer {
+    LayerTimer.new_impl(cfg, false)
+}
+
+pub fn LayerTimer.new_no_tool_times(cfg: GCodeConfig) -> LayerTimer {
+    LayerTimer.new_impl(cfg, true)
+}
+
+fn LayerTimer.new_impl(cfg: GCodeConfig, zero_tool_times: bool) -> LayerTimer {
     let flavor = cfg.gcode_flavor
     let is_bambu = cfg.is_bbl_machine
-    let acc_ext = lim_vec(cfg.machine_max_acceleration_extruding.clone(), 0.0)
-    let acc_ret = lim_vec(cfg.machine_max_acceleration_retracting.clone(), 0.0)
+    let acc_ext = lim_vec(cfg.machine_max_acceleration_extruding, 0.0)
+    let acc_ret = lim_vec(cfg.machine_max_acceleration_retracting, 0.0)
     let acc_trav = if flavor is .MarlinLegacy || flavor is .Klipper {
         acc_ext.clone()
     } else {
-        lim_vec(cfg.machine_max_acceleration_travel.clone(), 0.0)
+        lim_vec(cfg.machine_max_acceleration_travel, 0.0)
     }
     let max_acc = acc_ext[0]
     let max_ret = acc_ret[0]
@@ -374,30 +397,29 @@ pub fn LayerTimer.new(cfg: GCodeConfig) -> LayerTimer {
     }
     let filaments_count = cfg.filament_diameter.len()
     LayerTimer {
-        cfg: cfg.clone()
         is_bambu: is_bambu
         flavor: flavor
-        acc_x: lim_vec(cfg.machine_max_acceleration_x.clone(), 0.0)
-        acc_y: lim_vec(cfg.machine_max_acceleration_y.clone(), 0.0)
-        acc_z: lim_vec(cfg.machine_max_acceleration_z.clone(), 0.0)
-        acc_e: lim_vec(cfg.machine_max_acceleration_e.clone(), 0.0)
-        spd_x: lim_vec(cfg.machine_max_speed_x.clone(), 0.0)
-        spd_y: lim_vec(cfg.machine_max_speed_y.clone(), 0.0)
-        spd_z: lim_vec(cfg.machine_max_speed_z.clone(), 0.0)
-        spd_e: lim_vec(cfg.machine_max_speed_e.clone(), 0.0)
-        jerk_x: lim_vec(cfg.machine_max_jerk_x.clone(), 0.0)
-        jerk_y: lim_vec(cfg.machine_max_jerk_y.clone(), 0.0)
-        jerk_z: lim_vec(cfg.machine_max_jerk_z.clone(), 0.0)
-        jerk_e: lim_vec(cfg.machine_max_jerk_e.clone(), 0.0)
-        jd: lim_vec(cfg.machine_max_junction_deviation.clone(), 0.0)
+        acc_x: lim_vec(cfg.machine_max_acceleration_x, 0.0)
+        acc_y: lim_vec(cfg.machine_max_acceleration_y, 0.0)
+        acc_z: lim_vec(cfg.machine_max_acceleration_z, 0.0)
+        acc_e: lim_vec(cfg.machine_max_acceleration_e, 0.0)
+        spd_x: lim_vec(cfg.machine_max_speed_x, 0.0)
+        spd_y: lim_vec(cfg.machine_max_speed_y, 0.0)
+        spd_z: lim_vec(cfg.machine_max_speed_z, 0.0)
+        spd_e: lim_vec(cfg.machine_max_speed_e, 0.0)
+        jerk_x: lim_vec(cfg.machine_max_jerk_x, 0.0)
+        jerk_y: lim_vec(cfg.machine_max_jerk_y, 0.0)
+        jerk_z: lim_vec(cfg.machine_max_jerk_z, 0.0)
+        jerk_e: lim_vec(cfg.machine_max_jerk_e, 0.0)
+        jd: lim_vec(cfg.machine_max_junction_deviation, 0.0)
         acc_ext: acc_ext
         acc_ret: acc_ret
         acc_trav: acc_trav
-        min_ext: lim_vec(cfg.machine_min_extruding_rate.clone(), 0.0)
-        min_trav: lim_vec(cfg.machine_min_travel_rate.clone(), 0.0)
-        load_time: cfg.machine_load_filament_time
-        unload_time: cfg.machine_unload_filament_time
-        tool_change_time: cfg.machine_tool_change_time
+        min_ext: lim_vec(cfg.machine_min_extruding_rate, 0.0)
+        min_trav: lim_vec(cfg.machine_min_travel_rate, 0.0)
+        load_time: if zero_tool_times { 0.0 } else { cfg.machine_load_filament_time }
+        unload_time: if zero_tool_times { 0.0 } else { cfg.machine_unload_filament_time }
+        tool_change_time: if zero_tool_times { 0.0 } else { cfg.machine_tool_change_time }
         extruder_unloaded: true
         machine_envelope_processing_enabled: false
         acceleration: if max_acc > 0.0 { max_acc } else { TIMER_DEFAULT_ACCELERATION }
@@ -448,7 +470,18 @@ pub fn LayerTimer.new(cfg: GCodeConfig) -> LayerTimer {
         next_move_id: 0
         block_times: []
         processed: []
+        record_g1_times: false
+        pending_remaining_internal: 0
+        g1_times_cache: []
     }
+}
+
+pub fn LayerTimer.enable_g1_times(mut t: LayerTimer) {
+    t.record_g1_times = true
+}
+
+pub fn LayerTimer.g1_times(t: LayerTimer) -> Vec<G1TimeItem> {
+    t.g1_times_cache.clone()
 }
 
 pub fn LayerTimer.opt_at(v: Vec<f64>, idx: u64) -> f64 {
@@ -498,7 +531,7 @@ pub fn LayerTimer.get_axis_max_jerk(t: LayerTimer, axis: u64) -> f64 {
     0.0
 }
 
-pub fn LayerTimer.get_xyz_max_jerk(t: LayerTimer) -> Vec<f64> {
+pub fn LayerTimer.get_xyz_max_jerk(t: LayerTimer) -> [f64; 3] {
     let jd = LayerTimer.opt_at(t.jd, 0)
     if t.flavor is .MarlinFirmware && jd > 0.0 {
         return [
@@ -647,6 +680,9 @@ pub fn LayerTimer.calculate_time(mut t: LayerTimer, keep_last_n_blocks: u64, add
         }
         t.time = t.time + block_time
         t.total_time = t.total_time + block_time
+        if t.record_g1_times {
+            t.g1_times_cache.push(G1TimeItem { id: b.g1_line_id, remaining_internal: b.remaining_internal_g1_lines, elapsed: t.time })
+        }
         if b.prepare_stage { t.prepare_time = t.prepare_time + block_time }
         if b.layer_id == 1 { t.first_layer_time = t.first_layer_time + block_time }
         i = i + 1
@@ -797,45 +833,65 @@ pub fn LayerTimer.process_G1_axes(mut t: LayerTimer, has_x: bool, ax_x: f64, has
     let xyz2 = dx * dx + dy * dy + dz * dz
     let distance = if xyz2 > 0.0 { std.f64.sqrt(xyz2) } else { std.f64.abs(de) }
     let inv_distance = 1.0 / distance
-    let curr = t.curr.clone()
-    let prev = t.prev.clone()
-    curr.feedrate = if de == 0.0 { LayerTimer.minimum_travel_feedrate(t, t.feedrate) } else { LayerTimer.minimum_feedrate(t, t.feedrate) }
+    // Swap the two state buffers: t.prev becomes the state we fill for this move,
+    // t.curr holds the previous move's state (read-only). At the next move the swap
+    // makes the just-filled state the previous one. No TimerState clones.
+    std.mem.swap(mut t.prev, mut t.curr)
+    t.prev.feedrate = if de == 0.0 { LayerTimer.minimum_travel_feedrate(t, t.feedrate) } else { LayerTimer.minimum_feedrate(t, t.feedrate) }
     let is_extrusion_only = dx == 0.0 && dy == 0.0 && dz == 0.0 && de != 0.0
-    curr.enter_direction = [dx, dy, dz]
+    t.prev.enter_direction[0] = dx
+    t.prev.enter_direction[1] = dy
+    t.prev.enter_direction[2] = dz
     let norm = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
     if !is_extrusion_only {
-        curr.enter_direction = [dx / norm, dy / norm, dz / norm]
+        t.prev.enter_direction[0] = dx / norm
+        t.prev.enter_direction[1] = dy / norm
+        t.prev.enter_direction[2] = dz / norm
     }
-    curr.exit_direction = curr.enter_direction.clone()
+    t.prev.exit_direction[0] = t.prev.enter_direction[0]
+    t.prev.exit_direction[1] = t.prev.enter_direction[1]
+    t.prev.exit_direction[2] = t.prev.enter_direction[2]
     if t.smooth_arc {
         if t.smooth_arc_first_chord {
-            curr.enter_direction = t.smooth_arc_start_tangent.clone()
+            t.prev.enter_direction[0] = t.smooth_arc_start_tangent[0]
+            t.prev.enter_direction[1] = t.smooth_arc_start_tangent[1]
+            t.prev.enter_direction[2] = t.smooth_arc_start_tangent[2]
         }
         if t.smooth_arc_last_chord {
-            curr.exit_direction = t.smooth_arc_end_tangent.clone()
+            t.prev.exit_direction[0] = t.smooth_arc_end_tangent[0]
+            t.prev.exit_direction[1] = t.smooth_arc_end_tangent[1]
+            t.prev.exit_direction[2] = t.smooth_arc_end_tangent[2]
         }
     }
     let jn = std.f64.sqrt(dx * dx + dy * dy + dz * dz + de * de)
     if jn > 0.0 {
-        curr.jd_unit_vec = [dx / jn, dy / jn, dz / jn, de / jn]
+        t.prev.jd_unit_vec[0] = dx / jn
+        t.prev.jd_unit_vec[1] = dy / jn
+        t.prev.jd_unit_vec[2] = dz / jn
+        t.prev.jd_unit_vec[3] = de / jn
     } else {
-        curr.jd_unit_vec = [0.0, 0.0, 0.0, 0.0]
+        t.prev.jd_unit_vec[0] = 0.0
+        t.prev.jd_unit_vec[1] = 0.0
+        t.prev.jd_unit_vec[2] = 0.0
+        t.prev.jd_unit_vec[3] = 0.0
     }
     let block = TimerBlock.new()
     block.move_type = mtype
     block.distance = distance
+    block.g1_line_id = t.g1_line_id
+    block.remaining_internal_g1_lines = t.pending_remaining_internal
+    t.pending_remaining_internal = 0
     block.layer_id = if t.layer_id < 1 { 1 } else { t.layer_id }
     block.prepare_stage = t.processing_start_custom
-    block.extrusion_role = t.extrusion_role.clone()
     if t.smooth_arc {
-        curr.feedrate = std.f64.min(curr.feedrate, std.f64.sqrt(t.acceleration * t.smooth_arc_radius))
-    } else if !(t.flavor is .Klipper) && (prev.exit_direction[0] != 0.0 || prev.exit_direction[1] != 0.0) && (curr.enter_direction[0] != 0.0 || curr.enter_direction[1] != 0.0) {
-        let v1n = std.f64.sqrt(prev.exit_direction[0] * prev.exit_direction[0] + prev.exit_direction[1] * prev.exit_direction[1])
-        let v1x = prev.exit_direction[0] / v1n
-        let v1y = prev.exit_direction[1] / v1n
-        let v2n = std.f64.sqrt(curr.enter_direction[0] * curr.enter_direction[0] + curr.enter_direction[1] * curr.enter_direction[1])
-        let v2x = curr.enter_direction[0] / v2n
-        let v2y = curr.enter_direction[1] / v2n
+        t.prev.feedrate = std.f64.min(t.prev.feedrate, std.f64.sqrt(t.acceleration * t.smooth_arc_radius))
+    } else if !(t.flavor is .Klipper) && (t.curr.exit_direction[0] != 0.0 || t.curr.exit_direction[1] != 0.0) && (t.prev.enter_direction[0] != 0.0 || t.prev.enter_direction[1] != 0.0) {
+        let v1n = std.f64.sqrt(t.curr.exit_direction[0] * t.curr.exit_direction[0] + t.curr.exit_direction[1] * t.curr.exit_direction[1])
+        let v1x = t.curr.exit_direction[0] / v1n
+        let v1y = t.curr.exit_direction[1] / v1n
+        let v2n = std.f64.sqrt(t.prev.enter_direction[0] * t.prev.enter_direction[0] + t.prev.enter_direction[1] * t.prev.enter_direction[1])
+        let v2x = t.prev.enter_direction[0] / v2n
+        let v2y = t.prev.enter_direction[1] / v2n
         let nd = std.f64.sqrt((v2x - v1x) * (v2x - v1x) + (v2y - v1y) * (v2y - v1y))
         if nd < 0.5 && nd > 0.00001 {
             let dot = v1x * v2x + v1y * v2y
@@ -843,42 +899,38 @@ pub fn LayerTimer.process_G1_axes(mut t: LayerTimer, has_x: bool, ax_x: f64, has
             let angle = std.f64.atan2(cross, dot)
             let sin_theta_2 = std.f64.sqrt((1.0 - std.f64.cos(angle)) * 0.5)
             let r = std.f64.sqrt(dx * dx + dy * dy) * 0.5 / sin_theta_2
-            curr.feedrate = std.f64.min(curr.feedrate, std.f64.sqrt(t.acceleration * r))
+            t.prev.feedrate = std.f64.min(t.prev.feedrate, std.f64.sqrt(t.acceleration * r))
         }
     }
-    let af: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
-    let aaf: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
-    af[0] = curr.feedrate * dx * inv_distance
-    af[1] = curr.feedrate * dy * inv_distance
-    af[2] = curr.feedrate * dz * inv_distance
-    af[3] = curr.feedrate * de * inv_distance * t.extrude_factor_override_percentage
-    aaf[0] = std.f64.abs(af[0])
-    aaf[1] = std.f64.abs(af[1])
-    aaf[2] = std.f64.abs(af[2])
-    aaf[3] = std.f64.abs(af[3])
+    t.prev.axis_feedrate[0] = t.prev.feedrate * dx * inv_distance
+    t.prev.axis_feedrate[1] = t.prev.feedrate * dy * inv_distance
+    t.prev.axis_feedrate[2] = t.prev.feedrate * dz * inv_distance
+    t.prev.axis_feedrate[3] = t.prev.feedrate * de * inv_distance * t.extrude_factor_override_percentage
+    t.prev.abs_axis_feedrate[0] = std.f64.abs(t.prev.axis_feedrate[0])
+    t.prev.abs_axis_feedrate[1] = std.f64.abs(t.prev.axis_feedrate[1])
+    t.prev.abs_axis_feedrate[2] = std.f64.abs(t.prev.axis_feedrate[2])
+    t.prev.abs_axis_feedrate[3] = std.f64.abs(t.prev.axis_feedrate[3])
     let min_ff = 1.0
     let ai: u64 = 0
     while ai < 4 {
-        if aaf[ai] != 0.0 {
+        if t.prev.abs_axis_feedrate[ai] != 0.0 {
             let amf = LayerTimer.get_axis_max_feedrate(t, ai)
             if amf != 0.0 {
-                min_ff = std.f64.min(min_ff, amf / aaf[ai])
+                min_ff = std.f64.min(min_ff, amf / t.prev.abs_axis_feedrate[ai])
             }
         }
         ai = ai + 1
     }
-    curr.feedrate = curr.feedrate * min_ff
-    block.cruise = curr.feedrate
+    t.prev.feedrate = t.prev.feedrate * min_ff
+    block.cruise = t.prev.feedrate
     if min_ff < 1.0 {
         let k: u64 = 0
         while k < 4 {
-            af[k] = af[k] * min_ff
-            aaf[k] = aaf[k] * min_ff
+            t.prev.axis_feedrate[k] = t.prev.axis_feedrate[k] * min_ff
+            t.prev.abs_axis_feedrate[k] = t.prev.abs_axis_feedrate[k] * min_ff
             k = k + 1
         }
     }
-    curr.axis_feedrate = af
-    curr.abs_axis_feedrate = aaf
     let accel = if mtype == TIMER_MOVE_TRAVEL {
         t.travel_acceleration
     } else if is_extrusion_only {
@@ -886,63 +938,73 @@ pub fn LayerTimer.process_G1_axes(mut t: LayerTimer, has_x: bool, ax_x: f64, has
     } else {
         t.acceleration
     }
-    let acc: Vec<f64> = [accel, 0.0, 0.0, 0.0]
-    let deltas: Vec<f64> = [dx, dy, dz, de]
+    let acc0 = accel
     let a2: u64 = 0
     while a2 < 4 {
+        let d = if a2 == 0 { dx } else if a2 == 1 { dy } else if a2 == 2 { dz } else { de }
         let ama = LayerTimer.get_axis_max_acceleration(t, a2)
-        if acc[0] * std.f64.abs(deltas[a2]) * inv_distance > ama {
-            acc[0] = ama / (std.f64.abs(deltas[a2]) * inv_distance)
+        if acc0 * std.f64.abs(d) * inv_distance > ama {
+            acc0 = ama / (std.f64.abs(d) * inv_distance)
         }
         a2 = a2 + 1
     }
-    block.acceleration = acc[0]
-    let has_prev_move = t.blocks.len() > 0 && prev.feedrate > 0.0001
-    let vmax_junction_jd = LayerTimer.calc_vmax_junction_deviation(t, block, prev, curr, has_prev_move)
+    block.acceleration = acc0
+    let has_prev_move = t.blocks.len() > 0 && t.curr.feedrate > 0.0001
+    let vmax_junction_jd = LayerTimer.calc_vmax_junction_deviation(t, block, t.curr, t.prev, has_prev_move)
     let use_jd = vmax_junction_jd >= 0.0
-    curr.safe_feedrate = if use_jd { 0.0 } else { block.cruise }
+    t.prev.safe_feedrate = if use_jd { 0.0 } else { block.cruise }
     if !use_jd {
         let a3: u64 = 0
         while a3 < 4 {
             let amj = LayerTimer.get_axis_max_jerk(t, a3)
-            if curr.abs_axis_feedrate[a3] > amj {
-                curr.safe_feedrate = std.f64.min(curr.safe_feedrate, amj)
+            if t.prev.abs_axis_feedrate[a3] > amj {
+                t.prev.safe_feedrate = std.f64.min(t.prev.safe_feedrate, amj)
             }
             a3 = a3 + 1
         }
     }
-    block.exit = curr.safe_feedrate
-    let mut_vmax_junction = if use_jd { vmax_junction_jd } else { curr.safe_feedrate }
+    block.exit = t.prev.safe_feedrate
+    let mut_vmax_junction = if use_jd { vmax_junction_jd } else { t.prev.safe_feedrate }
     if !use_jd && has_prev_move && t.smooth_arc && !t.smooth_arc_first_chord {
-        mut_vmax_junction = std.f64.min(prev.feedrate, block.cruise)
+        mut_vmax_junction = std.f64.min(t.curr.feedrate, block.cruise)
     } else if !use_jd && has_prev_move {
-        let prev_speed_larger = prev.feedrate > block.cruise
-        let smaller_speed_factor = if prev_speed_larger { block.cruise / prev.feedrate } else { prev.feedrate / block.cruise }
-        mut_vmax_junction = if prev_speed_larger { block.cruise } else { prev.feedrate }
+        let prev_speed_larger = t.curr.feedrate > block.cruise
+        let smaller_speed_factor = if prev_speed_larger { block.cruise / t.curr.feedrate } else { t.curr.feedrate / block.cruise }
+        mut_vmax_junction = if prev_speed_larger { block.cruise } else { t.curr.feedrate }
         let v_factor = 1.0
         let limited = false
-        let exit_v: Vec<f64> = [prev.feedrate * prev.exit_direction[0], prev.feedrate * prev.exit_direction[1], prev.feedrate * prev.exit_direction[2]]
+        let exit_v0 = t.curr.feedrate * t.curr.exit_direction[0]
+        let exit_v1 = t.curr.feedrate * t.curr.exit_direction[1]
+        let exit_v2 = t.curr.feedrate * t.curr.exit_direction[2]
         if prev_speed_larger {
-            exit_v[0] = exit_v[0] * smaller_speed_factor
-            exit_v[1] = exit_v[1] * smaller_speed_factor
-            exit_v[2] = exit_v[2] * smaller_speed_factor
+            exit_v0 = exit_v0 * smaller_speed_factor
+            exit_v1 = exit_v1 * smaller_speed_factor
+            exit_v2 = exit_v2 * smaller_speed_factor
         }
-        let entry_v: Vec<f64> = [block.cruise * curr.enter_direction[0], block.cruise * curr.enter_direction[1], block.cruise * curr.enter_direction[2]]
-        let jerk_v: Vec<f64> = [std.f64.abs(entry_v[0] - exit_v[0]), std.f64.abs(entry_v[1] - exit_v[1]), std.f64.abs(entry_v[2] - exit_v[2])]
-        let max_xyz_jerk_v = LayerTimer.get_xyz_max_jerk(t)
+        let entry_v0 = block.cruise * t.prev.enter_direction[0]
+        let entry_v1 = block.cruise * t.prev.enter_direction[1]
+        let entry_v2 = block.cruise * t.prev.enter_direction[2]
+        let jerk_v0 = std.f64.abs(entry_v0 - exit_v0)
+        let jerk_v1 = std.f64.abs(entry_v1 - exit_v1)
+        let jerk_v2 = std.f64.abs(entry_v2 - exit_v2)
+        let max_xyz_jerk_v0 = LayerTimer.get_axis_max_jerk(t, 0)
+        let max_xyz_jerk_v1 = LayerTimer.get_axis_max_jerk(t, 1)
+        let max_xyz_jerk_v2 = LayerTimer.get_axis_max_jerk(t, 2)
         let ji: u64 = 0
         while ji < 3 {
-            if jerk_v[ji] > max_xyz_jerk_v[ji] {
-                v_factor = v_factor * (max_xyz_jerk_v[ji] / jerk_v[ji])
-                jerk_v[0] = jerk_v[0] * v_factor
-                jerk_v[1] = jerk_v[1] * v_factor
-                jerk_v[2] = jerk_v[2] * v_factor
+            let jv = if ji == 0 { jerk_v0 } else if ji == 1 { jerk_v1 } else { jerk_v2 }
+            let mj = if ji == 0 { max_xyz_jerk_v0 } else if ji == 1 { max_xyz_jerk_v1 } else { max_xyz_jerk_v2 }
+            if jv > mj {
+                v_factor = v_factor * (mj / jv)
+                jerk_v0 = jerk_v0 * v_factor
+                jerk_v1 = jerk_v1 * v_factor
+                jerk_v2 = jerk_v2 * v_factor
                 limited = true
             }
             ji = ji + 1
         }
-        let v_exit_in = prev.axis_feedrate[3]
-        let v_entry_in = curr.axis_feedrate[3]
+        let v_exit_in = t.curr.axis_feedrate[3]
+        let v_entry_in = t.prev.axis_feedrate[3]
         let v_exit = if prev_speed_larger { v_exit_in * smaller_speed_factor } else { v_exit_in }
         let v_entry = if limited { v_entry_in * v_factor } else { v_entry_in }
         let v_exit2 = if limited { v_exit * v_factor } else { v_exit }
@@ -960,19 +1022,17 @@ pub fn LayerTimer.process_G1_axes(mut t: LayerTimer, has_x: bool, ax_x: f64, has
             mut_vmax_junction = mut_vmax_junction * v_factor
         }
         let vmax_junction_threshold = mut_vmax_junction * 0.99
-        if prev.safe_feedrate > vmax_junction_threshold && curr.safe_feedrate > vmax_junction_threshold {
-            mut_vmax_junction = curr.safe_feedrate
+        if t.curr.safe_feedrate > vmax_junction_threshold && t.prev.safe_feedrate > vmax_junction_threshold {
+            mut_vmax_junction = t.prev.safe_feedrate
         }
     }
-    let v_allowable = timer_max_allowable_speed(-acc[0], curr.safe_feedrate, block.distance)
+    let v_allowable = timer_max_allowable_speed(-acc0, t.prev.safe_feedrate, block.distance)
     block.entry = std.f64.min(mut_vmax_junction, v_allowable)
     block.max_entry_speed = mut_vmax_junction
     block.nominal_length = block.cruise <= v_allowable
     block.recalculate = true
-    block.safe_feedrate = curr.safe_feedrate
+    block.safe_feedrate = t.prev.safe_feedrate
     block.calculate_trapezoid()
-    t.prev = curr.clone()
-    t.curr = curr
     if t.record_preview {
         block.move_id = t.next_move_id
         t.next_move_id = t.next_move_id + 1
@@ -984,19 +1044,72 @@ pub fn LayerTimer.process_G1_axes(mut t: LayerTimer, has_x: bool, ax_x: f64, has
     }
 }
 
-fn g2g3_internal_g1(mut t: LayerTimer, tx: f64, ty: f64, tz: f64, te: f64, has_z: bool, has_feed: bool, feed_mmmin: f64, has_e: bool, is_last: bool) {
+pub fn LayerTimer.reset(mut t: LayerTimer) {
+    t.extruder_unloaded = true
+    t.machine_envelope_processing_enabled = false
+    t.extrude_factor_override_percentage = 1.0
+    t.time = 0.0
+    t.curr = TimerState.new()
+    t.prev = TimerState.new()
+    t.blocks = []
+    t.additional_buffer = []
+    t.start_pos = [0.0, 0.0, 0.0, 0.0]
+    t.end_pos = [0.0, 0.0, 0.0, 0.0]
+    t.origin = [0.0, 0.0, 0.0, 0.0]
+    t.global_rel = false
+    t.e_rel = false
+    t.feedrate = 0.0
+    t.units_inches = false
+    t.wiping = false
+    t.extrusion_role = ""
+    t.processing_start_custom = false
+    t.g1_line_id = 0
+    t.layer_id = 0
+    t.skippable = false
+    t.skippable_type = ""
+    t.measure_g29 = false
+    t.g29_added = false
+    t.skip_end_delays = false
+    t.extruder_id = -1
+    t.selected_tool = -1
+    t.smooth_arc = false
+    t.smooth_arc_radius = 0.0
+    t.smooth_arc_start_tangent = [0.0, 0.0, 0.0]
+    t.smooth_arc_end_tangent = [0.0, 0.0, 0.0]
+    t.smooth_arc_first_chord = false
+    t.smooth_arc_last_chord = false
+    t.total_time = 0.0
+    t.prepare_time = 0.0
+    t.first_layer_time = 0.0
+    t.moves = 0
+    t.record_preview = false
+    t.next_move_id = 0
+    t.block_times = []
+    t.processed = []
+    t.record_g1_times = false
+    t.pending_remaining_internal = 0
+    t.g1_times_cache = []
+    let fi: u64 = 0
+    while fi < t.filament_id.len() {
+        t.filament_id[fi] = -1
+        fi = fi + 1
+    }
+}
+
+fn g2g3_internal_g1(mut t: LayerTimer, tx: f64, ty: f64, tz: f64, te: f64, has_z: bool, has_feed: bool, feed_mmmin: f64, has_e: bool, is_last: bool, remaining_internal: u64) {
     if t.smooth_arc {
         t.smooth_arc_last_chord = is_last
     }
-    t.start_pos = t.end_pos.clone()
+    t.start_pos = t.end_pos
+    t.pending_remaining_internal = remaining_internal
     t.process_G1_axes(true, tx, true, ty, has_z, tz, has_e, te, has_feed, feed_mmmin)
     if t.smooth_arc {
         t.smooth_arc_first_chord = false
     }
 }
 
-fn g2g3_adjust_target(t: LayerTimer, target: Vec<f64>, prev: Vec<f64>) -> Vec<f64> {
-    let ret = target.clone()
+fn g2g3_adjust_target(t: LayerTimer, target: [f64; 4], prev: [f64; 4]) -> [f64; 4] {
+    let ret = target
     if t.global_rel {
         ret[0] = ret[0] - prev[0]
         ret[1] = ret[1] - prev[1]
@@ -1016,7 +1129,7 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
     let scale = if t.units_inches { 25.4 } else { 1.0 }
     let rel_cx = line.i * scale
     let rel_cy = line.j * scale
-    let end_position = t.start_pos.clone()
+    let end_position = t.start_pos
     if line.has_x {
         let ret = line.x * scale
         end_position[0] = if t.global_rel { t.start_pos[0] + ret } else { t.origin[0] + ret }
@@ -1092,7 +1205,7 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
         t.smooth_arc_first_chord = true
         t.smooth_arc_last_chord = false
     }
-    let prev_target = t.start_pos.clone()
+    let prev_target = t.start_pos
     if t.flavor is .MarlinFirmware {
         let max_arc_deviation = 0.02
         let min_arc_segments_per_sec = 50.0
@@ -1110,8 +1223,8 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
             let z_per_segment = dz * inv_segments
             let extruder_per_segment = if has_extrusion { extrusion * inv_segments } else { 0.0 }
             let mut_arc_recalc_count: u64 = 25
-            let rvec: Vec<f64> = [-rel_cx, -rel_cy]
-            let arc_target: Vec<f64> = [0.0, 0.0, t.start_pos[2], t.start_pos[3]]
+            let rvec: [f64; 2] = [-rel_cx, -rel_cy]
+            let arc_target: [f64; 4] = [0.0, 0.0, t.start_pos[2], t.start_pos[3]]
             let i: u64 = 1
             while i < segments {
                 mut_arc_recalc_count = mut_arc_recalc_count - 1
@@ -1132,8 +1245,8 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
                 arc_target[1] = cy + rvec[1]
                 arc_target[2] = arc_target[2] + z_per_segment
                 arc_target[3] = arc_target[3] + extruder_per_segment
-                let adj = g2g3_adjust_target(t, arc_target.clone(), prev_target.clone())
-                g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], z_per_segment != 0.0, i == 1 && line.has_f, line.f, has_extrusion, false)
+let adj = g2g3_adjust_target(t, arc_target, prev_target)
+                g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], z_per_segment != 0.0, i == 1 && line.has_f, line.f, has_extrusion, false, segments - i)
                 prev_target[0] = arc_target[0]
                 prev_target[1] = arc_target[1]
                 prev_target[2] = arc_target[2]
@@ -1141,8 +1254,8 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
                 i = i + 1
             }
         }
-        let adj = g2g3_adjust_target(t, end_position.clone(), prev_target.clone())
-        g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], dz != 0.0, segments == 1 && line.has_f, line.f, has_extrusion, true)
+let adj = g2g3_adjust_target(t, end_position, prev_target)
+        g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], dz != 0.0, segments == 1 && line.has_f, line.f, has_extrusion, true, 0)
     } else {
         let gcode_arc_tolerance = 0.0125
         let d = start_radius - gcode_arc_tolerance
@@ -1162,8 +1275,8 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
         let sq_theta = theta_per_segment * theta_per_segment
         let cos_t = 1.0 - 0.5 * sq_theta
         let sin_t = theta_per_segment - sq_theta * theta_per_segment / 6.0
-        let arc_target: Vec<f64> = [0.0, 0.0, t.start_pos[2], t.start_pos[3]]
-        let curr_rel: Vec<f64> = [sx - cx, sy - cy]
+        let arc_target: [f64; 4] = [0.0, 0.0, t.start_pos[2], t.start_pos[3]]
+        let curr_rel: [f64; 2] = [sx - cx, sy - cy]
         let mut_count: u64 = 25
         let i: u64 = 1
         while i < segments {
@@ -1184,16 +1297,16 @@ pub fn LayerTimer.process_G2_G3(mut t: LayerTimer, line: TimerLine, clockwise: b
             arc_target[1] = cy + curr_rel[1]
             arc_target[2] = arc_target[2] + z_per_segment
             arc_target[3] = arc_target[3] + extruder_per_segment
-            let adj = g2g3_adjust_target(t, arc_target.clone(), prev_target.clone())
-            g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], z_per_segment != 0.0, i == 1 && line.has_f, line.f, has_extrusion, false)
+let adj = g2g3_adjust_target(t, arc_target, prev_target)
+                g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], z_per_segment != 0.0, i == 1 && line.has_f, line.f, has_extrusion, false, segments - i)
             prev_target[0] = arc_target[0]
             prev_target[1] = arc_target[1]
             prev_target[2] = arc_target[2]
             prev_target[3] = arc_target[3]
             i = i + 1
         }
-        let adj = g2g3_adjust_target(t, end_position.clone(), prev_target.clone())
-        g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], dz != 0.0, segments == 1 && line.has_f, line.f, has_extrusion, true)
+let adj = g2g3_adjust_target(t, end_position, prev_target)
+        g2g3_internal_g1(mut t, adj[0], adj[1], adj[2], adj[3], dz != 0.0, segments == 1 && line.has_f, line.f, has_extrusion, true, 0)
     }
     t.smooth_arc = false
 }
@@ -1493,7 +1606,7 @@ pub fn LayerTimer.process_tags(mut t: LayerTimer, comment: str) {
 }
 
 pub fn LayerTimer.process_line(mut t: LayerTimer, raw: str) {
-    t.start_pos = t.end_pos.clone()
+    t.start_pos = t.end_pos
     let n = raw.len()
     let i: u64 = 0
     while i < n {

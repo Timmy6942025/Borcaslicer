@@ -443,8 +443,8 @@ fn support_fill_zigzag(exps: Vec<orca.geom.ExPolygon>, filler_spacing: f64, dens
         let bbox_src = rot_ex.bbox()
         let aligned_x = orca.infill.align_to_grid_base(bbox_src.min.x, mut_spacing, ref_r.x)
         let bx0 = if aligned_x < bbox_src.min.x { aligned_x } else { bbox_src.min.x }
-        let x_min = bbox_src.min.x + filler_spacing + 1.0e-9
-        let x_max = bbox_src.max.x - filler_spacing - 1.0e-9
+        let x_min = if boundary_arches { bbox_src.min.x } else { bbox_src.min.x + filler_spacing + 1.0e-9 }
+        let x_max = if boundary_arches { bbox_src.max.x } else { bbox_src.max.x - filler_spacing - 1.0e-9 }
         for ei in 0..inner_exps.len() {
             let inner = inner_exps[ei].clone()
             let xs: Vec<f64> = []
@@ -736,8 +736,160 @@ fn slices_to_support_layers(slices: Vec<Vec<orca.geom.ExPolygon>>) -> Vec<Vec<Ve
     out
 }
 
+fn tree_ring_param_s(ring: Vec<orca.core.Point>, p: orca.core.Point) -> (f64, orca.core.Point, f64) {
+    let n = ring.len()
+    let best_d = 1.0e30
+    let best_s = 0.0
+    let best_q = p
+    let acc = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0 { ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2 } else { 0.0 }
+        let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        let qx = a.x + tc * dx
+        let qy = a.y + tc * dy
+        let d = std.f64.sqrt((p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy))
+        if d < best_d {
+            best_d = d
+            best_s = acc + tc * std.f64.sqrt(l2)
+            best_q = orca.core.Point.new(qx, qy)
+        }
+        acc += std.f64.sqrt(l2)
+    }
+    (best_s, best_q, best_d)
+}
+
+fn tree_ring_walk(ring: Vec<orca.core.Point>, s0: f64, length: f64) -> Vec<orca.core.Point> {
+    let out: Vec<orca.core.Point> = []
+    let n = ring.len()
+    if n < 2u64 || length <= 0.0 { return out }
+    let total = 0.0
+    for i in 0..n { total += support_dist(ring[i], ring[(i + 1u64) % n]) }
+    if total <= 0.0 { return out }
+    let mut_s = s0
+    while mut_s >= total { mut_s -= total }
+    let (_, q0, _) = tree_ring_param_s(ring.clone(), support_ring_point_at(ring.clone(), mut_s))
+    out.push(q0)
+    let rem = length
+    let acc = 0.0
+    let started = false
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let d = support_dist(a, b)
+        let seg_start = acc
+        let seg_end = acc + d
+        if d > 0.0 && seg_end > mut_s && seg_start < mut_s + length {
+            let t0 = if mut_s > seg_start { (mut_s - seg_start) / d } else { 0.0 }
+            let t1 = if mut_s + length < seg_end { (mut_s + length - seg_start) / d } else { 1.0 }
+            if t1 > t0 {
+                out.push(orca.core.Point.new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1))
+            }
+        }
+        acc = seg_end
+    }
+    out
+}
+
+fn tree_draw_perimeters(e: orca.geom.ExPolygon, clip: f64, flow: orca.support.Flow, speed: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    let c = e.contour.points.clone()
+    if c.len() >= 3u64 {
+        let ring: Vec<orca.core.Point> = []
+        for p in c { ring.push(p.clone()) }
+        ring.push(ring[0].clone())
+        let clipped = support_clip_end(ring, clip)
+        if clipped.len() >= 2u64 {
+            let pts: Vec<orca.gcode.PathPoint> = []
+            for i in 0..clipped.len() { pts.push(orca.gcode.PathPoint { x: clipped[i].x, y: clipped[i].y }) }
+            out.push(orca.gcode.ExtrusionPath { role: .SupportMaterial, points: pts, closed: false, width: flow.width, height: flow.height, speed: speed })
+        }
+    }
+    for h in e.holes.clone() {
+        let hp = h.points.clone()
+        if hp.len() >= 3u64 {
+            let ring: Vec<orca.core.Point> = []
+            let k = hp.len()
+            let i = k
+            while i > 0u64 {
+                i -= 1u64
+                ring.push(hp[i].clone())
+            }
+            ring.push(ring[0].clone())
+            let clipped = support_clip_end(ring, clip)
+            if clipped.len() >= 2u64 {
+                let pts: Vec<orca.gcode.PathPoint> = []
+                for i in 0..clipped.len() { pts.push(orca.gcode.PathPoint { x: clipped[i].x, y: clipped[i].y }) }
+                out.push(orca.gcode.ExtrusionPath { role: .SupportMaterial, points: pts, closed: false, width: flow.width, height: flow.height, speed: speed })
+            }
+        }
+    }
+    out
+}
+
+fn tree_perimeter_paths(exps: Vec<orca.geom.ExPolygon>, flow: orca.support.Flow, spacing: f64, speed: f64, double_wall_area: f64) -> Vec<orca.gcode.ExtrusionPath> {
+    let out: Vec<orca.gcode.ExtrusionPath> = []
+    let clip = spacing * 0.15
+    let anchor_len = spacing * 6.0
+    let width = flow.width
+    for e in exps {
+        let mut_e = e.clone()
+        if orca.slice.expoly_area(e) > double_wall_area {
+            let ps = tree_draw_perimeters(e, clip, flow, speed)
+            for k in 0..ps.len() { out.push(ps[k].clone()) }
+            let shrunk = orca.slice.offset_ex([e.clone()], -width)
+            if shrunk.len() > 0u64 { mut_e = shrunk[0].clone() }
+        }
+        let contours: Vec<Vec<orca.core.Point>> = []
+        contours.push(mut_e.contour.points.clone())
+        for h in mut_e.holes.clone() { contours.push(h.points.clone()) }
+        for ci in 0..contours.len() {
+            let ring = contours[ci].clone()
+            if ring.len() < 3u64 { continue }
+            let r: Vec<orca.core.Point> = []
+            if ci == 0u64 {
+                let k = ring.len()
+                let i = k
+                while i > 0u64 { i -= 1u64; r.push(ring[i].clone()) }
+            } else {
+                for p in ring.clone() { r.push(p.clone()) }
+            }
+            r.push(r[0].clone())
+            let pl = support_clip_end(r, clip)
+            if pl.len() < 2u64 { continue }
+            let mut_pl = pl.clone()
+            let delta = if ci == 0u64 { -width } else { width }
+            let ar = orca.support.offset_polys([ring.clone()], delta, .Miter, 1.2)
+            if ar.len() > 0u64 && ar[0].len() >= 3u64 {
+                let seam = pl[pl.len() - 1u64]
+                let (s0, _, d0) = tree_ring_param_s(ar[0].clone(), seam)
+                if d0 < 3.0 * width {
+                    let walk = tree_ring_walk(ar[0].clone(), s0, anchor_len - d0)
+                    for q in walk { mut_pl.push(q.clone()) }
+                }
+            }
+            let rev: Vec<orca.core.Point> = []
+            let k = mut_pl.len()
+            let i = k
+            while i > 0u64 { i -= 1u64; rev.push(mut_pl[i].clone()) }
+            let pts: Vec<orca.gcode.PathPoint> = []
+            for q in rev { pts.push(orca.gcode.PathPoint { x: q.x, y: q.y }) }
+            out.push(orca.gcode.ExtrusionPath { role: .SupportMaterial, points: pts, closed: false, width: width, height: flow.height, speed: speed })
+        }
+    }
+    out
+}
+
 /// Generate support layers and toolpaths for the given object layer slices.
-pub fn generate_support(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon>>, object_bbox: orca.core.BBox) -> SupportRunResult {
+pub fn generate_support(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon>>, object_bbox: orca.core.BBox, sup_enforcers: Vec<Vec<Vec<orca.core.Point>>> = [], sup_blockers: Vec<Vec<Vec<orca.core.Point>>> = []) -> SupportRunResult {
+    generate_support_vlh(cfg, slices, object_bbox, [], [], sup_enforcers, sup_blockers)
+}
+
+pub fn generate_support_vlh(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon>>, object_bbox: orca.core.BBox, layer_zs: Vec<f64>, layer_heights: Vec<f64>, sup_enforcers: Vec<Vec<Vec<orca.core.Point>>> = [], sup_blockers: Vec<Vec<Vec<orca.core.Point>>> = []) -> SupportRunResult {
     let warnings: Vec<str> = []
     let layers: Vec<SupportGcodeLayer> = []
     if !cfg.enable_support {
@@ -746,7 +898,7 @@ pub fn generate_support(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon
     let is_tree = std.text.starts_with(cfg.support_type, "tree") || cfg.support_style == "tree" || cfg.support_style == "organic" || cfg.support_style == "default"
     let p = cfg.support_params
     let support_layers = slices_to_support_layers(slices)
-    let res = if is_tree { orca.support.generate_tree(support_layers, p) } else { orca.support.generate_normal(support_layers, p) }
+    let res = if is_tree { orca.support.generate_tree_vlh(support_layers, p, layer_zs, layer_heights) } else { orca.support.generate_normal_vlh(support_layers, p, layer_zs, layer_heights, sup_enforcers, sup_blockers) }
     let first_flow = p.first_layer_flow()
     let base_flow0 = p.support_flow()
     let interface_flow0 = p.interface_flow()
@@ -809,7 +961,7 @@ pub fn generate_support(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon
                 let first = l.bottom_z < 1.0e-9
                 let flow = if first { first_flow.clone() } else { base_flow0.with_height(l.height) }
                 let filler_spacing = if first { first_flow.spacing() } else { base_flow0.spacing() }
-                let density = if l.kind == 5u64 { if first { raft_density } else { 1.0 } } else if first { raft_density } else { support_density }
+                let density = if first { raft_density } else { support_density }
                 let angle = if first { base_angle + PIPE_PI * 0.5 } else { base_angle }
                 let speed = if first { first_speed } else { cfg.support_speed }
                 let mut_sheath_poly: Vec<orca.geom.ExPolygon> = []
@@ -859,15 +1011,49 @@ pub fn generate_support(cfg: PipelineConfig, slices: Vec<Vec<orca.geom.ExPolygon
                     }
                 }
                 let clip = flow.spacing() * 0.15
-                let sheath = support_sheath_paths(mut_sheath_poly.clone(), clip, flow.width, flow.height, speed)
-                let pls = support_fill_zigzag(mut_fill_ex.clone(), filler_spacing, density, angle, object_bbox, l.print_z, l.height, cfg.resolution, true, false)
-                let fill_paths = support_make_paths(pls, .SupportMaterial, flow.width, flow.height, speed)
-                if first {
-                    for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
-                    for k in 0..fill_paths.len() { paths.push(fill_paths[k].clone()) }
+                if l.kind == 5u64 {
+                    let double_wall = p.tree_support_wall_count == 0u64 && !first
+                    for ei in 0..mut_sheath_poly.len() {
+                        let isl = mut_sheath_poly[ei].clone()
+                        let isl_rings: Vec<Vec<orca.core.Point>> = []
+                        isl_rings.push(isl.contour.points.clone())
+                        for h in isl.holes.clone() { isl_rings.push(h.points.clone()) }
+                        let sheath = support_sheath_paths([isl.clone()], clip, flow.width, flow.height, speed)
+                        for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
+                        if double_wall {
+                            let inner_rings = orca.support.offset_polys(isl_rings.clone(), -flow.width, .Miter, 3.0)
+                            let inner_exps = support_rings_to_expolys(inner_rings)
+                            let sheath2 = support_sheath_paths(inner_exps, clip, flow.width, flow.height, speed)
+                            for k in 0..sheath2.len() { paths.push(sheath2[k].clone()) }
+                        } else {
+                            let fill_sub: Vec<orca.geom.ExPolygon> = []
+                            for fi in 0..mut_fill_ex.len() {
+                                let fe = mut_fill_ex[fi].clone()
+                                if fe.contour.points.len() > 0u64 {
+                                    let p0 = fe.contour.points[0]
+                                    if orca.support.point_in_polys(p0, isl_rings.clone()) {
+                                        fill_sub.push(fe)
+                                    }
+                                }
+                            }
+                            if fill_sub.len() > 0u64 {
+                                let pls = support_fill_zigzag(fill_sub, filler_spacing, density, angle, object_bbox, l.print_z, l.height, cfg.resolution, true, false)
+                                let fp = support_make_paths(pls, .SupportMaterial, flow.width, flow.height, speed)
+                                for k in 0..fp.len() { paths.push(fp[k].clone()) }
+                            }
+                        }
+                    }
                 } else {
-                    for k in 0..fill_paths.len() { paths.push(fill_paths[k].clone()) }
-                    for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
+                    let sheath = support_sheath_paths(mut_sheath_poly.clone(), clip, flow.width, flow.height, speed)
+                    let pls = support_fill_zigzag(mut_fill_ex.clone(), filler_spacing, density, angle, object_bbox, l.print_z, l.height, cfg.resolution, true, false)
+                    let fill_paths = support_make_paths(pls, .SupportMaterial, flow.width, flow.height, speed)
+                    if first {
+                        for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
+                        for k in 0..fill_paths.len() { paths.push(fill_paths[k].clone()) }
+                    } else {
+                        for k in 0..fill_paths.len() { paths.push(fill_paths[k].clone()) }
+                        for k in 0..sheath.len() { paths.push(sheath[k].clone()) }
+                    }
                 }
             }
         }

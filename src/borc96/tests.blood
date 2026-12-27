@@ -1,0 +1,221 @@
+/// BORC-96 feature tests: fuzzy skin painting, overhang speed estimator,
+/// ironing outer extension + retract/wipe, support with variable layer height.
+namespace orca.borc96
+
+fn b96_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BORCA_ROOT") ?? "/Users/Timothy/Borcasclier"
+}
+
+fn cube_mesh(size: f64) -> orca.slice.TriangleMesh {
+    let s = size.to_f32()
+    let verts: Vec<f32> = [
+        0.0, 0.0, 0.0, s, 0.0, 0.0, s, s, 0.0, 0.0, s, 0.0,
+        0.0, 0.0, s, s, 0.0, s, s, s, s, 0.0, s, s,
+    ]
+    let idx: Vec<u32> = [
+        0, 3, 2, 0, 2, 1,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        1, 2, 6, 1, 6, 5,
+        2, 3, 7, 2, 7, 6,
+        3, 0, 4, 3, 4, 7,
+    ]
+    orca.pipeline.build_mesh(verts.view_of(), idx.view_of())
+}
+
+fn plus_x_face_tris(s: f64) -> Vec<f64> {
+    let t: Vec<f64> = [
+        s, 0.0, 0.0, s, s, 0.0, s, s, s,
+        s, 0.0, 0.0, s, s, s, s, 0.0, s,
+    ]
+    t
+}
+
+test "fuzzy skin painting applies only to painted walls" {
+    let mesh = cube_mesh(6.0)
+    let cfg = orca.slice.default_print_config()
+    cfg.fuzzy.skin_type = "none"
+    let fuzzy = plus_x_face_tris(6.0)
+    let res = orca.slice.run_print_profile_fuzzy(mesh.clone(), cfg.clone(), [], fuzzy.view_of())
+    let l = res.layers[1]
+    let painted_max = -1.0e9
+    let painted_min = 1.0e9
+    let unpainted_min = 1.0e9
+    let unpainted_max = -1.0e9
+    for ei in 0..l.perimeters.entities.len() {
+        match l.perimeters.entities[ei] {
+            .Loop(lp) => {
+                for pi in 0..lp.paths.len() {
+                    let p = lp.paths[pi]
+                    for k in 0..p.points.len() {
+                        let x = p.points[k].x
+                        if x > 5.5 {
+                            if x > painted_max { painted_max = x }
+                            if x < painted_min { painted_min = x }
+                        }
+                        if x < 1.0 {
+                            if x < unpainted_min { unpainted_min = x }
+                            if x > unpainted_max { unpainted_max = x }
+                        }
+                    }
+                }
+            }
+            .Path(p) => {
+                for k in 0..p.points.len() {
+                    let x = p.points[k].x
+                    if x > 5.5 {
+                        if x > painted_max { painted_max = x }
+                        if x < painted_min { painted_min = x }
+                    }
+                    if x < 1.0 {
+                        if x < unpainted_min { unpainted_min = x }
+                        if x > unpainted_max { unpainted_max = x }
+                    }
+                }
+            }
+        }
+    }
+    // Painted +X wall is displaced by the fuzzy noise (thickness 0.2).
+    assert painted_max > 5.95
+    assert painted_min < 5.65
+    // Unpainted -X walls stay at the exact outer-wall (0.21) and inner-wall (0.645) positions.
+    assert std.f64.abs(unpainted_min - 0.21) < 1.0e-6
+    assert std.f64.abs(unpainted_max - 0.645) < 1.0e-6
+    // Disabled fuzzy skin ignores the paint entirely.
+    let cfg_off = orca.slice.default_print_config()
+    cfg_off.fuzzy.skin_type = "disabled_fuzzy"
+    let res_off = orca.slice.run_print_profile_fuzzy(mesh, cfg_off, [], fuzzy.view_of())
+    let l_off = res_off.layers[1]
+    for ei in 0..l_off.perimeters.entities.len() {
+        match l_off.perimeters.entities[ei] {
+            .Loop(lp) => {
+                for pi in 0..lp.paths.len() {
+                    let p = lp.paths[pi]
+                    for k in 0..p.points.len() {
+                        assert p.points[k].x <= 5.791
+                    }
+                }
+            }
+            .Path(p) => {
+                for k in 0..p.points.len() {
+                    assert p.points[k].x <= 5.791
+                }
+            }
+        }
+    }
+}
+
+test "fuzzy skin painting arachne" {
+    let mesh = cube_mesh(6.0)
+    let cfg = orca.pipeline.parse_config(std.bytes.of_str("{\"name\":\"print\",\"layer_height\":\"0.2\",\"wall_loops\":\"2\",\"wall_generator\":\"arachne\",\"fuzzy_skin\":\"none\"}").view_of())
+    let fuzzy = plus_x_face_tris(6.0)
+    let layers = orca.pipeline.run_print_arachne_profile_fuzzy(cfg, mesh, [], [], [], fuzzy.view_of())
+    let l = layers[1]
+    let painted_max = -1.0e9
+    let painted_min = 1.0e9
+    let unpainted_min = 1.0e9
+    let unpainted_max = -1.0e9
+    for pi in 0..l.wall_paths.len() {
+        let p = l.wall_paths[pi]
+        for k in 0..p.points.len() {
+            let x = p.points[k].x
+            if x > 5.5 {
+                if x > painted_max { painted_max = x }
+                if x < painted_min { painted_min = x }
+            }
+            if x < 1.0 {
+                if x < unpainted_min { unpainted_min = x }
+                if x > unpainted_max { unpainted_max = x }
+            }
+        }
+    }
+    assert painted_max > 5.85
+    assert painted_max - painted_min > 0.15
+    // Unpainted -X outer wall stays near the Arachne outer-wall position (no fuzzy displacement).
+    assert unpainted_min > 0.15
+    assert unpainted_min < 0.25
+}
+
+test "overhang estimator slows unsupported segments" {
+    let sq: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0), orca.core.Point.new(0.0, 10.0),
+    ]
+    let lower: Vec<orca.geom.ExPolygon> = [
+        orca.geom.ExPolygon { contour: orca.geom.Polygon { points: sq }, holes: [] },
+    ]
+    let outline = orca.gcode.Outline.build(lower)
+    let pts: Vec<orca.gcode.PathPoint> = [
+        orca.gcode.PathPoint { x: 5.0, y: 5.0 },
+        orca.gcode.PathPoint { x: 5.0, y: 10.0 },
+        orca.gcode.PathPoint { x: 5.0, y: 12.0 },
+    ]
+    let out = orca.gcode.estimate_extrusion_quality(pts, outline, 0.42, .ExternalPerimeter, 60.0, 60.0, 20.0, 60.0, 30.0, 60.0, 60.0, 60.0, true, false, false, -1.0, 0.0, 0.0, 0.0145)
+    assert out.len() >= 3u64
+    // Interior point keeps the original speed; the unsupported tail slows to the bridge speed.
+    assert std.f64.abs(out[0].speed - 60.0) < 1.0
+    let last = out[out.len() - 1u64]
+    assert last.speed <= 21.0
+    // A path along the lower-layer boundary reads 50% overlap -> overhang_2_4 speed.
+    let edge: Vec<orca.gcode.PathPoint> = [
+        orca.gcode.PathPoint { x: 5.0, y: 10.0 },
+        orca.gcode.PathPoint { x: 6.0, y: 10.0 },
+    ]
+    let out_edge = orca.gcode.estimate_extrusion_quality(edge, outline, 0.42, .ExternalPerimeter, 60.0, 60.0, 20.0, 60.0, 30.0, 60.0, 60.0, 60.0, true, false, false, -1.0, 0.0, 0.0, 0.0145)
+    assert out_edge.len() >= 2u64
+    assert std.f64.abs(out_edge[0].speed - 30.0) < 2.0
+}
+
+test "ironing extends outer lines and retracts before travel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cfg_bytes = std.sys.Fs.read("${b96_root()}/parity/configs/cube20__standard.json")?
+        let cfg = orca.pipeline.parse_config(cfg_bytes)
+        cfg.ironing_type = "top"
+        cfg.ironing_pattern = "rectilinear"
+        let mesh = cube_mesh(20.0)
+        let res = orca.pipeline.run_pipeline_cfg(cfg, mesh, "cube20.stl")
+        let g = res.gcode
+        let iron_idx = std.text.find(g, ";TYPE:Ironing") ?? 0u64
+        assert iron_idx > 0u64
+        let travel_idx = std.text.find(g, "; move to first ironing point") ?? 0u64
+        assert travel_idx > 0u64
+        let retract_idx = std.text.find(g, "G1 E-.7 F2400 ; retract") ?? 0u64
+        let wipe_idx = std.text.find(g, ";WIPE_START") ?? 0u64
+        assert retract_idx > 0u64
+        assert wipe_idx > retract_idx
+        assert travel_idx > wipe_idx
+        assert iron_idx > travel_idx
+        // The first ironing extrusion move is the 0.1414 mm outer extension.
+        assert std.text.contains(g, "G1 X19.695 Y19.75 E.00017 ; ironing")
+        ()
+    }
+}
+
+test "vlh support aligns top contact with variable layer height" {
+    // Object layers: 0.2, 0.3, 0.4, 0.5 (heights 0.2, 0.1, 0.1, 0.1).
+    let layers: Vec<Vec<Vec<orca.core.Point>>> = []
+    let sq: Vec<orca.core.Point> = [
+        orca.core.Point.new(0.0, 0.0), orca.core.Point.new(10.0, 0.0),
+        orca.core.Point.new(10.0, 10.0), orca.core.Point.new(0.0, 10.0),
+    ]
+    let small: Vec<orca.core.Point> = [
+        orca.core.Point.new(2.0, 2.0), orca.core.Point.new(8.0, 2.0),
+        orca.core.Point.new(8.0, 8.0), orca.core.Point.new(2.0, 8.0),
+    ]
+    layers.push([small.clone()])
+    layers.push([small.clone()])
+    layers.push([small.clone()])
+    layers.push([small.clone()])
+    layers.push([sq.clone()])
+    let p = orca.support.SupportParams.creality(.Grid, .NormalAuto)
+    let zs: Vec<f64> = [0.2, 0.3, 0.4, 0.5, 0.6]
+    let hs: Vec<f64> = [0.2, 0.1, 0.1, 0.1, 0.1]
+    let res = orca.support.generate_normal_vlh(layers, p, zs, hs)
+    // Overhang at layer 4 (print_z 0.6, bottom_z 0.5): top contact print_z = 0.5 - 0.15 = 0.35.
+    let found_035 = false
+    for i in 0..res.layers.len() {
+        let l = res.layers[i]
+        if std.f64.abs(l.print_z - 0.35) < 1.0e-6 { found_035 = true }
+    }
+    assert found_035
+}

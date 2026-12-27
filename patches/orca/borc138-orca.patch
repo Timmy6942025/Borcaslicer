@@ -1,0 +1,956 @@
+--- a/deps_src/imgui/imgui.h
++++ b/deps_src/imgui/imgui.h
+@@ -932,6 +932,9 @@
+     //BBS: add api to clear initial value for text
+     IMGUI_API void          ClearInputTextInitialData(const char* label, double new_value);
+ 
++    // BORC-90: set when a glyph >= U+2E80 (CJK/kana/Hangul) is requested but missing from the atlas.
++    extern bool BorcCjkGlyphRequested;
++
+ } // namespace ImGui
+ 
+ //-----------------------------------------------------------------------------
+--- a/deps_src/imgui/imgui_draw.cpp
++++ b/deps_src/imgui/imgui_draw.cpp
+@@ -3329,24 +3329,34 @@
+     IndexLookup[dst] = (src < index_size) ? IndexLookup.Data[src] : (ImWchar)-1;
+     IndexAdvanceX[dst] = (src < index_size) ? IndexAdvanceX.Data[src] : 1.0f;
+ }
++
++namespace ImGui { bool BorcCjkGlyphRequested = false; }
+ 
+ const ImFontGlyph* ImFont::FindGlyph(ImWchar c) const
+ {
+-    if (c >= (size_t)IndexLookup.Size)
++    if (c >= (size_t)IndexLookup.Size) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return FallbackGlyph;
+-    const ImWchar i = IndexLookup.Data[c];
+-    if (i == (ImWchar)-1)
++    }
++    const ImWchar i = IndexLookup.Data[c];
++    if (i == (ImWchar)-1) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return FallbackGlyph;
++    }
+     return &Glyphs.Data[i];
+ }
+ 
+ const ImFontGlyph* ImFont::FindGlyphNoFallback(ImWchar c) const
+ {
+-    if (c >= (size_t)IndexLookup.Size)
++    if (c >= (size_t)IndexLookup.Size) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return NULL;
++    }
+     const ImWchar i = IndexLookup.Data[c];
+-    if (i == (ImWchar)-1)
++    if (i == (ImWchar)-1) {
++        if (c >= 0x2E80) ImGui::BorcCjkGlyphRequested = true;
+         return NULL;
++    }
+     return &Glyphs.Data[i];
+ }
+ 
+--- a/src/slic3r/GUI/AboutDialog.cpp
++++ b/src/slic3r/GUI/AboutDialog.cpp
+@@ -279,6 +279,22 @@
+         vesizer->Add(version, 0, wxRIGHT | wxALIGN_RIGHT, FromDIP(20));
+         vesizer->AddSpacer(FromDIP(5));
+         vesizer->Add(credits_string, 0, wxRIGHT | wxALIGN_RIGHT, FromDIP(20));
++#ifdef __WXWASM__
++        // The browser build's identity: the upstream nightly it is built from, this packaging
++        // and the Blood slicing backend. Two lines keep clear of the logo on the left.
++        wxStaticText* build_string = new wxStaticText(this, wxID_ANY,
++            _L("OrcaSlicer nightly · Borcaslicer browser build"), wxDefaultPosition, wxDefaultSize);
++        build_string->SetFont(_build_string_font);
++        build_string->SetForegroundColour(wxColour("#949494"));
++        build_string->SetBackgroundColour(wxColour("#FFFFFF"));
++        vesizer->Add(build_string, 0, wxRIGHT | wxALIGN_RIGHT, FromDIP(20));
++        wxStaticText* backend_string = new wxStaticText(this, wxID_ANY,
++            _L("Blood 0.0.23 backend"), wxDefaultPosition, wxDefaultSize);
++        backend_string->SetFont(_build_string_font);
++        backend_string->SetForegroundColour(wxColour("#949494"));
++        backend_string->SetBackgroundColour(wxColour("#FFFFFF"));
++        vesizer->Add(backend_string, 0, wxRIGHT | wxALIGN_RIGHT, FromDIP(20));
++#endif
+         vesizer->Add(0, 0, 1, wxEXPAND, FromDIP(5));
+     }
+ 
+--- a/src/slic3r/GUI/BuildCommit.cpp
++++ b/src/slic3r/GUI/BuildCommit.cpp
+@@ -1,9 +1,43 @@
+ #include "BuildCommit.hpp"
++
++// The build may name the upstream commit it was built from on the compiler command line
++// (the browser build defines GIT_COMMIT_HASH="c7358b6"). The generated git_commit_hash.h
++// below redefines it, and says "0000000" when the source tree has no .git (the browser
++// build's copy), so keep the command-line value and use it when the header has none.
++#ifdef GIT_COMMIT_HASH
++static const char *const borca_defined_commit_hash = GIT_COMMIT_HASH;
++#else
++static const char *const borca_defined_commit_hash = "";
++#endif
++
+ #include "git_commit_hash.h"
+ 
++#include <string>
++
+ namespace Slic3r { namespace GUI {
+ 
+-const char *const build_commit_hash  = GIT_COMMIT_HASH;
+-const char *const build_commit_label = GIT_COMMIT_HASH GIT_COMMIT_SUFFIX;
++namespace {
+ 
++std::string resolved_commit_hash()
++{
++    const char *generated = GIT_COMMIT_HASH;
++    bool        unset     = true;
++    for (const char *p = generated; *p != '\0'; ++p)
++        if (*p != '0') {
++            unset = false;
++            break;
++        }
++    if (unset && borca_defined_commit_hash[0] != '\0')
++        return borca_defined_commit_hash;
++    return generated;
++}
++
++const std::string g_commit_hash  = resolved_commit_hash();
++const std::string g_commit_label = g_commit_hash + GIT_COMMIT_SUFFIX;
++
++} // namespace
++
++const char *const build_commit_hash  = g_commit_hash.c_str();
++const char *const build_commit_label = g_commit_label.c_str();
++
+ }} // namespace Slic3r::GUI
+--- a/src/slic3r/GUI/Field.cpp
++++ b/src/slic3r/GUI/Field.cpp
+@@ -2765,7 +2765,8 @@
+     });
+     // Native layouts may assign the final field size after construction.
+     button->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+-        draw_bmp_btn();
++        if (!m_drawing_bmp && event.GetSize() != m_bmp_size)
++            draw_bmp_btn();
+         event.Skip();
+     });
+     button->SetToolTip(get_tooltip_text(clr_str));
+@@ -2773,13 +2774,17 @@
+ 
+ void ColourPicker::draw_bmp_btn()
+ {
+-    if (!window) return;
++    if (!window || m_drawing_bmp) return;
+     auto* btn = static_cast<wxButton*>(window);
+-    if (btn->GetSize().x <= 0 || btn->GetSize().y <= 0) return;
+-    wxGetApp().UpdateDarkUI(btn);
+-    auto create_bitmap = [btn](const wxColour& picker_color,const wxColour& bg_color, bool focus) -> wxBitmap {
+-        wxSize  btn_sz = btn->GetSize();
++    const wxSize btn_sz = btn->GetSize();
++    if (btn_sz.x <= 0 || btn_sz.y <= 0) return;
++    // A broken layout must not turn into a huge bitmap allocation.
++    if (static_cast<int64_t>(btn_sz.x) * btn_sz.y > 16 * 1024 * 1024) return;
++    m_drawing_bmp = true;
++    wxGetApp().UpdateDarkUI(btn);
++    auto create_bitmap = [btn, btn_sz](const wxColour& picker_color,const wxColour& bg_color, bool focus) -> wxBitmap {
+         wxImage image(btn_sz);
++        if (!image.IsOk()) return wxNullBitmap;
+         image.InitAlpha();
+         memset(image.GetAlpha(), 0, image.GetWidth() * image.GetHeight());
+         wxBitmap   bmp(std::move(image));
+@@ -2811,6 +2816,13 @@
+     btn->SetBitmap(        create_bitmap(m_colour, wxColour("#DFDFDF"), false)); // Normal
+     btn->SetBitmapFocus(   create_bitmap(m_colour, wxColour("#DFDFDF"), true )); // Focus
+     btn->SetBitmapCurrent( create_bitmap(m_colour, wxColour("#D4D4D4"), false)); // Hover
++    // wxUniv's wxButton::DoSetBitmap calls SetBitmapMargins -> SetInitialSize(wxDefaultSize),
++    // which resizes the button to the bitmap size + margins and fires wxEVT_SIZE. Restore the
++    // size the layout gave the button so repeated redraws cannot grow it without bound.
++    if (btn->GetSize() != btn_sz) btn->SetSize(btn_sz);
++    btn->SetMinSize(btn_sz);
++    m_bmp_size = btn_sz;
++    m_drawing_bmp = false;
+ }
+ 
+ void ColourPicker::set_value(const std::string& value, bool change_event)
+--- a/src/slic3r/GUI/Field.hpp
++++ b/src/slic3r/GUI/Field.hpp
+@@ -653,6 +653,8 @@
+     void draw_bmp_btn();
+     void on_button_click(wxCommandEvent& event);
+     wxColour m_colour = wxTransparentColour;
++    bool     m_drawing_bmp { false };
++    wxSize   m_bmp_size { wxDefaultSize };
+ };
+ 
+ class PointCtrl : public Field {
+--- a/src/slic3r/GUI/GUI.cpp
++++ b/src/slic3r/GUI/GUI.cpp
+@@ -49,6 +49,7 @@
+ #endif
+ 
+ #include "AboutDialog.hpp"
++#include "MainFrame.hpp"
+ #include "MsgDialog.hpp"
+ #include "Plater.hpp"
+ 
+@@ -594,6 +595,15 @@
+ {
+ 	// Execute command to open a file explorer, platform dependent.
+ 	const auto path = data_dir();
++#ifdef __WXWASM__
++	// The browser build has no file manager to launch: the configuration folder lives in the
++	// page's virtual file system, so say where it is instead of running a command that cannot.
++	MessageDialog dlg(wxGetApp().mainframe,
++		wxString::Format(_L("The configuration folder is %s.\n\nIn the browser build it lives in the page's virtual file system, so it cannot be opened in a file manager."), from_u8(path)),
++		_L("Configuration Folder"), wxOK | wxICON_INFORMATION);
++	dlg.ShowModal();
++	return;
++#endif
+ #ifdef _WIN32
+ 		const wxString widepath = from_u8(path);
+ 		const wchar_t *argv[] = { L"explorer", widepath.GetData(), nullptr };
+--- a/src/slic3r/GUI/GUI_App.cpp
++++ b/src/slic3r/GUI/GUI_App.cpp
+@@ -10076,7 +10076,7 @@
+ void GUI_App::open_plugins_dialog(size_t open_on_tab, const std::string& highlight_option)
+ {
+ #ifdef __WXWASM__
+-    InfoDialog dlg(mainframe, _L("Plugins"), _L("Plugins are not available in the browser build."));
++    InfoDialog dlg(mainframe, _L("Plugins"), _L("Plugins are not available in the browser build. Plugins need Python and native libraries, which cannot run in a web page."));
+     dlg.ShowModal();
+     return;
+ #endif
+--- a/src/slic3r/GUI/Gizmos/GLGizmoEmboss.cpp
++++ b/src/slic3r/GUI/Gizmos/GLGizmoEmboss.cpp
+@@ -1136,8 +1136,8 @@
+                 return true;        
+         }
+ 
+-        // Check that exsit valid TrueType Font for wx font
+-        return WxFontUtils::create_font_file(wx_font) == nullptr;
++        // Check that exsit valid TrueType Font for wx font (BORC-90: header check, no full TTF read)
++        return !WxFontUtils::is_valid_font_file(wx_font);
+         }),styles.end()
+     );
+ 
+--- a/src/slic3r/GUI/IdleScheduler.cpp
++++ b/src/slic3r/GUI/IdleScheduler.cpp
+@@ -3,6 +3,7 @@
+ #include <chrono>
+ 
+ #include <boost/log/trivial.hpp>
++#include <malloc.h>
+ #include <functional>
+ #include <utility>
+ #include <string>
+@@ -94,9 +95,14 @@
+     {
+         ScopeGuard in_slice([this] { m_in_slice = false; });
+         slice = m_queue.run_slice(slice_ms, now_ms, input_pending, [fn](const std::string& name, long long ms) {
+-            BOOST_LOG_TRIVIAL(debug) << fn << ": " << name << ": unit took " << ms << " ms";
++            struct mallinfo mi = mallinfo();
++            BOOST_LOG_TRIVIAL(info) << "BORC90 unit " << name << " ms=" << ms << " arena=" << (unsigned long)mi.arena << " uord=" << (unsigned long)mi.uordblks;
+         });
+     }
++    {
++        struct mallinfo mi = mallinfo();
++        BOOST_LOG_TRIVIAL(info) << "BORC90 prebuild " << slice.name << " units=" << slice.units << " completed=" << slice.completed << " arena=" << (unsigned long)mi.arena << " uordblks=" << (unsigned long)mi.uordblks;
++    }
+     if (slice.completed)
+         BOOST_LOG_TRIVIAL(info) << fn << ": task complete: " << slice.name << ", " << slice.units << " unit(s) in " << slice.ms << " ms this slice";
+     else
+--- a/src/slic3r/GUI/ImGuiWrapper.hpp
++++ b/src/slic3r/GUI/ImGuiWrapper.hpp
+@@ -103,6 +103,9 @@
+     std::thread m_atlas_thread;
+     std::mutex m_atlas_mutex;
+     bool m_atlas_ready{ false };
++    // BORC-90: the boot atlas is Latin-only (small subset TTFs, ~0.5 MB); a CJK glyph request or a
++    // CJK/Korean/Thai language switches to the full HarmonyOS atlas.
++    bool m_atlas_cjk{ false };
+     float m_atlas_font_size{ 0 };
+     const ImWchar* m_atlas_ranges{ nullptr };
+     unsigned char* m_atlas_pixels{ nullptr };
+--- a/src/slic3r/GUI/MainFrame.cpp
++++ b/src/slic3r/GUI/MainFrame.cpp
+@@ -183,7 +183,14 @@
+ namespace Slic3r {
+ // b3d z49: the person asked for their printer: the page may now reach the home network (agent/b3d-lan.js)
+ #ifdef __EMSCRIPTEN__
+-static void b3d_lan_person_asks() { MAIN_THREAD_ASYNC_EM_ASM({ if (typeof B3DLan !== 'undefined' && B3DLan.asked) B3DLan.asked(); }); }
++// The browser build has no printer connection unless a Printer Link bridge is configured
++// (?bridge= or Module.lanBridge): only then does the helper overlay (and its probe) apply.
++static void b3d_lan_person_asks() { MAIN_THREAD_ASYNC_EM_ASM({
++    if (typeof B3DLan !== 'undefined' && B3DLan.asked) {
++        var q = new URLSearchParams(location.search).get('bridge');
++        if (q || (typeof Module !== 'undefined' && Module.lanBridge)) B3DLan.asked();
++    }
++}); }
+ #else
+ static void b3d_lan_person_asks() {}
+ #endif
+@@ -795,6 +802,16 @@
+             m_plater->on_activate();
+         if (event.GetActive())
+             wxGetApp().request_subscriptions_fetch();
++#ifdef __WXWASM__
++        // A dialog that closes while the window it took the keyboard from is hidden (a tab switch
++        // while it was open) leaves the keyboard nowhere: hand it back to the 3D scene.
++        if (event.GetActive() && m_plater != nullptr) {
++            wxWindow* const focus = wxWindow::FindFocus();
++            if (focus == nullptr || !focus->IsShownOnScreen() || wxGetTopLevelParent(focus) != this)
++                if (GLCanvas3D* canvas = m_plater->get_current_canvas3D())
++                    canvas->force_set_focus();
++        }
++#endif
+         event.Skip();
+     });
+ 
+@@ -963,7 +980,14 @@
+         if (can_export_gcode())
+             wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_EXPORT_SLICED_FILE));
+         return false;
+-    case Shortcut::PrintHostQueue: m_printhost_queue_dlg->Show(); break;
++    case Shortcut::PrintHostQueue:
++#ifdef __WXWASM__
++        InfoDialog(wxGetApp().mainframe, _L("Print host upload queue"),
++                   _L("The print host upload queue is not available in the browser build.")).ShowModal();
++#else
++        m_printhost_queue_dlg->Show();
++#endif
++        break;
+     case Shortcut::ToggleRunScript: wxGetApp().run_script_panel().toggle(); break;
+     case Shortcut::SpeedDial:
+         if (!wxGetApp().app_config->get_bool("enable_speed_dial") || (chord == KeyChord{ WXK_SPACE } && focus_keeps_space(wxWindow::FindFocus())))
+@@ -988,7 +1012,9 @@
+     case Shortcut::Preferences:
+         // Orca: Use GUI_App::open_preferences instead of direct call so windows associations are updated on exit
+         wxGetApp().open_preferences();
+-        plater()->get_current_canvas3D()->force_set_focus();
++        // open_preferences() may switch the language and rebuild the main frame (recreate_GUI), which
++        // destroys this frame and its plater: use the application's current plater, not m_plater.
++        wxGetApp().plater()->get_current_canvas3D()->force_set_focus();
+         break;
+     case Shortcut::ImportModel:
+         if (can_add_models() && m_plater)
+@@ -2130,7 +2156,11 @@
+         const bool has_prior = m_plater->get_pending_published(pending_keys, pending_material, pending_legacy_process);
+         PublishSettingsDialog dlg(this, has_prior ? &pending_keys : nullptr, has_prior ? &pending_material : nullptr,
+                                   pending_legacy_process);
+-        if (dlg.ShowModal() != wxID_OK)
++        const int result = dlg.ShowModal();
++        // The dialog took the keyboard focus; hand it back to the 3D scene so shortcuts keep working.
++        if (m_plater->get_current_canvas3D() != nullptr)
++            m_plater->get_current_canvas3D()->force_set_focus();
++        if (result != wxID_OK)
+             return {};
+         chosen.keys      = dlg.GetPublishedKeys();
+         chosen.materials = dlg.GetPublishedMaterialKeys();
+@@ -2354,7 +2384,9 @@
+ 
+     if (preset_bundle && !preset_bundle->is_bbl_vendor() && !use_printer_agents) {
+         // ThirdParty actions
++#ifndef __WXWASM__
+         actions.push_back(eSendGcode);
++#endif
+         // Orca: when the printer accepts a .gcode.3mf (the "Support 3MF as gcode" option),
+         // also offer exporting the sliced .gcode.3mf bundle
+         const auto* use_3mf_opt = preset_bundle->printers.get_edited_preset().config.option<ConfigOptionBool>("use_3mf");
+@@ -2364,6 +2396,14 @@
+         return actions;
+     }
+ 
++#ifdef __WXWASM__
++    // The browser build cannot reach a printer or a print host: only the export actions work.
++    actions.push_back(eExportSlicedFile);
++    actions.push_back(eExportAllSlicedFile);
++    actions.push_back(eExportGcode);
++    return actions;
++#endif
++
+     // Orca Slicer actions
+     bool support_send      = true;
+     bool support_print_all = true;
+@@ -3142,9 +3182,15 @@
+         [](wxCommandEvent&) { wxGetApp().troubleshoot(); });
+ 
+     append_menu_item(helpMenu, wxID_ANY, _L("Open Network Test"), _L("Open Network Test"), [](wxCommandEvent&) {
+-            NetworkTestDialog dlg(wxGetApp().mainframe);
+-            dlg.ShowModal();
+-        });
++#ifdef __WXWASM__
++        // The browser build has no raw sockets to probe with; say so instead of failing both tests.
++        InfoDialog dlg(wxGetApp().mainframe, _L("Network Test"), _L("The network test is not available in the browser build."));
++        dlg.ShowModal();
++#else
++        NetworkTestDialog dlg(wxGetApp().mainframe);
++        dlg.ShowModal();
++#endif
++    });
+ 
+     if (wxGetApp().is_editor())
+         append_menu_item(helpMenu, wxID_ANY, _L("Benchmark 3D Scene"), _L("Measure how fast the 3D scene renders in Prepare and Preview"),
+--- a/src/slic3r/GUI/PartPlate.cpp
++++ b/src/slic3r/GUI/PartPlate.cpp
+@@ -9153,7 +9153,10 @@
+ 		const std::string filename = resources_dir() + "/images/" + part.filename;
+ 		if (boost::filesystem::exists(filename)) {
+ 			part.texture = new GLTexture();
+-			if (!part.texture->load_from_svg_file(filename, true, compress_and_filter, compress_and_filter, logo_texture_size()))
++			// BORC-90: the bed/calibration/extruder textures are drawn on the 3D plate at a few hundred
++			// pixels; rasterizing them at 2048 px allocated a 16 MB RGBA buffer in the wasm heap whose
++			// high-water stayed in the arena. 1024 px is still above the on-screen size with mipmaps.
++			if (!part.texture->load_from_svg_file(filename, true, compress_and_filter, compress_and_filter, std::min<GLint>(logo_texture_size(), 1024)))
+ 				BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": load texture from %1% failed!") % filename;
+ 		} else {
+ 			BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": load texture from %1% failed!") % filename;
+@@ -9197,7 +9200,10 @@
+ 	m_logo_texture.reset();
+ 	// starts generating the main texture, compression will run asynchronously
+ 	if (boost::algorithm::iends_with(m_logo_texture_filename, ".svg")) {
+-		if (!m_logo_texture.load_from_svg_file(m_logo_texture_filename, true, true, true, logo_texture_size())) {
++		// BORC-90: the printer's build plate texture is drawn on the 3D plate at a few hundred pixels;
++		// rasterizing it at 2048 px allocated a 16 MB RGBA buffer in the wasm heap whose high-water
++		// stayed in the arena. 1024 px is still above the on-screen size with mipmaps.
++		if (!m_logo_texture.load_from_svg_file(m_logo_texture_filename, true, true, true, std::min<GLint>(logo_texture_size(), 1024))) {
+ 			BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": load logo texture from %1% failed!") % m_logo_texture_filename;
+ 			return false;
+ 		}
+--- a/src/slic3r/GUI/Plater.cpp
++++ b/src/slic3r/GUI/Plater.cpp
+@@ -21458,11 +21458,21 @@
+         if (multi_stls && !path.EndsWith("/") && !path.EndsWith("\\"))
+             path += "/";
+     } else if (multi_stls) {
++#ifdef __EMSCRIPTEN__
++        // The browser build has no folder the person can open: write the files into the download
++        // folder, where the page hands each one to the browser as a download.
++        const wxString download_dir = wxString::FromUTF8(wxWASM_DOWNLOAD_DIR);
++        boost::system::error_code ec;
++        boost::filesystem::create_directories(into_path(download_dir), ec);
++        wxWasmWatchDownloads(wxWASM_DOWNLOAD_DIR);
++        path = download_dir + "/";
++#else
+         wxDirDialog dlg(this, _L("Choose a directory"), from_u8(wxGetApp().app_config->get_last_dir()),
+                         wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+         if (dlg.ShowModal() == wxID_OK) {
+             path = dlg.GetPath() + "/";
+         }
++#endif
+     } else {
+         path = p->get_export_file(file_type);
+     }
+@@ -22402,6 +22412,13 @@
+ }
+ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
+ {
++#ifdef __WXWASM__
++    // The browser build cannot reach a printer host: say so instead of opening the upload dialog.
++    MessageDialog dlg(this, _L("Sending to a printer host is not available in the browser build."),
++                      _L("Print host"), wxOK | wxICON_INFORMATION);
++    dlg.ShowModal();
++    return;
++#endif
+     // if physical_printer is selected, send gcode for this printer
+     // DynamicPrintConfig* physical_printer_config = wxGetApp().preset_bundle->physical_printers.get_selected_printer_config();
+     DynamicPrintConfig* physical_printer_config = &Slic3r::GUI::wxGetApp().preset_bundle->printers.get_edited_preset().config;
+--- a/src/slic3r/GUI/Preferences.cpp
++++ b/src/slic3r/GUI/Preferences.cpp
+@@ -529,8 +529,14 @@
+         if (langinfo == nullptr) continue;
+         int language_num = sizeof(supported_languages) / sizeof(supported_languages[0]);
+         for (auto si = 0; si < language_num; si++) {
+-            if (langinfo == wxLocale::GetLanguageInfo(supported_languages[si])) {
+-                language_infos.emplace_back(langinfo);
++            const wxLanguageInfo *supported = wxLocale::GetLanguageInfo(supported_languages[si]);
++            // wx's language table has several entries sharing a canonical name: zh_TW is both
++            // wxLANGUAGE_CHINESE and wxLANGUAGE_CHINESE_TRADITIONAL, and FindLanguageInfo returns the
++            // first, so match the supported entry by its canonical name as well (otherwise the bundled
++            // zh_TW catalog never reaches the list).
++            if (langinfo == supported || (supported != nullptr && supported->CanonicalName.IsSameAs(translations[i], false))) {
++                language_infos.emplace_back(supported);
++                break;
+             }
+         }
+         //if (langinfo != nullptr) language_infos.emplace_back(langinfo);
+@@ -750,7 +756,12 @@
+         else
+             area = "Others";*/
+         combobox->SetSelection(region_index);
++#ifdef __WXWASM__
++        // No cloud account in the browser build: the region is a local setting only.
++        NetworkAgent* agent = nullptr;
++#else
+         NetworkAgent* agent = wxGetApp().getAgent();
++#endif
+         AppConfig* config = GUI::wxGetApp().app_config;
+         if (agent) {
+             MessageDialog msg_wingow(this, _L("Changing the region will log you out of your account.\n") + "\n" + _L("Do you want to continue?"), _L("Region selection"),
+@@ -769,6 +780,9 @@
+             }
+         } else {
+             config->set("region", region.ToStdString());
++#ifdef __WXWASM__
++            config->save();
++#endif
+         }
+ 
+         wxGetApp().update_publish_status();
+@@ -2189,6 +2203,11 @@
+     //// ONLINE > Connection, Cloud Providers, Update & sync, Network plugin
+ #ifdef __WXWASM__
+     {
++        // The login region is a local setting (the Setup Wizard and cloud services read it), so it
++        // stays available here; the cloud and network settings need a network plug-in.
++        g_sizer->Add(create_item_title(_L("Connection")), 1, wxEXPAND);
++        g_sizer->Add(create_item_region_combobox(_L("Login region"),
++            _L("Choose your region for the Setup Wizard and cloud services.")));
+         auto* placeholder = new ::Label(m_parent, ::Label::Body_13, _L("Cloud and online settings are unavailable in the browser build."));
+         placeholder->SetForegroundColour(wxColour("#6B6B6B"));
+         placeholder->Wrap(FromDIP(MCP_INTRO_WIDTH));
+--- a/src/slic3r/GUI/PrinterWebView.cpp
++++ b/src/slic3r/GUI/PrinterWebView.cpp
+@@ -292,6 +292,73 @@
+     return wxGetApp().preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<PrintHostType>>("host_type")->value;
+ }
+ 
++#ifdef __WXWASM__
++// The Device tab in the browser build has no printer connection. The desktop page
++// (resources/web/orca/missing_connection.html) asks for a printer connection and shows a setup
++// animation; its resources live in lazy data chunks that are not loaded at boot, so the web view
++// would show a broken page. Show a self-contained page instead: the offline state, or the desktop
++// wording when a Printer Link bridge is configured (?bridge=), where the helper overlay takes over.
++static wxString browser_device_page()
++{
++    auto html_escape = [](const wxString& s) {
++        wxString out;
++        for (wxUniChar c : s) {
++            if (c == '&') out += "&amp;";
++            else if (c == '<') out += "&lt;";
++            else if (c == '>') out += "&gt;";
++            else if (c == '"') out += "&quot;";
++            else out += c;
++        }
++        return out;
++    };
++    auto js_string = [](const wxString& s) {
++        return nlohmann::json(std::string(s.ToUTF8().data())).dump();
++    };
++    const wxString offline_title = html_escape(_L("Printers and network features are unavailable in the browser build"));
++    const wxString offline_body  = html_escape(_L("This browser build cannot connect to printers or the cloud. You can still prepare, slice and export G-code."));
++    const std::string bridge_title = js_string(_L("Printer Connection"));
++    const std::string bridge_body  = js_string(_L("Please set up your printer connection to view the device."));
++    return wxString::FromUTF8(R"HTML(<!doctype html>
++<html><head><meta charset="utf-8"><title>Device</title>
++<style>
++html,body{margin:0;height:100%;}
++body{display:flex;align-items:center;justify-content:center;background:#F4F4F4;color:#575757;
++  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
++.card{max-width:560px;margin:24px;padding:28px 32px;text-align:center;background:#FFFFFF;border:1px solid #DBDBDB;border-radius:10px;
++  box-shadow:0 2px 10px rgba(0,0,0,.06);}
++h1{margin:0 0 10px;font-size:18px;font-weight:600;color:#262E30;line-height:1.35;}
++p{margin:0;font-size:13px;line-height:1.6;color:#575757;}
++</style></head>
++<body><div class="card">
++<h1 id="t">)HTML") + offline_title + wxString::FromUTF8(R"HTML(</h1>
++<p id="m">)HTML") + offline_body + wxString::FromUTF8(R"HTML(</p>
++</div>
++<script>
++try {
++  if (/[?&]bridge=/.test(parent.location.search)) {
++    document.getElementById('t').textContent = )HTML") + wxString::FromUTF8(bridge_title) + wxString::FromUTF8(R"HTML(;
++    document.getElementById('m').textContent = )HTML") + wxString::FromUTF8(bridge_body) + wxString::FromUTF8(R"HTML(;
++  }
++} catch (e) {}
++</script>
++</body></html>)HTML");
++}
++
++static void load_printer_page(wxWebView* browser, const wxString& url)
++{
++    if (url.IsEmpty() || url.Contains("missing_connection.html")) {
++        browser->SetPage(browser_device_page(), "");
++        return;
++    }
++    browser->LoadURL(url);
++}
++#else
++static void load_printer_page(wxWebView* browser, const wxString& url)
++{
++    browser->LoadURL(url);
++}
++#endif
++
+ void PrinterWebView::load_url(wxString& url, wxString apikey)
+ {
+ //    this->Show();
+@@ -316,7 +383,7 @@
+     if (this->IsShownOnScreen()) {
+         //ORCA: m_url_deferred will be cleared on load success
+         //m_url_deferred.clear();
+-        m_browser->LoadURL(url);
++        load_printer_page(m_browser, url);
+     } else {
+         m_url_deferred = url;
+     }
+@@ -335,6 +402,7 @@
+     if (!url.empty() && IsShownOnScreen()) {
+         m_agent_loading = true;
+         m_agent_attempted = true;
++        WebViewHostDialog::touch_page_for_wasm(url);
+         m_browser->LoadURL(url);
+     }
+ }
+@@ -361,8 +429,9 @@
+         if (m_agent_view) {
+             m_agent_loading = true;
+             m_agent_attempted = true;
++            WebViewHostDialog::touch_page_for_wasm(url);
+         }
+-        m_browser->LoadURL(url);
++        load_printer_page(m_browser, url);
+         //ORCA: m_url_deferred will be cleared on load success
+         //m_url_deferred.clear();
+     }
+--- a/src/slic3r/GUI/PublishSettingsDialog.cpp
++++ b/src/slic3r/GUI/PublishSettingsDialog.cpp
+@@ -1128,9 +1128,43 @@
+     const wxRect area = wxDisplay(this).GetClientArea();
+     const int max_w   = area.width * 9 / 10;
+     const int max_h   = area.height * 9 / 10;
++
++    // The hosted pages report their full content height as their minimum, which would push the
++    // footer (OK/Close) below the dialog's bottom edge on a display shorter than BASE. Let the
++    // page chain shrink and scroll instead so the footer always stays on screen.
++    if (max_h < FromDIP(BASE.y)) {
++        const int host_h = FromDIP(80);
++        const int page_h = FromDIP(40);
++        m_outer_host->SetMinSize(wxSize(-1, host_h));
++        for (SectionGroup& section : m_sections) {
++            if (section.page != nullptr)
++                section.page->SetMinSize(wxSize(-1, page_h));
++            if (section.page_host != nullptr)
++                section.page_host->SetMinSize(wxSize(-1, page_h));
++        }
++        for (Category& category : m_categories) {
++            if (category.page != nullptr)
++                category.page->SetMinSize(wxSize(-1, page_h));
++            if (category.publish_host != nullptr) {
++                category.publish_host->SetMinSize(wxSize(-1, page_h));
++                category.publish_host->set_compact_min_height(page_h);
++            }
++        }
++    }
+ 
+     SetMinSize(wxSize(std::min(min_w, max_w), std::min(FromDIP(BASE.y), max_h)));
+     SetSize(std::min(w, max_w), std::min(h, max_h));
++    // The dialog is centred at its creation size before it is resized, which can leave its footer
++    // below the bottom of the display: centre it again at its real size and keep it on screen.
++    CentreOnParent();
++    const wxRect display = wxDisplay(this).GetClientArea();
++    wxRect       rect    = GetRect();
++    if (rect.GetBottom() > display.GetBottom() || rect.GetRight() > display.GetRight()) {
++        rect.x = std::clamp(rect.x, display.GetLeft(), std::max(display.GetLeft(), display.GetRight() - rect.GetWidth()));
++        rect.y = std::clamp(rect.y, display.GetTop(), std::max(display.GetTop(), display.GetBottom() - rect.GetHeight()));
++        Move(rect.GetPosition());
++    }
++    Layout();
+ }
+ 
+ PublishSettingsDialog::~PublishSettingsDialog()
+--- a/src/slic3r/GUI/PublishTabs.cpp
++++ b/src/slic3r/GUI/PublishTabs.cpp
+@@ -63,6 +63,12 @@
+     m_current_tab = nullptr;
+ }
+ 
++void PublishParamsPanel::set_compact_min_height(int height)
++{
++    if (m_page_view != nullptr)
++        m_page_view->SetMinSize(wxSize(-1, height));
++}
++
+ void PublishParamsPanel::set_publish_tab(Tab *tab)
+ {
+     if (m_publish_tab == tab)
+--- a/src/slic3r/GUI/PublishTabs.hpp
++++ b/src/slic3r/GUI/PublishTabs.hpp
+@@ -25,6 +25,9 @@
+     // Lays out `tab` and activates its first page. Call after Tab::create_publish_tab().
+     // Passing nullptr (or another tab) detaches and clears the previous one.
+     void set_publish_tab(Tab *tab);
++    // Lowers the page view's minimum height so the hosting dialog can shrink to a short display
++    // and keep its footer on screen; the page view scrolls the content instead.
++    void set_compact_min_height(int height);
+ 
+ private:
+     Tab *m_publish_tab{nullptr};
+--- a/src/slic3r/GUI/SelectMachine.cpp
++++ b/src/slic3r/GUI/SelectMachine.cpp
+@@ -150,7 +150,14 @@
+ namespace Slic3r {
+ // b3d z49: the person asked for their printer: the page may now reach the home network (agent/b3d-lan.js)
+ #ifdef __EMSCRIPTEN__
+-static void b3d_lan_person_asks() { MAIN_THREAD_ASYNC_EM_ASM({ if (typeof B3DLan !== 'undefined' && B3DLan.asked) B3DLan.asked(); }); }
++// The browser build has no printer connection unless a Printer Link bridge is configured
++// (?bridge= or Module.lanBridge): only then does the helper overlay (and its probe) apply.
++static void b3d_lan_person_asks() { MAIN_THREAD_ASYNC_EM_ASM({
++    if (typeof B3DLan !== 'undefined' && B3DLan.asked) {
++        var q = new URLSearchParams(location.search).get('bridge');
++        if (q || (typeof Module !== 'undefined' && Module.lanBridge)) B3DLan.asked();
++    }
++}); }
+ #else
+ static void b3d_lan_person_asks() {}
+ #endif
+--- a/src/slic3r/GUI/SelectMachinePop.cpp
++++ b/src/slic3r/GUI/SelectMachinePop.cpp
+@@ -64,7 +64,14 @@
+ namespace Slic3r {
+ // b3d z49: the person asked for their printer: the page may now reach the home network (agent/b3d-lan.js)
+ #ifdef __EMSCRIPTEN__
+-static void b3d_lan_person_asks() { MAIN_THREAD_ASYNC_EM_ASM({ if (typeof B3DLan !== 'undefined' && B3DLan.asked) B3DLan.asked(); }); }
++// The browser build has no printer connection unless a Printer Link bridge is configured
++// (?bridge= or Module.lanBridge): only then does the helper overlay (and its probe) apply.
++static void b3d_lan_person_asks() { MAIN_THREAD_ASYNC_EM_ASM({
++    if (typeof B3DLan !== 'undefined' && B3DLan.asked) {
++        var q = new URLSearchParams(location.search).get('bridge');
++        if (q || (typeof Module !== 'undefined' && Module.lanBridge)) B3DLan.asked();
++    }
++}); }
+ #else
+ static void b3d_lan_person_asks() {}
+ #endif
+--- a/src/slic3r/GUI/SpeedDialDialog.cpp
++++ b/src/slic3r/GUI/SpeedDialDialog.cpp
+@@ -7,6 +7,8 @@
+ #include "LinuxDisplayBackend.hpp"
+ #include "MainFrame.hpp"
+ #include "MsgDialog.hpp"
++#include "Plater.hpp"
++#include "slic3r/GUI/GLCanvas3D.hpp"
+ #include "NativeCommands.hpp"
+ #include "Widgets/WebView.hpp"
+ #include "Widgets/WebViewHostDialog.hpp"
+@@ -314,7 +316,12 @@
+     // also bounces as the dial opens.
+     if (!show && IsShown() && m_page_ready)
+         call_web_handler({{"command", "closed"}});
+-    return WebViewHostDialog::Show(show);
++    const bool ret = WebViewHostDialog::Show(show);
++    // Closing the dial must hand the keyboard focus back to the 3D scene, or shortcuts stay dead
++    // until the canvas is clicked.
++    if (!show && wxGetApp().plater() != nullptr && wxGetApp().plater()->get_current_canvas3D() != nullptr)
++        wxGetApp().plater()->get_current_canvas3D()->force_set_focus();
++    return ret;
+ }
+ 
+ void SpeedDialWebDialog::on_script_message(const nlohmann::json& payload)
+--- a/src/slic3r/GUI/Widgets/DropDown.cpp
++++ b/src/slic3r/GUI/Widgets/DropDown.cpp
+@@ -390,6 +390,7 @@
+     if (action_column.second > action_column.first)
+         rcContent.width = action_column.first - rcContent.x;
+ 
++    dc.SetFont(GetFont());
+     std::set<wxString> groups;
+     // draw texts & icons
+     int index = 0;
+--- a/src/slic3r/GUI/Widgets/WebViewHostDialog.cpp
++++ b/src/slic3r/GUI/Widgets/WebViewHostDialog.cpp
+@@ -239,6 +239,16 @@
+     return into_path(wxFileSystem::URLToFileName(url.BeforeFirst('?').BeforeFirst('#')).GetFullPath());
+ }
+ 
++void WebViewHostDialog::touch_page_for_wasm(const wxString& url)
++{
++#ifdef __WXWASM__
++    if (url.Lower().StartsWith("file:"))
++        touch_page_resources(into_path(wxFileSystem::URLToFileName(url.BeforeFirst('?').BeforeFirst('#')).GetFullPath()));
++#else
++    (void) url;
++#endif
++}
++
+ wxWebView* WebViewHostDialog::create_pane_web_view(wxWindow* pane, const boost::filesystem::path& page, const nlohmann::json& strings,
+                                                    std::shared_ptr<std::atomic<bool>>         alive,
+                                                    std::function<void(const nlohmann::json&)> on_message,
+@@ -278,6 +288,9 @@
+     wxString url = file_url_from_path(page);
+     if (const wxString lang = wxGetApp().current_language_code_safe(); !lang.empty())
+         url += "?lang=" + lang;
++#ifdef __WXWASM__
++    touch_page_resources(page);
++#endif
+     WebView::LoadUrl(web, url);
+     return web;
+ }
+--- a/src/slic3r/GUI/Widgets/WebViewHostDialog.hpp
++++ b/src/slic3r/GUI/Widgets/WebViewHostDialog.hpp
+@@ -85,6 +85,10 @@
+     static bool own_page_navigation(const wxString& url, const wxFileName& page);
+     // The file a file: URL names: a web view navigates to a file dropped on it. Empty for any other URL.
+     static boost::filesystem::path dropped_file(const wxString& url);
++    // Makes the MEMFS page a file: URL names, and the subresources it references, resident before
++    // a web view loads it (the browser build's page bridge reads them synchronously). No-op
++    // outside the browser build and for any other URL.
++    static void touch_page_for_wasm(const wxString& url);
+     // A web view filling the dock pane `pane`, on the bundled page `page`, as every dock pane's page wants it: with the
+     // theme and `strings` in before it loads, the browser's reload and zoom keys off, a theme toggle applied in place
+     // and the UI's language in the URL. A message from the page reaches `on_message` after the web view's callback,
+--- a/src/slic3r/Utils/UndoRedo.cpp
++++ b/src/slic3r/Utils/UndoRedo.cpp
+@@ -985,24 +985,38 @@
+ {
+ 	// Preceding snapshot must be a "leave gizmo" snapshot.
+ 	assert(! m_snapshots.empty() && m_snapshots.back().is_topmost() && m_snapshots.back().timestamp == m_active_snapshot_time);
++	if (m_snapshots.size() < 2)
++		return;
+ 	auto it_last = m_snapshots.end();
+ 	-- it_last; -- it_last;
+-	assert(it_last != m_snapshots.begin() && (it_last->snapshot_data.snapshot_type == SnapshotType::LeavingGizmoNoAction || it_last->snapshot_data.snapshot_type == SnapshotType::LeavingGizmoWithAction));
+-	if (it_last->snapshot_data.snapshot_type == SnapshotType::LeavingGizmoWithAction) {
+-		for (-- it_last; it_last->snapshot_data.snapshot_type != SnapshotType::EnteringGizmo; -- it_last) {
+-			if (it_last->snapshot_data.snapshot_type == SnapshotType::GizmoAction) {
+-                it_last->name = new_name;
+-                auto it = it_last;
+-				for (-- it; it->snapshot_data.snapshot_type == SnapshotType::GizmoAction; -- it) ;
+-				if (++ it < it_last) {
+-					// Drop (it, it_last>
+-					for (auto &kvp : m_objects)
+-						// Drop products of <it + 1, it_last + 1>
+-						kvp.second->release_between_timestamps(it->timestamp, (it_last + 1)->timestamp);
+-					it_last = this->release_snapshots(it + 1, it_last + 1);
+-				}
++	if (it_last == m_snapshots.begin() || it_last->snapshot_data.snapshot_type != SnapshotType::LeavingGizmoWithAction)
++		return;
++	// Walk back to the EnteringGizmo snapshot of this gizmo session. A gizmo may be opened
++	// without one (the emboss gizmo is opened by the job that creates its volume, and the
++	// single-threaded build runs that job inside the mouse event whose SingleSnapshot guard
++	// suppresses the EnteringGizmo snapshot), and the stack may hold no EnteringGizmo at all:
++	// stop at the beginning instead of walking off it.
++	while (it_last != m_snapshots.begin()) {
++		-- it_last;
++		if (it_last->snapshot_data.snapshot_type == SnapshotType::EnteringGizmo)
++			break;
++		if (it_last->snapshot_data.snapshot_type == SnapshotType::GizmoAction) {
++			it_last->name = new_name;
++			auto it = it_last;
++			while (it != m_snapshots.begin()) {
++				-- it;
++				if (it->snapshot_data.snapshot_type != SnapshotType::GizmoAction)
++					break;
+ 			}
+-			assert(it_last != m_snapshots.begin());
++			if (it->snapshot_data.snapshot_type != SnapshotType::GizmoAction)
++				++ it;
++			if (it < it_last) {
++				// Drop (it, it_last>
++				for (auto &kvp : m_objects)
++					// Drop products of <it + 1, it_last + 1>
++					kvp.second->release_between_timestamps(it->timestamp, (it_last + 1)->timestamp);
++				it_last = this->release_snapshots(it + 1, it_last + 1);
++			}
+ 		}
+ 	}
+ }
+--- a/src/slic3r/Utils/WxFontUtils.cpp
++++ b/src/slic3r/Utils/WxFontUtils.cpp
+@@ -11,6 +11,7 @@
+ #include <wx/dc.h>
+ #include <vector>
+ #include "libslic3r/Utils.hpp"
++#include <cstdio>
+ 
+ #if defined(__APPLE__)
+ #include <CoreText/CTFont.h>
+@@ -92,6 +93,48 @@
+     return false;
+ }
+ 
++#if defined(__EMSCRIPTEN__)
++static std::string borc_font_path(const wxFont &font)
++{
++    const std::string face((const char *) font.GetFaceName().ToUTF8());
++    const bool bold   = font.GetNumericWeight() >= 600;
++    const bool italic = font.GetStyle() != wxFONTSTYLE_NORMAL;
++    const std::string fonts_dir = Slic3r::resources_dir() + "/fonts/";
++    if (face == "Noto Sans")
++        return std::string("/wx-fonts/") + (bold ? (italic ? "NotoSans-BoldItalic.ttf" : "NotoSans-Bold.ttf")
++                                                  : (italic ? "NotoSans-Italic.ttf" : "NotoSans-Regular.ttf"));
++    if (face == "HarmonyOS Sans SC")
++        return fonts_dir + (bold ? "HarmonyOS_Sans_SC_Bold.ttf" : "HarmonyOS_Sans_SC_Regular.ttf");
++    if (face == "NanumGothic")
++        return fonts_dir + (bold ? "NanumGothic-Bold.ttf" : "NanumGothic-Regular.ttf");
++    if (face == "Sarabun" || face == "Sarabun Medium")
++        return fonts_dir + (bold ? "Sarabun-SemiBold.ttf" : "Sarabun-Medium.ttf");
++    if (face == "Sarabun SemiBold")
++        return fonts_dir + "Sarabun-SemiBold.ttf";
++    return fonts_dir + "HarmonyOS_Sans_SC_Regular.ttf";
++}
++#endif
++
++bool WxFontUtils::is_valid_font_file(const wxFont &font)
++{
++#if defined(__EMSCRIPTEN__)
++    const std::string path = borc_font_path(font);
++    FILE *f = std::fopen(path.c_str(), "rb");
++    if (f == nullptr) return false;
++    unsigned char hdr[12] = {0};
++    const size_t n = std::fread(hdr, 1, sizeof(hdr), f);
++    std::fclose(f);
++    if (n < 12) return false;
++    if (hdr[0] == 0x00 && hdr[1] == 0x01 && hdr[2] == 0x00 && hdr[3] == 0x00) return true; // TrueType
++    if (hdr[0] == 't' && hdr[1] == 'r' && hdr[2] == 'u' && hdr[3] == 'e') return true;
++    if (hdr[0] == 'O' && hdr[1] == 'T' && hdr[2] == 'T' && hdr[3] == 'O') return true;
++    if (hdr[0] == 't' && hdr[1] == 't' && hdr[2] == 'c' && hdr[3] == 'f') return true;
++    return false;
++#else
++    return create_font_file(font) != nullptr;
++#endif
++}
++
+ std::unique_ptr<Emboss::FontFile> WxFontUtils::create_font_file(const wxFont &font)
+ {
+ #ifdef _WIN32
+@@ -114,25 +157,7 @@
+     return Emboss::create_font_file(font_path.c_str());
+ #elif defined(__EMSCRIPTEN__)
+     // The browser build has no system font files: map the wx face name to the bundled TTF.
+-    const std::string face((const char *) font.GetFaceName().ToUTF8());
+-    const bool bold   = font.GetNumericWeight() >= 600;
+-    const bool italic = font.GetStyle() != wxFONTSTYLE_NORMAL;
+-    const std::string fonts_dir = Slic3r::resources_dir() + "/fonts/";
+-    std::string font_path;
+-    if (face == "Noto Sans")
+-        font_path = std::string("/wx-fonts/") + (bold ? (italic ? "NotoSans-BoldItalic.ttf" : "NotoSans-Bold.ttf")
+-                                                       : (italic ? "NotoSans-Italic.ttf" : "NotoSans-Regular.ttf"));
+-    else if (face == "HarmonyOS Sans SC")
+-        font_path = fonts_dir + (bold ? "HarmonyOS_Sans_SC_Bold.ttf" : "HarmonyOS_Sans_SC_Regular.ttf");
+-    else if (face == "NanumGothic")
+-        font_path = fonts_dir + (bold ? "NanumGothic-Bold.ttf" : "NanumGothic-Regular.ttf");
+-    else if (face == "Sarabun" || face == "Sarabun Medium")
+-        font_path = fonts_dir + (bold ? "Sarabun-SemiBold.ttf" : "Sarabun-Medium.ttf");
+-    else if (face == "Sarabun SemiBold")
+-        font_path = fonts_dir + "Sarabun-SemiBold.ttf";
+-    else
+-        font_path = fonts_dir + "HarmonyOS_Sans_SC_Regular.ttf";
+-    return Emboss::create_font_file(font_path.c_str());
++    return Emboss::create_font_file(borc_font_path(font).c_str());
+ #else
+     // HERE is place to add implementation for another platform
+     // to convert wxFont to font data as windows or font file path as linux
+--- a/src/slic3r/Utils/WxFontUtils.hpp
++++ b/src/slic3r/Utils/WxFontUtils.hpp
+@@ -29,6 +29,9 @@
+     // os specific load of wxFont
+     static std::unique_ptr<Slic3r::Emboss::FontFile> create_font_file(const wxFont &font);
+ 
++    // BORC-90: cheap existence/header check (does not read the whole TTF into memory)
++    static bool is_valid_font_file(const wxFont &font);
++
+     static EmbossStyle::Type get_current_type();
+     static EmbossStyle create_emboss_style(const wxFont &font, const std::string& name = "");
+ 

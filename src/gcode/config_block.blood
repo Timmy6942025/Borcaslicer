@@ -1,0 +1,265 @@
+/// Full CONFIG_BLOCK rendering from the print config JSON (GCode::append_full_config):
+/// sorted keys, banned/metadata/nil keys skipped, option-type-aware serialization.
+namespace orca.gcode
+
+fn cb_banned(key: str) -> bool {
+    if key == "version" || key == "name" || key == "from" { return true }
+    if key == "filament_extruder_compatibility" || key == "filament_dev_value_count" { return true }
+    if key == "prime_volume_mode" || key == "flush_multiplier_fast" || key == "filament_flush_temp_fast" { return true }
+    if key == "support_fast_purge_mode" || key == "deretract_speed_extruder_change" || key == "farthest_point_timelapse" { return true }
+    if key == "is_imex" || key == "imex_firmware_managed_zones" || key == "imex_gantry_count" { return true }
+    if key == "imex_tools_per_gantry" || key == "imex_tool_layout" || key == "imex_nozzle_clearance_x" { return true }
+    if key == "imex_nozzle_clearance_y" || key == "imex_carriage_margin" || key == "imex_viz_theme" { return true }
+    if key == "imex_mode_names" || key == "imex_mode_active_tools" || key == "imex_mode_gcodes" { return true }
+    if key == "imex_parallel_mode" || key == "imex_head_filament_map" { return true }
+    if key == "compatible_printers" || key == "compatible_prints" || key == "filament_colour_type" { return true }
+    if key == "print_host" || key == "print_host_webui" || key == "printhost_apikey" { return true }
+    if key == "printhost_cafile" || key == "printhost_user" || key == "printhost_password" || key == "printhost_port" { return true }
+    false
+}
+
+fn cb_esc_cstyle(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = std.text.byte(s, i)
+        if c == 13u8 {
+            b.push_byte(92u8)
+            b.push_byte(114u8)
+        } else if c == 10u8 {
+            b.push_byte(92u8)
+            b.push_byte(110u8)
+        } else if c == 92u8 {
+            b.push_byte(92u8)
+            b.push_byte(92u8)
+        } else if c == 34u8 {
+            b.push_byte(92u8)
+            b.push_byte(34u8)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    b.to_str() ?? ""
+}
+
+fn cb_esc_strings(vals: Vec<str>) -> str {
+    let out = ""
+    let j: u64 = 0
+    while j < vals.len() {
+        if j > 0 { std.text.push(mut out, ";") }
+        let s = vals[j]
+        let quote = vals.len() == 1u64 && s.len() == 0u64
+        let k: u64 = 0
+        while k < s.len() {
+            let c = std.text.byte(s, k)
+            if c == 32u8 || c == 9u8 || c == 59u8 || c == 92u8 || c == 34u8 || c == 13u8 || c == 10u8 {
+                quote = true
+                break
+            }
+            k = k + 1
+        }
+        if quote {
+            std.text.push(mut out, "\"")
+            std.text.push(mut out, cb_esc_cstyle(s))
+            std.text.push(mut out, "\"")
+        } else {
+            std.text.push(mut out, s)
+        }
+        j = j + 1
+    }
+    out
+}
+
+fn cb_join(vals: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < vals.len() {
+        if i > 0 { std.text.push(mut out, sep) }
+        std.text.push(mut out, vals[i])
+        i = i + 1
+    }
+    out
+}
+
+fn cb_all_nil(vals: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < vals.len() {
+        if vals[i] != "nil" { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn cb_lookup(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].0 == key { return .Some(pairs[i].1.clone()) }
+        i = i + 1
+    }
+    .None
+}
+
+fn cb_set(mut pairs: Vec<(str, str)>, key: str, val: str) {
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i].1 = val.clone()
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn render_config_block_json(config_json: [u8], cfg: GCodeConfig) -> str {
+    let schema = cfg_schema_map()
+    let root = std.json.Cursor.new(config_json)
+    let pairs: Vec<(str, str)> = []
+    let it = root
+    loop {
+        let f = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        match f {
+            .None => break,
+            .Some(field) => {
+                let key = try { field.key_str()? } catch { std.json.Bad { .. } => break }
+                if cb_banned(key) { continue }
+                let t = schema.lookup(key) ?? 0u32
+                let v = field.value
+                let kind = try { v.kind()? } catch { std.json.Bad { .. } => continue }
+                let val = ""
+                let skip = false
+                if kind is .Array {
+                    let vals: Vec<str> = []
+                    let ec = v
+                    loop {
+                        let ef = try { ec.next_elem()? } catch { std.json.Bad { .. } => break }
+                        match ef {
+                            .None => break,
+                            .Some(e) => {
+                                let ek = try { e.kind()? } catch { std.json.Bad { .. } => continue }
+                                if ek is .Str {
+                                    vals.push(try { e.as_str()? } catch { std.json.Bad { .. } => "" })
+                                } else if ek is .Number {
+                                    let raw = try { e.raw()? } catch { std.json.Bad { .. } => [] }
+                                    vals.push(std.text.from_utf8_slice(raw) ?? "")
+                                } else if ek is .Bool {
+                                    let b = try { e.as_bool()? } catch { std.json.Bad { .. } => false }
+                                    vals.push(if b { "1" } else { "0" })
+                                } else if ek is .Null {
+                                    vals.push("nil")
+                                }
+                            }
+                        }
+                    }
+                    if t == 1u32 {
+                        val = cb_esc_strings(vals)
+                    } else if t == 2u32 {
+                        val = cb_join(vals, ",")
+                    } else if t == 3u32 {
+                        if vals.len() == 0u64 || cb_all_nil(vals) {
+                            skip = true
+                        } else {
+                            val = cb_join(vals, ",")
+                        }
+                    } else {
+                        if vals.len() == 0u64 {
+                            skip = true
+                        } else {
+                            val = vals[0].clone()
+                        }
+                    }
+                } else if kind is .Str {
+                    let s = try { v.as_str()? } catch { std.json.Bad { .. } => "" }
+                    if s == "nil" {
+                        skip = true
+                    } else if t == 1u32 {
+                        let one: Vec<str> = [s.clone()]
+                        val = cb_esc_strings(one)
+                    } else if t == 0u32 {
+                        val = cb_esc_cstyle(s)
+                    } else {
+                        val = s.clone()
+                    }
+                } else if kind is .Number {
+                    let raw = try { v.raw()? } catch { std.json.Bad { .. } => [] }
+                    val = std.text.from_utf8_slice(raw) ?? ""
+                } else if kind is .Bool {
+                    let b = try { v.as_bool()? } catch { std.json.Bad { .. } => false }
+                    val = if b { "1" } else { "0" }
+                } else {
+                    skip = true
+                }
+                if !skip {
+                    pairs.push((key.clone(), val))
+                }
+            }
+        }
+    }
+    // extruder_colour mirrors filament_colour (GCode::append_full_config).
+    match cb_lookup(pairs.clone(), "filament_colour") {
+        .Some(fc) => cb_set(mut pairs, "extruder_colour", fc),
+        .None => {}
+    }
+    // Sort by key (insertion sort).
+    let k: u64 = 1
+    while k < pairs.len() {
+        let x = pairs[k].clone()
+        let j: i64 = k.to_i64() - 1
+        while j >= 0 && std.text.cmp(pairs[j.to_u64()].0, x.0) is .Greater {
+            pairs[j.to_u64() + 1] = pairs[j.to_u64()].clone()
+            j = j - 1
+        }
+        pairs[j.to_u64() + 1] = x
+        k = k + 1
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < pairs.len() {
+        let key = pairs[i].0
+        let val = pairs[i].1
+        if key == "wipe_tower_x" || key == "wipe_tower_y" {
+            let fv = std.num.parse_f64(val.clone()) ?? 0.0
+            std.text.push(mut out, "; ")
+            std.text.push(mut out, key)
+            std.text.push(mut out, " = ")
+            std.text.push(mut out, format_fixed(fv, 3))
+            std.text.push(mut out, "\n")
+        }
+        std.text.push(mut out, "; ")
+        std.text.push(mut out, key)
+        std.text.push(mut out, " = ")
+        std.text.push(mut out, val)
+        std.text.push(mut out, "\n")
+        i = i + 1
+    }
+    // Compatibility keys appended after the full config.
+    let fl_bed = at_f64(cfg.bed_temp_initial_layer_vec(), 0)
+    let fl_noz = at_f64(cfg.nozzle_temperature_initial_layer, 0)
+    match cb_lookup(pairs.clone(), "bed_temperature_initial_layer") {
+        .Some(s) => { fl_bed = std.num.parse_f64(s) ?? fl_bed },
+        .None => {}
+    }
+    match cb_lookup(pairs.clone(), "nozzle_temperature_initial_layer") {
+        .Some(s) => { fl_noz = std.num.parse_f64(s) ?? fl_noz },
+        .None => {}
+    }
+    std.text.push(mut out, "; first_layer_bed_temperature = ")
+    std.text.push_i64(mut out, fl_bed.to_i64())
+    std.text.push(mut out, "\n")
+    if !cfg.is_bbl_machine {
+        let area = cb_lookup(pairs.clone(), "printable_area") ?? ""
+        std.text.push(mut out, "; bed_shape = ")
+        std.text.push(mut out, area)
+        std.text.push(mut out, "\n")
+    }
+    std.text.push(mut out, "; first_layer_temperature = ")
+    std.text.push_i64(mut out, fl_noz.to_i64())
+    std.text.push(mut out, "\n")
+    if !cfg.is_bbl_machine {
+        std.text.push(mut out, "; first_layer_height = ")
+        std.text.push(mut out, format_fixed(cfg.initial_layer_print_height, 3))
+        std.text.push(mut out, "\n")
+    }
+    out
+}

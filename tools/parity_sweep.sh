@@ -25,6 +25,7 @@ PARITY_INCLUDE_SLOW="${PARITY_INCLUDE_SLOW:-0}"
 PARITY_KEEP="${PARITY_KEEP:-0}"
 PARITY_TIMEOUT="${PARITY_TIMEOUT:-}"
 PARITY_BIG_SPHERE_TIMEOUT="${PARITY_BIG_SPHERE_TIMEOUT:-180}"
+PARITY_SPHERE30_TIMEOUT="${PARITY_SPHERE30_TIMEOUT:-180}"
 PARITY_SLOW_TIMEOUT="${PARITY_SLOW_TIMEOUT:-300}"
 
 usage() {
@@ -44,6 +45,8 @@ Options:
   --configs DIR        flattened config dir (default: <project>/parity/configs)
   --timeout SEC        blood test global timeout in seconds (optional)
   --big-sphere-timeout SEC  per-test timeout for big_sphere_1m non-arachne runs (default 180)
+  --sphere30-timeout SEC  per-test timeout for sphere30 runs (default 180; sphere30__bbl_arachne
+                      takes ~32 s even unloaded, over blood's 30 s per-case default)
   --slow-timeout SEC   per-test timeout for big_sphere_1m__arachne with --include-slow (default 300)
   --keep               keep existing per-run outputs in the output dir
   -h, --help           show this help
@@ -51,7 +54,7 @@ Options:
 Environment: BLOOD_DB (default ${TMPDIR:-/tmp}/blood-db-borcaslicer), PARITY_OUT,
 PARITY_GOLDEN, PARITY_MODELS, PARITY_CONFIGS, PARITY_FILTER, PARITY_SKIP,
 PARITY_INCLUDE_SLOW=1, PARITY_KEEP=1, PARITY_TIMEOUT, PARITY_BIG_SPHERE_TIMEOUT,
-PARITY_SLOW_TIMEOUT.
+PARITY_SPHERE30_TIMEOUT, PARITY_SLOW_TIMEOUT.
 EOF
 }
 
@@ -74,6 +77,8 @@ while [ $# -gt 0 ]; do
     --timeout=*) PARITY_TIMEOUT="${1#--timeout=}"; shift ;;
     --big-sphere-timeout) [ $# -ge 2 ] || { echo "missing value for --big-sphere-timeout" >&2; exit 2; }; PARITY_BIG_SPHERE_TIMEOUT="$2"; shift 2 ;;
     --big-sphere-timeout=*) PARITY_BIG_SPHERE_TIMEOUT="${1#--big-sphere-timeout=}"; shift ;;
+    --sphere30-timeout) [ $# -ge 2 ] || { echo "missing value for --sphere30-timeout" >&2; exit 2; }; PARITY_SPHERE30_TIMEOUT="$2"; shift 2 ;;
+    --sphere30-timeout=*) PARITY_SPHERE30_TIMEOUT="${1#--sphere30-timeout=}"; shift ;;
     --slow-timeout) [ $# -ge 2 ] || { echo "missing value for --slow-timeout" >&2; exit 2; }; PARITY_SLOW_TIMEOUT="$2"; shift 2 ;;
     --slow-timeout=*) PARITY_SLOW_TIMEOUT="${1#--slow-timeout=}"; shift ;;
     --keep) PARITY_KEEP=1; shift ;;
@@ -82,7 +87,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-export PARITY_OUT PARITY_GOLDEN PARITY_MODELS PARITY_CONFIGS PARITY_FILTER PARITY_SKIP PARITY_INCLUDE_SLOW PARITY_TIMEOUT PARITY_BIG_SPHERE_TIMEOUT PARITY_SLOW_TIMEOUT
+export PARITY_OUT PARITY_GOLDEN PARITY_MODELS PARITY_CONFIGS PARITY_FILTER PARITY_SKIP PARITY_INCLUDE_SLOW PARITY_TIMEOUT PARITY_BIG_SPHERE_TIMEOUT PARITY_SPHERE30_TIMEOUT PARITY_SLOW_TIMEOUT
 
 mkdir -p "$PARITY_OUT" || exit 1
 if [ "$PARITY_KEEP" != "1" ]; then
@@ -99,6 +104,9 @@ if [ -n "$PARITY_TIMEOUT" ]; then
 else
   for id in big_sphere_1m__standard big_sphere_1m__grid big_sphere_1m__snug big_sphere_1m__tree big_sphere_1m__bbl_standard; do
     BLOOD_ARGS+=(--timeout "orca.parity.parity $id=$PARITY_BIG_SPHERE_TIMEOUT")
+  done
+  for id in sphere30__standard sphere30__grid sphere30__snug sphere30__tree sphere30__bbl_standard sphere30__arachne sphere30__bbl_arachne sphere30__bbl_tree; do
+    BLOOD_ARGS+=(--timeout "orca.parity.parity $id=$PARITY_SPHERE30_TIMEOUT")
   done
 fi
 if [ "$PARITY_INCLUDE_SLOW" = "1" ]; then
@@ -155,6 +163,7 @@ const meta = {
   include_slow: e.PARITY_INCLUDE_SLOW === "1",
   timeout: e.PARITY_TIMEOUT || "",
   big_sphere_timeout: e.PARITY_BIG_SPHERE_TIMEOUT || "",
+  sphere30_timeout: e.PARITY_SPHERE30_TIMEOUT || "",
   slow_timeout: e.PARITY_SLOW_TIMEOUT || "",
   out_dir: e.PARITY_OUT,
   golden_dir: e.PARITY_GOLDEN,

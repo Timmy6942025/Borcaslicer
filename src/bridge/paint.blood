@@ -5,6 +5,9 @@ namespace orca.bridge
 pub struct PaintTris {
     pub enforcers: Vec<f64>
     pub blockers: Vec<f64>
+    pub fuzzy: Vec<f64> = []
+    pub support_enforcers: Vec<f64> = []
+    pub support_blockers: Vec<f64> = []
 }
 
 @derive(Copy)
@@ -129,7 +132,7 @@ priv fn paint_decode_tree(bits: [u8], nbits: u64, ibit0: u64, root: PaintNode, m
 /// Decode a seam paint blob for one volume and append its enforcer/blocker
 /// triangles transformed by `m` and shifted by (-ox, -oy) into plate-local
 /// world coordinates.
-pub fn decode_seam_paint(blob: [u8], verts: [f32], indices: [u32], v_start: u64, v_count: u64, i_start: u64, i_count: u64, m: [f64], ox: f64, oy: f64, mut out: PaintTris) {
+pub fn decode_paint_into(blob: [u8], verts: [f32], indices: [u32], v_start: u64, v_count: u64, i_start: u64, i_count: u64, m: [f64], ox: f64, oy: f64, mut enforcers: Vec<f64>, mut blockers: Vec<f64>) {
     if blob.len() < 16u64 { return }
     let tri_count = read_u32_slice(blob, 0).to_u64()
     let nbits = read_u32_slice(blob, 4).to_u64()
@@ -152,8 +155,16 @@ pub fn decode_seam_paint(blob: [u8], verts: [f32], indices: [u32], v_start: u64,
         let (bx, by, bz) = paint_world_vertex(verts, v_start, l1, m, ox, oy)
         let (cx, cy, cz) = paint_world_vertex(verts, v_start, l2, m, ox, oy)
         let root = PaintNode { ax: ax, ay: ay, az: az, bx: bx, by: by, bz: bz, cx: cx, cy: cy, cz: cz }
-        paint_decode_tree(bview, nbits, ibit, root, mut out.enforcers, mut out.blockers)
+        paint_decode_tree(bview, nbits, ibit, root, mut enforcers, mut blockers)
     }
+}
+
+pub fn decode_seam_paint(blob: [u8], verts: [f32], indices: [u32], v_start: u64, v_count: u64, i_start: u64, i_count: u64, m: [f64], ox: f64, oy: f64, mut out: PaintTris) {
+    decode_paint_into(blob, verts, indices, v_start, v_count, i_start, i_count, m, ox, oy, mut out.enforcers, mut out.blockers)
+}
+
+pub fn decode_support_paint(blob: [u8], verts: [f32], indices: [u32], v_start: u64, v_count: u64, i_start: u64, i_count: u64, m: [f64], ox: f64, oy: f64, mut out: PaintTris) {
+    decode_paint_into(blob, verts, indices, v_start, v_count, i_start, i_count, m, ox, oy, mut out.support_enforcers, mut out.support_blockers)
 }
 
 test "seam paint blob decodes leaf enforcer and blocker states" {
@@ -211,4 +222,23 @@ test "seam paint blob applies transform and plate origin shift" {
     assert out.enforcers.len() == 9u64
     assert out.enforcers[0] == 30.0 && out.enforcers[1] == 30.0 && out.enforcers[2] == 10.0
     assert out.enforcers[3] == 31.0
+}
+
+test "support paint blob decodes into support enforcers and blockers" {
+    let blob: Vec<u8> = [
+        2, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 4, 0, 0, 0,
+        0x84,
+    ]
+    let verts: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0]
+    let idx: Vec<u32> = [0, 1, 2, 3, 4, 5]
+    let out = PaintTris { enforcers: [], blockers: [] }
+    decode_support_paint(blob, verts, idx, 0u64, 6u64, 0u64, 2u64, mat4_identity(), 0.0, 0.0, mut out)
+    assert out.enforcers.len() == 0u64
+    assert out.blockers.len() == 0u64
+    assert out.support_enforcers.len() == 9u64
+    assert out.support_blockers.len() == 9u64
+    assert out.support_enforcers[0] == 0.0 && out.support_enforcers[3] == 1.0
+    assert out.support_blockers[0] == 0.0 && out.support_blockers[5] == 1.0
 }

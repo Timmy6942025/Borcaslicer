@@ -202,7 +202,11 @@ pub fn fuzzy_polyline(poly: Vec<orca.core.Point>, closed: bool, slice_z: f64, cf
             let t = p0pa_dist / size
             let pa_x = p0.x + (dx * t).to_i64()
             let pa_y = p0.y + (dy * t).to_i64()
-            let noise = random.next() * 2.0 - 1.0
+            let noise = if orca.slice.fuzzy_noise_is_libnoise(cfg.noise_type) {
+                orca.slice.fuzzy_noise_value(cfg.noise_type, orca.geom.unscale_coord(pa_x), orca.geom.unscale_coord(pa_y), slice_z, cfg.noise_scale, cfg.noise_octaves, cfg.noise_persistence)
+            } else {
+                random.next() * 2.0 - 1.0
+            }
             let r = noise * thickness_scaled
             let nx = -dy / size
             let ny = dx / size
@@ -264,7 +268,11 @@ pub fn fuzzy_thick_polyline(tp: ThickPolyline, slice_z: f64, layer_height: f64, 
             let t = p0pa_dist / size
             let pa_x = p0x + (dx * t).to_i64()
             let pa_y = p0y + (dy * t).to_i64()
-            let noise = random.next() * 2.0 - 1.0
+            let noise = if orca.slice.fuzzy_noise_is_libnoise(cfg.noise_type) {
+                orca.slice.fuzzy_noise_value(cfg.noise_type, orca.geom.unscale_coord(pa_x), orca.geom.unscale_coord(pa_y), slice_z, cfg.noise_scale, cfg.noise_octaves, cfg.noise_persistence)
+            } else {
+                random.next() * 2.0 - 1.0
+            }
             let r = noise * thickness_scaled
             let nx = -dy / size
             let ny = dx / size
@@ -303,7 +311,12 @@ pub fn fuzzy_thick_polyline(tp: ThickPolyline, slice_z: f64, layer_height: f64, 
         out_w[0] = out_w[last]
     }
     if out_pts.len() >= 3u64 {
-        return ThickPolyline { points: out_pts, widths: out_w }
+        let seg_w: Vec<f64> = Vec.with_capacity((out_pts.len() - 1u64) * 2u64)
+        for i in 0..(out_pts.len() - 1u64) {
+            seg_w.push(out_w[i])
+            seg_w.push(out_w[i + 1u64])
+        }
+        return ThickPolyline { points: out_pts, widths: seg_w }
     }
     tp.clone()
 }

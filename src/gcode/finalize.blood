@@ -1,0 +1,165 @@
+/// Port of GCodeProcessor::finalize(true) post-processing (GCodeProcessor.cpp:run_post_process):
+/// rewrites the _GP_* placeholder lines, inserts the per-G1 M73 P/R progress lines from the
+/// LayerTimer g1_times_cache and resolves the estimated printing time header lines.
+namespace orca.gcode
+
+fn fin_cmd(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(line, i)
+        if b != 32u8 && b != 9u8 { break }
+        i = i + 1
+    }
+    let s = i
+    while i < n {
+        let b = std.text.byte(line, i)
+        if b == 32u8 || b == 9u8 || b == 59u8 || b == 13u8 || b == 10u8 { break }
+        i = i + 1
+    }
+    line[s..i].clone()
+}
+
+fn fin_time_in_minutes(t: f64) -> i64 {
+    ((t + 0.5) / 60.0).to_i64()
+}
+
+/// Slic3r::get_time_dhms: truncating day/hour/minute/second split.
+fn fin_time_dhms(secs: f64) -> str {
+    let t = secs
+    let days = (t / 86400.0).to_i64()
+    t = t - days.to_f64() * 86400.0
+    let hours = (t / 3600.0).to_i64()
+    t = t - hours.to_f64() * 3600.0
+    let minutes = (t / 60.0).to_i64()
+    t = t - minutes.to_f64() * 60.0
+    let s = t.to_i64()
+    if days > 0 { return "${days}d ${hours}h ${minutes}m ${s}s" }
+    if hours > 0 { return "${hours}h ${minutes}m ${s}s" }
+    if minutes > 0 { return "${minutes}m ${s}s" }
+    if t > 1.0 { return "${s}s" }
+    "${format_g6(t)}s"
+}
+
+pub fn finalize_post_process(gcode: str, cfg: GCodeConfig, total_layers: u64) -> str {
+    let timer = LayerTimer.new(cfg.clone())
+    timer.enable_g1_times()
+    timer.process_buffer(gcode)
+    let total_time = timer.finalize()
+    let prepare_time = timer.prepare_time
+    let first_layer_time = timer.first_layer_time
+    let cache = timer.g1_times()
+    let is_bbl = cfg.is_bbl_machine
+    let disable_m73 = cfg.disable_m73
+    let out = ""
+    let lines = std.text.split(gcode, "\n")
+    let nlines = lines.len()
+    let g1_lines_counter: u64 = 0
+    let cache_idx: u64 = 0
+    let last_pct: i64 = 0
+    let last_rem: i64 = fin_time_in_minutes(total_time)
+    let li: u64 = 0
+    while li < nlines {
+        let line = lines[li]
+        if li + 1 == nlines && line.len() == 0 { break }
+        let trimmed = line.trim()
+        let handled = false
+        if trimmed == "; _GP_FIRST_LINE_M73_PLACEHOLDER" {
+            handled = true
+            if !disable_m73 {
+                std.text.push(mut out, "M73 P0 R")
+                std.text.push_i64(mut out, fin_time_in_minutes(total_time))
+                std.text.push(mut out, "\n")
+            }
+        } else if trimmed == "; _GP_LAST_LINE_M73_PLACEHOLDER" {
+            handled = true
+            if !disable_m73 {
+                std.text.push(mut out, "M73 P100 R0\n")
+            }
+        } else if trimmed == "; _GP_ESTIMATED_PRINTING_TIME_PLACEHOLDER" {
+            handled = true
+            if is_bbl {
+                std.text.push(mut out, "; model printing time: ")
+                std.text.push(mut out, fin_time_dhms(total_time - prepare_time))
+                std.text.push(mut out, "; total estimated time: ")
+                std.text.push(mut out, fin_time_dhms(total_time))
+                std.text.push(mut out, "\n; estimated first layer printing time (normal mode) = ")
+                std.text.push(mut out, fin_time_dhms(first_layer_time))
+                std.text.push(mut out, "\n")
+            } else {
+                std.text.push(mut out, "; estimated printing time (normal mode) = ")
+                std.text.push(mut out, fin_time_dhms(total_time))
+                std.text.push(mut out, "\n; estimated first layer printing time (normal mode) = ")
+                std.text.push(mut out, fin_time_dhms(first_layer_time))
+                std.text.push(mut out, "\n")
+            }
+        } else if trimmed == "; _GP_TOTAL_LAYER_NUMBER_PLACEHOLDER" {
+            handled = true
+            std.text.push(mut out, "; total layer number: ")
+            std.text.push_u64(mut out, total_layers)
+            std.text.push(mut out, "\n")
+        }
+        if !handled {
+            std.text.push(mut out, line)
+            std.text.push(mut out, "\n")
+            let cmd = fin_cmd(line)
+            if cmd == "G0" || cmd == "G1" {
+                if !disable_m73 {
+                    while cache_idx < cache.len() && cache[cache_idx].id < g1_lines_counter { cache_idx = cache_idx + 1 }
+                    if cache_idx < cache.len() && cache[cache_idx].id == g1_lines_counter {
+                        let elapsed = cache[cache_idx].elapsed
+                        let pct = (100.0 * elapsed / total_time).to_i64()
+                        let rem = fin_time_in_minutes(total_time - elapsed)
+                        if pct != last_pct || rem != last_rem {
+                            std.text.push(mut out, "M73 P")
+                            std.text.push_i64(mut out, pct)
+                            std.text.push(mut out, " R")
+                            std.text.push_i64(mut out, rem)
+                            std.text.push(mut out, "\n")
+                            last_pct = pct
+                            last_rem = rem
+                        }
+                    }
+                }
+                g1_lines_counter = g1_lines_counter + 1
+            } else if cmd == "G2" || cmd == "G3" {
+                let internal: u64 = 0
+                if !disable_m73 {
+                    let local = g1_lines_counter + 1
+                    let ci = cache_idx
+                    while ci < cache.len() && cache[ci].id < local { ci = ci + 1 }
+                    if ci < cache.len() && cache[ci].id == local {
+                        let cj = ci
+                        while cj < cache.len() && cache[cj].remaining_internal > 0 {
+                            cj = cj + 1
+                            internal = internal + 1
+                        }
+                    }
+                }
+                let target = g1_lines_counter + internal
+                if !disable_m73 {
+                    while cache_idx < cache.len() && cache[cache_idx].id < target { cache_idx = cache_idx + 1 }
+                    if cache_idx < cache.len() && cache[cache_idx].id == target {
+                        let elapsed = cache[cache_idx].elapsed
+                        let pct = (100.0 * elapsed / total_time).to_i64()
+                        let rem = fin_time_in_minutes(total_time - elapsed)
+                        if pct != last_pct || rem != last_rem {
+                            std.text.push(mut out, "M73 P")
+                            std.text.push_i64(mut out, pct)
+                            std.text.push(mut out, " R")
+                            std.text.push_i64(mut out, rem)
+                            std.text.push(mut out, "\n")
+                            last_pct = pct
+                            last_rem = rem
+                        }
+                    }
+                }
+                g1_lines_counter = g1_lines_counter + 1 + internal
+            } else if cmd == "G28" {
+                g1_lines_counter = g1_lines_counter + 1
+            }
+        }
+        li = li + 1
+    }
+    out
+}

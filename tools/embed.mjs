@@ -346,9 +346,12 @@ callOp:async function(name,op,payloadPtr,payloadLen,configPtr,configLen,outPtr,o
   wrap("gcode_thumbnail_list", "sPtr,sLen,extPtr,extLen,outPtr,outCap", "return await __borcaBloodRpc.gcodeThumbList(sPtr,sLen,extPtr,extLen,outPtr,outCap)");
   wrap("calib_call", "op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap", 'return await __borcaBloodRpc.callOp("orca_calib_call",op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap)');
   wrap("wipe_tower_call", "op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap", 'return await __borcaBloodRpc.callOp("orca_wipe_tower_call",op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap)');
+  // BORC-90: the RPC worker compiles the Blood module off the main thread and hands it back; the
+  // main realm's synchronous loader (selftest, support preview) reuses it without keeping the 3.25 MB
+  // bytes alive (the loader's predecoded()/base64 path is only the fallback when no module arrived).
   apply("bloodPrecompiledModule",
-    "state.module=new WebAssembly.Module(bytes);",
-    "state.module=globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__||new WebAssembly.Module(bytes);");
+    'if(!pre&&!s){state.error="no __ORCA_BLOOD_WASM_B64";console.warn("[orca-blood] "+state.error+" in "+state.realm+" realm");return null}var bytes=pre||decode(s);state.bytes=bytes.length;state.module=new WebAssembly.Module(bytes);',
+    'var pm=globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__;if(!pre&&!s&&!pm){state.error="no __ORCA_BLOOD_WASM_B64";console.warn("[orca-blood] "+state.error+" in "+state.realm+" realm");return null}var bytes=pre||(s?decode(s):null);state.bytes=bytes?bytes.length:0;state.module=pm||new WebAssembly.Module(bytes);');
   // The selftest calls the now-async session_create; wrap the export as promising so the wasm
   // stack can suspend (Module._orca_blood_selftest() returns a Promise of the rc).
   const selftestOld = "var exportPattern=/^(main|__main_argc_argv|__wasm_call_ctors)$/;";

@@ -1,0 +1,20 @@
+--- a/src/slic3r/GUI/GLTexture.cpp	2026-12-24 14:18:51
++++ b/src/slic3r/GUI/GLTexture.cpp	2026-12-26 00:43:45
+@@ -846,7 +846,17 @@
+ 
+     if (tex_size[0] != width || tex_size[1] != height) {
+         // Sized like the window's colour buffer, as a resolve blit may need identical formats.
++#ifdef __EMSCRIPTEN__
++        // WebGL2 resolves the multisampled default framebuffer only into a texture of the same format.
++        // The canvas is created without alpha, so its drawing buffer is RGB8: a copy or blit into an
++        // RGBA8 texture fails with INVALID_OPERATION and leaves the texture black.
++        GLint alpha_bits = 0;
++        ::glGetIntegerv(GL_ALPHA_BITS, &alpha_bits);
++        const bool has_alpha = alpha_bits > 0;
++        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, has_alpha ? GL_RGBA8 : GL_RGB8, width, height, 0, has_alpha ? GL_RGBA : GL_RGB, GL_UNSIGNED_BYTE, nullptr));
++#else
+         glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
++#endif
+         tex_size = { width, height };
+     }
+ 

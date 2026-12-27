@@ -317,6 +317,7 @@ pub struct CoolingBuffer {
     timer_setup_str: str
     motion_settings: Vec<MotionSetting>
     motion_settings_count: u64
+    timer: LayerTimer
 }
 
 pub fn CoolingBuffer.new(cfg: GCodeConfig, toolchange_prefix: str, x: f64, y: f64, z: f64, extruder_ids: Vec<u32>) -> CoolingBuffer {
@@ -325,6 +326,7 @@ pub fn CoolingBuffer.new(cfg: GCodeConfig, toolchange_prefix: str, x: f64, y: f6
     for id in ids {
         if id + 1 > num { num = id + 1 }
     }
+    let timer = LayerTimer.new_no_tool_times(cfg)
     let cb = CoolingBuffer {
         cfg: cfg.clone()
         toolchange_prefix: toolchange_prefix.clone()
@@ -349,6 +351,7 @@ pub fn CoolingBuffer.new(cfg: GCodeConfig, toolchange_prefix: str, x: f64, y: f6
         timer_setup_str: ""
         motion_settings: []
         motion_settings_count: 0
+        timer: timer
     }
     cb.reset(x, y, z)
     cb
@@ -374,13 +377,7 @@ fn parse_f64_prefix(s: str, start: u64) -> f64 {
         end = end + 1
     }
     if end <= start { return 0.0 }
-    let tok = ""
-    let i = start
-    while i < end {
-        std.text.push_byte(mut tok, std.text.byte(s, i))
-        i = i + 1
-    }
-    std.num.parse_f64(tok) ?? 0.0
+    std.num.parse_f64(s[start..end]) ?? 0.0
 }
 
 fn parse_i64_prefix(s: str, start: u64) -> i64 {
@@ -423,7 +420,7 @@ fn arc_length_2d(sx: f64, sy: f64, ex: f64, ey: f64, cx: f64, cy: f64, is_ccw: b
     std.f64.abs(sweep) * r
 }
 
-fn motion_setting_kind(line: str) -> str {
+fn motion_setting_kind(line: view str) -> str {
     let n = line.len()
     let start: u64 = 0
     if n > 0 {
@@ -489,24 +486,22 @@ fn motion_setting_kind(line: str) -> str {
     kind
 }
 
-pub fn CoolingBuffer.remember_motion_setting(mut cb: CoolingBuffer, line: str) {
+pub fn CoolingBuffer.remember_motion_setting(mut cb: CoolingBuffer, line: view str) {
     let kind = motion_setting_kind(line)
     if kind.len() == 0 { return }
     let found = false
     let i: u64 = 0
     while i < cb.motion_settings.len() {
         if cb.motion_settings[i].kind == kind {
-            let ms = cb.motion_settings[i]
-            ms.seq = cb.motion_settings_count
-            ms.line = line.clone()
-            cb.motion_settings[i] = ms
+            cb.motion_settings[i].seq = cb.motion_settings_count
+            cb.motion_settings[i].line = line.to_owned()
             found = true
             break
         }
         i = i + 1
     }
     if !found {
-        cb.motion_settings.push(MotionSetting { kind: kind, seq: cb.motion_settings_count, line: line.clone() })
+        cb.motion_settings.push(MotionSetting { kind: kind, seq: cb.motion_settings_count, line: line.to_owned() })
     }
     cb.motion_settings_count = cb.motion_settings_count + 1
 }
@@ -640,14 +635,15 @@ pub fn CoolingBuffer.parse_layer_gcode(mut cb: CoolingBuffer, gcode: str) -> Vec
     cb.timed_from = -1
     let pos: u64 = 0
     let n = gcode.len()
+    let new_pos: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     while pos < n {
         let nl = pos
         while nl < n && std.text.byte(gcode, nl) != 10u8 {
             nl = nl + 1
         }
-        let sline = gcode[pos..nl].clone()
+        let sline = gcode[pos..nl]
         let line_end = if nl < n { nl + 1 } else { nl }
-        cb.remember_motion_setting(sline.clone())
+        cb.remember_motion_setting(sline)
         let line = CoolingLine {
             type: 0
             line_start: pos
@@ -673,7 +669,11 @@ pub fn CoolingBuffer.parse_layer_gcode(mut cb: CoolingBuffer, gcode: str) -> Vec
             if cb.cfg.use_relative_e_distances {
                 cb.current_pos[3] = 0.0
             }
-            let new_pos = cb.current_pos.clone()
+            let np_i: u64 = 0
+            while np_i < 7 {
+                new_pos[np_i] = cb.current_pos[np_i]
+                np_i = np_i + 1
+            }
             let c: u64 = 3
             while c < sline.len() {
                 let b = std.text.byte(sline, c)
@@ -738,24 +738,22 @@ pub fn CoolingBuffer.parse_layer_gcode(mut cb: CoolingBuffer, gcode: str) -> Vec
                 active_speed_modifier = adjs[adj_idx].lines.len().to_i64()
             }
             if (line.type & TYPE_G92) == 0 {
-                let dif: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
-                let di: u64 = 0
-                while di < 4 {
-                    dif[di] = new_pos[di] - cb.current_pos[di]
-                    di = di + 1
-                }
+                let dif0 = new_pos[0] - cb.current_pos[0]
+                let dif1 = new_pos[1] - cb.current_pos[1]
+                let dif2 = new_pos[2] - cb.current_pos[2]
+                let dif3 = new_pos[3] - cb.current_pos[3]
                 let dxy2 = 0.0
                 if (line.type & TYPE_G2) != 0 || (line.type & TYPE_G3) != 0 {
                     let dxy = arc_length_2d(cb.current_pos[0], cb.current_pos[1], new_pos[0], new_pos[1], new_pos[5], new_pos[6], (line.type & TYPE_G3) != 0)
                     dxy2 = dxy * dxy
                 } else {
-                    dxy2 = dif[0] * dif[0] + dif[1] * dif[1]
+                    dxy2 = dif0 * dif0 + dif1 * dif1
                 }
-                let dxyz2 = dxy2 + dif[2] * dif[2]
+                let dxyz2 = dxy2 + dif2 * dif2
                 if dxyz2 > 0.0 {
                     line.length = std.f64.sqrt(dxyz2)
-                } else if std.f64.abs(dif[3]) > 0.0 {
-                    line.length = std.f64.abs(dif[3])
+                } else if std.f64.abs(dif3) > 0.0 {
+                    line.length = std.f64.abs(dif3)
                 }
                 line.feedrate = new_pos[4]
                 if line.length > 0.0 {
@@ -787,7 +785,11 @@ pub fn CoolingBuffer.parse_layer_gcode(mut cb: CoolingBuffer, gcode: str) -> Vec
                     line.type = 0
                 }
             }
-            cb.current_pos = new_pos
+            let np_j: u64 = 0
+            while np_j < 7 {
+                cb.current_pos[np_j] = new_pos[np_j]
+                np_j = np_j + 1
+            }
         } else if std.text.starts_with(sline, ";_EXTRUDE_END") {
             line.type = TYPE_EXTRUDE_END
             active_speed_modifier = -1
@@ -939,7 +941,7 @@ pub fn CoolingBuffer.calculate_layer_slowdown(mut cb: CoolingBuffer, mut adjs: V
 }
 
 /// Time of the layer's timed part with acceleration, as the preview estimates it.
-pub fn CoolingBuffer.estimate_layer_time(cb: CoolingBuffer, gcode: str, adjs: Vec<PerExtruderAdjustments>) -> f64 {
+pub fn CoolingBuffer.estimate_layer_time(mut cb: CoolingBuffer, gcode: str, adjs: Vec<PerExtruderAdjustments>) -> f64 {
     if cb.timed_from < 0 { return 0.0 }
     let timed_from = cb.timed_from.to_u64()
     let slowed: Vec<CoolingLine> = []
@@ -961,25 +963,21 @@ pub fn CoolingBuffer.estimate_layer_time(cb: CoolingBuffer, gcode: str, adjs: Ve
         slowed[sj] = key
         si = si + 1
     }
-    let timed = cb.timer_setup_str.clone()
+    cb.timer.reset()
+    let setup = cb.timer_setup_str.clone()
+    cb.timer.process_buffer(setup)
     let from = timed_from
     for line in slowed {
-        std.text.push(mut timed, gcode[from..line.line_start])
-        std.text.push(mut timed, "G1 F")
+        cb.timer.process_buffer(gcode[from..line.line_start])
         let f = std.f64.floor(60.0 * line.feedrate + 0.5).to_i64()
-        std.text.push_i64(mut timed, f)
-        std.text.push(mut timed, "\n")
+        let fl = "G1 F"
+        std.text.push_i64(mut fl, f)
+        cb.timer.process_line(fl)
         from = line.line_end
     }
-    std.text.push(mut timed, gcode[from..gcode.len()])
-    std.text.push(mut timed, "\nG4 P0\n")
-    let tcfg = cb.cfg.clone()
-    tcfg.machine_load_filament_time = 0.0
-    tcfg.machine_unload_filament_time = 0.0
-    tcfg.machine_tool_change_time = 0.0
-    let timer = LayerTimer.new(tcfg)
-    timer.process_buffer(timed)
-    timer.get_time()
+    cb.timer.process_buffer(gcode[from..gcode.len()])
+    cb.timer.process_line("G4 P0")
+    cb.timer.get_time()
 }
 
 /// Slow down a layer to its minimum layer time as the acceleration-aware time
@@ -1368,11 +1366,10 @@ pub fn CoolingBuffer.process_layer(mut cb: CoolingBuffer, gcode: str, layer_id: 
     if !flush {
         return ""
     }
-    let src = cb.pending_gcode.clone()
+    let src = std.mem.take(mut cb.pending_gcode)
     let adjs = cb.parse_layer_gcode(src)
     let layer_time = cb.slow_down_layer(src, mut adjs)
     let out = cb.apply_layer_cooldown(src, layer_id, layer_time, adjs)
-    cb.pending_gcode = ""
     out
 }
 

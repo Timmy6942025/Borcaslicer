@@ -382,28 +382,124 @@ priv fn fill_inside(w: i64, rule: FillRule) -> bool {
     }
 }
 
-priv fn rings_winding(p: orca.core.Point, rings: [Vec<orca.core.Point>]) -> i64 {
-    let w = 0
+@derive(Copy)
+priv struct WEdge {
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+}
+
+priv struct WIndex {
+    edges: Vec<WEdge>
+    start: Vec<u64>
+    y0: f64
+    inv_dy: f64
+    k: u64
+}
+
+priv fn row_of(y: f64, y0: f64, inv_dy: f64, k: u64) -> u64 {
+    let r = ((y - y0) * inv_dy).floor().to_i64()
+    if r < 0 { return 0u64 }
+    if r >= k.to_i64() { return k - 1 }
+    r.to_u64()
+}
+
+// Winding-number acceleration: bucket every non-horizontal ring edge by the y rows it
+// spans, so a probe only tests the edges crossing its row instead of every ring vertex.
+priv fn build_windex(rings: [Vec<orca.core.Point>]) -> WIndex {
+    let edges: Vec<WEdge> = []
+    let min_y = 1.0e300
+    let max_y = -1.0e300
     for r in rings {
-        w += ring_winding(p, r)
+        let n = r.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let a = r[i]
+            let b = r[(i + 1) % n]
+            if a.y == b.y { continue }
+            edges.push(WEdge { ax: a.x, ay: a.y, bx: b.x, by: b.y })
+            let lo = if a.y < b.y { a.y } else { b.y }
+            let hi = if a.y < b.y { b.y } else { a.y }
+            if lo < min_y { min_y = lo }
+            if hi > max_y { max_y = hi }
+        }
+    }
+    let ne = edges.len()
+    if ne == 0 {
+        return WIndex { edges: [], start: [], y0: 0.0, inv_dy: 0.0, k: 0 }
+    }
+    let k0 = ne / 4
+    let kk = if k0 < 8u64 { 8u64 } else if k0 > 128u64 { 128u64 } else { k0 }
+    let span = max_y - min_y
+    let inv_dy = if span > 0.0 { kk.to_f64() / span } else { 0.0 }
+    let counts: Vec<u64> = []
+    for _ in 0..kk { counts.push(0) }
+    for e in edges {
+        let lo = if e.ay < e.by { e.ay } else { e.by }
+        let hi = if e.ay < e.by { e.by } else { e.ay }
+        let r0 = row_of(lo, min_y, inv_dy, kk)
+        let r1 = row_of(hi, min_y, inv_dy, kk)
+        for r in r0..(r1 + 1) { counts[r] = counts[r] + 1 }
+    }
+    let start: Vec<u64> = []
+    let acc = 0
+    for c in counts {
+        start.push(acc)
+        acc += c
+    }
+    start.push(acc)
+    let sorted: Vec<WEdge> = []
+    for _ in 0..acc { sorted.push(WEdge { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0 }) }
+    let fill: Vec<u64> = []
+    for i in 0..kk { fill.push(start[i]) }
+    for e in edges {
+        let lo = if e.ay < e.by { e.ay } else { e.by }
+        let hi = if e.ay < e.by { e.by } else { e.ay }
+        let r0 = row_of(lo, min_y, inv_dy, kk)
+        let r1 = row_of(hi, min_y, inv_dy, kk)
+        for r in r0..(r1 + 1) {
+            let idx = fill[r]
+            sorted[idx] = e
+            fill[r] = idx + 1
+        }
+    }
+    WIndex { edges: sorted, start: start, y0: min_y, inv_dy: inv_dy, k: kk }
+}
+
+priv fn windex_winding(p: orca.core.Point, idx: WIndex) -> i64 {
+    if idx.k == 0 { return 0 }
+    let r = row_of(p.y, idx.y0, idx.inv_dy, idx.k)
+    let w = 0
+    for j in idx.start[r]..idx.start[r + 1] {
+        let e = idx.edges[j]
+        if e.ay <= p.y {
+            if e.by > p.y {
+                if (e.bx - e.ax) * (p.y - e.ay) - (p.x - e.ax) * (e.by - e.ay) > 0.0 { w += 1 }
+            }
+        } else {
+            if e.by <= p.y {
+                if (e.bx - e.ax) * (p.y - e.ay) - (p.x - e.ax) * (e.by - e.ay) < 0.0 { w -= 1 }
+            }
+        }
     }
     w
 }
 
-priv fn result_inside(p: orca.core.Point, subject: [Vec<orca.core.Point>], clip: [Vec<orca.core.Point>], op: ClipOp, rule: FillRule) -> bool {
-    let s = fill_inside(rings_winding(p, subject), rule)
+priv fn result_inside_idx(p: orca.core.Point, sidx: WIndex, cidx: WIndex, op: ClipOp, rule: FillRule) -> bool {
+    let s = fill_inside(windex_winding(p, sidx), rule)
     match op {
         .Union => {
             if s { return true }
-            fill_inside(rings_winding(p, clip), rule)
+            fill_inside(windex_winding(p, cidx), rule)
         }
         .Intersection => {
             if !s { return false }
-            fill_inside(rings_winding(p, clip), rule)
+            fill_inside(windex_winding(p, cidx), rule)
         }
         .Difference => {
             if !s { return false }
-            !fill_inside(rings_winding(p, clip), rule)
+            !fill_inside(windex_winding(p, cidx), rule)
         }
     }
 }
@@ -429,20 +525,44 @@ priv fn add_ring_segs(rings: [Vec<orca.core.Point>], src: u8, mut segs: Vec<Seg>
     }
 }
 
-priv fn add_split(mut ts: Vec<f64>, t: f64) {
+@derive(Copy)
+priv struct SplitPts {
+    n: u64
+    t0: f64
+    t1: f64
+}
+
+priv fn add_split_pt(mut s: SplitPts, t: f64) {
     if t > 1.0e-9 && t < 1.0 - 1.0e-9 {
-        ts.push(t)
+        if s.n == 0u64 {
+            s.t0 = t
+            s.n = 1
+        } else if s.n == 1u64 {
+            s.t1 = t
+            s.n = 2
+        }
     }
 }
 
-priv fn split_pair(si: Seg, sj: Seg, mut ti: Vec<f64>, mut tj: Vec<f64>) {
+@derive(Copy)
+priv struct SplitPair {
+    ni: u64
+    i0: f64
+    i1: f64
+    nj: u64
+    j0: f64
+    j1: f64
+}
+
+priv fn split_pair(si: Seg, sj: Seg) -> SplitPair {
+    let out = SplitPair { ni: 0, i0: 0.0, i1: 0.0, nj: 0, j0: 0.0, j1: 0.0 }
     let d1x = si.b.x - si.a.x
     let d1y = si.b.y - si.a.y
     let d2x = sj.b.x - sj.a.x
     let d2y = sj.b.y - sj.a.y
     let l1 = (d1x * d1x + d1y * d1y).sqrt()
     let l2 = (d2x * d2x + d2y * d2y).sqrt()
-    if l1 <= 0.0 || l2 <= 0.0 { return }
+    if l1 <= 0.0 || l2 <= 0.0 { return out }
     let denom = d1x * d2y - d1y * d2x
     let rx = sj.a.x - si.a.x
     let ry = sj.a.y - si.a.y
@@ -454,23 +574,38 @@ priv fn split_pair(si: Seg, sj: Seg, mut ti: Vec<f64>, mut tj: Vec<f64>) {
         let inv1 = 1.0 / (l1 * l1)
         let ta = (rx * d1x + ry * d1y) * inv1
         let tb = ((sj.b.x - si.a.x) * d1x + (sj.b.y - si.a.y) * d1y) * inv1
-        add_split(mut ti, ta)
-        add_split(mut ti, tb)
+        let ti = SplitPts { n: 0, t0: 0.0, t1: 0.0 }
+        add_split_pt(mut ti, ta)
+        add_split_pt(mut ti, tb)
+        out.ni = ti.n
+        out.i0 = ti.t0
+        out.i1 = ti.t1
         let inv2 = 1.0 / (l2 * l2)
         let ua = (-rx * d2x - ry * d2y) * inv2
         let ub = ((si.b.x - sj.a.x) * d2x + (si.b.y - sj.a.y) * d2y) * inv2
-        add_split(mut tj, ua)
-        add_split(mut tj, ub)
-        return
+        let tj = SplitPts { n: 0, t0: 0.0, t1: 0.0 }
+        add_split_pt(mut tj, ua)
+        add_split_pt(mut tj, ub)
+        out.nj = tj.n
+        out.j0 = tj.t0
+        out.j1 = tj.t1
+        return out
     }
     if denom.abs() > 1.0e-12 * l1 * l2 {
         let t = (rx * d2y - ry * d2x) / denom
         let u = (rx * d1y - ry * d1x) / denom
         if t >= -1.0e-9 && t <= 1.0 + 1.0e-9 && u >= -1.0e-9 && u <= 1.0 + 1.0e-9 {
-            add_split(mut ti, t)
-            add_split(mut tj, u)
+            let ti = SplitPts { n: 0, t0: 0.0, t1: 0.0 }
+            add_split_pt(mut ti, t)
+            out.ni = ti.n
+            out.i0 = ti.t0
+            let tj = SplitPts { n: 0, t0: 0.0, t1: 0.0 }
+            add_split_pt(mut tj, u)
+            out.nj = tj.n
+            out.j0 = tj.t0
         }
     }
+    out
 }
 
 priv fn lerp_pt(a: orca.core.Point, b: orca.core.Point, t: f64) -> orca.core.Point {
@@ -483,6 +618,8 @@ pub fn clip_rings_kept(subject: Vec<Vec<orca.core.Point>>, clip: Vec<Vec<orca.co
     add_ring_segs(clip, 1, mut segs)
     let ns = segs.len()
     if ns == 0 { return [] }
+    let sidx = build_windex(subject)
+    let cidx = build_windex(clip)
 
     // Split parameters per segment.
     let splits: Vec<Vec<f64>> = []
@@ -503,11 +640,19 @@ pub fn clip_rings_kept(subject: Vec<Vec<orca.core.Point>>, clip: Vec<Vec<orca.co
             let sj = segs[j]
             if sj.min_x > si.max_x + 1.0e-7 { break }
             if sj.max_y >= si.min_y - 1.0e-7 && sj.min_y <= si.max_y + 1.0e-7 {
-                let ti = splits[i].clone()
-                let tj = splits[j].clone()
-                split_pair(si, sj, mut ti, mut tj)
-                splits[i] = ti
-                splits[j] = tj
+                let sp = split_pair(si, sj)
+                if sp.ni > 0u64 {
+                    let ti = splits[i].clone()
+                    ti.push(sp.i0)
+                    if sp.ni > 1u64 { ti.push(sp.i1) }
+                    splits[i] = ti
+                }
+                if sp.nj > 0u64 {
+                    let tj = splits[j].clone()
+                    tj.push(sp.j0)
+                    if sp.nj > 1u64 { tj.push(sp.j1) }
+                    splits[j] = tj
+                }
             }
             oj += 1
         }
@@ -629,8 +774,8 @@ pub fn clip_rings_kept(subject: Vec<Vec<orca.core.Point>>, clip: Vec<Vec<orca.co
             let ny = dx / len * eps
             let pl = orca.core.Point.new(mx + nx, my + ny)
             let pr = orca.core.Point.new(mx - nx, my - ny)
-            let il = result_inside(pl, subject, clip, op, rule)
-            let ir = result_inside(pr, subject, clip, op, rule)
+            let il = result_inside_idx(pl, sidx, cidx, op, rule)
+            let ir = result_inside_idx(pr, sidx, cidx, op, rule)
             if il != ir {
                 mut_in_l = il
                 mut_in_r = ir

@@ -1,0 +1,100 @@
+--- a/browser-build/CMakeLists.txt	2026-12-25 19:56:46
++++ b/browser-build/CMakeLists.txt	2026-12-26 01:21:15
+@@ -533,6 +533,19 @@
+     }
+     return;
+ #endif // __EMSCRIPTEN__"
++    FIND "std::string GUI_App::get_plugin_url(std::string name, std::string country_code)
++{
++#ifdef __EMSCRIPTEN__
++    return std::string(); // Bambu's closed plugin (and camera tools) is never asked for from the browser build
++#endif // __EMSCRIPTEN__"
++    REPLACE "#ifdef __EMSCRIPTEN__
++extern \"C\" void orca_yield_async(void) __attribute__((import_module(\"env\"), import_name(\"__asyncjs__orca_yield_async\")));
++#endif
++std::string GUI_App::get_plugin_url(std::string name, std::string country_code)
++{
++#ifdef __EMSCRIPTEN__
++    return std::string(); // Bambu's closed plugin (and camera tools) is never asked for from the browser build
++#endif // __EMSCRIPTEN__"
+     FIND "    auto should_load_networking_plugin = app_config->get_bool(\"installed_networking\");"
+     REPLACE "#ifdef __EMSCRIPTEN__
+     // the browser build's network module is built in (printer-link/lan_printer_agent.cpp): installed, at this Orca's version
+@@ -540,7 +553,30 @@
+     if (app_config->get_network_plugin_version().empty())
+         app_config->set(SETTING_NETWORK_PLUGIN_VERSION, get_latest_network_version());
+ #endif // __EMSCRIPTEN__
+-    auto should_load_networking_plugin = app_config->get_bool(\"installed_networking\");")
++    auto should_load_networking_plugin = app_config->get_bool(\"installed_networking\");"
++    FIND "        BOOST_LOG_TRIVIAL(info) << \"begin to show the splash screen...\";"
++    REPLACE "        BOOST_LOG_TRIVIAL(info) << \"begin to show the splash screen...\";
++#ifdef __EMSCRIPTEN__
++        orca_yield_async();
++#endif"
++    FIND "        scrn = new SplashScreen(splash_size, art, splashscreen_pos);
++        wxYield();
++        scrn->SetText(_L(\"Loading configuration\") + dots, 5);"
++    REPLACE "#ifdef __EMSCRIPTEN__
++        orca_yield_async();
++#endif
++        scrn = new SplashScreen(splash_size, art, splashscreen_pos);
++#ifdef __EMSCRIPTEN__
++        orca_yield_async();
++#endif
++        wxYield();
++#ifdef __EMSCRIPTEN__
++        orca_yield_async();
++#endif
++        scrn->SetText(_L(\"Loading configuration\") + dots, 5);
++#ifdef __EMSCRIPTEN__
++        orca_yield_async();
++#endif")
+ # The printer link: Boolean3d's own LAN agent, the same one browser Bambu Studio uses
+ # (agent/ = Bambu Studio's browser-build/printer-link): it answers the network library's look-ups for the LAN path only
+ # (LAN Only + Developer Mode printer, through the Boolean3d helper on the home network); the link sends
+@@ -797,7 +833,44 @@
+     m_atlas_pixels = nullptr;
+     s_borc_icon_rgba.clear();
+     s_borc_icon_rgba.shrink_to_fit();
+-}")
++}"
++    FIND "    io.Fonts->Build();
++    GLint gl_max_tex_size = 0;"
++    REPLACE "#ifdef __EMSCRIPTEN__
++    orca_yield_async();
++#endif
++    io.Fonts->Build();
++#ifdef __EMSCRIPTEN__
++    orca_yield_async();
++#endif
++    GLint gl_max_tex_size = 0;"
++    FIND "    io.Fonts->GetTexDataAsAlpha8(&pixels, &width, &height);"
++    REPLACE "#ifdef __EMSCRIPTEN__
++    orca_yield_async();
++#endif
++    io.Fonts->GetTexDataAsAlpha8(&pixels, &width, &height);
++#ifdef __EMSCRIPTEN__
++    orca_yield_async();
++#endif"
++    FIND "    auto load_icon_from_svg = [this, &io, pixels, width, &rect_id](const std::pair<const wchar_t, std::string> icon, int icon_sz) {
++        if (const ImFontAtlas::CustomRect* rect = io.Fonts->GetCustomRectByIndex(rect_id)) {"
++    REPLACE "    auto load_icon_from_svg = [this, &io, pixels, width, &rect_id](const std::pair<const wchar_t, std::string> icon, int icon_sz) {
++#ifdef __EMSCRIPTEN__
++        orca_yield_async();
++#endif
++        if (const ImFontAtlas::CustomRect* rect = io.Fonts->GetCustomRectByIndex(rect_id)) {"
++    FIND "static std::vector<BorcIconRgba> s_borc_icon_rgba;"
++    REPLACE "static std::vector<BorcIconRgba> s_borc_icon_rgba;
++#ifdef __EMSCRIPTEN__
++extern \"C\" void orca_yield_async(void) __attribute__((import_module(\"env\"), import_name(\"__asyncjs__orca_yield_async\")));
++#endif"
++    FIND "            glsafe(::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, width, rows, GL_RGBA, GL_UNSIGNED_BYTE, chunk.data()));
++        }"
++    REPLACE "            glsafe(::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, width, rows, GL_RGBA, GL_UNSIGNED_BYTE, chunk.data()));
++#ifdef __EMSCRIPTEN__
++            orca_yield_async();
++#endif
++        }")
+ # Resources: Orca's resources/ preloaded at /orca/resources (see start-up.js; with a start list the package fetches
+ # each file when first read). resources/web is in the program's files too: dialogs check a page exists before
+ # loading it (WipingDialog: "Flushing volumes" stayed blank without it), as Bambu Studio's list has it.

@@ -22,6 +22,44 @@ fn append_expolygon_polys(mut dst: Vec<orca.geom.Polygon>, ex: orca.geom.ExPolyg
     }
 }
 
+
+fn cross2(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * by - ay * bx
+}
+
+/// Extend point p0 along (dx, dy) until it reaches the outer contour.
+fn extend_to_outer(p0: orca.core.Point, dx: f64, dy: f64, outer: Vec<orca.infill.ExPolygon>) -> orca.core.Point {
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 1e-12 { return p0 }
+    let ux = dx / len
+    let uy = dy / len
+    let best_t = 1.0e30
+    for e in outer {
+        let rings: Vec<Vec<orca.core.Point>> = []
+        rings.push(e.contour.points.clone())
+        for h in e.holes { rings.push(h.points.clone()) }
+        for ring in rings {
+            let n = ring.len()
+            if n < 2 { continue }
+            for i in 0..n {
+                let a = ring[i]
+                let b = ring[(i + 1u64) % n]
+                let ex = b.x - a.x
+                let ey = b.y - a.y
+                let denom = cross2(ux, uy, ex, ey)
+                if std.f64.abs(denom) < 1e-12 { continue }
+                let rx = a.x - p0.x
+                let ry = a.y - p0.y
+                let t = cross2(rx, ry, ex, ey) / denom
+                let u = cross2(rx, ry, ux, uy) / denom
+                if t > 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 && t < best_t { best_t = t }
+            }
+        }
+    }
+    if best_t > 1.0e29 { return p0 }
+    orca.core.Point.new(p0.x + ux * best_t, p0.y + uy * best_t)
+}
+
 /// Generate the ironing extrusion paths for one layer.
 pub fn make_ironing_paths(cfg: PipelineConfig, layer_idx: u64, print_z: f64, is_topmost: bool, slices: Vec<orca.geom.ExPolygon>, typed_slices: Vec<orca.slice.Surface>, fill_surfaces: Vec<orca.slice.Surface>, object_bbox: orca.core.BBox) -> Vec<orca.gcode.ExtrusionPath> {
     let out: Vec<orca.gcode.ExtrusionPath> = []
@@ -133,19 +171,53 @@ pub fn make_ironing_paths(cfg: PipelineConfig, layer_idx: u64, print_z: f64, is_
         bbox_max_y: object_bbox.max.y
     }
     let layer_angle = orca.infill.default_layer_angle(layer_idx.to_u32())
+    let outer_delta = -(0.5 - 0.45) * line_spacing
     for ai in 0..ironing_areas.len() {
         let ex = to_infill_ex(ironing_areas[ai].clone())
         let pls = if pattern == orca.infill.IP_CONCENTRIC {
-            orca.infill.fill_concentric(ex, job.clone())
+            orca.infill.fill_concentric(ex.clone(), job.clone())
         } else {
-            orca.infill.fill_surface_by_lines(ex, job.clone(), 0.0, 0.0, layer_angle, true)
+            orca.infill.fill_surface_by_lines(ex.clone(), job.clone(), 0.0, 0.0, layer_angle, true)
         }
+        let outer = if pattern == orca.infill.IP_CONCENTRIC { [] } else { orca.infill.offset_expolygon(ex.clone(), outer_delta) }
         for pi in 0..pls.len() {
             let pl = pls[pi].clone()
             if pl.points.len() < 2u64 { continue }
+            let pts = pl.points.clone()
+            let mut_pts = pts.clone()
+            if outer.len() > 0u64 && pts.len() >= 2u64 {
+                let dir = orca.infill.infill_direction(job.clone(), ex.clone(), layer_angle)
+                let mut_angle = dir.0
+                let fx = -std.f64.sin(mut_angle)
+                let fy = std.f64.cos(mut_angle)
+                let first_fill: i64 = -1i64
+                let last_fill: i64 = -1i64
+                for k in 0..pts.len() - 1u64 {
+                    let dx = pts[k + 1u64].x - pts[k].x
+                    let dy = pts[k + 1u64].y - pts[k].y
+                    let len = std.f64.sqrt(dx * dx + dy * dy)
+                    if len > 1e-9 {
+                        let par = std.f64.abs(dx * fx + dy * fy) / len
+                        if par > 0.999 {
+                            if first_fill < 0i64 { first_fill = k.to_i64() }
+                            last_fill = k.to_i64()
+                        }
+                    }
+                }
+                if first_fill >= 0i64 && last_fill >= first_fill {
+                    let fi = first_fill.to_u64()
+                    let li = last_fill.to_u64()
+                    let ext_first = extend_to_outer(pts[fi + 1u64], pts[fi].x - pts[fi + 1u64].x, pts[fi].y - pts[fi + 1u64].y, outer.clone())
+                    let ext_last = extend_to_outer(pts[li], pts[li + 1u64].x - pts[li].x, pts[li + 1u64].y - pts[li].y, outer.clone())
+                    mut_pts.clear()
+                    mut_pts.push(ext_first)
+                    for k in (fi + 1u64)..=li { mut_pts.push(pts[k].clone()) }
+                    mut_pts.push(ext_last)
+                }
+            }
             let path = orca.gcode.ExtrusionPath {
                 role: .Ironing
-                points: to_gcode_points(pl.points)
+                points: to_gcode_points(mut_pts)
                 closed: false
                 width: extrusion_width
                 height: extrusion_height

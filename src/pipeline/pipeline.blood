@@ -20,6 +20,29 @@ pub struct PipelineLayer {
     pub slice_z: f64
     pub paths: Vec<orca.gcode.ExtrusionPath>
     pub slices: Vec<orca.geom.ExPolygon>
+    pub is_support: bool = false
+    pub internal_regions: Vec<orca.geom.ExPolygon> = []
+    pub support_islands: Vec<orca.gcode.IslandPoly> = []
+}
+
+
+fn support_rings_to_islands(rings: Vec<Vec<orca.core.Point>>) -> Vec<orca.gcode.IslandPoly> {
+    let out: Vec<orca.gcode.IslandPoly> = []
+    if rings.len() == 0u64 { return out }
+    let exps = support_rings_to_expolys(rings)
+    for e in exps {
+        let isl_rings: Vec<Vec<orca.gcode.PathPoint>> = []
+        let contour: Vec<orca.gcode.PathPoint> = []
+        for p in e.contour.points { contour.push(orca.gcode.PathPoint { x: p.x, y: p.y }) }
+        isl_rings.push(contour)
+        for h in e.holes {
+            let hr: Vec<orca.gcode.PathPoint> = []
+            for p in h.points { hr.push(orca.gcode.PathPoint { x: p.x, y: p.y }) }
+            isl_rings.push(hr)
+        }
+        out.push(orca.gcode.IslandPoly { rings: isl_rings })
+    }
+    out
 }
 
 /// Per-plate filament state for the FILAMENTS result section (spec §4.6.3).
@@ -702,7 +725,7 @@ pub fn run_pipeline_cfg(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, obje
 /// Run the full pipeline with an object layer height profile and painted seam
 /// enforcer/blocker triangles (flat xyz triples in the mesh's coordinate space).
 pub fn run_pipeline_cfg_full(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64]) -> PipelineResult {
-    run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, [], orca.gcode.CalibParams {}, orca.gcode.CustomGCodeInfo {})
+    run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, [], [], [], orca.gcode.CalibParams {}, orca.gcode.CustomGCodeInfo {})
 }
 
 fn custom_tag_line(is_bbl: bool, pause: bool) -> str {
@@ -795,7 +818,11 @@ fn pa_line_body(config_json: [u8], gcfg: orca.gcode.GCodeConfig, calib: orca.gco
 
 /// Run the full pipeline with calibration params and per-plate custom G-codes
 /// (the runtime blob trailing JSON payloads).
-pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], config_json: [u8], calib: orca.gcode.CalibParams, custom: orca.gcode.CustomGCodeInfo) -> PipelineResult {
+pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], sup_enforcers: [f64], sup_blockers: [f64], config_json: [u8], calib: orca.gcode.CalibParams, custom: orca.gcode.CustomGCodeInfo) -> PipelineResult {
+    run_pipeline_cfg_full_ext_fuzzy(cfg, mesh, object_name, layer_profile, enforcers, blockers, sup_enforcers, sup_blockers, config_json, calib, custom, [])
+}
+
+pub fn run_pipeline_cfg_full_ext_fuzzy(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], sup_enforcers: [f64], sup_blockers: [f64], config_json: [u8], calib: orca.gcode.CalibParams, custom: orca.gcode.CustomGCodeInfo, fuzzy: [f64]) -> PipelineResult {
     let warnings: Vec<str> = []
     let slice_cfg = slice_config(cfg)
     let bb = mesh.bbox()
@@ -812,7 +839,7 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
             stats: orca.slice.PrintStats { layer_count: 0u64, perimeter_length: 0.0, perimeter_volume: 0.0, inner_wall_volume: 0.0, outer_wall_volume: 0.0, overhang_wall_volume: 0.0, gap_fill_length: 0.0, gap_fill_volume: 0.0, fill_area_solid: 0.0, fill_area_sparse: 0.0, fill_area_bridge: 0.0, fill_area_top: 0.0, fill_area_bottom: 0.0 }
         }
     } else {
-        orca.slice.run_print_profile(mesh, slice_cfg, layer_profile)
+        orca.slice.run_print_profile_fuzzy(mesh, slice_cfg, layer_profile, fuzzy)
     }
     let seam_setup = parse_seam_position(cfg.seam_position)
     let object_bbox = orca.core.BBox { min: orca.core.Point { x: bb.min.x, y: bb.min.y }, max: orca.core.Point { x: bb.max.x, y: bb.max.y } }
@@ -821,7 +848,7 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
     let layers: Vec<PipelineLayer> = []
     let support_slices: Vec<Vec<orca.geom.ExPolygon>> = []
     if use_arachne {
-        let alayers = run_print_arachne_profile(cfg, mesh, layer_profile, enforcers, blockers)
+        let alayers = run_print_arachne_profile_fuzzy(cfg, mesh, layer_profile, enforcers, blockers, fuzzy)
         mut_n = alayers.len()
         if alayers.len() > 0u64 { mut_first_slices = alayers[0u64].slices.clone() }
         let bilayers: Vec<BridgeInfillLayer> = []
@@ -840,7 +867,14 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
             let iron = make_ironing_paths(cfg, ai, lr.print_z, ai + 1u64 == mut_n, lr.slices, lr.typed_slices, bridged[ai].fill_surfaces, object_bbox)
             for p in move iron { paths.push(p) }
             if cfg.enable_support { support_slices.push(lr.slices.clone()) }
-            layers.push(PipelineLayer { print_z: lr.print_z, height: lr.height, slice_z: lr.slice_z, paths: paths, slices: lr.slices })
+            let internal: Vec<orca.geom.ExPolygon> = []
+            for si in 0..lr.typed_slices.len() {
+                let st = lr.typed_slices[si].surface_type
+                if !(st is .Top) && !(st is .Bottom) && !(st is .BottomBridge) {
+                    internal.push(lr.typed_slices[si].expolygon.clone())
+                }
+            }
+            layers.push(PipelineLayer { print_z: lr.print_z, height: lr.height, slice_z: lr.slice_z, paths: paths, slices: lr.slices, internal_regions: internal })
             ai += 1u64
         }
     } else {
@@ -862,12 +896,27 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
             let iron = make_ironing_paths(cfg, i, lr.print_z, i + 1u64 == mut_n, lr.slices, lr.typed_slices, bridged[i].fill_surfaces, object_bbox)
             for p in move iron { paths.push(p) }
             if cfg.enable_support { support_slices.push(lr.slices.clone()) }
-            layers.push(PipelineLayer { print_z: lr.print_z, height: lr.height, slice_z: lr.slice_z, paths: paths, slices: lr.slices.clone() })
+            let internal: Vec<orca.geom.ExPolygon> = []
+            for si in 0..lr.typed_slices.len() {
+                let st = lr.typed_slices[si].surface_type
+                if !(st is .Top) && !(st is .Bottom) && !(st is .BottomBridge) {
+                    internal.push(lr.typed_slices[si].expolygon.clone())
+                }
+            }
+            layers.push(PipelineLayer { print_z: lr.print_z, height: lr.height, slice_z: lr.slice_z, paths: paths, slices: lr.slices.clone(), internal_regions: internal })
         }
     }
     // Support material: generate support layers and toolpaths, then merge them
     // into the G-code layer list by print_z (support first at equal z).
-    let sup = generate_support(cfg, support_slices, object_bbox)
+    let sup_zs: Vec<f64> = []
+    let sup_hs: Vec<f64> = []
+    for i in 0..layers.len() {
+        sup_zs.push(layers[i].print_z)
+        sup_hs.push(layers[i].height)
+    }
+    let sup_enf_layers = support_paint_layers(sup_enforcers, layers.clone(), cfg.support_line_width + cfg.support_object_xy_distance)
+    let sup_blk_layers = support_paint_layers(sup_blockers, layers.clone(), 0.0)
+    let sup = generate_support_vlh(cfg, support_slices, object_bbox, sup_zs, sup_hs, sup_enf_layers, sup_blk_layers)
     support_slices.clear()
     let is_tree_support = std.text.starts_with(cfg.support_type, "tree") || cfg.support_style == "tree" || cfg.support_style == "organic" || cfg.support_style == "default"
     if is_tree_support && sup.layers.len() > 0u64 {
@@ -883,14 +932,18 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
     for k in 0..sup.layers.len() { sup_used.push(false) }
     for l in move layers {
         let paths: Vec<orca.gcode.ExtrusionPath> = []
+        let sup_rings: Vec<Vec<orca.core.Point>> = []
         for si in 0..sup.layers.len() {
             if !sup_used[si] && (sup.layers[si].print_z - l.print_z).abs() < 1.0e-6 {
                 sup_used[si] = true
                 for pi in 0..sup.layers[si].paths.len() { paths.push(sup.layers[si].paths[pi].clone()) }
+                for r in sup.layers[si].info.polygons.clone() { sup_rings.push(r.clone()) }
+                for r in sup.layers[si].info.interface_polygons.clone() { sup_rings.push(r.clone()) }
             }
         }
         for p in move l.paths { paths.push(p) }
-        merged.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: paths, slices: [] })
+        let islands = support_rings_to_islands(orca.support.union_polys(sup_rings))
+        merged.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: paths, slices: l.slices.clone(), internal_regions: l.internal_regions.clone(), support_islands: islands })
         result_layers.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: [], slices: l.slices })
     }
     let sup_grouped: Vec<bool> = []
@@ -900,14 +953,18 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
         let z = sup.layers[si].print_z
         let h = sup.layers[si].height
         let paths: Vec<orca.gcode.ExtrusionPath> = []
+        let sup_rings: Vec<Vec<orca.core.Point>> = []
         for sj in si..sup.layers.len() {
             if !sup_used[sj] && !sup_grouped[sj] && (sup.layers[sj].print_z - z).abs() < 1.0e-6 {
                 sup_grouped[sj] = true
                 if sup.layers[sj].height < h { h = sup.layers[sj].height }
                 for pi in 0..sup.layers[sj].paths.len() { paths.push(sup.layers[sj].paths[pi].clone()) }
+                for r in sup.layers[sj].info.polygons.clone() { sup_rings.push(r.clone()) }
+                for r in sup.layers[sj].info.interface_polygons.clone() { sup_rings.push(r.clone()) }
             }
         }
-        merged.push(PipelineLayer { print_z: z, height: h, slice_z: z - h * 0.5, paths: paths, slices: [] })
+        let islands = support_rings_to_islands(orca.support.union_polys(sup_rings))
+        merged.push(PipelineLayer { print_z: z, height: h, slice_z: z - h * 0.5, paths: paths, slices: [], is_support: true, support_islands: islands })
     }
     merged.sort_by { a, b => if a.print_z < b.print_z { .Less } else if a.print_z > b.print_z { .Greater } else { .Equal } }
     let sb_paths = skirt_brim_paths(slice_cfg, print)
@@ -918,7 +975,7 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
             let paths: Vec<orca.gcode.ExtrusionPath> = Vec.with_capacity(sb_paths.len() + l.paths.len())
             for pi in 0..sb_paths.len() { paths.push(sb_paths[pi].clone()) }
             for p in move l.paths { paths.push(p) }
-            merged_final.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: paths, slices: l.slices })
+            merged_final.push(PipelineLayer { print_z: l.print_z, height: l.height, slice_z: l.slice_z, paths: paths, slices: l.slices, internal_regions: l.internal_regions, support_islands: l.support_islands })
         } else {
             merged_final.push(l)
         }
@@ -927,9 +984,15 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
     let print_z_max = if merged_final.len() > 0u64 { merged_final[merged_final.len() - 1u64].print_z } else { 0.0 }
     let plans: Vec<orca.gcode.LayerPlan> = []
     let prev_z = 0.0
+    let prev_object_slices: Vec<orca.geom.ExPolygon> = []
     for l in move merged_final {
         let dh = l.print_z - prev_z
         prev_z = l.print_z
+        let lower_slices: Vec<orca.geom.ExPolygon> = []
+        if !l.is_support {
+            for si in 0..prev_object_slices.len() { lower_slices.push(prev_object_slices[si].clone()) }
+            prev_object_slices = l.slices.clone()
+        }
         plans.push(orca.gcode.LayerPlan {
             print_z: l.print_z
             height: dh
@@ -937,9 +1000,13 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
             object_id: 0u32
             copy_id: 0u32
             paths: l.paths
+            lower_slices: lower_slices
+            internal_regions: l.internal_regions
+            support_islands: l.support_islands
         })
     }
     let plans = attach_custom_gcodes(move plans, cfg.clone(), custom)
+    let cfg_block = if config_json.len() > 0u64 && gcfg.is_bbl_machine { orca.gcode.render_config_block_json(config_json, gcfg.clone()) } else { "" }
     let meta = orca.gcode.PrintMeta {
         total_layers: plans.len().to_u32()
         max_z_height: print_z_max
@@ -948,6 +1015,7 @@ pub fn run_pipeline_cfg_full_ext(cfg: PipelineConfig, mesh: orca.slice.TriangleM
         filament_count: cfg.filament_count.to_u32()
         generated_by: "OrcaSlicer 2.6.0-dev"
         generated_at: "2026-12-23 at 19:26:50"
+        config_block: cfg_block
     }
     let gcode_layer_count = plans.len()
     let raw_body = if calib.mode == orca.gcode.CALIB_PA_LINE { pa_line_body(config_json, gcfg.clone(), calib.clone()) } else { "" }
@@ -1017,10 +1085,14 @@ pub fn run_pipeline(config_json: [u8], verts: [f32], indices: [u32], object_name
 
 
 pub fn run_pipeline_full(config_json: [u8], verts: [f32], indices: [u32], object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64]) -> PipelineResult {
-    run_pipeline_full_ext(config_json, verts, indices, object_name, layer_profile, enforcers, blockers, [], [])
+    run_pipeline_full_ext(config_json, verts, indices, object_name, layer_profile, enforcers, blockers, [], [], [], [])
 }
 
-pub fn run_pipeline_full_ext(config_json: [u8], verts: [f32], indices: [u32], object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8]) -> PipelineResult {
+pub fn run_pipeline_full_ext(config_json: [u8], verts: [f32], indices: [u32], object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], sup_enforcers: [f64], sup_blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8]) -> PipelineResult {
+    run_pipeline_full_ext_fuzzy(config_json, verts, indices, object_name, layer_profile, enforcers, blockers, sup_enforcers, sup_blockers, calib_json, custom_gcodes_json, [])
+}
+
+pub fn run_pipeline_full_ext_fuzzy(config_json: [u8], verts: [f32], indices: [u32], object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], sup_enforcers: [f64], sup_blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8], fuzzy: [f64]) -> PipelineResult {
     let cfg = parse_config(config_json)
     let mesh = build_mesh(verts, indices)
     let calib = orca.gcode.CalibParams {}
@@ -1033,7 +1105,67 @@ pub fn run_pipeline_full_ext(config_json: [u8], verts: [f32], indices: [u32], ob
         let s = try { std.text.from_utf8_slice(custom_gcodes_json)? } catch { std.Malformed { .. } => "" }
         if s.len() > 0 { custom = orca.gcode.CustomGCodeInfo.from_json_strict(s) }
     }
-    run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, config_json, calib, custom)
+    run_pipeline_cfg_full_ext_fuzzy(cfg, mesh, object_name, layer_profile, enforcers, blockers, sup_enforcers, sup_blockers, config_json, calib, custom, fuzzy)
+}
+
+/// Project painted support enforcer/blocker triangles (flat xyz triples) onto
+/// object layer slabs [print_z - height, print_z]. Horizontal facets contribute
+/// their XY footprint; vertical facets (zero XY area) contribute a strip of
+/// half-width `expand` around their longest XY edge so wall painting yields
+/// support geometry.
+fn support_paint_layers(tris: [f64], layers: Vec<PipelineLayer>, expand: f64) -> Vec<Vec<Vec<orca.core.Point>>> {
+    let out: Vec<Vec<Vec<orca.core.Point>>> = []
+    for i in 0..layers.len() { out.push([]) }
+    let nt = tris.len() / 9u64
+    for t in 0..nt {
+        let ax = tris[t * 9u64 + 0u64]
+        let ay = tris[t * 9u64 + 1u64]
+        let az = tris[t * 9u64 + 2u64]
+        let bx = tris[t * 9u64 + 3u64]
+        let by = tris[t * 9u64 + 4u64]
+        let bz = tris[t * 9u64 + 5u64]
+        let cx = tris[t * 9u64 + 6u64]
+        let cy = tris[t * 9u64 + 7u64]
+        let cz = tris[t * 9u64 + 8u64]
+        let zmin = std.f64.min(az, std.f64.min(bz, cz))
+        let zmax = std.f64.max(az, std.f64.max(bz, cz))
+        let area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+        let poly: Vec<orca.core.Point> = []
+        if std.f64.abs(area2) > 1.0e-6 {
+            poly.push(orca.core.Point { x: ax, y: ay })
+            poly.push(orca.core.Point { x: bx, y: by })
+            poly.push(orca.core.Point { x: cx, y: cy })
+        } else if expand > 0.0 {
+            let dab = (bx - ax) * (bx - ax) + (by - ay) * (by - ay)
+            let dbc = (cx - bx) * (cx - bx) + (cy - by) * (cy - by)
+            let dca = (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy)
+            let px = ax
+            let py = ay
+            let qx = bx
+            let qy = by
+            let d = dab
+            if dbc > d { px = bx; py = by; qx = cx; qy = cy; d = dbc }
+            if dca > d { px = cx; py = cy; qx = ax; qy = ay; d = dca }
+            if d > 1.0e-12 {
+                let len = std.f64.sqrt(d)
+                let nx = -(qy - py) / len * expand
+                let ny = (qx - px) / len * expand
+                poly.push(orca.core.Point { x: px + nx, y: py + ny })
+                poly.push(orca.core.Point { x: qx + nx, y: qy + ny })
+                poly.push(orca.core.Point { x: qx - nx, y: qy - ny })
+                poly.push(orca.core.Point { x: px - nx, y: py - ny })
+            }
+        }
+        if poly.len() < 3u64 { continue }
+        for i in 0..layers.len() {
+            let lz = layers[i].print_z
+            let h = layers[i].height
+            if zmax > lz - h + 1.0e-6 && zmin < lz + 1.0e-6 {
+                out[i].push(poly.clone())
+            }
+        }
+    }
+    out
 }
 
 pub fn support_preview_layers(config_json: [u8], verts: [f32], indices: [u32]) -> (Vec<SupportLayerInfo>, Vec<str>) {
@@ -1044,8 +1176,15 @@ pub fn support_preview_layers(config_json: [u8], verts: [f32], indices: [u32]) -
     let bb = mesh.bbox()
     let object_bbox = orca.core.BBox { min: orca.core.Point { x: bb.min.x, y: bb.min.y }, max: orca.core.Point { x: bb.max.x, y: bb.max.y } }
     let slices: Vec<Vec<orca.geom.ExPolygon>> = []
-    for i in 0..print.layers.len() { slices.push(print.layers[i].slices.clone()) }
-    let sup = generate_support(cfg, slices, object_bbox)
+    let sup_zs: Vec<f64> = []
+    let sup_hs: Vec<f64> = []
+    for i in 0..print.layers.len() {
+        slices.push(print.layers[i].slices.clone())
+        sup_zs.push(print.layers[i].print_z)
+        sup_hs.push(print.layers[i].height)
+    }
+    let empty_paint: Vec<Vec<Vec<orca.core.Point>>> = []
+    let sup = generate_support_vlh(cfg, slices, object_bbox, sup_zs, sup_hs, empty_paint.clone(), empty_paint.clone())
     let layers: Vec<SupportLayerInfo> = []
     for i in 0..sup.layers.len() { layers.push(sup.layers[i].info.clone()) }
     (layers, sup.warnings)
@@ -1061,8 +1200,15 @@ pub fn support_preview_entities(config_json: [u8], verts: [f32], indices: [u32])
     let bb = mesh.bbox()
     let object_bbox = orca.core.BBox { min: orca.core.Point { x: bb.min.x, y: bb.min.y }, max: orca.core.Point { x: bb.max.x, y: bb.max.y } }
     let slices: Vec<Vec<orca.geom.ExPolygon>> = []
-    for i in 0..print.layers.len() { slices.push(print.layers[i].slices.clone()) }
-    let sup = generate_support(cfg, slices, object_bbox)
+    let sup_zs: Vec<f64> = []
+    let sup_hs: Vec<f64> = []
+    for i in 0..print.layers.len() {
+        slices.push(print.layers[i].slices.clone())
+        sup_zs.push(print.layers[i].print_z)
+        sup_hs.push(print.layers[i].height)
+    }
+    let empty_paint: Vec<Vec<Vec<orca.core.Point>>> = []
+    let sup = generate_support_vlh(cfg, slices, object_bbox, sup_zs, sup_hs, empty_paint.clone(), empty_paint.clone())
     let layers: Vec<SupportPreviewLayer> = []
     for i in 0..sup.layers.len() {
         let l = sup.layers[i].clone()

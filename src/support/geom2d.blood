@@ -987,6 +987,8 @@ pub fn offset_polys(ps: Vec<Vec<orca.core.Point>>, delta: f64, join: Join, miter
         return []
     }
     let raw: Vec<Vec<orca.core.Point>> = []
+    let raw_holes: Vec<Vec<orca.core.Point>> = []
+    let keep_holes: Vec<Vec<orca.core.Point>> = []
     for r in ps {
         if r.len() < 3 {
             continue
@@ -1002,18 +1004,19 @@ pub fn offset_polys(ps: Vec<Vec<orca.core.Point>>, delta: f64, join: Join, miter
             }
         }
         if ra < 0.0 {
-            // Hole ring: reverse to CCW, offset with the opposite delta, reverse back.
+            if std.f64.abs(delta) < 1.0e-3 {
+                keep_holes.push(r.clone())
+                continue
+            }
+            // Hole ring: reverse to CCW, offset with the opposite delta; the
+            // cleaned CCW result is reversed back to a CW hole below.
             let rev: Vec<orca.core.Point> = []
             for i in 0..r.len() {
                 rev.push(r[r.len() - 1 - i].clone())
             }
             let c = raw_offset_ring(rev, -delta, join, miter_limit)
             if c.len() >= 3 {
-                let back: Vec<orca.core.Point> = []
-                for i in 0..c.len() {
-                    back.push(c[c.len() - 1 - i].clone())
-                }
-                raw.push(back)
+                raw_holes.push(c)
             }
         } else {
             let c = raw_offset_ring(r.clone(), delta, join, miter_limit)
@@ -1022,10 +1025,33 @@ pub fn offset_polys(ps: Vec<Vec<orca.core.Point>>, delta: f64, join: Join, miter
             }
         }
     }
-    if raw.len() == 0 {
-        return []
+    let out: Vec<Vec<orca.core.Point>> = []
+    if raw.len() > 0 {
+        let pos = union_polys_positive(raw)
+        let holes_ccw: Vec<Vec<orca.core.Point>> = []
+        for r in raw_holes {
+            holes_ccw.push(r.clone())
+        }
+        for r in keep_holes {
+            let rev: Vec<orca.core.Point> = []
+            for i in 0..r.len() {
+                rev.push(r[r.len() - 1 - i].clone())
+            }
+            holes_ccw.push(rev)
+        }
+        if holes_ccw.len() > 0 {
+            let neg = union_polys_positive(holes_ccw)
+            let d = diff_polys(pos, neg)
+            for r in d {
+                out.push(r.clone())
+            }
+        } else {
+            for r in pos {
+                out.push(r.clone())
+            }
+        }
     }
-    union_polys_positive(raw)
+    out
 }
 
 pub fn offset_poly(r: Vec<orca.core.Point>, delta: f64, join: Join, miter_limit: f64) -> Vec<Vec<orca.core.Point>> {

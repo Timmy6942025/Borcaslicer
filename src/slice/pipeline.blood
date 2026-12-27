@@ -270,6 +270,149 @@ pub fn run_print(mesh: TriangleMesh, cfg: PrintConfig) -> PrintResult {
 /// run_print with an object layer height profile (variable layer height):
 /// layer print_z/height/slice_z come from layers_from_profile.
 pub fn run_print_profile(mesh: TriangleMesh, cfg: PrintConfig, layer_profile: [f64]) -> PrintResult {
+    run_print_profile_fuzzy(mesh, cfg, layer_profile, [])
+}
+
+const FUZZY_PAINT_PI: f64 = 3.141592653589793238
+
+fn fuzzy_capsule(ax: f64, ay: f64, bx: f64, by: f64, r: f64) -> orca.geom.ExPolygon {
+    let pts: Vec<orca.core.Point> = []
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 1.0e-9 {
+        for k in 0..16u64 {
+            let a = 2.0 * FUZZY_PAINT_PI * k.to_f64() / 16.0
+            pts.push(orca.core.Point.new(ax + r * std.f64.cos(a), ay + r * std.f64.sin(a)))
+        }
+    } else {
+        let ang = std.f64.atan2(dy, dx)
+        let nseg = 8u64
+        for k in 0..=nseg {
+            let a = ang - FUZZY_PAINT_PI * 0.5 + FUZZY_PAINT_PI * k.to_f64() / nseg.to_f64()
+            pts.push(orca.core.Point.new(bx + r * std.f64.cos(a), by + r * std.f64.sin(a)))
+        }
+        for k in 0..=nseg {
+            let a = ang + FUZZY_PAINT_PI * 0.5 + FUZZY_PAINT_PI * k.to_f64() / nseg.to_f64()
+            pts.push(orca.core.Point.new(ax + r * std.f64.cos(a), ay + r * std.f64.sin(a)))
+        }
+    }
+    orca.geom.ExPolygon { contour: orca.geom.Polygon { points: pts }, holes: [] }
+}
+
+/// Painted fuzzy-skin bands per layer: project each painted triangle onto the
+/// slice plane, grow the intersection segment by the external perimeter width,
+/// intersect with the layer slice and cut to the outer band (MultiMaterialSegmentation
+/// segmentation_by_painting + cut_segmented_layers).
+pub fn fuzzy_painted_bands(slices: Vec<Vec<orca.geom.ExPolygon>>, zs: Vec<f64>, fuzzy_tris: [f64], ext_width: f64) -> Vec<Vec<orca.geom.ExPolygon>> {
+    let out: Vec<Vec<orca.geom.ExPolygon>> = []
+    let nt = fuzzy_tris.len() / 9u64
+    for i in 0..slices.len() {
+        let z = zs[i]
+        let caps: Vec<orca.geom.ExPolygon> = []
+        for t in 0..nt {
+            let b = t * 9u64
+            let ax0 = fuzzy_tris[b]
+            let ay0 = fuzzy_tris[b + 1u64]
+            let az0 = fuzzy_tris[b + 2u64]
+            let bx0 = fuzzy_tris[b + 3u64]
+            let by0 = fuzzy_tris[b + 4u64]
+            let bz0 = fuzzy_tris[b + 5u64]
+            let cx0 = fuzzy_tris[b + 6u64]
+            let cy0 = fuzzy_tris[b + 7u64]
+            let cz0 = fuzzy_tris[b + 8u64]
+            let ax = ax0
+            let ay = ay0
+            let az = az0
+            let bx = bx0
+            let by = by0
+            let bz = bz0
+            let cx = cx0
+            let cy = cy0
+            let cz = cz0
+            if az > bz {
+                let tx = ax
+                let ty = ay
+                let tz = az
+                ax = bx
+                ay = by
+                az = bz
+                bx = tx
+                by = ty
+                bz = tz
+            }
+            if bz > cz {
+                let tx = bx
+                let ty = by
+                let tz = bz
+                bx = cx
+                by = cy
+                bz = cz
+                cx = tx
+                cy = ty
+                cz = tz
+            }
+            if az > bz {
+                let tx = ax
+                let ty = ay
+                let tz = az
+                ax = bx
+                ay = by
+                az = bz
+                bx = tx
+                by = ty
+                bz = tz
+            }
+            if std.f64.abs(cz - az) < 1.0e-9 {
+                continue
+            }
+            if z < az - 1.0e-9 || z > cz + 1.0e-9 {
+                continue
+            }
+            let t0 = (z - az) / (cz - az)
+            let sx = ax + t0 * (cx - ax)
+            let sy = ay + t0 * (cy - ay)
+            let ex = 0.0
+            let ey = 0.0
+            if (std.f64.abs(az - bz) < 1.0e-9 && std.f64.abs(bz - z) < 1.0e-9) || (std.f64.abs(bz - cz) < 1.0e-9 && std.f64.abs(bz - z) < 1.0e-9) {
+                ex = bx
+                ey = by
+            } else if bz > z {
+                let t1 = (z - az) / (bz - az)
+                ex = ax + t1 * (bx - ax)
+                ey = ay + t1 * (by - ay)
+            } else {
+                let t2 = (z - bz) / (cz - bz)
+                ex = bx + t2 * (cx - bx)
+                ey = by + t2 * (cy - by)
+            }
+            let dx = ex - sx
+            let dy = ey - sy
+            if dx * dx + dy * dy > 1.0e-12 {
+                caps.push(fuzzy_capsule(sx, sy, ex, ey, ext_width))
+            }
+        }
+        if caps.len() == 0u64 {
+            out.push([])
+            continue
+        }
+        let cap_union = union_ex(caps)
+        let inter = intersection_ex(cap_union, slices[i].clone())
+        if inter.len() == 0u64 {
+            out.push([])
+            continue
+        }
+        let inner = offset_ex(slices[i].clone(), -ext_width)
+        let band = diff_ex(inter, inner)
+        out.push(band)
+    }
+    out
+}
+
+/// run_print_profile with painted fuzzy-skin triangles (world coordinates,
+/// 9 f64 per triangle): the painted band of each layer is sliced as a separate
+/// region with fuzzy_skin = All (PrintObjectSlice::apply_fuzzy_skin_segmentation).
+pub fn run_print_profile_fuzzy(mesh: TriangleMesh, cfg: PrintConfig, layer_profile: [f64], fuzzy_tris: [f64]) -> PrintResult {
     let bb = mesh.bbox()
     let object_height = bb.max.z - bb.min.z
     let sp = slicing_parameters_default(cfg.layer_height, cfg.first_layer_height, object_height, cfg.nozzle_diameter)
@@ -289,6 +432,14 @@ pub fn run_print_profile(mesh: TriangleMesh, cfg: PrintConfig, layer_profile: [f
     // the configured resolution is applied later by the perimeter generator.
     let slice_res = if cfg.resolution <= 0.001 { 0.0 } else { 0.0025 }
     let slices = slice_mesh_ex(mesh, zs, cfg.slice_closing_radius, 0.0, .NonZero, slice_res)
+    let ext_width = region_flow(perimeter_config(cfg, cfg.layer_height, 0u64, false), .ExternalPerimeter).width
+    let bands: Vec<Vec<orca.geom.ExPolygon>> = if fuzzy_tris.len() >= 9u64 && cfg.fuzzy.skin_type != "disabled_fuzzy" {
+        fuzzy_painted_bands(slices.clone(), zs.clone(), fuzzy_tris, ext_width)
+    } else {
+        let empty_bands: Vec<Vec<orca.geom.ExPolygon>> = []
+        for _ in 0..n { empty_bands.push([]) }
+        empty_bands
+    }
     // 2. make_perimeters (untyped slices)
     let layers: Vec<LayerResult> = []
     for i in 0..n {
@@ -296,7 +447,20 @@ pub fn run_print_profile(mesh: TriangleMesh, cfg: PrintConfig, layer_profile: [f
         let upper = if i + 1u64 < n { slices[i + 1u64].clone() } else { [] }
         let pcfg = perimeter_config(cfg, plan[i].height, i, i == 0u64)
         pcfg.slice_z = plan[i].slice_z
-        let out = process_classic(slices[i], lower, i > 0u64, upper, i + 1u64 < n, pcfg)
+        let out = if bands[i].len() > 0u64 {
+            let remaining = diff_ex(slices[i].clone(), bands[i].clone())
+            let pcfg_f = pcfg.clone()
+            pcfg_f.fuzzy.skin_type = "all"
+            let out_f = process_classic(bands[i].clone(), lower.clone(), i > 0u64, upper.clone(), i + 1u64 < n, pcfg_f)
+            let out_r = process_classic(remaining, lower, i > 0u64, upper, i + 1u64 < n, pcfg)
+            out_r.loops.append(out_f.loops)
+            out_r.gap_fill.append(out_f.gap_fill)
+            for q in 0..out_f.fill_surfaces.len() { out_r.fill_surfaces.push(out_f.fill_surfaces[q].clone()) }
+            for q in 0..out_f.fill_no_overlap.len() { out_r.fill_no_overlap.push(out_f.fill_no_overlap[q].clone()) }
+            out_r
+        } else {
+            process_classic(slices[i].clone(), lower, i > 0u64, upper, i + 1u64 < n, pcfg)
+        }
         layers.push(LayerResult {
             print_z: plan[i].print_z,
             height: plan[i].height,

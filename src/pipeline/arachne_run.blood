@@ -250,6 +250,10 @@ pub fn run_print_arachne(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh) -> 
 
 /// run_print_arachne with an object layer height profile and painted seam data.
 pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, layer_profile: [f64], enforcers: [f64], blockers: [f64]) -> Vec<ArachneLayer> {
+    run_print_arachne_profile_fuzzy(cfg, mesh, layer_profile, enforcers, blockers, [])
+}
+
+pub fn run_print_arachne_profile_fuzzy(cfg: PipelineConfig, mesh: orca.slice.TriangleMesh, layer_profile: [f64], enforcers: [f64], blockers: [f64], fuzzy_tris: [f64]) -> Vec<ArachneLayer> {
     let sc = slice_config(cfg)
     let bb = mesh.bbox()
     let object_height = bb.max.z - bb.min.z
@@ -267,6 +271,14 @@ pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleM
         bottom_z.push(plan[i].bottom_z())
     }
     let slices = orca.slice.slice_mesh_ex(mesh, zs, sc.slice_closing_radius, 0.0, .NonZero, sc.resolution)
+    let ext_width0 = orca.slice.region_flow(orca.slice.perimeter_config(sc, sc.layer_height, 0u64, false), .ExternalPerimeter).width
+    let bands: Vec<Vec<orca.geom.ExPolygon>> = if fuzzy_tris.len() >= 9u64 && sc.fuzzy.skin_type != "disabled_fuzzy" {
+        orca.slice.fuzzy_painted_bands(slices.clone(), zs.clone(), fuzzy_tris, ext_width0)
+    } else {
+        let empty_bands: Vec<Vec<orca.geom.ExPolygon>> = []
+        for _ in 0..n { empty_bands.push([]) }
+        empty_bands
+    }
     let layers: Vec<ArachneLayer> = []
     for i in 0..n {
         let first = i == 0u64
@@ -296,15 +308,28 @@ pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleM
         let layer_slices = slices[i].clone()
         let do_overhang = cfg.detect_overhang_wall && i > cfg.raft_layers && i > 0u64
         let lower_polys = if do_overhang { orca.slice.offset_ex(slices[i - 1u64].clone(), cfg.nozzle_diameter * 0.5) } else { [] }
+        let ov_flow = orca.slice.region_bridging_flow(pcfg.clone(), .Perimeter, false)
+        let regions: Vec<(Vec<orca.geom.ExPolygon>, orca.slice.FuzzySkinConfig)> = []
+        if bands[i].len() > 0u64 {
+            let remaining = orca.slice.diff_ex(layer_slices.clone(), bands[i].clone())
+            let fz_all = sc.fuzzy.clone()
+            fz_all.skin_type = "all"
+            regions.push((remaining, sc.fuzzy.clone()))
+            regions.push((bands[i].clone(), fz_all))
+        } else {
+            regions.push((layer_slices.clone(), sc.fuzzy.clone()))
+        }
+        for ri in 0..regions.len() {
+        let region_slices = regions[ri].0
+        let fz_cfg = regions[ri].1
         let fuzzy_supported: Vec<orca.geom.ExPolygon> = []
         let has_fuzzy_supported = false
-        if i > 0u64 && (orca.slice.should_fuzzify(sc.fuzzy, i.to_i64(), 0u64, true) || orca.slice.should_fuzzify(sc.fuzzy, i.to_i64(), 0u64, false)) {
-            fuzzy_supported = orca.slice.offset_ex(slices[i - 1u64].clone(), ext_width + sc.fuzzy.thickness)
+        if i > 0u64 && (orca.slice.should_fuzzify(fz_cfg, i.to_i64(), 0u64, true) || orca.slice.should_fuzzify(fz_cfg, i.to_i64(), 0u64, false)) {
+            fuzzy_supported = orca.slice.offset_ex(slices[i - 1u64].clone(), ext_width + fz_cfg.thickness)
             has_fuzzy_supported = true
         }
-        let ov_flow = orca.slice.region_bridging_flow(pcfg.clone(), .Perimeter, false)
-        for si in 0..layer_slices.len() {
-            let ex = layer_slices[si].clone()
+        for si in 0..region_slices.len() {
+            let ex = region_slices[si].clone()
             let simp = orca.slice.expoly_simplify(ex.clone(), sc.resolution)
             let offset = orca.slice.offset_ex(simp, offset_delta)
             for oi in 0..offset.len() {
@@ -334,7 +359,7 @@ pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleM
                     let is_hole = arachne_wall_is_hole(w.clone(), ex.clone())
                     let is_contour = !w.is_closed || !is_hole
                     let wf = w.clone()
-                    if orca.slice.should_fuzzify(sc.fuzzy, i.to_i64(), w.inset_idx.to_u64(), is_contour) {
+                    if orca.slice.should_fuzzify(fz_cfg, i.to_i64(), w.inset_idx.to_u64(), is_contour) {
                         let allow = true
                         if has_fuzzy_supported {
                             for ji in 0..w.junctions.len() {
@@ -347,7 +372,7 @@ pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleM
                             }
                         }
                         if allow {
-                            wf.junctions = orca.arachne.fuzzy_extrusion_line(w.junctions.clone(), plan[i].slice_z, plan[i].height, sc.fuzzy, w.is_closed)
+                            wf.junctions = orca.arachne.fuzzy_extrusion_line(w.junctions.clone(), plan[i].slice_z, plan[i].height, fz_cfg, w.is_closed)
                         }
                     }
                     let ps = arachne_wall_paths(wf, plan[i].height, is_hole, sc.wall_direction_ccw, plan[i].slice_z, seam_setup, enforcers, blockers, sc.nozzle_diameter, has_anchor, anchor_x, anchor_y)
@@ -380,6 +405,7 @@ pub fn run_print_arachne_profile(cfg: PipelineConfig, mesh: orca.slice.TriangleM
                 for ei in 0..infill_exp.len() { fill_exps.push(infill_exp[ei].clone()) }
                 for ei in 0..no_overlap.len() { no_overlap_exps.push(no_overlap[ei].clone()) }
             }
+        }
         }
         // Wall order: innermost inset first (wall_sequence inner wall/outer wall),
         // nearest-neighbor within each inset (PerimeterGenerator::process_arachne).

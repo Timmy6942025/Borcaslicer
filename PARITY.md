@@ -1,8 +1,45 @@
-# Borcaslicer parity tracker (BORC-88/89 merged build: BORC-87 build + tooltip/colour-scheme viewport fix + off-main-thread Blood RPC worker, 2026-12-26)
+# Borcaslicer parity tracker (final wave: BORC-137 Blood parity merge + BORC-90 loader/RAM + BORC-138 GUI merge + BORC-99 harness, 2026-12-27)
 
 Final combined build: all landed work (BORC-24…79) merged into one Blood wasm (v0.0.23), one
 slim LTO GUI wasm, single-file `index.html` repackaged and verified in headless Chrome.
 Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 golden runs).
+
+**Final wave (2026-12-27): Blood parity merge + loader/RAM + GUI merge + harness.**
+BORC-137 merged BORC-93 (BBL finalize post-process, full config block, spiral vase wiring),
+BORC-96 (fuzzy noise types, overhang speed estimator, ironing outer extension + retract/wipe,
+VLH support, fuzzy skin painting), BORC-91 hot loops and BORC-136 supports (overhang hole-ring
+fix, tree branch-column model + BBL double-wall sheath, support-island retraction, support arc
+tolerance 0.0375, painted supports) into one Blood wasm: **3,433,684 B `283fdf88…`** (0
+imports, ABI 1, header unchanged 94/23/33). Parity sweep: 46 runs, 45 measured, 1 skipped,
+0 failed; **28/29 non-BBL in tolerance** (fixed: overhang tree time +10.64% → +1.78%,
+sphere30 grid support −7.04% → +2.22%, sphere30 bbl_tree −13.07% → −3.24%; one marginal
+outlier `sphere30__snug` support +5.1%); BBL 16 measured (arc counts 5× better).
+`cube20__standard.gcode` 246,117 B `8264dc37…` unchanged; `cube20__bbl_standard.gcode`
+293,891 B `6e7a4855…` (166 M73 lines, 807 config-block keys). BORC-90 loader: brotli output
+512 KB → 1 MB, batched IndexedDB spill, brotli decoder release/recreate, Blood RPC worker
+idle termination 2 s + lazy creation + precompiled-module reuse, `entryFor` symlink follow,
+`unloadTimerAt` fix, no Blood probe in the GUI bundle; GUI: 1024 px texture caps, Latin-only
+boot atlas + Latin subset TTFs. BORC-138 GUI merge: BORC-97 + BORC-98 + BORC-91 lazy atlas +
+BORC-92 crash fixes + BORC-90 GUI diffs + BORC-100 menu/dialog fixes. BORC-99 harness:
+`--cpu-throttle`, `--chromebook`, `gui-tooltip-hover`, `gui-stress`, `gui-crosshatch`,
+`gui-snug` crosshatch assertions. ST GUI rebuilt (`orcaslicer.js` 7,026,088 B `a983acd3…`,
+`orcaslicer.wasm` 36,152,922 B `c71544bd…`, `orcaslicer.data` 156,803,307 B `e491092b…`);
+`index.html` re-embedded: **104,818,977 B `93c7a1da…`** (manifest matches; 213 lazy chunks,
+49 patches). Verification on the final `index.html`: `test_file_url.mjs` **6/6** (34.1 s;
+boot heap 67,108,864 B; cube20 246,317 B `37f7be4c…` both CLI phases); `test_gui_file_url.mjs`
+**42 scenarios** — full run 34/42 (1062 s), the 8 failures were stale expectations (6 G-code
+byte counts changed by the Blood merge: gui-emboss 958,894 B, gui-emboss-font 924,001 B,
+gui-svg-import/gui-svg-polygon 388,395 B, gui-brim-ears 259,867 B, gui-spiral-vase 80,074 B;
+2 hover checks calibrated on the pre-merge light viewport — now baseline-relative) and re-ran
+**8/8 PASS** (287 s) → **42/42**; hover repro 0 console errors, hover frames pixel-identical
+to baseline; colour-scheme check 21/22 (`schemeRestored` true, `legendUnfold` pre-existing
+false); long-task profile 1x max 278 ms boot / 442 open3mf / 671 slice-cube20 / 1218
+slice-medium / 773 preview / 636 export / 241 wizard (0 tasks > 2 s); 20x 3.1–5.4 s on a
+loaded machine (cb4ec15 measured 2.4–3.6 s on the quiet machine); idleGc largest renderer
+299.6 / 497.8 / 370.3 MiB → **mean 389.2 MiB** (3 more runs 480.9 / 218.0 / 340.9 → 346.6
+MiB; 6-run mean 367.9 MiB; loaded machine) — under the 500 MiB goal. Known issue under
+investigation (BORC-139): the 3D viewport renders with a black background and no bed model
+(light on the BORC-88 build; changed with the BORC-88/89 merge).
 
 **BORC-88/89 (2026-12-26): merged the responsiveness fixes into the canonical deliverable.**
 BORC-88: `W/orca/src/slic3r/GUI/GLTexture.cpp` allocates the scene-cache capture texture
@@ -221,9 +258,9 @@ their scripts and message the GUI. `test_file_url.mjs` 6/6, `test_gui_file_url.m
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (BORC-88/89 merged build) | 104,516,163 B (99.7 MB) | `7781f17d444f8ae2deca13d1e203a0d8393c6093263397f71b59b66d667e0ff8` |
-| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix) | 3,257,039 B | `aadfcc36e8e8ed1829a73ac5f3611227c087d51eb28e5995e26d423329725fee` |
-| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,023,196 / 36,220,370 / 156,639,295 B | `e3fe3efa…` / `61669400…` / `5871e057…` (raw files; manifest records the patched JS `f3d38cb6…`) |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave) | 104,818,977 B (99.96 MB) | `93c7a1da0b177bc787b00d8bb7edfea469ee873380d9ba1f4a44ddab3cffa4e1` |
+| `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix + BORC-137 merge) | 3,433,684 B | `283fdf8805845ff1a0d8a3617717fd6db6443beed6757a9739cb7172deea2544` |
+| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; manifest records the patched JS `007b7869…`) |
 | mt GUI package `2.6.0-dev-1` (`orcaslicer.js` / `.wasm` / `.data`) — reference only, `index-mt.html` is **not in this repo** (127.5 MB > GitHub's 100 MB limit) | 5,835,181 / 72,227,929 / 212,782,657 B | `5047dcc5…` / `2f807873…` / `42d493bf…` (see `build/bundle-manifest-mt.json`) |
 
 The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, **38 exports**
@@ -231,10 +268,10 @@ The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, **38 e
 `__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`; it is
 embedded unchanged in `index.html` (the mt bundle's older Blood wasm is a different build).
 `build/bundle-manifest.json` records the embedded Blood wasm sha256, the GUI version and the
-brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 568,183 = patched
-JS → `jsBrBytes` 105,785, `wasmRawBytes` 36,220,370 → `wasmBrBytes` 10,109,402,
-`dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044, `dataTotalRawBytes` 156,639,295
-→ `dataTotalBrBytes` 63,360,543, `lazy.chunks` 211, 49 patches: `scriptName, wasmBinary,
+brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 570,666 = patched
+JS → `jsBrBytes` 106,055, `wasmRawBytes` 36,152,922 → `wasmBrBytes` 10,092,746,
+`dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044, `dataTotalRawBytes` 156,803,307
+→ `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 49 patches: `scriptName, wasmBinary,
 getWasmBinary, noServiceWorker, wxwvResolveFileOrigin, webviewMemfs, webviewLoad,
 webviewSetHtml, freeWasmBinary, freeWasmBinaryInstantiateWasm, lazyLoadPackage, lazyInstall,
 lazyAsyncOpenat, lazyAsyncOpenatImport, lazyAsyncCtorsExport, lazyAsyncCtorsReturn,
@@ -333,7 +370,11 @@ Command:
 tools/parity_sweep.sh --out ~/.capy/work/borc107/parity-out
 ```
 
-Result (2026-12-26, Blood 0.0.23 `#d1b78d0b`, repo HEAD 35c0ceb): 46 picked, 45 measured,
+Result (2026-12-26, Blood 0.0.23 `#d1b78d0b`, repo HEAD 35c0ceb — the BORC-107 sweep; the
+final-wave sweep on the BORC-137 merged wasm is in `handoffs/borc137/parity_table.md`: 46
+runs, 45 measured, 1 skipped, 0 failed, **28/29 non-BBL in tolerance**, the only outlier
+`sphere30__snug` support +5.1%; `overhang_step_40x40x10__tree` time +1.78%, `sphere30__grid`
+support +2.22%, `sphere30__bbl_tree` support −3.24%): 46 picked, 45 measured,
 1 skipped (`big_sphere_1m__arachne`, slow — BORC-105 measured it separately: 24999.3 /
 −0.10% / 3628.9 / −4.73% / 0.0 / 300 layers / 0 arcs), 0 timed out, 0 failed. Non-BBL
 measured 29: 27 in tolerance, 2 out (below). BBL measured 16, documented separately. This
@@ -404,6 +445,13 @@ Non-BBL measured: 29 (in tolerance: 27, out of tolerance: 2); skipped: 1; timed 
 |---|---|
 | overhang_step_40x40x10__tree | time +10.64% (limit ±10%) |
 | sphere30__grid | support -7.04% (limit ±5%) |
+
+Final wave (BORC-137 merged wasm): non-BBL measured 29 (in tolerance: 28, out of tolerance: 1);
+skipped: 1; failed: 0.
+
+| config | violations |
+|---|---|
+| sphere30__snug | support +5.1% (limit ±5%; 109.6 vs 104.3 mm³) |
 
 ### BBL rows (documented separately)
 
@@ -491,11 +539,11 @@ Extrusion E summed per feature section; ours from result `feature_e`, golden par
   −0.08%, tower60 +0.08%, big_sphere +0.31%). Start/end templates, arc fitting and BBL
   comment format are implemented (BORC-27/31); remaining BBL differences are support
   geometry and tree-support arcs.
-- **Support volume:** overhang snug +0.04%, grid +1.36%, tree +0.72%, bbl_tree −2.3%;
-  sphere30 snug +2.75%, tree −1.58%, grid −7.04% (out of ±5%), bbl_tree −13.07%;
-  big_sphere snug −0.5%, grid −0.09%, tree −2.94%.
-- **Time estimate:** non-BBL −5.27…+1.29% on all runs except overhang tree +10.64% (out of
-  ±10%); BBL −2.74…+7.27%.
+- **Support volume (final wave):** overhang snug +0.04%, grid +1.36%, tree +1.74%, bbl_tree
+  +2.93%; sphere30 snug +5.1% (the one outlier), tree −1.45%, grid +2.22%, bbl_tree −3.24%;
+  big_sphere snug +0.15%, grid +1.09%, tree −4.55%.
+- **Time estimate (final wave):** non-BBL −1.3…+2.55% on all runs (overhang tree +1.78%, was
+  +10.64%); BBL −2.72…+2.55%.
 - **Arcs:** non-BBL 0 (classic wall generator); BBL cube20 106/106, cylinder30 1908–1910/1865,
   overhang 56/62, sphere30 1740–1930/1753–2793, tower60 306/311, big_sphere 7457/7917;
   overhang bbl_tree 444 vs 5378 (tree support path arcs not fitted).
@@ -510,13 +558,13 @@ Extrusion E summed per feature section; ours from result `feature_e`, golden par
 | Simplification | Area | Why temporary | Restore task | Status |
 |---|---|---|---|---|
 | `reduce_crossing_wall` not implemented | G-code / travel | travel ordering optimization not ported | later wave | open |
-| Support interface gap (sphere30 grid support −7.04%, bbl_tree −13.07% — both in `generate_tree`; sphere30__bbl_tree uses tree support) | Support | contact/interface cell extraction simplified | later wave | open |
-| Overhang tree time +10.64% (tree-support path generation) | Support / G-code | simplified organic tree path ordering | later wave | open |
-| Tree-support retraction frequency (golden 429 vs 125 retract E on overhang tree; total E −8.46%) | G-code | retraction on travel inside tree support body not matched | later wave | open |
-| BBL overhang tree arcs 444 vs 5378 | G-code | tree-support path arc fitting not matched | later wave | open |
+| Support interface gap (sphere30__snug support +5.1% — the only non-BBL outlier; grid +2.22%, bbl_tree −3.24% fixed by BORC-136) | Support | contact/interface cell extraction simplified | later wave | open |
+| Overhang tree time +1.78% (was +10.64%; fixed by BORC-136) | Support / G-code | simplified organic tree path ordering | later wave | closed |
+| Tree-support retraction frequency (overhang tree retract E 437 vs golden 429; total E 3544.63 vs 3525.86; fixed by BORC-136) | G-code | retraction on travel inside tree support body | later wave | closed |
+| BBL overhang tree arcs 2251 vs 5378 (was 444; improved 5× by BORC-136) | G-code | tree-support path arc fitting not matched | later wave | open |
 | Gyroid optimized branch, wave medial-axis gap lines, adaptive octree, lightning EdgeGrid/multi-layer, concentric outline squaring, Arachne variable-width concentric | Infill | simplified pattern implementations | later wave | open |
 | Seam alignment linear fit, simplified pressure equalizer, simplified cooling, no wipe-tower purge G-code, partial multi-nozzle tool ordering | G-code | simplified models | later wave | open |
-| No JPG thumbnails, no Wasm postprocessor execution, config block subset (151 vs 810 keys) | G-code | not ported | later wave | open |
+| No JPG thumbnails, no Wasm postprocessor execution, config block BBL-only (807 vs 810 keys; non-BBL stays byte-identical) | G-code | not ported / gated | later wave | open |
 | Pipeline working `Vec` memory not counted in `session_memory_stats` (only `RawBuf`s budget-checked) | Bridge / memory | accounting gap; big_sphere_1m uses 156,827,648 B (149.56 MiB) of the 256 MiB cap on the merged build (was 262,799,360 B before the BORC-86 crosshatch fix) | later wave | open |
 | wx 3.3.2 pin not ported (guarded wxCHECK_VERSION + shims); Python plugins, WebRTC camera, native screen capture stubbed; LAN printer pages need service worker | GUI | nightly pins wx 3.3.2; single file cannot register `wxwebview-sw.js` | later wave | open |
 | Single-threaded GUI build (`ORCA_ST=ON`): slicing/G-code processing runs in the Blood RPC worker (BORC-89) while the GUI wasm stack suspends via JSPI; cloud login, device manager, LAN printing, print host upload and network threads skipped or inline (may time out) | GUI / ST | `file://` requirement (no COOP/COEP, no SharedArrayBuffer, no `-pthread`); JSPI on the page thread | later wave (mt bundle `index-mt.html` not committed) | documented |

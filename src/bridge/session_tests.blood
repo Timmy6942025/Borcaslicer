@@ -361,8 +361,10 @@ test "collect seam paint transforms volume triangles and applies plate origin" {
     assert out.enforcers.len() == 18u64
     assert out.blockers.len() == 0u64
     assert out.enforcers[0] == 40.0 && out.enforcers[1] == 30.0 && out.enforcers[2] == 0.0
-    // Supports paint is ignored for seam overrides.
+    // Supports paint does not feed seam overrides; it feeds support enforcers.
     paints[4] = 0u8
     let out2 = collect_seam_paint(paints.view_of(), verts, idx, ranges, meta, vols.view_of(), insts.view_of(), 264.0, 0.0)
     assert out2.enforcers.len() == 0u64
+    assert out2.support_enforcers.len() == 18u64
+    assert out2.support_enforcers[0] == 40.0 && out2.support_enforcers[1] == 30.0 && out2.support_enforcers[2] == 0.0
 }

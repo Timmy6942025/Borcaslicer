@@ -178,10 +178,9 @@ pub fn detect_overhangs_all(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportPa
         let row: Vec<i64> = []
         let lower = if i == 0 { empty.clone() } else { layers[i - 1].clone() }
         let cants = detect_cantilevers_layer(overhangs[i], lower, i, p)
-        for poly in overhangs[i] {
-            let one: Vec<Vec<orca.core.Point>> = []
-            one.push(poly.clone())
-            let dilated = offset_polys(one, fw, .Miter, 3.0)
+        let groups = fill_group_rings(overhangs[i].clone())
+        for poly in groups {
+            let dilated = offset_polys(poly.clone(), fw, .Miter, 3.0)
             let found: i64 = -1
             for c in 0..cluster_polys.len() {
                 if i < cluster_min[c] || i > cluster_max[c] + 1 {
@@ -203,9 +202,7 @@ pub fn detect_overhangs_all(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportPa
                 cluster_cantilever.push(false)
                 row.push(c.to_i64())
                 // cantilever check
-                let one2: Vec<Vec<orca.core.Point>> = []
-                one2.push(poly.clone())
-                if intersect_polys(one2, cants).len() > 0 {
+                if intersect_polys(poly.clone(), cants).len() > 0 {
                     cluster_cantilever[c] = true
                 }
             } else {
@@ -222,9 +219,7 @@ pub fn detect_overhangs_all(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportPa
                     cluster_max[c] = i
                 }
                 row.push(found)
-                let one2: Vec<Vec<orca.core.Point>> = []
-                one2.push(poly.clone())
-                if intersect_polys(one2, cants).len() > 0 {
+                if intersect_polys(poly.clone(), cants).len() > 0 {
                     cluster_cantilever[c] = true
                 }
             }
@@ -251,10 +246,13 @@ pub fn detect_overhangs_all(layers: Vec<Vec<Vec<orca.core.Point>>>, p: SupportPa
     let out: Vec<Vec<Vec<orca.core.Point>>> = []
     for i in 0..n {
         let row: Vec<Vec<orca.core.Point>> = []
-        for k in 0..overhangs[i].len() {
+        let groups = fill_group_rings(overhangs[i].clone())
+        for k in 0..groups.len() {
             let c = cluster_of[i][k]
             if c >= 0 && !remove[c.to_u64()] {
-                row.push(overhangs[i][k].clone())
+                for r in groups[k].clone() {
+                    row.push(r.clone())
+                }
             }
         }
         out.push(row)

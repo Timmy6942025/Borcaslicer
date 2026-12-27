@@ -314,10 +314,10 @@ self.onmessage = function (ev) {
   var m = ev.data || {};
   if (m.type === "init") {
     try {
-      var mod = new WebAssembly.Module(m.bytes);
+      var mod = m.module || new WebAssembly.Module(m.bytes);
       E = new WebAssembly.Instance(mod, {}).exports;
       if (typeof E.__wasm_call_ctors === "function") E.__wasm_call_ctors();
-      self.postMessage({ type: "module", module: mod });
+      if (!m.module) self.postMessage({ type: "module", module: mod });
       self.postMessage({ type: "ready" });
     } catch (err) {
       initError = String((err && err.stack) || err);

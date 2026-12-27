@@ -1,0 +1,364 @@
+diff -ruN a/src/libslic3r/Format/bbs_3mf.cpp b/src/libslic3r/Format/bbs_3mf.cpp
+--- a/src/libslic3r/Format/bbs_3mf.cpp	2026-12-24 14:23:37
++++ b/src/libslic3r/Format/bbs_3mf.cpp	2026-12-26 01:01:05
+@@ -1,5 +1,6 @@
+ #include "../libslic3r.h"
+ #include "../Exception.hpp"
++#include "../orca_yield.hpp"
+ #include "../IMEXHelpers.hpp"
+ #include "../Model.hpp"
+ #include "../Preset.hpp"
+@@ -2023,7 +2024,13 @@
+         // }
+ 
+         // we then loop again the entries to read other files stored in the archive
++#ifdef __EMSCRIPTEN__
++        ORCA_YIELD_BUDGET_DECL(orca_yb);
++#endif
+         for (mz_uint i = 0; i < num_entries; ++i) {
++#ifdef __EMSCRIPTEN__
++            ORCA_YIELD_BUDGET_TICK(orca_yb);
++#endif
+             if (mz_zip_reader_file_stat(&archive, i, &stat)) {
+ 
+                 //BBS progress point
+@@ -3014,7 +3021,13 @@
+             // BBS: use backup path
+             //aux directory from model
+             boost::filesystem::path dest_path = boost::filesystem::path(m_backup_path + "/" + src_file);
++#ifdef __EMSCRIPTEN__
++            ORCA_YIELD();
++#endif
+             mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_path.string().c_str(), 0);
++#ifdef __EMSCRIPTEN__
++            ORCA_YIELD();
++#endif
+             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_path % stat.m_filename % res;
+             if (res == 0) {
+                 add_error("Error while extract file to temp directory");
+diff -ruN a/src/libslic3r/Preset.cpp b/src/libslic3r/Preset.cpp
+--- a/src/libslic3r/Preset.cpp	2026-12-25 07:59:14
++++ b/src/libslic3r/Preset.cpp	2026-12-26 01:21:15
+@@ -30,6 +30,12 @@
+ #include "Config.hpp"
+ #include "Exception.hpp"
+ #include "Preset.hpp"
++#ifdef __EMSCRIPTEN__
++extern "C" {
++extern void orca_yield_async(void) __attribute__((import_module("env"), import_name("__asyncjs__orca_yield_async")));
++extern double orca_yield_now_ms(void);
++}
++#endif
+ #include "PresetBundle.hpp"
+ #include "AppConfig.hpp"
+ #include "LocalesUtils.hpp"
+@@ -4719,6 +4725,11 @@
+ 
+ void PresetCollection::set_printer_hold_alias(const std::string &alias, Preset &preset, bool remove)
+ {
++#ifdef __EMSCRIPTEN__
++    static double orca_last_yield = 0;
++    double orca_now = orca_yield_now_ms();
++    if (orca_now - orca_last_yield > 8.0) { orca_last_yield = orca_now; orca_yield_async(); orca_last_yield = orca_yield_now_ms(); }
++#endif
+     auto compatible_printers = dynamic_cast<ConfigOptionStrings *>(preset.config.option("compatible_printers"));
+     if (compatible_printers == nullptr) return;
+     for (const std::string &printer_name : compatible_printers->values) {
+diff -ruN a/src/libslic3r/PresetBundle.cpp b/src/libslic3r/PresetBundle.cpp
+--- a/src/libslic3r/PresetBundle.cpp	2026-12-25 11:06:28
++++ b/src/libslic3r/PresetBundle.cpp	2026-12-26 01:04:41
+@@ -34,6 +34,18 @@
+ #include <sstream>
+ 
+ #include "PresetBundle.hpp"
++#include "orca_yield.hpp"
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++// BORC-89: cooperative yield point for long main-thread C++ work (boot init, preset loading,
++// 3MF loading, font atlas build). The ST GUI runs inside main()'s JSPI promising stack, so
++// calling this async import suspends the wasm stack and lets the browser process input/paint.
++EM_ASYNC_JS(void, orca_yield_async, (), {
++  if (typeof scheduler !== "undefined" && typeof scheduler.yield === "function") await scheduler.yield();
++  else await new Promise(function (r) { setTimeout(r, 0); });
++});
++extern "C" double orca_yield_now_ms(void) { return emscripten_get_now(); }
++#endif
+ #include "PrinterBedAssets.hpp"
+ 
+ #include "Config.hpp"
+@@ -1155,6 +1167,7 @@
+     std::tie(substitutions, errors_cummulative) = this->load_system_presets_from_json(substitution_rule, !read_only);
+ #ifdef __EMSCRIPTEN__
+     borc76_heap("load_presets:after_system");
++    ORCA_YIELD();
+ #endif
+     if (errors != nullptr)
+         *errors = errors_cummulative;
+@@ -1169,15 +1182,27 @@
+     }
+     if (errors != nullptr && errors->empty() && m_errors != 0)
+         *errors = "Preset loading reported " + std::to_string(m_errors) + " error(s)";
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD();
++#endif
+ 
+     // Rewrite renamed compatible_printers / compatible_prints references before selection. Skipped
+     // in validation mode so the profile validator (has_errors -> check_preset_references) sees the
+     // raw vendor-JSON references instead of the silently-repaired ones.
+     if (!validation_mode)
+         this->normalize_compatible_presets();
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD();
++#endif
+ 
+     this->update_multi_material_filament_presets();
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD();
++#endif
+     this->update_compatible(PresetSelectCompatibleType::Never);
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD();
++#endif
+ 
+     this->load_selections(config, preferred_selection);
+ 
+@@ -8571,8 +8596,19 @@
+         install.presets->unlock();
+     });
+ 
+-    auto resolve = [&](size_t i) { return resolve_vendor_preset(entries[i], install); };
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD_BUDGET_DECL(orca_yb);
++#endif
++    auto resolve = [&](size_t i) {
++#ifdef __EMSCRIPTEN__
++        ORCA_YIELD_BUDGET_TICK(orca_yb);
++#endif
++        return resolve_vendor_preset(entries[i], install);
++    };
+     auto commit  = [&](size_t i, PresetInstall&& resolved) {
++#ifdef __EMSCRIPTEN__
++        ORCA_YIELD_BUDGET_TICK(orca_yb);
++#endif
+         ConfigSubstitutions substitutions;
+         if (parsed != nullptr) {
+             log_errors((*parsed)[i].errors);
+@@ -8603,6 +8639,9 @@
+     };
+     auto in_run = [&](const std::string& name) { return run_names.count(name) != 0; };
+     for (size_t i = 0; i < entries.size(); ++ i) {
++#ifdef __EMSCRIPTEN__
++        ORCA_YIELD_BUDGET_TICK(orca_yb);
++#endif
+         const CachedPreset& entry = entries[i];
+         if (in_run(entry.inherits) || std::any_of(entry.includes.begin(), entry.includes.end(), in_run))
+             install_run(i);
+@@ -8627,8 +8666,14 @@
+         return install;
+     };
+     VendorInstall processes = install_collection(entries.process_entries, parsed ? &parsed->process_entries : nullptr, &this->prints, false);
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD();
++#endif
+     VendorInstall filaments = install_collection(entries.filament_entries, parsed ? &parsed->filament_entries : nullptr,
+                                                  &this->filaments, is_orca_lib);
++#ifdef __EMSCRIPTEN__
++    ORCA_YIELD();
++#endif
+     if (is_orca_lib && complete) {
+         m_config_maps      = std::move(filaments.config_maps);
+         m_filament_id_maps = std::move(filaments.filament_id_maps);
+diff -ruN a/src/libslic3r/orca_yield.hpp b/src/libslic3r/orca_yield.hpp
+--- a/src/libslic3r/orca_yield.hpp	1970-01-01 01:00:00
++++ b/src/libslic3r/orca_yield.hpp	2026-12-26 01:21:15
+@@ -0,0 +1,48 @@
++#ifndef ORCA_YIELD_HPP
++#define ORCA_YIELD_HPP
++
++// BORC-89: cooperative yield points for long main-thread C++ work. The ST GUI runs inside
++// main()'s JSPI promising stack, so calling the async import suspends the wasm stack and lets
++// the browser process input and paint; the page never shows Chrome's "Page unresponsive"
++// dialog on a slow Chromebook.
++#ifdef __EMSCRIPTEN__
++extern "C" void   orca_yield_async(void) __attribute__((import_module("env"), import_name("__asyncjs__orca_yield_async")));
++extern "C" double orca_yield_now_ms(void);
++
++namespace orca_yield {
++
++// Yields to the browser event loop once `budget_ms` of wall time has elapsed since the last
++// yield (or since construction). Call tick() from long loops.
++struct Budget {
++    double last;
++    double budget_ms;
++    explicit Budget(double b = 8.0) : last(orca_yield_now_ms()), budget_ms(b) {}
++    inline void tick() {
++        const double now = orca_yield_now_ms();
++        if (now - last >= budget_ms) {
++            last = now;
++            orca_yield_async();
++            last = orca_yield_now_ms();
++        }
++    }
++    inline void force() {
++        orca_yield_async();
++        last = orca_yield_now_ms();
++    }
++};
++
++} // namespace orca_yield
++
++#define ORCA_YIELD() do { orca_yield_async(); } while (0)
++#define ORCA_YIELD_BUDGET_DECL(name) orca_yield::Budget name(8.0)
++#define ORCA_YIELD_BUDGET_TICK(name) name.tick()
++
++#else
++
++#define ORCA_YIELD() do {} while (0)
++#define ORCA_YIELD_BUDGET_DECL(name) do {} while (0)
++#define ORCA_YIELD_BUDGET_TICK(name) do {} while (0)
++
++#endif
++
++#endif // ORCA_YIELD_HPP
+diff -ruN a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
+--- a/src/slic3r/GUI/Plater.cpp	2026-12-25 19:56:46
++++ b/src/slic3r/GUI/Plater.cpp	2026-12-26 01:17:38
+@@ -1,4 +1,5 @@
+ #include "Plater.hpp"
++#include "../../libslic3r/orca_yield.hpp"
+ #include "LazyPage.hpp"
+ #include "../Utils/NetworkAgent.hpp"
+ #include "IPrinterAgent.hpp"
+@@ -10634,6 +10635,9 @@
+ 
+         progress_percent = 100.0f * (float)i / (float)total_files + CENTER_AROUND_ORIGIN_RATIO * 100.0f / (float)total_files;
+         dlg_cont = dlg.Update(loop_progress(progress_percent));
++#ifdef __EMSCRIPTEN__
++        ORCA_YIELD();
++#endif
+         if (!dlg_cont) {
+             q->skip_thumbnail_invalid = false;
+             return empty_result;
+@@ -10662,6 +10666,9 @@
+ 
+         progress_percent = 100.0f * (float)i / (float)total_files + LOAD_MODEL_RATIO * 100.0f / (float)total_files;
+         dlg_cont = dlg.Update(loop_progress(progress_percent));
++#ifdef __EMSCRIPTEN__
++        ORCA_YIELD();
++#endif
+         if (!dlg_cont) {
+             q->skip_thumbnail_invalid = false;
+             return empty_result;
+@@ -10711,8 +10718,14 @@
+             }
+ 
+             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format(", before load_model_objects, count %1%")%model.objects.size();
++#ifdef __EMSCRIPTEN__
++            ORCA_YIELD();
++#endif
+             auto loaded_idxs = load_model_objects(model.objects, is_project_file, false, true,
+                 stage_geometry ? &import_display_options : nullptr);
++#ifdef __EMSCRIPTEN__
++            ORCA_YIELD();
++#endif
+             obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
+ 
+             // load_model_objects only transfers ModelObjects; carry the Model-level CAD recipe
+@@ -13644,7 +13657,9 @@
+             notification_manager->set_in_preview(false);
+     }
+     else if (current_panel == preview) {
+-        q->invalid_all_plate_thumbnails();
++        // BORC-89: the plate thumbnails show the model volumes, which switching panels does not
++        // change (model edits reset them in PartPlate); re-rendering them here cost two 512x512
++        // GL renders after every slice.
+         if (old_panel == view3D)
+             view3D->get_canvas3d()->unbind_event_handlers();
+         else if (old_panel == assemble_view)
+diff -ruN a/src/slic3r/GUI/Widgets/SplashScreen.cpp b/src/slic3r/GUI/Widgets/SplashScreen.cpp
+--- a/src/slic3r/GUI/Widgets/SplashScreen.cpp	2026-12-23 20:25:44
++++ b/src/slic3r/GUI/Widgets/SplashScreen.cpp	2026-12-26 01:21:15
+@@ -20,6 +20,10 @@
+ namespace Slic3r {
+ namespace GUI {
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" void orca_yield_async(void) __attribute__((import_module("env"), import_name("__asyncjs__orca_yield_async")));
++#endif
++
+ namespace {
+ 
+ // wxSplashScreen only takes the size of its bitmap: every pixel is painted by on_paint.
+@@ -87,8 +91,14 @@
+ 
+     dc.SetBackground(wxBrush(art.palette.background));
+     dc.Clear();
++#ifdef __EMSCRIPTEN__
++    orca_yield_async();
++#endif
+     if (art.logo.IsOk())
+         dc.DrawBitmap(art.logo, 0, 0, true);
++#ifdef __EMSCRIPTEN__
++    orca_yield_async();
++#endif
+ 
+     wxRect rc = wxRect(0, 0, c_sz.GetWidth(), 0);
+     dc.SetTextForeground(art.palette.text);
+@@ -163,9 +173,16 @@
+     if (m_fitted_size != area) {
+         m_fitted_size = area;
+         m_fitted_logo = m_art.logo;
+-        if (m_fitted_logo.IsOk() && area.GetWidth() > 0 && area.GetHeight() > 0 && m_fitted_logo.GetSize() != area)
++        if (m_fitted_logo.IsOk() && area.GetWidth() > 0 && area.GetHeight() > 0 && m_fitted_logo.GetSize() != area) {
++#ifdef __EMSCRIPTEN__
++            orca_yield_async();
++#endif
+             m_fitted_logo = wxBitmap(
+                 m_fitted_logo.ConvertToImage().Scale(area.GetWidth(), area.GetHeight(), wxIMAGE_QUALITY_HIGH));
++#ifdef __EMSCRIPTEN__
++            orca_yield_async();
++#endif
++        }
+     }
+ 
+     SplashArt art = m_art;
+
+diff -ruN a/deps_src/imgui/imstb_truetype.h b/deps_src/imgui/imstb_truetype.h
+--- a/deps_src/imgui/imstb_truetype.h	2026-12-23 20:25:42
++++ b/deps_src/imgui/imstb_truetype.h	2026-12-26 01:21:15
+@@ -4051,9 +4051,22 @@
+ }
+ 
+ // rects array must be big enough to accommodate all characters in the given ranges
++#ifdef __EMSCRIPTEN__
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern void orca_yield_async(void) __attribute__((import_module("env"), import_name("__asyncjs__orca_yield_async")));
++extern double orca_yield_now_ms(void);
++#ifdef __cplusplus
++}
++#endif
++#endif
+ STBTT_DEF int stbtt_PackFontRangesRenderIntoRects(stbtt_pack_context *spc, const stbtt_fontinfo *info, stbtt_pack_range *ranges, int num_ranges, stbrp_rect *rects)
+ {
+    int i,j,k, return_value = 1;
++#ifdef __EMSCRIPTEN__
++   double orca_last_yield = orca_yield_now_ms();
++#endif
+ 
+    // save current values
+    int old_h_over = spc->h_oversample;
+@@ -4071,6 +4084,12 @@
+       sub_x = stbtt__oversample_shift(spc->h_oversample);
+       sub_y = stbtt__oversample_shift(spc->v_oversample);
+       for (j=0; j < ranges[i].num_chars; ++j) {
++#ifdef __EMSCRIPTEN__
++         if ((j & 31) == 0) {
++            double now_ms = orca_yield_now_ms();
++            if (now_ms - orca_last_yield > 8.0) { orca_last_yield = now_ms; orca_yield_async(); orca_last_yield = orca_yield_now_ms(); }
++         }
++#endif
+          stbrp_rect *r = &rects[k];
+          if (r->was_packed && r->w != 0 && r->h != 0) {
+             stbtt_packedchar *bc = &ranges[i].chardata_for_range[j];

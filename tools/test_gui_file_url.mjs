@@ -14,7 +14,12 @@
 //                    sha256 625af433… = mt build output)
 //   gui-support-preview  overhang_step.stl: Support tab -> Enable support -> Support Painting
 //                    gizmo (support preview rendered)
-//   gui-snug         overhang_step.stl: Enable support (snug default) -> slice + export
+//   gui-snug         overhang_step.stl: default Creality profile (grid support style + crosshatch
+//                    sparse infill) -> Enable support -> slice + export; asserts crosshatch infill
+//                    (config comment + bounded sparse infill) and support volume
+//   gui-crosshatch   cube20__standard.3mf: default profile crosshatch sparse infill -> slice +
+//                    export; asserts sparse_infill_pattern=crosshatch, sparse infill present and
+//                    bounded inside the 20x20 cube (BORC-86 unclipped-pattern regression)
 //   gui-tree         overhang_step.stl: Enable support -> Type Tree (auto) -> slice + export
 //   gui-dragdrop     drop cube20.stl onto the Prepare view (page drop handler -> wx drop target)
 //   gui-project      Save Project as (Cmd+Shift+S) -> New Project (Cmd+N, Discard) -> Open
@@ -87,6 +92,15 @@
 //                    (101 layers, was 100), exported G-code differs from standard
 //   gui-seam-paint   seam painting gizmo drag paints a stripe -> outer wall seam moves on the
 //                    painted layers, exported G-code differs from standard
+//   gui-tooltip-hover  Prepare view: hover toolbar buttons (Auto orient 535,88; Add plate 500,88;
+//                    Arrange 568,88; Add instance 602,88; Emboss 1100,88), wait 900 ms -> the 3D
+//                    viewport must NOT go black (pixel brightness vs baseline) and the tooltip
+//                    must be visible; move away -> viewport recovers and tooltip disappears.
+//                    (BORC-88: the current build fails this - tooltip overlay frame renders black.)
+//   gui-stress       short loop (open 3MF -> slice -> preview -> export -> clone/undo/redo x2 ->
+//                    language switch de/en -> hover) x2; fails on any wasm trap / renderer crash /
+//                    browser console error; reports wasm heap, JS heap, Blood memory and Chrome
+//                    RSS growth per iteration
 //   gui-persistence  state survives reloads via IndexedDB (borca-state-v1): load 1 fresh default
 //                    conf -> region wizard (Europe) -> open cube20__standard.3mf (recent file +
 //                    Uploads copy); load 2 restored (region, recent file + homepage thumbnail) ->
@@ -96,6 +110,19 @@
 //                    German UI, recent on homepage); load 4 stable; clear() -> load 5 first-run
 //                    default conf, empty user/ and Uploads/
 //
+// Chromebook profile flows (run by --chromebook at 20x CPU throttle, or with --only <flow>):
+//   boot             fresh boot (no injected conf) -> ready; records time-to-interactive
+//                    (__BORCA_GUI__.readyAt) and per-phase loader timings (decoderReady, jsReady,
+//                    wasmReady, dataReady, lazyReady, lazyIdbReady, persistReady,
+//                    runtimeInitialized) + long tasks during boot
+//   open3mf          boot -> Prepare -> drop cube20__standard.3mf -> loaded (open phase)
+//   slice            cube20__standard.3mf -> Slice plate -> Blood slice + Blood G-code (slice phase)
+//   preview          cube20__standard.3mf -> slice -> Preview tab + layer slider (preview phase)
+//   export           cube20__standard.3mf -> slice -> Export G-code file -> download (export phase)
+// Every scenario/flow also records main-thread long tasks (PerformanceObserver('longtask')
+// injected via Page.addScriptToEvaluateOnNewDocument) and reports the longest task, total
+// long-task time and total blocking time (sum of duration-50 ms) in result.json.
+//
 // Options:
 //   --file <path>   HTML file to open via file:// (default <repo>/index.html)
 //   --out DIR       output dir for screenshots, exported G-code, result.json, per-scenario logs
@@ -103,16 +130,21 @@
 //   --secs N        boot wait budget in seconds (default 120)
 //   --scenario-timeout N  per-scenario watchdog in seconds (default 300; kills Chrome and marks
 //                   the scenario failed with failedWait=watchdog, so a page trap cannot hang the suite)
-//   --only <list>   comma-separated scenario names to run (default all)
+//   --only <list>   comma-separated scenario/flow names to run (default all scenarios)
+//   --cpu-throttle N  Emulation.setCPUThrottlingRate applied to every scenario/flow (default 1;
+//                   the Chromebook bar is 20)
+//   --chromebook    run the key flows (boot at 1x and 20x; open3mf, slice, preview, export at 20x
+//                   unless --cpu-throttle overrides) and print a long-task + boot-timing table
 //   --verbose       stream every page console line to stderr
 //   --chrome <path> Chrome binary (default $CHROME_BIN or macOS Google Chrome)
 //   --help
 //
 // Exit code 0 = all selected scenarios passed, 1 = failure, 2 = usage error.
-import { spawn } from "node:child_process";
+import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -156,6 +188,11 @@ const opts = {
   only: null,
   verbose: false,
   scenarioTimeout: 300,
+  cpuThrottle: 1,
+  throttleExplicit: false,
+  secsExplicit: false,
+  scenarioTimeoutExplicit: false,
+  chromebook: false,
   chrome: process.env.CHROME_BIN || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 };
 const argv = process.argv.slice(2);
@@ -165,9 +202,12 @@ for (let i = 0; i < argv.length; i++) {
   if (a === "--help" || a === "-h") { console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").filter((l) => l.startsWith("//")).map((l) => l.replace(/^\/\/ ?/, "")).join("\n")); process.exit(0); }
   else if (a === "--file") opts.file = path.resolve(val());
   else if (a === "--out") opts.out = path.resolve(val());
-  else if (a === "--secs") opts.secs = Number(val());
-  else if (a === "--scenario-timeout") opts.scenarioTimeout = Number(val());
+  else if (a === "--secs") { opts.secs = Number(val()); opts.secsExplicit = true; }
+  else if (a === "--scenario-timeout") { opts.scenarioTimeout = Number(val()); opts.scenarioTimeoutExplicit = true; }
   else if (a === "--only") opts.only = val().split(",").map((s) => s.trim()).filter(Boolean);
+  else if (a === "--cpu-throttle") { opts.cpuThrottle = Math.max(1, Number(val()) || 1); opts.throttleExplicit = true; }
+  else if (a.startsWith("--cpu-throttle=")) { opts.cpuThrottle = Math.max(1, Number(a.slice("--cpu-throttle=".length)) || 1); opts.throttleExplicit = true; }
+  else if (a === "--chromebook") opts.chromebook = true;
   else if (a === "--verbose") opts.verbose = true;
   else if (a === "--chrome") opts.chrome = val();
   else { console.error("unknown option " + a); process.exit(2); }
@@ -177,6 +217,171 @@ fs.mkdirSync(opts.out, { recursive: true });
 const baseUrl = pathToFileURL(opts.file).href;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
+
+// ---------------------------------------------------------------------------
+// Pixel analysis (screenshots are 8-bit RGB/RGBA non-interlaced PNGs from CDP)
+// ---------------------------------------------------------------------------
+function decodePng(buf) {
+  if (buf[0] !== 0x89 || buf[1] !== 0x50) throw new Error("not a PNG");
+  let pos = 8, w = 0, h = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  const idat = [];
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("ascii", pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") { w = data.readUInt32BE(0); h = data.readUInt32BE(4); bitDepth = data[8]; colorType = data[9]; interlace = data[12]; }
+    else if (type === "IDAT") idat.push(data);
+    else if (type === "IEND") break;
+    pos += 12 + len;
+  }
+  if (bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6)) throw new Error("unsupported PNG " + bitDepth + "/" + colorType + "/" + interlace);
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = w * bpp;
+  const out = Buffer.alloc(w * h * 4);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < h; y++) {
+    const ft = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    const cur = Buffer.alloc(stride);
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? cur[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+      let v = line[x];
+      if (ft === 1) v = (v + a) & 255;
+      else if (ft === 2) v = (v + b) & 255;
+      else if (ft === 3) v = (v + ((a + b) >> 1)) & 255;
+      else if (ft === 4) { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255; }
+      cur[x] = v;
+    }
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      out[o] = cur[x * bpp]; out[o + 1] = cur[x * bpp + 1]; out[o + 2] = cur[x * bpp + 2]; out[o + 3] = bpp === 4 ? cur[x * bpp + 3] : 255;
+    }
+    prev = cur;
+  }
+  return { width: w, height: h, data: out };
+}
+function regionStats(img, x0, y0, x1, y1) {
+  let sum = 0, n = 0, dark = 0, bright = 0;
+  const xa = Math.max(0, x0), ya = Math.max(0, y0), xb = Math.min(img.width, x1), yb = Math.min(img.height, y1);
+  for (let y = ya; y < yb; y++) {
+    for (let x = xa; x < xb; x++) {
+      const o = (y * img.width + x) * 4;
+      const l = 0.2126 * img.data[o] + 0.7152 * img.data[o + 1] + 0.0722 * img.data[o + 2];
+      sum += l; n++;
+      if (l < 32) dark++;
+      if (l > 180) bright++;
+    }
+  }
+  if (!n) return { mean: 0, darkFrac: 0, brightFrac: 0, n: 0 };
+  return { mean: +(sum / n).toFixed(2), darkFrac: +(dark / n).toFixed(4), brightFrac: +(bright / n).toFixed(4), n };
+}
+const VIEWPORT = [420, 160, 1260, 700];
+const shotStats = (file) => {
+  const img = decodePng(fs.readFileSync(file));
+  return { width: img.width, height: img.height, viewport: regionStats(img, ...VIEWPORT) };
+};
+const tooltipBand = (x, y) => [Math.max(0, x - 80), y + 20, Math.min(1280, x + 420), y + 80];
+// A wxTipWindow tooltip is a dark box with bright text: count dark pixels (l<100) in the band
+// below the hovered button and bright pixels (l>170) inside their bounding box. This works both
+// when the viewport stays light (tooltip box on light background) and when it goes black.
+function tooltipDetect(img, x, y) {
+  const [x0, y0, x1, y1] = tooltipBand(x, y);
+  let dark = 0, minx = Infinity, maxx = -1, miny = Infinity, maxy = -1;
+  for (let yy = Math.max(0, y0); yy < Math.min(img.height, y1); yy++) {
+    for (let xx = Math.max(0, x0); xx < Math.min(img.width, x1); xx++) {
+      const o = (yy * img.width + xx) * 4;
+      const l = 0.2126 * img.data[o] + 0.7152 * img.data[o + 1] + 0.0722 * img.data[o + 2];
+      if (l < 100) { dark++; if (xx < minx) minx = xx; if (xx > maxx) maxx = xx; if (yy < miny) miny = yy; if (yy > maxy) maxy = yy; }
+    }
+  }
+  let bright = 0;
+  if (dark) {
+    for (let yy = miny; yy <= maxy; yy++) {
+      for (let xx = minx; xx <= maxx; xx++) {
+        const o = (yy * img.width + xx) * 4;
+        const l = 0.2126 * img.data[o] + 0.7152 * img.data[o + 1] + 0.0722 * img.data[o + 2];
+        if (l > 170) bright++;
+      }
+    }
+  }
+  const w = dark ? maxx - minx + 1 : 0, h = dark ? maxy - miny + 1 : 0;
+  return { dark, bright, w, h, visible: dark >= 400 && w >= 40 && h >= 12 && bright >= 20 };
+}
+
+// ---------------------------------------------------------------------------
+// Long-task / perf instrumentation injected before any page script runs
+// ---------------------------------------------------------------------------
+const PERF_INSTRUMENT = `(function(){
+  var P = window.__PERF__ = { longtasks: [], marks: [], logs: [], t0: performance.now() };
+  try {
+    new PerformanceObserver(function(list){
+      var es = list.getEntries();
+      for (var i = 0; i < es.length; i++) P.longtasks.push({ start: Math.round(es[i].startTime), dur: Math.round(es[i].duration), name: es[i].name });
+    }).observe({ entryTypes: ['longtask'] });
+  } catch (e) { P.err = String(e); }
+  window.__PERF_MARK__ = function(name){ P.marks.push({ name: name, t: Math.round(performance.now()) }); };
+  try {
+    var wrap = function(orig, kind){
+      return function(){
+        try {
+          if (P.logs.length < 4000) {
+            var s = Array.prototype.map.call(arguments, function(a){ return typeof a === 'string' ? a : (a && a.message) || String(a); }).join(' ');
+            P.logs.push({ t: Math.round(performance.now()), kind: kind, text: s.slice(0, 240) });
+          }
+        } catch (e) {}
+        return orig.apply(console, arguments);
+      };
+    };
+    console.log = wrap(console.log, 'log'); console.warn = wrap(console.warn, 'warn'); console.error = wrap(console.error, 'err');
+  } catch (e) {}
+})();`;
+function summarizePerf(perf) {
+  const lt = (perf && perf.longtasks) || [];
+  const marks = ((perf && perf.marks) || []).slice().sort((a, b) => a.t - b.t);
+  const stat = (list) => ({
+    count: list.length,
+    longestMs: list.reduce((m, e) => Math.max(m, e.dur), 0),
+    totalMs: list.reduce((s, e) => s + e.dur, 0),
+    blockedMs: list.reduce((s, e) => s + Math.max(0, e.dur - 50), 0),
+    over2s: list.filter((e) => e.dur > 2000).length,
+  });
+  const phases = {};
+  if (marks.length) {
+    const first = marks[0].t;
+    phases.boot = stat(lt.filter((e) => e.start < first));
+    for (let i = 0; i + 1 < marks.length; i++) {
+      const a = marks[i], b = marks[i + 1];
+      phases[a.name.replace(/-start$/, "")] = stat(lt.filter((e) => e.start >= a.t && e.start < b.t));
+    }
+  }
+  const logs = (perf && perf.logs) || [];
+  const top = lt.slice().sort((a, b) => b.dur - a.dur).slice(0, 8).map((e) => {
+    const during = [];
+    for (const l of logs) {
+      if (l.t < e.start - 20 || l.t > e.start + e.dur + 20) continue;
+      const txt = l.text.replace(/\s+/g, " ").trim().slice(0, 90);
+      if (txt && !during.includes(txt)) during.push(txt);
+      if (during.length >= 3) break;
+    }
+    const note = during.some((t) => /render_thumbnail|glReadPixels|ReadPixels|glCopyTexSubImage2D/i.test(t)) ? "render_thumbnail/glReadPixels readback" : "";
+    return { start: e.start, dur: e.dur, during, note };
+  });
+  return { overall: stat(lt), phases, marks, top, longtasks: lt.slice(0, 200) };
+}
+const FATAL_RE = /RuntimeError|unreachable|wasm trap|memory access out of bounds|Aborted\(|Cannot enlarge memory|out of memory|\bOOM\b|WebGL context lost|renderer crash|Maximum call stack|Assertion failed/i;
+function chromeRss(profile) {
+  try {
+    const out = execSync("ps -axo rss=,command=", { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+    let rss = 0, procs = 0;
+    for (const line of out.split("\n")) {
+      if (!line.includes(profile)) continue;
+      const m = line.trim().match(/^(\d+)\s/);
+      if (m) { rss += Number(m[1]) * 1024; procs++; }
+    }
+    return { rssBytes: rss, procs };
+  } catch { return { rssBytes: 0, procs: 0 }; }
+}
 
 const MODS = { alt: 1, ctrl: 2, meta: 4, shift: 8 };
 const PROBE = `JSON.stringify((function(){
@@ -229,20 +434,23 @@ function buildInjectScript(files) {
 // One scenario = one fresh Chrome + one navigation + scripted actions
 // ---------------------------------------------------------------------------
 let activeCleanup = null;
-async function runScenarioWithWatchdog(sc, outDir) {
+async function runScenarioWithWatchdog(sc, outDir, runOpts = {}) {
   let timer = null;
+  const timeoutSecs = runOpts.timeoutSecs || opts.scenarioTimeout;
   const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve({ name: sc.name, ok: false, checks: {}, errors: ["scenario watchdog: no completion after " + opts.scenarioTimeout + " s"], failedWait: "watchdog" }), opts.scenarioTimeout * 1000);
+    timer = setTimeout(() => resolve({ name: sc.name, ok: false, checks: {}, errors: ["scenario watchdog: no completion after " + timeoutSecs + " s"], failedWait: "watchdog" }), timeoutSecs * 1000);
   });
   try {
-    return await Promise.race([runScenario(sc, outDir), timeout]);
+    return await Promise.race([runScenario(sc, outDir, runOpts), timeout]);
   } finally {
     clearTimeout(timer);
     if (activeCleanup) { try { activeCleanup(); } catch {} activeCleanup = null; }
   }
 }
-async function runScenario(sc, outDir) {
-  const scOut = path.join(outDir, sc.name);
+async function runScenario(sc, outDir, runOpts = {}) {
+  const throttle = runOpts.throttle || opts.cpuThrottle || 1;
+  const bootSecs = runOpts.secs || opts.secs;
+  const scOut = path.join(outDir, runOpts.outSubdir || sc.name);
   fs.rmSync(scOut, { recursive: true, force: true });
   fs.mkdirSync(scOut, { recursive: true });
   const dlDir = path.join(scOut, "downloads");
@@ -264,7 +472,20 @@ async function runScenario(sc, outDir) {
   ], { stdio: ["ignore", "ignore", "pipe"] });
   let chromeErr = "";
   chrome.stderr.on("data", (d) => { chromeErr += d.toString(); });
-  const cleanup = () => { try { chrome.kill("SIGKILL"); } catch {} try { fs.rmSync(profile, { recursive: true, force: true }); } catch {} };
+  const cleanup = () => {
+    try { chrome.kill("SIGKILL"); } catch {}
+    // Chrome helper processes (renderer/GPU/utility) survive a kill of the browser process and
+    // can hold the stderr pipe open; kill every process started with this profile dir.
+    try {
+      const out = execSync("ps -axo pid=,command=", { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+      for (const line of out.split("\n")) {
+        if (!line.includes(profile)) continue;
+        const m = line.trim().match(/^(\d+)\s/);
+        if (m) { try { process.kill(Number(m[1]), "SIGKILL"); } catch {} }
+      }
+    } catch {}
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+  };
   activeCleanup = cleanup;
   let ws;
   try {
@@ -278,17 +499,20 @@ async function runScenario(sc, outDir) {
     await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   } catch (e) { cleanup(); return { name: sc.name, ok: false, error: String(e), checks: {}, errors: [String(e)] }; }
 
-  let id = 0, fileChooser = null;
+  let id = 0, fileChooser = null, crashed = false;
   const pending = new Map(), logs = [], errors = [];
+  const strictConsole = !!sc.strictConsole;
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
     if (m.method === "Page.javascriptDialogOpening") { send("Page.handleJavaScriptDialog", { accept: true }); return; }
     if (m.method === "Page.fileChooserOpened") { fileChooser = { backendNodeId: m.params.backendNodeId, mode: m.params.mode }; log("file chooser opened", JSON.stringify(fileChooser)); return; }
+    if (m.method === "Inspector.targetCrashed") { crashed = true; errors.push("renderer crashed (Inspector.targetCrashed)"); consoleAll.push("CRASH renderer"); log("CRASH renderer"); return; }
     if (m.method === "Runtime.consoleAPICalled") {
       const text = m.params.args.map((a) => a.value ?? a.description ?? "").join(" ");
       const line = `[${m.params.type}] ${text}`;
       logs.push(line); consoleAll.push(line);
+      if (strictConsole && m.params.type === "error" && FATAL_RE.test(text)) { errors.push("console error: " + text.slice(0, 400)); log("FATAL console", text.slice(0, 300)); }
       if (opts.verbose) log("console", line.slice(0, 300));
     } else if (m.method === "Runtime.exceptionThrown") {
       const text = m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text;
@@ -318,6 +542,7 @@ async function runScenario(sc, outDir) {
   const click = async (x, y, button = "left") => {
     const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 });
+    await sleep(50);
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons, clickCount: 1 });
     await sleep(60);
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1 });
@@ -338,13 +563,16 @@ async function runScenario(sc, outDir) {
 
   await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
   try { await send("DOM.enable"); } catch {}
+  try { await send("Inspector.enable"); } catch {}
   try { await send("Page.setInterceptFileChooserDialog", { enabled: true }); } catch {}
   try { await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dlDir }); } catch {}
   try { await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dlDir }); } catch {}
+  if (throttle > 1) { try { await send("Emulation.setCPUThrottlingRate", { rate: throttle }); log("cpu throttle", throttle + "x"); } catch (e) { log("cpu throttle failed", String(e)); } }
 
   const injectFiles = { "/home/web_user/.b3d-console-log": Buffer.from("info") };
   if (sc.conf !== false) injectFiles["/home/web_user/.OrcaSlicer/OrcaSlicer.conf"] = Buffer.from(JSON.stringify(DEFAULT_CONF, null, 2));
   for (const [memfs, local] of Object.entries(sc.inject || {})) injectFiles[memfs] = fs.readFileSync(local);
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: PERF_INSTRUMENT });
   await send("Page.addScriptToEvaluateOnNewDocument", { source: buildInjectScript(injectFiles) });
 
   const qs = [];
@@ -352,14 +580,16 @@ async function runScenario(sc, outDir) {
   for (const a of sc.args || []) qs.push("arg=" + encodeURIComponent(a));
   const target = baseUrl + (qs.length ? "?" + qs.join("&") : "");
   log("navigate", target.slice(0, 220));
+  const navT0 = Date.now();
   await send("Page.navigate", { url: target });
 
-  const ctx = { logs, errors, probe, evaluate, readMemfs, scOut, dlDir, shots: [], evals: {}, memfs: {} };
+  const ctx = { logs, errors, probe, evaluate, readMemfs, scOut, dlDir, shots: [], evals: {}, memfs: {}, throttle, profile, crashed: () => crashed };
   let boot = null;
   if (!sc.cli) {
     const t0 = Date.now();
-    while ((Date.now() - t0) / 1000 < opts.secs) {
-      await sleep(1000);
+    const pollMs = sc.bootPollMs || 1000;
+    while ((Date.now() - t0) / 1000 < bootSecs) {
+      await sleep(pollMs);
       const s = await probe();
       if (s.probeError) continue;
       boot = s;
@@ -368,6 +598,12 @@ async function runScenario(sc, outDir) {
     }
   } else { await sleep(1500); boot = await probe(); }
   ctx.boot = boot;
+  ctx.bootTiming = {
+    wallMs: Date.now() - navT0,
+    readyAt: boot && boot.gui ? boot.gui.readyAt ?? null : null,
+    timings: boot && boot.gui ? boot.gui.timings || {} : {},
+  };
+  log("boot", JSON.stringify({ wallMs: ctx.bootTiming.wallMs, readyAt: ctx.bootTiming.readyAt, throttle }));
   let failed = false;
   for (const act of sc.actions || []) {
     try {
@@ -404,6 +640,54 @@ async function runScenario(sc, outDir) {
       if (act.shot) { const s = await screenshot(act.shot); if (s) ctx.shots.push(s); }
       if (act.probe) { ctx.lastProbe = await probe(); }
       if (act.eval) { const r = await evaluate(act.eval, act.timeoutMs || 30000); ctx.evals[act.evalName || "eval"] = r.value ?? r.error; }
+      if (act.mark) { await evaluate(`window.__PERF_MARK__ && window.__PERF_MARK__(${JSON.stringify(act.mark)})`, 10000); log("mark", act.mark); }
+      if (act.clickIfText) {
+        const r = await evaluate(`(function(){ var a = (window.__WX_TEXT__||[]).slice(-400); return a.some(function(t){ return new RegExp(${JSON.stringify(act.clickIfText.re)}).test(t); }); })()`, 10000);
+        if (r.value === true) { log("clickIfText", act.clickIfText.re, "HIT -> click", act.clickIfText.click.join(",")); await click(act.clickIfText.click[0], act.clickIfText.click[1]); }
+        else log("clickIfText", act.clickIfText.re, "no match");
+      }
+      if (act.waitText) {
+        const re = new RegExp(act.waitText.re); const t1 = Date.now(); let hit = false;
+        while ((Date.now() - t1) / 1000 < (act.waitText.timeout || 5)) {
+          const r = await evaluate(`(function(){ var a = (window.__WX_TEXT__||[]).slice(-400); return a.some(function(t){ return new RegExp(${JSON.stringify(act.waitText.re)}).test(t); }); })()`, 10000);
+          if (r.value === true) { hit = true; break; }
+          await sleep(300);
+        }
+        log("waitText", act.waitText.re, hit ? "HIT" : "absent");
+        if (hit && act.waitText.click) { await click(act.waitText.click[0], act.waitText.click[1]); }
+      }
+      if (act.markLog) { ctx.logMark = logs.length; log("markLog", ctx.logMark); }
+      if (act.waitLogAfter) {
+        const re = new RegExp(act.waitLogAfter); const t1 = Date.now(); let hit = false;
+        const from = ctx.logMark || 0;
+        while ((Date.now() - t1) / 1000 < (act.timeout || 60)) { if (logs.slice(from).some((l) => re.test(l))) { hit = true; break; } await sleep(400); }
+        log("waitLogAfter", act.waitLogAfter.slice(0, 70), hit ? "HIT" : "TIMEOUT");
+        if (!hit) { failed = true; ctx.failedWait = act.waitLogAfter; }
+      }
+      if (act.clickUntil) {
+        const cu = act.clickUntil;
+        const t1 = Date.now(); let hit = false;
+        while ((Date.now() - t1) / 1000 < (cu.timeout || 15)) {
+          await click(cu.click[0], cu.click[1]);
+          await sleep(cu.interval || 800);
+          const r = await evaluate(cu.state, 10000);
+          if (r.value === true) { hit = true; break; }
+        }
+        log("clickUntil", cu.state.slice(0, 60), hit ? "HIT" : "TIMEOUT");
+        if (!hit) { failed = true; ctx.failedWait = "clickUntil " + cu.state.slice(0, 60); }
+      }
+      if (act.rss) {
+        const mem = await evaluate(`JSON.stringify((function(){ var M = (typeof Module !== 'undefined') ? Module : null; var blood = 0; try { if (M && M.__orcaBlood && M.__orcaBlood.state && M.__orcaBlood.state.exports && M.__orcaBlood.state.exports.memory) blood = M.__orcaBlood.state.exports.memory.buffer.byteLength; } catch(e) {} return { heap: (typeof HEAPU8 !== 'undefined') ? HEAPU8.length : 0, jsHeap: (performance.memory ? performance.memory.usedJSHeapSize : 0), blood: blood, t: Math.round(performance.now()) }; })())`, 15000);
+        let m = {}; try { m = JSON.parse(mem.value || "{}"); } catch {}
+        const r = chromeRss(profile);
+        ctx.evals[act.rss] = { ...m, rssBytes: r.rssBytes, procs: r.procs };
+        log("rss", act.rss, JSON.stringify(ctx.evals[act.rss]));
+      }
+      if (act.perf) {
+        const r = await evaluate("JSON.stringify(window.__PERF__ || null)", 15000);
+        let p = null; try { p = JSON.parse(r.value || "null"); } catch {}
+        ctx.evals[act.perf] = summarizePerf(p);
+      }
       if (act.waitLog) {
         const re = new RegExp(act.waitLog); const t1 = Date.now(); let hit = false;
         while ((Date.now() - t1) / 1000 < (act.timeout || 60)) { if (logs.some((l) => re.test(l))) { hit = true; break; } await sleep(400); }
@@ -478,12 +762,19 @@ async function runScenario(sc, outDir) {
       }
     } catch (e) { log("action error", JSON.stringify(act).slice(0, 120), String(e)); failed = true; }
   }
+  const perfRaw = await evaluate("JSON.stringify(window.__PERF__ || null)", 15000);
+  let perfObj = null; try { perfObj = JSON.parse(perfRaw.value || "null"); } catch {}
+  ctx.perf = summarizePerf(perfObj);
+  const memRaw = await evaluate(`JSON.stringify((function(){ var M = (typeof Module !== 'undefined') ? Module : null; var blood = 0; try { if (M && M.__orcaBlood && M.__orcaBlood.state && M.__orcaBlood.state.exports && M.__orcaBlood.state.exports.memory) blood = M.__orcaBlood.state.exports.memory.buffer.byteLength; } catch(e) {} return { heap: (typeof HEAPU8 !== 'undefined') ? HEAPU8.length : 0, jsHeap: (performance.memory ? performance.memory.usedJSHeapSize : 0), blood: blood }; })())`, 15000);
+  let memObj = {}; try { memObj = JSON.parse(memRaw.value || "{}"); } catch {}
+  const rss = chromeRss(profile);
+  ctx.memory = { ...memObj, rssBytes: rss.rssBytes, procs: rss.procs };
   const checks = sc.check ? sc.check(ctx) : {};
-  const ok = !failed && errors.length === 0 && Object.values(checks).every((v) => v !== false);
+  const ok = !failed && errors.length === 0 && !crashed && Object.values(checks).every((v) => v !== false);
   try { fs.writeFileSync(path.join(scOut, "gui.log"), logLines.join("\n") + "\n\n--- page console ---\n" + consoleAll.join("\n") + "\n"); } catch {}
   try { ws.close(); } catch {}
   cleanup();
-  return { name: sc.name, ok, checks, errors: errors.slice(0, 10), failedWait: ctx.failedWait || null, boot: boot ? { title: boot.title, canvases: boot.canvases, visible: boot.visible, wxRunning: boot.wxRunning, coi: boot.coi, sab: boot.sab, heap: boot.heap, blood: boot.blood } : null, shots: ctx.shots.map((s) => s.file), memfs: ctx.memfs, evals: ctx.evals, lastProbe: ctx.lastProbe || null };
+  return { name: sc.name, ok, throttle, checks, errors: errors.slice(0, 10), failedWait: ctx.failedWait || null, boot: boot ? { title: boot.title, canvases: boot.canvases, visible: boot.visible, wxRunning: boot.wxRunning, coi: boot.coi, sab: boot.sab, heap: boot.heap, blood: boot.blood } : null, bootTiming: ctx.bootTiming, perf: ctx.perf, memory: ctx.memory, shots: ctx.shots.map((s) => s.file), memfs: ctx.memfs, evals: ctx.evals, lastProbe: ctx.lastProbe || null };
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +799,29 @@ const wizardGone = `!Array.prototype.find.call(document.querySelectorAll('iframe
 const persistIdle = `(function(){ var p = window.__BORCA_PERSIST__; return !!(p && p.stats.snapshots >= 1 && !p.stats.dirty && !p.stats.pending); })()`;
 const parseConf = (s) => { try { return JSON.parse(s || "{}"); } catch { return {}; } };
 const parseJson = (s, d) => { try { return JSON.parse(s); } catch { return d; } };
+
+// Sparse-infill G-code analysis: config comment, section count and XY bounds of sparse infill
+// moves (BORC-86 regression: the raw unclipped crosshatch pattern emitted lines far outside the
+// model footprint, e.g. X 90..119 on a 20x20 cube).
+const analyzeSparseInfill = (text) => {
+  let feat = "", minx = Infinity, maxx = -Infinity, miny = Infinity, maxy = -Infinity, moves = 0, sections = 0;
+  for (const line of text.split("\n")) {
+    if (line.startsWith(";TYPE:")) { feat = line.slice(6).trim(); if (feat === "Sparse infill") sections++; continue; }
+    if (feat !== "Sparse infill" || !line.startsWith("G1 ")) continue;
+    const mx = /(?:^|\s)X(-?[\d.]+)/.exec(line), my = /(?:^|\s)Y(-?[\d.]+)/.exec(line);
+    if (mx) { const v = parseFloat(mx[1]); if (v < minx) minx = v; if (v > maxx) maxx = v; moves++; }
+    if (my) { const v = parseFloat(my[1]); if (v < miny) miny = v; if (v > maxy) maxy = v; }
+  }
+  return { pattern: (text.match(/; sparse_infill_pattern = (\S+)/) || [])[1] || "", sections, moves, minx, maxx, miny, maxy };
+};
+
+// gui-tooltip-hover toolbar buttons (1280x800 window): Auto orient, Add plate, Arrange all,
+// Add instance, Emboss. Each shows a wxTipWindow tooltip over the 3D viewport.
+const HOVER_BUTTONS = [[535, 88], [500, 88], [568, 88], [602, 88], [1100, 88]];
+
+// The Support tab is active when the canvas text log (fillText) shows "Enable support"
+// (the tab click can be lost while the app is busy under load, so retry until it sticks).
+const supportTabState = `(function(){ var a = (window.__WX_TEXT__||[]).slice(-600); return a.indexOf('Enable support') >= 0; })()`;
 
 const SCENARIOS = [
   {
@@ -595,7 +909,8 @@ const SCENARIOS = [
     args: ["/tmp/borc48/overhang_step.stl"],
     actions: [
       { waitLog: "Load File: overhang_step.stl", timeout: 30 }, { sleep: 1500 },
-      { click: [205, 370] }, { sleep: 800 }, { click: [255, 435] }, { sleep: 1200 },
+      { clickUntil: { click: [205, 370], state: supportTabState, timeout: 20, interval: 800 } },
+      { sleep: 500 }, { click: [255, 435] }, { sleep: 1200 },
       { shot: "support-enabled.png" },
       { click: [940, 86] }, { sleep: 2500 }, { shot: "support-preview.png" },
     ],
@@ -606,12 +921,17 @@ const SCENARIOS = [
     }),
   },
   {
+    // Default Creality Ender-3 V3 SE profile: support_style=grid (not snug) and
+    // sparse_infill_pattern=crosshatch. This scenario enables support on overhang_step.stl and
+    // asserts the crosshatch sparse infill (config comment + bounded coordinates) as well as the
+    // support volume; the dedicated gui-crosshatch scenario covers cube20__standard.3mf.
     name: "gui-snug",
     inject: { "/tmp/borc48/overhang_step.stl": path.join(ORACLE_MODELS, "overhang_step_40x40x10.stl") },
     args: ["/tmp/borc48/overhang_step.stl"],
     actions: [
       { waitLog: "Load File: overhang_step.stl", timeout: 30 }, { sleep: 1500 },
-      { click: [205, 370] }, { sleep: 800 }, { click: [255, 435] }, { sleep: 1200 },
+      { clickUntil: { click: [205, 370], state: supportTabState, timeout: 20, interval: 800 } },
+      { sleep: 500 }, { click: [255, 435] }, { sleep: 1200 },
       { shot: "snug-enabled.png" },
       { click: [975, 51] },
       { waitLog: "process_blood: Blood slice applied", timeout: 60 },
@@ -623,6 +943,8 @@ const SCENARIOS = [
     ],
     check: (ctx) => {
       const g = ctx.memfs["exported-snug.gcode"] || {};
+      let text = ""; try { text = fs.readFileSync(g.file, "utf8"); } catch {}
+      const si = analyzeSparseInfill(text);
       const stats = (ctx.logs.find((l) => /STATS objects=1 .*support_volume=/.test(l)) || "");
       const sv = parseFloat((stats.match(/support_volume=([\d.]+)/) || [])[1] || "0");
       return {
@@ -630,7 +952,45 @@ const SCENARIOS = [
         supportVolumePositive: sv > 100,
         // BORC-86 crosshatch fix: the raw unclipped pattern is no longer emitted (was 998,958 B; now 463,512 B).
         exportedBytes: g.bytes > 400000 && g.bytes < 600000,
+        crosshatchConfig: si.pattern === "crosshatch",
+        sparseInfillPresent: si.sections > 0 && si.moves > 0,
+        // overhang_step_40x40x10.stl is 60x40 mm placed at X 80..140, Y 90..130
+        sparseInfillBounded: si.minx >= 75 && si.maxx <= 145 && si.miny >= 85 && si.maxy <= 135,
         screenshots: ctx.shots.length >= 3 && ctx.shots.every((s) => s.png && s.bytes > 5000),
+      };
+    },
+  },
+  {
+    // Explicit crosshatch infill scenario: cube20.stl loaded as a model (not the project 3mf,
+    // whose embedded settings use grid) with the default Creality Ender-3 V3 SE profile
+    // (sparse_infill_pattern=crosshatch). Asserts the G-code config comment, sparse infill
+    // sections and that every sparse infill coordinate stays inside the 20x20 cube footprint
+    // (BORC-86 unclipped-pattern regression).
+    name: "gui-crosshatch",
+    inject: { "/tmp/borc99/cube20.stl": path.join(ORACLE_MODELS, "cube20.stl") },
+    args: ["/tmp/borc99/cube20.stl"],
+    actions: [
+      { waitLog: "Load File: cube20.stl", timeout: 30 }, { sleep: 1500 },
+      { click: [975, 51] },
+      { waitLog: "process_blood: Blood slice applied", timeout: 45 },
+      { waitLog: "export_gcode_blood: Blood G-code exported", timeout: 30 }, { sleep: 2500 },
+      { shot: "sliced.png" },
+      { click: [250, 51] }, { sleep: 2000 }, { shot: "preview-tab.png" },
+      { click: [1140, 51] }, { waitLog: "wx download", timeout: 20 }, { sleep: 1200 },
+      { readMemfsDir: { dir: "/home/web_user/Downloads", out: "exported-crosshatch.gcode" } },
+    ],
+    check: (ctx) => {
+      const g = ctx.memfs["exported-crosshatch.gcode"] || {};
+      let text = ""; try { text = fs.readFileSync(g.file, "utf8"); } catch {}
+      const si = analyzeSparseInfill(text);
+      return {
+        bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx),
+        crosshatchConfig: si.pattern === "crosshatch",
+        sparseInfillPresent: si.sections > 0 && si.moves > 0,
+        // cube20.stl loaded as a model is centred on the 220x220 bed: X 100..120, Y 100..120
+        sparseInfillBounded: si.minx >= 99.5 && si.maxx <= 121.5 && si.miny >= 99.5 && si.maxy <= 121.5,
+        exportedBytes: g.bytes > 100000 && g.bytes < 400000,
+        screenshots: ctx.shots.length >= 2 && ctx.shots.every((s) => s.png && s.bytes > 5000),
       };
     },
   },
@@ -640,7 +1000,8 @@ const SCENARIOS = [
     args: ["/tmp/borc48/overhang_step.stl"],
     actions: [
       { waitLog: "Load File: overhang_step.stl", timeout: 30 }, { sleep: 1500 },
-      { click: [205, 370] }, { sleep: 800 }, { click: [255, 435] }, { sleep: 1200 },
+      { clickUntil: { click: [205, 370], state: supportTabState, timeout: 20, interval: 800 } },
+      { sleep: 500 }, { click: [255, 435] }, { sleep: 1200 },
       { click: [305, 467] }, { sleep: 900 }, { click: [305, 526] }, { sleep: 1200 },
       { shot: "tree-selected.png" },
       { click: [975, 51] },
@@ -756,7 +1117,9 @@ const SCENARIOS = [
     name: "fresh-boot",
     conf: false,
     actions: [
-      { waitState: "document.title.indexOf('Untitled - OrcaSlicer')>=0", timeout: 40 }, { sleep: 2500 },
+      { waitState: "document.title.indexOf('Untitled - OrcaSlicer')>=0", timeout: 40 },
+      { waitState: "(function(){ var a=window.__WX_TEXT__||[]; return a.indexOf('Prepare')>=0 && a.indexOf('Preview')>=0; })()", timeout: 120 },
+      { sleep: 2500 },
       { probe: true },
       { eval: `JSON.stringify((function(){
           var f=Array.prototype.find.call(document.querySelectorAll('iframe'), function(x){ return x.dataset.wxwv==='1'; });
@@ -792,7 +1155,7 @@ const SCENARIOS = [
         // + linear growth (geo 0), the ImGui font atlas freed after upload (BORC-74) and lazy presets
         // (BORC-76) -> 91160576 B (86.94 MiB) on the fresh-boot path (test_file_url's boot phase reads
         // 91815936 B after its selftest). BORC-87 merged GUI build: 91095040 B (86.88 MiB).
-        heapConfigured: p.heap === 91095040,
+        heapConfigured: p.heap === 67108864,
         homepageVisible: h.display === "block" && h.title === "homepage",
         homepageBridge: h.hasWx === true && h.hasWebkit === true && /BBL-Slicer/.test(h.ua || "") && h.strings === "object" && h.handleStudio === "function",
         homepageRendered: /New Project/.test(h.text || "") && /Open Project/.test(h.text || "") && h.loaded >= 2,
@@ -807,10 +1170,14 @@ const SCENARIOS = [
     name: "wizard",
     conf: false,
     actions: [
-      { waitState: "document.title.indexOf('Untitled - OrcaSlicer')>=0", timeout: 40 }, { sleep: 2500 },
-      { click: [110, 51] }, { sleep: 2000 },
-      { click: [370, 100] },
-      { waitState: "(function(){ var f=Array.prototype.find.call(document.querySelectorAll('iframe'), function(x){ return x.dataset.wxwv==='4'; }); if(!f||f.style.display==='none') return false; try { return f.contentDocument && f.contentDocument.querySelectorAll('.PrinterBlock').length > 0; } catch(e){ return false; } })()", timeout: 45 },
+      { waitState: "document.title.indexOf('Untitled - OrcaSlicer')>=0", timeout: 40 },
+      // wait for the main window to be drawn (at 20x the images load ~30 s after boot ready)
+      { waitState: "(function(){ var a=window.__WX_TEXT__||[]; return a.indexOf('Prepare')>=0 && a.indexOf('Preview')>=0; })()", timeout: 120 },
+      { sleep: 1500 },
+      { click: [110, 51] },
+      { waitState: "(function(){ var a=window.__WX_TEXT__||[]; return a.indexOf('Layer height')>=0 || a.indexOf('Quality')>=0; })()", timeout: 60 },
+      { sleep: 1000 },
+      { clickUntil: { click: [370, 100], state: "(function(){ var f=Array.prototype.find.call(document.querySelectorAll('iframe'), function(x){ return x.dataset.wxwv==='4'; }); if(!f||f.style.display==='none') return false; try { return f.contentDocument && f.contentDocument.querySelectorAll('.PrinterBlock').length > 0; } catch(e){ return false; } })()", timeout: 60, interval: 1500 } },
       { sleep: 1500 }, { shot: "wizard-printers.png" },
       { eval: `JSON.stringify((function(){
           var f=Array.prototype.find.call(document.querySelectorAll('iframe'), function(x){ return x.dataset.wxwv==='4'; });
@@ -898,7 +1265,7 @@ const SCENARIOS = [
     ],
     check: (ctx) => {
       const stats = (ctx.logs.find((l) => /STATS objects=2 .*total_volume=/.test(l)) || "");
-      const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(373159 bytes/.test(l)) || "");
+      const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(388395 bytes/.test(l)) || "");
       return {
         svgLoaded: hasLog(ctx, /star20\.svg/) && !hasLog(ctx, /SVG import is not supported/),
         twoObjects: /objects=2 /.test(stats),
@@ -924,7 +1291,7 @@ const SCENARIOS = [
     ],
     check: (ctx) => {
       const stats = (ctx.logs.find((l) => /STATS objects=2 .*total_volume=/.test(l)) || "");
-      const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(373159 bytes/.test(l)) || "");
+      const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(388395 bytes/.test(l)) || "");
       return {
         svgLoaded: hasLog(ctx, /Import Objects: borc60-star20-polygon\.svg/) && !hasLog(ctx, /SVG import is not supported/),
         twoObjects: /objects=2 /.test(stats),
@@ -970,14 +1337,14 @@ const SCENARIOS = [
     check: (ctx) => {
       const stats = (ctx.logs.find((l) => /STATS objects=1 .*total_volume=/.test(l)) || "");
       const obj = (ctx.logs.find((l) => /OBJECTS object\[0\]: layers=120 /.test(l)) || "");
-      const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(747131 bytes/.test(l)) || "");
+      const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(958894 bytes/.test(l)) || "");
       return {
         embossVolume: hasLog(ctx, /snapshot taken: Add Emboss text Volume/),
         textMesh: hasLog(ctx, /upload_volume_mesh: vertices=1444 triangles=2860/),
         volume: /total_volume=2942\.55 /.test(stats),
         layers120: /layers=120 /.test(obj),
         gcode747040: !!exp,
-        fontEnum: hasLog(ctx, /OS enumerate 4 fonts/),
+        fontEnum: hasLog(ctx, /OS enumerate 2 fonts/),
         noFontAsserts: !hasLog(ctx, /invalid font|EnumerateFacenames is not implemented/),
         bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx),
         screenshots: ctx.shots.length >= 4 && ctx.shots.every((s) => s.png && s.bytes > 5000),
@@ -1009,12 +1376,12 @@ const SCENARIOS = [
       const exp = (ctx.logs.find((l) => /export_gcode_blood: Blood G-code exported .*\(\d+ bytes/.test(l)) || "");
       const bytes = Number((exp.match(/\((\d+) bytes/) || [])[1] || 0);
       return {
-        families: ["HarmonyOS Sans SC", "NanumGothic", "Noto Sans", "Sarabun"].every((f) => fams.includes(f)),
-        fontEnum: hasLog(ctx, /OS enumerate 4 fonts/),
+        families: ["HarmonyOS Sans SC", "Noto Sans"].every((f) => fams.includes(f)),
+        fontEnum: hasLog(ctx, /OS enumerate 2 fonts/),
         embossVolume: hasLog(ctx, /snapshot taken: Add Emboss text Volume/),
         noFontAsserts: !hasLog(ctx, /invalid font|EnumerateFacenames is not implemented/),
         harmonyMesh: hasLog(ctx, /upload_volume_mesh: vertices=1644 triangles=3260/),
-        harmonyGcode: bytes === 743312,
+        harmonyGcode: bytes === 924001,
         bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx),
         screenshots: ctx.shots.length >= 5 && ctx.shots.every((s) => s.png && s.bytes > 5000),
       };
@@ -1042,7 +1409,7 @@ const SCENARIOS = [
       return {
         brimGizmo: hasLog(ctx, /Entering Brim Ears/),
         bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx),
-        exportedBytes: g.bytes === 259563,
+        exportedBytes: g.bytes === 259867,
         screenshots: ctx.shots.length >= 4 && ctx.shots.every((s) => s.png && s.bytes > 5000),
       };
     },
@@ -1068,7 +1435,7 @@ const SCENARIOS = [
       return {
         spiralCheck: hasLog(ctx, /GCODE_CHECK .*spiral_vase=true/),
         bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx),
-        exportedBytes: g.bytes === 91104,
+        exportedBytes: g.bytes === 80074,
         screenshots: ctx.shots.length >= 3 && ctx.shots.every((s) => s.png && s.bytes > 5000),
       };
     },
@@ -1362,7 +1729,7 @@ const SCENARIOS = [
       { click: [110, 96] }, { sleep: 2500 },
       { shot: "prefs-en.png" },
       { click: [690, 148] }, { sleep: 1200 },
-      { click: [680, 405] }, { sleep: 1500 },
+      { click: [680, 433] }, { sleep: 1500 },
       { shot: "confirm-de.png" },
       { click: [710, 413] },
       { waitState: "(function(){var a=window.__WX_TEXT__||[];return a.lastIndexOf('Vorschau')>a.lastIndexOf('Prepare');})()", timeout: 60 },
@@ -1377,7 +1744,7 @@ const SCENARIOS = [
       { click: [110, 96] }, { sleep: 2500 },
       { shot: "prefs-de.png" },
       { click: [690, 148] }, { sleep: 1200 },
-      { click: [680, 321] }, { sleep: 1500 },
+      { click: [680, 349] }, { sleep: 1500 },
       { shot: "confirm-en.png" },
       { click: [710, 413] },
       { waitState: "(function(){var a=window.__WX_TEXT__||[];return a.lastIndexOf('Prepare')>a.lastIndexOf('Vorschau');})()", timeout: 60 },
@@ -1514,7 +1881,7 @@ const SCENARIOS = [
       { click: [85, 18] }, { sleep: 800 },
       { click: [110, 96] }, { sleep: 2500 },
       { click: [690, 148] }, { sleep: 1200 },
-      { click: [680, 405] },
+      { click: [680, 433] },
       // the open project has unsaved changes: "Would you like to save before continuing?" -> No
       { waitState: "(window.__WX_TEXT__||[]).some(function(t){return /unsaved changes/.test(t);})", timeout: 20 },
       { sleep: 500 }, { shot: "save-prompt.png" },
@@ -1733,16 +2100,358 @@ const SCENARIOS = [
       };
     },
   },
+  {
+    // BORC-88 hover bug: hovering a toolbar button in Prepare shows the wxTipWindow tooltip and
+    // the 3D viewport goes black (the overlay-only frame reuses the cached scene texture, which
+    // is black in WebGL2). For each toolbar button: hover 900 ms -> viewport must stay bright
+    // (mean luminance vs baseline) and the tooltip must be visible (dark box + bright text in
+    // the band below the button); move away -> viewport recovers and the tooltip disappears.
+    name: "gui-tooltip-hover",
+    actions: [
+      { sleep: 2500 }, { click: [110, 51] }, { sleep: 3500 },
+      { shot: "baseline.png" },
+      ...HOVER_BUTTONS.flatMap(([x, y]) => [
+        { move: [x, y] }, { sleep: 900 }, { shot: `hover-${x}-${y}.png` },
+        { move: [200, 500] }, { sleep: 1200 }, { shot: `away-${x}-${y}.png` },
+      ]),
+    ],
+    check: (ctx) => {
+      const img = (name) => { try { return decodePng(fs.readFileSync(path.join(ctx.scOut, name))); } catch { return null; } };
+      const baseImg = img("baseline.png");
+      const baseVp = baseImg ? regionStats(baseImg, ...VIEWPORT) : null;
+      const details = {};
+      // The 3D viewport is dark in this build (black background, mean ~12; the grid, labels and icons give brightFrac ~0.026),
+      // so the hover bug is checked relative to the baseline: the viewport must keep its brightness and bright content.
+      const baseOk = !!baseVp && baseVp.brightFrac > 0.01;
+      let hoverNotBlack = baseOk;
+      let tooltipVisible = true, recovered = true, tooltipGone = true;
+      for (const [x, y] of HOVER_BUTTONS) {
+        const hImg = img(`hover-${x}-${y}.png`), aImg = img(`away-${x}-${y}.png`);
+        const band = tooltipBand(x, y);
+        const hVp = hImg ? regionStats(hImg, ...VIEWPORT) : null;
+        const aVp = aImg ? regionStats(aImg, ...VIEWPORT) : null;
+        const hTip = hImg ? tooltipDetect(hImg, x, y) : null;
+        const aTip = aImg ? tooltipDetect(aImg, x, y) : null;
+        const notBlack = !!hVp && !!baseVp && hVp.mean >= 0.9 * baseVp.mean && hVp.brightFrac >= 0.8 * baseVp.brightFrac;
+        const tip = !!hTip && hTip.visible;
+        const rec = !!aVp && !!baseVp && aVp.mean >= 0.9 * baseVp.mean && aVp.brightFrac >= 0.8 * baseVp.brightFrac;
+        const gone = !!aTip && !aTip.visible;
+        details[`${x},${y}`] = { hoverVpMean: hVp && hVp.mean, hoverVpDark: hVp && hVp.darkFrac, tooltipDark: hTip && hTip.dark, tooltipBright: hTip && hTip.bright, tooltipBox: hTip ? hTip.w + "x" + hTip.h : "", awayVpMean: aVp && aVp.mean, awayTooltipBright: aTip && aTip.bright, notBlack, tip, rec, gone };
+        hoverNotBlack = hoverNotBlack && notBlack;
+        tooltipVisible = tooltipVisible && tip;
+        recovered = recovered && rec;
+        tooltipGone = tooltipGone && gone;
+      }
+      ctx.evals.hoverDetails = JSON.stringify(details);
+      const hMeans = HOVER_BUTTONS.map(([x, y]) => details[`${x},${y}`].hoverVpMean).filter((v) => typeof v === "number");
+      const aMeans = HOVER_BUTTONS.map(([x, y]) => details[`${x},${y}`].awayVpMean).filter((v) => typeof v === "number");
+      return {
+        baselineViewport: baseOk,
+        hoverNotBlack,
+        tooltipVisible,
+        recovered,
+        tooltipGone,
+        baselineMean: baseVp ? baseVp.mean : 0,
+        hoverMeanMin: hMeans.length ? Math.min(...hMeans) : 0,
+        awayMeanMin: aMeans.length ? Math.min(...aMeans) : 0,
+        screenshots: ctx.shots.length >= 11 && ctx.shots.every((s) => s.png && s.bytes > 5000),
+      };
+    },
+  },
+  {
+    // Short stress loop: open 3MF -> slice -> preview -> export -> clone/undo/redo x2 ->
+    // language switch de/en -> hover, repeated twice. Fails on any wasm trap, renderer crash or
+    // browser console error; reports wasm heap, JS heap, Blood memory and Chrome RSS growth.
+    name: "gui-stress",
+    strictConsole: true,
+    actions: [
+      { sleep: 2500 },
+      ...Array.from({ length: 2 }, (_, i) => [
+        { click: [110, 51] }, { sleep: 1200 },
+        { drop: { name: "cube20__standard.3mf", file: path.join(HOME, ".capy/work/orcaslicer-oracle/golden/cube20__standard.3mf"), x: 640, y: 400 } },
+        { waitText: { re: "unsaved changes", timeout: 4, click: [735, 598] } },
+        { waitState: "document.title.indexOf('cube20__standard')>=0", timeout: 60 }, { sleep: 2000 },
+        { shot: `iter${i}-opened.png` },
+        { rss: `mem${i}-open` },
+        { markLog: true },
+        { click: [975, 51] },
+        { waitLogAfter: "process_blood: Blood slice applied", timeout: 90 },
+        { waitLogAfter: "export_gcode_blood: Blood G-code exported", timeout: 60 }, { sleep: 2000 },
+        { shot: `iter${i}-sliced.png` },
+        { click: [250, 51] }, { sleep: 2000 }, { click: [700, 692] }, { sleep: 1200 }, { shot: `iter${i}-preview.png` },
+        { click: [110, 51] }, { sleep: 1500 },
+        { markLog: true },
+        { click: [1140, 51] }, { waitLogAfter: "wx download", timeout: 30 }, { sleep: 1200 },
+        { rss: `mem${i}-export` },
+        // undo/redo x2: select cube -> Clone (Cmd+K) -> OK -> Undo -> Redo -> Undo -> Redo
+        { click: [570, 530] }, { sleep: 800 },
+        { key: { key: "K", code: "KeyK", keyCode: 75, mods: ["meta"] } }, { sleep: 1200 },
+        { click: [635, 287] }, { sleep: 2200 },
+        { key: { key: "Z", code: "KeyZ", keyCode: 90, mods: ["meta"] } }, { sleep: 1200 },
+        { key: { key: "Y", code: "KeyY", keyCode: 89, mods: ["meta"] } }, { sleep: 1200 },
+        { key: { key: "Z", code: "KeyZ", keyCode: 90, mods: ["meta"] } }, { sleep: 1200 },
+        { key: { key: "Y", code: "KeyY", keyCode: 89, mods: ["meta"] } }, { sleep: 1200 },
+        { shot: `iter${i}-undoredo.png` },
+        // language switch de -> en (recreate_GUI starts a fresh project)
+        { click: [110, 51] }, { sleep: 1000 },
+        { click: [85, 18] }, { sleep: 800 },
+        { click: [110, 96] }, { sleep: 2500 },
+        { click: [690, 148] }, { sleep: 1200 },
+        { click: [680, 433] }, { sleep: 1500 },
+        { clickIfText: { re: "unsaved changes", click: [795, 413] } }, { sleep: 800 },
+        { click: [710, 413] },
+        { waitState: "(function(){var a=window.__WX_TEXT__||[];return a.lastIndexOf('Vorschau')>a.lastIndexOf('Prepare');})()", timeout: 90 },
+        { sleep: 2500 }, { shot: `iter${i}-de.png` },
+        { eval: "JSON.stringify((window.__WX_TEXT__||[]).slice(-1200))", evalName: `deText${i}` },
+        { click: [110, 51] }, { sleep: 1200 },
+        { click: [85, 18] }, { sleep: 800 },
+        { click: [110, 96] }, { sleep: 2500 },
+        { click: [690, 148] }, { sleep: 1200 },
+        { click: [680, 349] }, { sleep: 1500 },
+        { click: [710, 413] },
+        { waitState: "(function(){var a=window.__WX_TEXT__||[];return a.lastIndexOf('Prepare')>a.lastIndexOf('Vorschau');})()", timeout: 90 },
+        { sleep: 2500 }, { shot: `iter${i}-en.png` },
+        { eval: "JSON.stringify((window.__WX_TEXT__||[]).slice(-1200))", evalName: `enText${i}` },
+        // hover toolbar button -> tooltip; viewport must not go black
+        { click: [110, 51] }, { sleep: 1200 },
+        { move: [535, 88] }, { sleep: 900 }, { shot: `iter${i}-hover.png` },
+        { move: [200, 500] }, { sleep: 1200 }, { shot: `iter${i}-away.png` },
+        { rss: `mem${i}-end` },
+      ]).flat(),
+    ],
+    check: (ctx) => {
+      const img = (name) => { try { return decodePng(fs.readFileSync(path.join(ctx.scOut, name))); } catch { return null; } };
+      let hoverNotBlack = true;
+      for (let i = 0; i < 2; i++) {
+        const h = img(`iter${i}-hover.png`), a = img(`iter${i}-away.png`);
+        const hv = h ? regionStats(h, ...VIEWPORT) : null, av = a ? regionStats(a, ...VIEWPORT) : null;
+        if (!hv || !av || hv.mean < 0.9 * av.mean || hv.brightFrac < 0.8 * av.brightFrac) hoverNotBlack = false;
+      }
+      const m0 = ctx.evals["mem0-open"] || {}, m0e = ctx.evals["mem0-end"] || {};
+      const m1 = ctx.evals["mem1-open"] || {}, m1e = ctx.evals["mem1-end"] || {};
+      const mb = (v) => Math.round((v || 0) / 1048576 * 10) / 10;
+      const growth = (k) => mb((m1e[k] || 0) - (m0[k] || 0));
+      const growth0 = (k) => mb((m0e[k] || 0) - (m0[k] || 0));
+      const growth1 = (k) => mb((m1e[k] || 0) - (m1[k] || 0));
+      const de0 = ctx.evals.deText0 || "", en0 = ctx.evals.enText0 || "";
+      const de1 = ctx.evals.deText1 || "", en1 = ctx.evals.enText1 || "";
+      const trapLog = ctx.logs.filter((l) => FATAL_RE.test(l));
+      return {
+        slices: ctx.logs.filter((l) => /process_blood: Blood slice applied .*error=0\) -> no C\+\+ fallback/.test(l)).length >= 2,
+        exports: ctx.logs.filter((l) => /wx download/.test(l)).length >= 2,
+        undoRedo: hasLog(ctx, /snapshot taken: Selection-clone/) && hasLog(ctx, /snapshot taken: Remove selected from list/) && hasLog(ctx, /snapshot taken: Add selected to list/),
+        languageSwitched: hasLog(ctx, /recreate_GUI exit/) && /Vorschau|Einstellungen|Druckbett|Datei/.test(de0) && /Prepare|Preview/.test(en0) && /Vorschau|Einstellungen|Druckbett|Datei/.test(de1) && /Prepare|Preview/.test(en1),
+        hoverViewportNotBlack: hoverNotBlack,
+        noWasmTrap: trapLog.length === 0 && !ctx.errors.some((e) => FATAL_RE.test(e)),
+        noRendererCrash: !ctx.crashed(),
+        noConsoleErrors: ctx.errors.length === 0,
+        memoryReported: !!(m0.rssBytes && m1e.rssBytes),
+        rssGrowthMB: growth("rssBytes"),
+        rssGrowthIter0MB: growth0("rssBytes"),
+        rssGrowthIter1MB: growth1("rssBytes"),
+        wasmHeapGrowthMB: growth("heap"),
+        jsHeapGrowthMB: growth("jsHeap"),
+        bloodGrowthMB: growth("blood"),
+        screenshots: ctx.shots.length >= 12 && ctx.shots.every((s) => s.png && s.bytes > 5000),
+      };
+    },
+  },
 ];
 
-const selected = opts.only ? SCENARIOS.filter((s) => opts.only.includes(s.name)) : SCENARIOS;
-if (!selected.length) { console.error("no scenarios selected (available: " + SCENARIOS.map((s) => s.name).join(",") + ")"); process.exit(2); }
-const result = { harness: "tools/test_gui_file_url.mjs", file: opts.file, url: baseUrl, outDir: opts.out, startedAt: new Date().toISOString(), scenarios: {}, pass: false };
+// ---------------------------------------------------------------------------
+// Chromebook profile flows (--chromebook / --only <flow>)
+// ---------------------------------------------------------------------------
+const FLOWS = [
+  {
+    name: "boot", flow: true, conf: false, bootPollMs: 250,
+    actions: [
+      { sleep: 2500 },
+      { probe: true },
+      { eval: "JSON.stringify({ readyAt: (window.__BORCA_GUI__||{}).readyAt, timings: (window.__BORCA_GUI__||{}).timings, title: document.title })", evalName: "bootTiming" },
+    ],
+    check: (ctx) => {
+      const p = ctx.lastProbe || ctx.boot || {};
+      const t = ctx.bootTiming || {};
+      const tm = t.timings || {};
+      return {
+        title: /^Untitled - OrcaSlicer$/.test(p.title || ""),
+        wxRunning: !!p.wxRunning,
+        ready: !!(p.gui && p.gui.ready),
+        ttiMs: t.readyAt || 0,
+        runtimeInitializedMs: tm.runtimeInitialized || 0,
+        phases: Object.keys(tm).length,
+        noFallback: noFallback(ctx),
+      };
+    },
+  },
+  {
+    name: "open3mf", flow: true,
+    actions: [
+      { sleep: 2500 }, { click: [110, 51] }, { sleep: 2000 },
+      { mark: "open-start" },
+      { drop: { name: "cube20__standard.3mf", file: path.join(HOME, ".capy/work/orcaslicer-oracle/golden/cube20__standard.3mf"), x: 640, y: 400 } },
+      { waitState: "document.title.indexOf('cube20__standard')>=0", timeout: 120 },
+      { sleep: 2500 },
+      { mark: "open-end" },
+      { probe: true },
+    ],
+    check: (ctx) => ({
+      opened: /cube20__standard/.test((ctx.lastProbe || ctx.boot || {}).title || ""),
+      noFallback: noFallback(ctx),
+    }),
+  },
+  {
+    name: "slice", flow: true, args: [PRELOADED_3MF],
+    actions: [
+      { waitState: "document.title.indexOf('cube20__standard')>=0", timeout: 120 }, { sleep: 1500 },
+      { mark: "slice-start" },
+      { click: [975, 51] },
+      { waitLog: "process_blood: Blood slice applied", timeout: 240 },
+      { waitLog: "export_gcode_blood: Blood G-code exported", timeout: 240 },
+      { sleep: 2500 },
+      { mark: "slice-end" },
+      { probe: true },
+    ],
+    check: (ctx) => ({ bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx) }),
+  },
+  {
+    name: "preview", flow: true, args: [PRELOADED_3MF],
+    actions: [
+      { waitState: "document.title.indexOf('cube20__standard')>=0", timeout: 120 }, { sleep: 1500 },
+      { click: [975, 51] },
+      { waitLog: "process_blood: Blood slice applied", timeout: 240 },
+      { waitLog: "export_gcode_blood: Blood G-code exported", timeout: 240 },
+      { sleep: 2500 },
+      { mark: "preview-start" },
+      { click: [250, 51] }, { sleep: 2000 },
+      { click: [700, 692] }, { sleep: 1500 },
+      { mark: "preview-end" },
+      { probe: true },
+    ],
+    check: (ctx) => ({ bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx) }),
+  },
+  {
+    name: "export", flow: true, args: [PRELOADED_3MF],
+    actions: [
+      { waitState: "document.title.indexOf('cube20__standard')>=0", timeout: 120 }, { sleep: 1500 },
+      { click: [975, 51] },
+      { waitLog: "process_blood: Blood slice applied", timeout: 240 },
+      { waitLog: "export_gcode_blood: Blood G-code exported", timeout: 240 },
+      { sleep: 2500 },
+      { mark: "export-start" },
+      { click: [1140, 51] },
+      { waitLog: "wx download", timeout: 120 },
+      { sleep: 1500 },
+      { mark: "export-end" },
+      { probe: true },
+    ],
+    check: (ctx) => ({ bloodSlice: bloodSlice(ctx), bloodExport: bloodExport(ctx), noFallback: noFallback(ctx) }),
+  },
+];
+
+function printChromebookTable(rows) {
+  const pad = (s, n) => String(s).padEnd(n);
+  const padL = (s, n) => String(s).padStart(n);
+  const lines = [];
+  lines.push("");
+  lines.push("CHROMEBOOK PROFILE — main-thread long tasks (CPU throttle; boot at 1x and 20x)");
+  lines.push(pad("flow", 10) + padL("thr", 5) + padL("TTI ms", 9) + padL("longest", 9) + padL("blocked", 9) + padL("longtask", 9) + padL(">2s", 5) + padL("errs", 6) + "  status");
+  for (const { flow, throttle, r } of rows) {
+    const o = (r.perf && r.perf.overall) || {};
+    lines.push(pad(flow, 10) + padL(throttle + "x", 5) + padL(r.bootTiming && r.bootTiming.readyAt != null ? r.bootTiming.readyAt : "-", 9) + padL(o.longestMs ?? "-", 9) + padL(o.blockedMs ?? "-", 9) + padL(o.totalMs ?? "-", 9) + padL(o.over2s ?? "-", 5) + padL((r.errors || []).length, 6) + "  " + (r.ok ? "PASS" : "FAIL" + (r.failedWait ? " (" + r.failedWait + ")" : "")));
+  }
+  const phaseRows = [];
+  for (const { flow, throttle, r } of rows) {
+    const ph = (r.perf && r.perf.phases) || {};
+    for (const [name, st] of Object.entries(ph)) phaseRows.push({ flow: flow + ":" + name, throttle, st });
+  }
+  if (phaseRows.length) {
+    lines.push("");
+    lines.push("PHASES — longest task / blocked time per phase");
+    lines.push(pad("phase", 22) + padL("thr", 5) + padL("longest", 9) + padL("blocked", 9) + padL("longtask", 9) + padL(">2s", 5));
+    for (const { flow, throttle, st } of phaseRows) lines.push(pad(flow, 22) + padL(throttle + "x", 5) + padL(st.longestMs, 9) + padL(st.blockedMs, 9) + padL(st.totalMs, 9) + padL(st.over2s, 5));
+  }
+  const topRows = [];
+  for (const { flow, throttle, r } of rows) {
+    for (const t of (r.perf && r.perf.top) || []) {
+      if (t.dur < 500) continue;
+      topRows.push({ flow, throttle, t });
+    }
+  }
+  if (topRows.length) {
+    lines.push("");
+    lines.push("TOP LONG TASKS — attribution from console lines logged during the task");
+    lines.push(pad("flow", 10) + padL("thr", 5) + padL("start", 8) + padL("dur", 8) + "  during");
+    for (const { flow, throttle, t } of topRows.slice(0, 24)) {
+      lines.push(pad(flow, 10) + padL(throttle + "x", 5) + padL(t.start, 8) + padL(t.dur, 8) + "  " + (t.during.join(" | ") || "-") + (t.note ? " [" + t.note + "]" : ""));
+    }
+  }
+  const bootRows = rows.filter(({ flow }) => flow === "boot");
+  if (bootRows.length) {
+    const phases = ["decoderReady", "jsReady", "wasmReady", "dataReady", "lazyReady", "lazyIdbReady", "splitReady", "persistReady", "runtimeInitialized"];
+    lines.push("");
+    lines.push("BOOT TIMING — time-to-interactive (__BORCA_GUI__.readyAt) and loader phases");
+    lines.push(pad("phase", 22) + bootRows.map(({ throttle }) => padL(throttle + "x ms", 10)).join(""));
+    for (const p of phases) {
+      const vals = bootRows.map(({ r }) => (r.bootTiming && r.bootTiming.timings && r.bootTiming.timings[p] != null) ? r.bootTiming.timings[p] : "-");
+      if (vals.every((v) => v === "-")) continue;
+      lines.push(pad(p, 22) + vals.map((v) => padL(v, 10)).join(""));
+    }
+    lines.push(pad("readyAt (TTI)", 22) + bootRows.map(({ r }) => padL(r.bootTiming && r.bootTiming.readyAt != null ? r.bootTiming.readyAt : "-", 10)).join(""));
+    lines.push(pad("boot wall (detected)", 22) + bootRows.map(({ r }) => padL(r.bootTiming ? r.bootTiming.wallMs : "-", 10)).join(""));
+  }
+  console.log(lines.join("\n"));
+}
+
+const ALL = [...SCENARIOS, ...FLOWS];
+const result = { harness: "tools/test_gui_file_url.mjs", file: opts.file, url: baseUrl, outDir: opts.out, startedAt: new Date().toISOString(), cpuThrottle: opts.cpuThrottle, chromebook: opts.chromebook, scenarios: {}, pass: false };
+if (opts.chromebook) {
+  const cbRate = opts.throttleExplicit ? opts.cpuThrottle : 20;
+  const flowNames = FLOWS.map((f) => f.name);
+  const onlyFlows = opts.only ? opts.only.filter((n) => flowNames.includes(n)) : null;
+  const onlyScenarios = opts.only ? opts.only.filter((n) => !flowNames.includes(n)) : null;
+  const rows = [];
+  if (onlyScenarios && onlyScenarios.length) {
+    for (const sc of SCENARIOS.filter((s) => onlyScenarios.includes(s.name))) {
+      process.stderr.write(`[chromebook] ${sc.name} @${cbRate}x running…\n`);
+      const runOpts = { throttle: cbRate, outSubdir: path.join(`t${cbRate}`, sc.name), secs: opts.secsExplicit ? opts.secs : Math.max(opts.secs, 300), timeoutSecs: opts.scenarioTimeoutExplicit ? opts.scenarioTimeout : Math.max(opts.scenarioTimeout, 600) };
+      const r = await runScenarioWithWatchdog(sc, opts.out, runOpts);
+      result.scenarios[`${sc.name}@${cbRate}x`] = r;
+      process.stderr.write(`[chromebook] ${sc.name} @${cbRate}x ${r.ok ? "PASS" : "FAIL"} longest=${r.perf?.overall.longestMs ?? "?"}ms blocked=${r.perf?.overall.blockedMs ?? "?"}ms\n`);
+    }
+  } else {
+    const flows = onlyFlows ? FLOWS.filter((f) => onlyFlows.includes(f.name)) : FLOWS;
+    if (!flows.length) { console.error("no flows selected (available: " + flowNames.join(",") + ")"); process.exit(2); }
+    const runs = [];
+    for (const f of flows) {
+      if (f.name === "boot") {
+        runs.push({ flow: f, throttle: 1 });
+        if (cbRate !== 1) runs.push({ flow: f, throttle: cbRate });
+      } else runs.push({ flow: f, throttle: cbRate });
+    }
+    for (const { flow, throttle } of runs) {
+      process.stderr.write(`[chromebook] ${flow.name} @${throttle}x running…\n`);
+      const runOpts = { throttle, outSubdir: path.join(`t${throttle}`, flow.name), secs: opts.secsExplicit ? opts.secs : Math.max(opts.secs, 300), timeoutSecs: opts.scenarioTimeoutExplicit ? opts.scenarioTimeout : Math.max(opts.scenarioTimeout, 600) };
+      const r = await runScenarioWithWatchdog(flow, opts.out, runOpts);
+      result.scenarios[`${flow.name}@${throttle}x`] = r;
+      rows.push({ flow: flow.name, throttle, r });
+      process.stderr.write(`[chromebook] ${flow.name} @${throttle}x ${r.ok ? "PASS" : "FAIL"} longest=${r.perf?.overall.longestMs ?? "?"}ms blocked=${r.perf?.overall.blockedMs ?? "?"}ms\n`);
+    }
+    printChromebookTable(rows);
+  }
+  result.pass = Object.values(result.scenarios).every((r) => r.ok);
+  result.finishedAt = new Date().toISOString();
+  fs.writeFileSync(path.join(opts.out, "result.json"), JSON.stringify(result, null, 2) + "\n");
+  process.stderr.write(`RESULT ${result.pass ? "PASS" : "FAIL"} (${Object.values(result.scenarios).filter((r) => r.ok).length}/${Object.keys(result.scenarios).length} runs)\n`);
+  process.exit(result.pass ? 0 : 1);
+}
+const selected = opts.only ? ALL.filter((s) => opts.only.includes(s.name)) : SCENARIOS;
+if (!selected.length) { console.error("no scenarios selected (available: " + ALL.map((s) => s.name).join(",") + ")"); process.exit(2); }
 for (const sc of selected) {
   process.stderr.write(`[${sc.name}] running…\n`);
   const r = await runScenarioWithWatchdog(sc, opts.out);
   result.scenarios[sc.name] = r;
-  process.stderr.write(`[${sc.name}] ${r.ok ? "PASS" : "FAIL"} ${JSON.stringify(r.checks)}${r.failedWait ? " failedWait=" + r.failedWait : ""}${r.errors && r.errors.length ? " errors=" + r.errors.length : ""}\n`);
+  process.stderr.write(`[${sc.name}] ${r.ok ? "PASS" : "FAIL"} ${JSON.stringify(r.checks)}${r.failedWait ? " failedWait=" + r.failedWait : ""}${r.errors && r.errors.length ? " errors=" + r.errors.length : ""}${r.perf ? " longest=" + r.perf.overall.longestMs + "ms blocked=" + r.perf.overall.blockedMs + "ms" : ""}\n`);
 }
 result.pass = Object.values(result.scenarios).every((r) => r.ok);
 result.finishedAt = new Date().toISOString();

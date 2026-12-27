@@ -1000,7 +1000,7 @@ fn collect_seam_paint(paints: [u8], verts: [f32], indices: [u32], ranges: [u32],
         let kind = read_u32_slice(paints, off + 4u64)
         let len = read_u32_slice(paints, off + 8u64).to_u64()
         if off + 12u64 + len > paints.len() { break }
-        if kind == PAINT_SEAM && vol_idx < n_vol {
+        if (kind == PAINT_SEAM || kind == PAINT_FUZZY_SKIN || kind == PAINT_SUPPORTS) && vol_idx < n_vol {
             let v_start = ranges[vol_idx * 4u64].to_u64()
             let v_count = ranges[vol_idx * 4u64 + 1u64].to_u64()
             let i_start = ranges[vol_idx * 4u64 + 2u64].to_u64()
@@ -1018,14 +1018,32 @@ fn collect_seam_paint(paints: [u8], verts: [f32], indices: [u32], ranges: [u32],
                     inst_count = meta[oi * 4u64 + 3u64].to_u64()
                 }
             }
+            let tmp = PaintTris { enforcers: [], blockers: [] }
             if inst_count == 0u64 {
-                decode_seam_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, vm, ox, oy, mut out)
+                if kind == PAINT_SEAM || kind == PAINT_FUZZY_SKIN {
+                    decode_seam_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, vm, ox, oy, mut tmp)
+                } else {
+                    decode_support_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, vm, ox, oy, mut tmp)
+                }
             } else {
                 for ii in inst_start..inst_start + inst_count {
                     let im = if ii < inst_transforms.len() { inst_transforms[ii] } else { mat4_identity() }
                     let m = mat4_mul(im, vm)
-                    decode_seam_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, m, ox, oy, mut out)
+                    if kind == PAINT_SEAM || kind == PAINT_FUZZY_SKIN {
+                        decode_seam_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, m, ox, oy, mut tmp)
+                    } else {
+                        decode_support_paint(blob.view_of(), verts, indices, v_start, v_count, i_start, i_count, m, ox, oy, mut tmp)
+                    }
                 }
+            }
+            if kind == PAINT_SEAM {
+                for i in 0..tmp.enforcers.len() { out.enforcers.push(tmp.enforcers[i]) }
+                for i in 0..tmp.blockers.len() { out.blockers.push(tmp.blockers[i]) }
+            } else if kind == PAINT_FUZZY_SKIN {
+                for i in 0..tmp.enforcers.len() { out.fuzzy.push(tmp.enforcers[i]) }
+            } else {
+                for i in 0..tmp.support_enforcers.len() { out.support_enforcers.push(tmp.support_enforcers[i]) }
+                for i in 0..tmp.support_blockers.len() { out.support_blockers.push(tmp.support_blockers[i]) }
             }
         }
         off += 12u64 + len
@@ -1068,7 +1086,7 @@ fn build_mesh_raw(verts_ptr: u64, vcount: u64, indices_ptr: u64, icount: u64) ->
 }
 
 /// run_pipeline_full_ext reading the mesh directly from raw linear-memory buffers.
-fn run_pipeline_raw(config_json: [u8], verts_ptr: u64, vcount: u64, indices_ptr: u64, icount: u64, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8]) -> orca.pipeline.PipelineResult needs { std.Unsafe } {
+fn run_pipeline_raw(config_json: [u8], verts_ptr: u64, vcount: u64, indices_ptr: u64, icount: u64, object_name: str, layer_profile: [f64], enforcers: [f64], blockers: [f64], sup_enforcers: [f64], sup_blockers: [f64], calib_json: [u8], custom_gcodes_json: [u8]) -> orca.pipeline.PipelineResult needs { std.Unsafe } {
     let cfg = orca.pipeline.parse_config(config_json)
     let mesh = build_mesh_raw(verts_ptr, vcount, indices_ptr, icount)
     let calib = orca.gcode.CalibParams {}
@@ -1081,7 +1099,7 @@ fn run_pipeline_raw(config_json: [u8], verts_ptr: u64, vcount: u64, indices_ptr:
         let s = try { std.text.from_utf8_slice(custom_gcodes_json)? } catch { std.Malformed { .. } => "" }
         if s.len() > 0 { custom = orca.gcode.CustomGCodeInfo.from_json_strict(s) }
     }
-    orca.pipeline.run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, config_json, calib, custom)
+    orca.pipeline.run_pipeline_cfg_full_ext(cfg, mesh, object_name, layer_profile, enforcers, blockers, sup_enforcers, sup_blockers, config_json, calib, custom)
 }
 
 /// True when the scene is one object with one indexed volume, identity
@@ -1124,7 +1142,7 @@ fn slice_step(sid: i32, mut s: Session, mut out: [u8]) -> u32 needs { Heap, std.
             let calib_blob = runtime_calib_params(rt_vec.view_of())
             let custom_blob = runtime_custom_gcodes(rt_vec.view_of())
             let res = if is_simple_identity_scene(s) && ox == 0.0 && oy == 0.0 && s.paints.len == 0u32 {
-                run_pipeline_raw(cfg_vec.view_of(), s.verts.ptr.to_u64(), s.verts.len.to_u64() / 12u64, s.indices.ptr.to_u64(), s.indices.len.to_u64() / 4u64, name, profile.view_of(), [], [], calib_blob, custom_blob)
+                run_pipeline_raw(cfg_vec.view_of(), s.verts.ptr.to_u64(), s.verts.len.to_u64() / 12u64, s.indices.ptr.to_u64(), s.indices.len.to_u64() / 4u64, name, profile.view_of(), [], [], [], [], calib_blob, custom_blob)
             } else {
                 let raw_verts = raw_to_f32_vec(s.verts)
                 let raw_indices = raw_to_u32_vec(s.indices)
@@ -1143,7 +1161,7 @@ fn slice_step(sid: i32, mut s: Session, mut out: [u8]) -> u32 needs { Heap, std.
                 }
                 let paints_vec = raw_to_u8_vec(s.paints)
                 let paint = collect_seam_paint(paints_vec.view_of(), raw_verts.view_of(), raw_indices.view_of(), ranges_vec.view_of(), meta_vec.view_of(), volumes_vec.view_of(), instances_vec.view_of(), ox, oy)
-                orca.pipeline.run_pipeline_full_ext(cfg_vec.view_of(), mesh.verts.view_of(), mesh.indices.view_of(), name, profile.view_of(), paint.enforcers.view_of(), paint.blockers.view_of(), calib_blob, custom_blob)
+                orca.pipeline.run_pipeline_full_ext_fuzzy(cfg_vec.view_of(), mesh.verts.view_of(), mesh.indices.view_of(), name, profile.view_of(), paint.enforcers.view_of(), paint.blockers.view_of(), paint.support_enforcers.view_of(), paint.support_blockers.view_of(), calib_blob, custom_blob, paint.fuzzy.view_of())
             }
             let live_v = raw_free(mut s.verts, s.live_bytes)
             apply_live(mut s, live_v)

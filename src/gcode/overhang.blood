@@ -1,0 +1,687 @@
+/// Overhang speed estimator (OrcaSlicer GCode/ExtrusionProcessor.hpp:
+/// ExtrusionQualityEstimator + estimate_points_properties).
+/// Measures each perimeter/bridge point against the outline of the layer below
+/// and assigns a per-segment speed from the overhang speed sections.
+namespace orca.gcode
+
+const OH_EPSILON: f64 = 1.0e-4
+
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub struct LineSeg {
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+}
+
+/// Lower-layer outline lines with a uniform grid for nearest-line queries.
+pub struct Outline {
+    lines: Vec<LineSeg>
+    cell: f64
+    min_x: f64
+    min_y: f64
+    nx: u64
+    ny: u64
+    cell_start: Vec<u64>
+    cell_items: Vec<u64>
+}
+
+fn add_ring(pts: Vec<orca.core.Point>, mut lines: Vec<LineSeg>) {
+    let n = pts.len()
+    if n < 2 { return }
+    let i: u64 = 0
+    while i < n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        if a.x != b.x || a.y != b.y {
+            lines.push(LineSeg { ax: a.x, ay: a.y, bx: b.x, by: b.y })
+        }
+        i = i + 1
+    }
+}
+
+pub fn Outline.build(slices: Vec<orca.geom.ExPolygon>) -> Outline {
+    let lines: Vec<LineSeg> = []
+    for e in slices {
+        add_ring(e.contour.points.clone(), mut lines)
+        for h in e.holes {
+            add_ring(h.points.clone(), mut lines)
+        }
+    }
+    if lines.len() == 0 {
+        return Outline {
+            lines: lines
+            cell: 0.5
+            min_x: 0.0
+            min_y: 0.0
+            nx: 0u64
+            ny: 0u64
+            cell_start: []
+            cell_items: []
+        }
+    }
+    let min_x = lines[0].ax
+    let max_x = lines[0].ax
+    let min_y = lines[0].ay
+    let max_y = lines[0].ay
+    for l in lines {
+        if l.ax < min_x { min_x = l.ax }
+        if l.ax > max_x { max_x = l.ax }
+        if l.bx < min_x { min_x = l.bx }
+        if l.bx > max_x { max_x = l.bx }
+        if l.ay < min_y { min_y = l.ay }
+        if l.ay > max_y { max_y = l.ay }
+        if l.by < min_y { min_y = l.by }
+        if l.by > max_y { max_y = l.by }
+    }
+    let dx = max_x - min_x
+    let dy = max_y - min_y
+    let max_dim = if dx > dy { dx } else { dy }
+    let cell = std.f64.max(0.5, max_dim / 128.0)
+    let nx = std.f64.floor(dx / cell).to_u64() + 1u64
+    let ny = std.f64.floor(dy / cell).to_u64() + 1u64
+    let ncells = nx * ny
+    let counts = Vec.filled(ncells, 0u64)
+    for li in 0..lines.len() {
+        let l = lines[li]
+        let lx0 = std.f64.min(l.ax, l.bx)
+        let lx1 = std.f64.max(l.ax, l.bx)
+        let ly0 = std.f64.min(l.ay, l.by)
+        let ly1 = std.f64.max(l.ay, l.by)
+        let cx0 = clamp_cell(std.f64.floor((lx0 - min_x) / cell).to_i64(), nx)
+        let cx1 = clamp_cell(std.f64.floor((lx1 - min_x) / cell).to_i64(), nx)
+        let cy0 = clamp_cell(std.f64.floor((ly0 - min_y) / cell).to_i64(), ny)
+        let cy1 = clamp_cell(std.f64.floor((ly1 - min_y) / cell).to_i64(), ny)
+        let cy = cy0
+        while cy <= cy1 {
+            let cx = cx0
+            while cx <= cx1 {
+                let ci = cy * nx + cx
+                counts[ci] = counts[ci] + 1u64
+                cx = cx + 1
+            }
+            cy = cy + 1
+        }
+    }
+    let cell_start: Vec<u64> = []
+    cell_start.push(0u64)
+    for i in 0..ncells {
+        cell_start.push(cell_start[i] + counts[i])
+    }
+    let cursor: Vec<u64> = []
+    for i in 0..ncells { cursor.push(cell_start[i]) }
+    let cell_items = Vec.filled(cell_start[ncells], 0u64)
+    for li in 0..lines.len() {
+        let l = lines[li]
+        let lx0 = std.f64.min(l.ax, l.bx)
+        let lx1 = std.f64.max(l.ax, l.bx)
+        let ly0 = std.f64.min(l.ay, l.by)
+        let ly1 = std.f64.max(l.ay, l.by)
+        let cx0 = clamp_cell(std.f64.floor((lx0 - min_x) / cell).to_i64(), nx)
+        let cx1 = clamp_cell(std.f64.floor((lx1 - min_x) / cell).to_i64(), nx)
+        let cy0 = clamp_cell(std.f64.floor((ly0 - min_y) / cell).to_i64(), ny)
+        let cy1 = clamp_cell(std.f64.floor((ly1 - min_y) / cell).to_i64(), ny)
+        let cy = cy0
+        while cy <= cy1 {
+            let cx = cx0
+            while cx <= cx1 {
+                let ci = cy * nx + cx
+                let pos = cursor[ci]
+                cell_items[pos] = li
+                cursor[ci] = pos + 1u64
+                cx = cx + 1
+            }
+            cy = cy + 1
+        }
+    }
+    Outline {
+        lines: lines
+        cell: cell
+        min_x: min_x
+        min_y: min_y
+        nx: nx
+        ny: ny
+        cell_start: cell_start
+        cell_items: cell_items
+    }
+}
+
+fn clamp_cell(v: i64, n: u64) -> u64 {
+    if v < 0 { return 0u64 }
+    let vu = v.to_u64()
+    if vu >= n { return n - 1u64 }
+    vu
+}
+
+fn dist_sq_point_seg(l: LineSeg, x: f64, y: f64) -> (f64, f64, f64) {
+    let vx = l.bx - l.ax
+    let vy = l.by - l.ay
+    let l2 = vx * vx + vy * vy
+    if l2 == 0.0 {
+        let dx = x - l.ax
+        let dy = y - l.ay
+        return (dx * dx + dy * dy, l.ax, l.ay)
+    }
+    let t = ((x - l.ax) * vx + (y - l.ay) * vy) / l2
+    if t <= 0.0 {
+        let dx = x - l.ax
+        let dy = y - l.ay
+        return (dx * dx + dy * dy, l.ax, l.ay)
+    }
+    if t >= 1.0 {
+        let dx = x - l.bx
+        let dy = y - l.by
+        return (dx * dx + dy * dy, l.bx, l.by)
+    }
+    let px = l.ax + t * vx
+    let py = l.ay + t * vy
+    let dx = x - px
+    let dy = y - py
+    (dx * dx + dy * dy, px, py)
+}
+
+fn ray_hits(o: Outline, x: f64, y: f64, coord: u64) -> (i64, i64) {
+    let above: i64 = 0
+    let below: i64 = 0
+    let origin_c = if coord == 0u64 { x } else { y }
+    let origin_o = if coord == 0u64 { y } else { x }
+    for i in 0..o.lines.len() {
+        let l = o.lines[i]
+        let a_c = if coord == 0u64 { l.ax } else { l.ay }
+        let b_c = if coord == 0u64 { l.bx } else { l.by }
+        let a_o = if coord == 0u64 { l.ay } else { l.ax }
+        let b_o = if coord == 0u64 { l.by } else { l.bx }
+        let min_o = std.f64.min(a_o, b_o)
+        let max_o = std.f64.max(a_o, b_o)
+        if origin_o < min_o || origin_o >= max_o { continue }
+        let line_max = std.f64.max(a_c, b_c)
+        let line_min = std.f64.min(a_c, b_c)
+        if origin_c > line_max {
+            above = above + 1
+        } else if origin_c < line_min {
+            below = below + 1
+        } else {
+            let d_o = b_o - a_o
+            let t = (origin_o - a_o) / d_o
+            let val = a_c + t * (b_c - a_c)
+            if origin_c > val {
+                above = above + 1
+            } else if origin_c < val {
+                below = below + 1
+            } else {
+                return (-1, -1)
+            }
+        }
+    }
+    (above, below)
+}
+
+/// 1 outside, -1 inside, 0 on boundary/ambiguous (AABBTreeLines point_outside_closed_contours).
+pub fn Outline.outside(o: Outline, x: f64, y: f64) -> i32 {
+    if o.lines.len() == 0 { return 1 }
+    let (a0, b0) = ray_hits(o, x, y, 0u64)
+    if a0 < 0 { return 0 }
+    if a0 % 2 == 1 && b0 % 2 == 1 { return -1 }
+    if a0 % 2 == 0 && b0 % 2 == 0 { return 1 }
+    let (a1, b1) = ray_hits(o, x, y, 1u64)
+    if a1 < 0 { return 0 }
+    if a1 % 2 == 1 && b1 % 2 == 1 { return -1 }
+    if a1 % 2 == 0 && b1 % 2 == 0 { return 1 }
+    0
+}
+
+/// Signed distance to the nearest outline line (positive outside), nearest line index
+/// and nearest point.
+pub fn Outline.distance_extra(o: Outline, x: f64, y: f64) -> (f64, u64, f64, f64) {
+    if o.lines.len() == 0 { return (1.0e30, 0u64, x, y) }
+    let cx = clamp_cell(std.f64.floor((x - o.min_x) / o.cell).to_i64(), o.nx)
+    let cy = clamp_cell(std.f64.floor((y - o.min_y) / o.cell).to_i64(), o.ny)
+    let best_sq = 1.0e300
+    let best_idx: u64 = 0
+    let best_x = 0.0
+    let best_y = 0.0
+    let max_r = if o.nx > o.ny { o.nx } else { o.ny }
+    let r: u64 = 0
+    while r <= max_r {
+        let x0 = if cx >= r { cx - r } else { 0u64 }
+        let x1 = if cx + r < o.nx { cx + r } else { o.nx - 1u64 }
+        let y0 = if cy >= r { cy - r } else { 0u64 }
+        let y1 = if cy + r < o.ny { cy + r } else { o.ny - 1u64 }
+        let yy = y0
+        while yy <= y1 {
+            let xx = x0
+            while xx <= x1 {
+                if r == 0u64 || xx == x0 || xx == x1 || yy == y0 || yy == y1 {
+                    let ci = yy * o.nx + xx
+                    let s = o.cell_start[ci]
+                    let e = o.cell_start[ci + 1u64]
+                    let k = s
+                    while k < e {
+                        let li = o.cell_items[k]
+                        let l = o.lines[li]
+                        let (sq, nx, ny) = dist_sq_point_seg(l, x, y)
+                        if sq < best_sq {
+                            best_sq = sq
+                            best_idx = li
+                            best_x = nx
+                            best_y = ny
+                        }
+                        k = k + 1u64
+                    }
+                }
+                xx = xx + 1u64
+            }
+            yy = yy + 1u64
+        }
+        if r >= 1u64 && best_sq < 1.0e299 {
+            let bound = (r - 1u64).to_f64() * o.cell
+            if best_sq <= bound * bound { break }
+        }
+        if r >= max_r { break }
+        r = r + 1u64
+    }
+    let d = std.f64.sqrt(best_sq)
+    let out = o.outside(x, y)
+    (d * out.to_f64(), best_idx, best_x, best_y)
+}
+
+/// Intersections of segment (a,b) with the outline lines, sorted by distance from a.
+pub fn Outline.intersections_with_line(o: Outline, ax: f64, ay: f64, bx: f64, by: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if o.lines.len() == 0 { return out }
+    let minx = std.f64.min(ax, bx)
+    let maxx = std.f64.max(ax, bx)
+    let miny = std.f64.min(ay, by)
+    let maxy = std.f64.max(ay, by)
+    let cx0 = clamp_cell(std.f64.floor((minx - o.min_x) / o.cell).to_i64(), o.nx)
+    let cx1 = clamp_cell(std.f64.floor((maxx - o.min_x) / o.cell).to_i64(), o.nx)
+    let cy0 = clamp_cell(std.f64.floor((miny - o.min_y) / o.cell).to_i64(), o.ny)
+    let cy1 = clamp_cell(std.f64.floor((maxy - o.min_y) / o.cell).to_i64(), o.ny)
+    let seen: Vec<u64> = []
+    let v1x = bx - ax
+    let v1y = by - ay
+    let cy = cy0
+    while cy <= cy1 {
+        let cx = cx0
+        while cx <= cx1 {
+            let ci = cy * o.nx + cx
+            let s = o.cell_start[ci]
+            let e = o.cell_start[ci + 1u64]
+            let k = s
+            while k < e {
+                let li = o.cell_items[k]
+                if !seen.contains(li) {
+                    seen.push(li)
+                    let l = o.lines[li]
+                    let v2x = l.bx - l.ax
+                    let v2y = l.by - l.ay
+                    let denom = v1x * v2y - v1y * v2x
+                    if std.f64.abs(denom) >= OH_EPSILON {
+                        let v12x = ax - l.ax
+                        let v12y = ay - l.ay
+                        let nume_a = v2x * v12y - v2y * v12x
+                        let nume_b = v1x * v12y - v1y * v12x
+                        let t1 = nume_a / denom
+                        let t2 = nume_b / denom
+                        if t1 >= 0.0 && t1 <= 1.0 && t2 >= 0.0 && t2 <= 1.0 {
+                            out.push((ax + t1 * v1x, ay + t1 * v1y))
+                        }
+                    }
+                }
+                k = k + 1u64
+            }
+            cx = cx + 1u64
+        }
+        cy = cy + 1u64
+    }
+    out.sort_by { p, q => cmp_f64((p.0 - ax) * (p.0 - ax) + (p.1 - ay) * (p.1 - ay), (q.0 - ax) * (q.0 - ax) + (q.1 - ay) * (q.1 - ay)) }
+    out
+}
+
+pub struct SpeedModel {
+    sections: Vec<(f64, f64)>
+    original_speed: f64
+    max_speed: f64
+    ext_perimeter_speed: f64
+    ramp_start: f64
+    supported_tol: f64
+    width: f64
+    fan_threshold: f64
+}
+
+pub fn SpeedModel.is_speedup(m: SpeedModel, i: u64) -> bool {
+    m.max_speed > m.original_speed && m.sections[i].1 > m.ext_perimeter_speed && i + 1u64 < m.sections.len()
+}
+
+pub fn SpeedModel.fan_on(m: SpeedModel, distance: f64) -> bool {
+    m.fan_threshold >= 0.0 && 1.0 - distance / m.width <= m.fan_threshold
+}
+
+pub fn SpeedModel.speed_at(m: SpeedModel, distance: f64) -> f64 {
+    let mut_speed_limit = m.original_speed
+    let final_speed = 0.0
+    if distance < m.ramp_start || distance <= m.sections[0].0 + m.supported_tol {
+        final_speed = m.original_speed
+    } else if distance >= m.sections[m.sections.len() - 1u64].0 {
+        final_speed = m.sections[m.sections.len() - 1u64].1
+        if m.is_speedup(m.sections.len() - 1u64) { mut_speed_limit = m.max_speed }
+    } else {
+        let section_idx: u64 = 0
+        while distance > m.sections[section_idx + 1u64].0 { section_idx = section_idx + 1u64 }
+        let from_distance = if section_idx == 0u64 { m.ramp_start } else { m.sections[section_idx].0 }
+        let span = m.sections[section_idx + 1u64].0 - from_distance
+        let t = if span > 0.0 { (distance - from_distance) / span } else { 1.0 }
+        let tc = std.f64.min(1.0, std.f64.max(0.0, t))
+        let mut_from_speed = m.sections[section_idx].1
+        let mut_to_speed = m.sections[section_idx + 1u64].1
+        let from_speedup = m.is_speedup(section_idx)
+        let to_speedup = m.is_speedup(section_idx + 1u64)
+        if from_speedup || to_speedup {
+            if !from_speedup { mut_from_speed = std.f64.min(mut_from_speed, m.original_speed) }
+            if !to_speedup { mut_to_speed = std.f64.min(mut_to_speed, m.original_speed) }
+            mut_speed_limit = m.max_speed
+        }
+        final_speed = (1.0 - tc) * mut_from_speed + tc * mut_to_speed
+    }
+    std.f64.min(std.f64.round(final_speed), mut_speed_limit)
+}
+
+pub fn SpeedModel.same_speed_and_fan(m: SpeedModel, a: f64, b: f64) -> bool {
+    std.f64.abs(m.speed_at(a) - m.speed_at(b)) <= 1.0 && m.fan_on(a) == m.fan_on(b)
+}
+
+pub fn SpeedModel.slower_or_cooled(m: SpeedModel, a: f64, b: f64) -> bool {
+    m.speed_at(a) < m.speed_at(b) - 1.0 || (m.fan_on(a) && !m.fan_on(b))
+}
+
+pub fn SpeedModel.speeds_up(m: SpeedModel, distance: f64) -> bool {
+    m.speed_at(distance) > m.speed_at(0.0) + 1.0
+}
+
+pub struct ExtPoint {
+    x: f64
+    y: f64
+    distance: f64
+}
+
+pub struct ProcessedPoint {
+    pub x: f64
+    pub y: f64
+    pub speed: f64
+    pub overlap: f64
+}
+
+fn estimate_points_properties(input_points: Vec<PathPoint>, outline: Outline, flow_width: f64, min_distance: f64, model: SpeedModel, fan_threshold: f64, preserve_speedups: bool) -> Vec<ExtPoint> {
+    let points: Vec<ExtPoint> = []
+    if input_points.len() == 0 { return points }
+    let boundary_offset = 0.5 * flow_width
+    let min_spacing = flow_width * 0.25
+    let p0 = input_points[0]
+    let (d0, _, _, _) = outline.distance_extra(p0.x, p0.y)
+    points.push(ExtPoint { x: p0.x, y: p0.y, distance: d0 + boundary_offset })
+    let i: u64 = 1u64
+    while i < input_points.len() {
+        let pi = input_points[i]
+        let (di, _, _, _) = outline.distance_extra(pi.x, pi.y)
+        let next_point = ExtPoint { x: pi.x, y: pi.y, distance: di + boundary_offset }
+        let prev_point = points[points.len() - 1u64]
+        if (prev_point.distance > boundary_offset + OH_EPSILON) != (next_point.distance > boundary_offset + OH_EPSILON) {
+            let ints = outline.intersections_with_line(prev_point.x, prev_point.y, next_point.x, next_point.y)
+            for k in 0..ints.len() {
+                let ix = ints[k].0
+                let iy = ints[k].1
+                let dpx = ix - prev_point.x
+                let dpy = iy - prev_point.y
+                let dnx = next_point.x - ix
+                let dny = next_point.y - iy
+                if std.f64.sqrt(dpx * dpx + dpy * dpy) > min_spacing && std.f64.sqrt(dnx * dnx + dny * dny) > min_spacing {
+                    points.push(ExtPoint { x: ix, y: iy, distance: boundary_offset })
+                }
+            }
+        }
+        points.push(next_point)
+        i = i + 1u64
+    }
+    // Interior sampling (ORCA): probe long segments for support changes the endpoints miss.
+    if min_distance > 0.0 || fan_threshold >= 0.0 || preserve_speedups {
+        let max_probe_spacing = std.f64.max(2.0, 4.0 * min_spacing)
+        let max_bisection_depth: i64 = 10
+        let sampled_points: Vec<ExtPoint> = []
+        let interior: Vec<(f64, f64)> = []
+        let pending: Vec<(f64, f64, i64)> = []
+        let point_idx: u64 = 0
+        while point_idx + 1u64 < points.len() {
+            let curr = points[point_idx]
+            let next = points[point_idx + 1u64]
+            let step_x = next.x - curr.x
+            let step_y = next.y - curr.y
+            let line_len = std.f64.sqrt(step_x * step_x + step_y * step_y)
+            interior.clear()
+            if line_len >= max_probe_spacing { pending.push((0.0, 1.0, max_bisection_depth)) }
+            while pending.len() > 0 {
+                let sub = pending[pending.len() - 1u64]
+                pending.pop() ?? (0.0, 0.0, 0i64)
+                if sub.2 <= 0i64 || (sub.1 - sub.0) * line_len < max_probe_spacing { continue }
+                let t = 0.5 * (sub.0 + sub.1)
+                let px = curr.x + t * step_x
+                let py = curr.y + t * step_y
+                let (dist, _, _, _) = outline.distance_extra(px, py)
+                interior.push((t, dist + boundary_offset))
+                pending.push((sub.0, t, sub.2 - 1i64))
+                pending.push((t, sub.1, sub.2 - 1i64))
+            }
+            if interior.len() > 0 {
+                interior.sort_by { l, r => cmp_f64(l.0, r.0) }
+                let kept: u64 = 0
+                let ii: u64 = 0
+                while ii < interior.len() {
+                    let sample = interior[ii].1
+                    let at_start = kept == 0u64
+                    let at_end = ii + 1u64 == interior.len()
+                    let before = if at_start { curr.distance } else { interior[kept - 1u64].1 }
+                    let after = if at_end { next.distance } else { interior[ii + 1u64].1 }
+                    let speedup = preserve_speedups && model.speeds_up(sample)
+                    let worth_before = !model.same_speed_and_fan(sample, before) && (!at_start || model.slower_or_cooled(sample, before) || speedup)
+                    let worth_after = !model.same_speed_and_fan(sample, after) && (!at_end || model.slower_or_cooled(sample, after) || speedup)
+                    if worth_before || worth_after {
+                        interior[kept] = interior[ii]
+                        kept = kept + 1u64
+                    }
+                    ii = ii + 1u64
+                }
+                while interior.len() > kept { interior.pop() ?? (0.0, 0.0) }
+            }
+            if interior.len() > 0 && sampled_points.len() == 0 {
+                let k: u64 = 0
+                while k <= point_idx {
+                    sampled_points.push(points[k].clone())
+                    k = k + 1u64
+                }
+            }
+            if sampled_points.len() > 0 {
+                for k in 0..interior.len() {
+                    let t = interior[k].0
+                    sampled_points.push(ExtPoint { x: curr.x + t * step_x, y: curr.y + t * step_y, distance: interior[k].1 })
+                }
+                sampled_points.push(next.clone())
+            }
+            point_idx = point_idx + 1u64
+        }
+        if sampled_points.len() > 0 {
+            points.clear()
+            for k in 0..sampled_points.len() { points.push(sampled_points[k].clone()) }
+        }
+    }
+    // Segmentation handling: split long lines where an end prints slower/cooled.
+    let new_points: Vec<ExtPoint> = []
+    new_points.push(points[0].clone())
+    let pi: u64 = 0
+    while pi + 1u64 < points.len() {
+        let curr = points[pi]
+        let next = points[pi + 1u64]
+        if (curr.distance > -boundary_offset && curr.distance < boundary_offset + 2.0) || (next.distance > -boundary_offset && next.distance < boundary_offset + 2.0) {
+            let dx = next.x - curr.x
+            let dy = next.y - curr.y
+            let line_len = std.f64.sqrt(dx * dx + dy * dy)
+            let speed_changes = preserve_speedups && !model.same_speed_and_fan(curr.distance, next.distance)
+            let split_line = (line_len >= 2.0 && (model.slower_or_cooled(curr.distance, 0.0) || model.slower_or_cooled(next.distance, 0.0) || speed_changes)) || (speed_changes && model.speeds_up(curr.distance) != model.speeds_up(next.distance))
+            if split_line {
+                let a0 = std.f64.min(1.0, std.f64.max(0.0, (curr.distance + 3.0 * boundary_offset) / line_len))
+                let a1 = std.f64.min(1.0, std.f64.max(0.0, 1.0 - (next.distance + 3.0 * boundary_offset) / line_len))
+                let t0 = std.f64.min(a0, a1)
+                let t1 = std.f64.max(a0, a1)
+                let cut0 = ExtPoint { x: 0.0, y: 0.0, distance: 0.0 }
+                let cut1 = ExtPoint { x: 0.0, y: 0.0, distance: 0.0 }
+                let keep0 = false
+                let keep1 = false
+                let k: u64 = 0
+                while k < 2u64 {
+                    let t = if k == 0u64 { t0 } else { t1 }
+                    if !(k == 0u64 && t >= 1.0) && !(k == 1u64 && t <= 0.0) {
+                        let px = curr.x + t * dx
+                        let py = curr.y + t * dy
+                        let (pd, _, _, _) = outline.distance_extra(px, py)
+                        let cp = ExtPoint { x: px, y: py, distance: pd + boundary_offset }
+                        let d1x = px - curr.x
+                        let d1y = py - curr.y
+                        let d2x = next.x - px
+                        let d2y = next.y - py
+                        let keep = std.f64.sqrt(d1x * d1x + d1y * d1y) > min_spacing && std.f64.sqrt(d2x * d2x + d2y * d2y) > min_spacing
+                        if k == 0u64 { cut0 = cp; keep0 = keep } else { cut1 = cp; keep1 = keep }
+                    }
+                    k = k + 1u64
+                }
+                if keep0 {
+                    keep0 = !model.same_speed_and_fan(cut0.distance, curr.distance) || !model.same_speed_and_fan(cut0.distance, if keep1 { cut1.distance } else { next.distance })
+                }
+                if keep1 {
+                    keep1 = !model.same_speed_and_fan(cut1.distance, if keep0 { cut0.distance } else { curr.distance }) || !model.same_speed_and_fan(cut1.distance, next.distance)
+                }
+                if keep0 && keep1 {
+                    let c0x = cut1.x - cut0.x
+                    let c0y = cut1.y - cut0.y
+                    if std.f64.sqrt(c0x * c0x + c0y * c0y) <= min_spacing {
+                        let rank0 = if model.slower_or_cooled(cut0.distance, 0.0) { 2i64 } else if preserve_speedups && model.speeds_up(cut0.distance) { 1i64 } else { 0i64 }
+                        let rank1 = if model.slower_or_cooled(cut1.distance, 0.0) { 2i64 } else if preserve_speedups && model.speeds_up(cut1.distance) { 1i64 } else { 0i64 }
+                        let fan0 = model.fan_on(cut0.distance)
+                        let fan1 = model.fan_on(cut1.distance)
+                        let speed0 = model.speed_at(cut0.distance)
+                        let speed1 = model.speed_at(cut1.distance)
+                        let second_matters_more = if rank1 != rank0 { rank1 > rank0 } else if rank1 == 2i64 { if fan1 != fan0 { fan1 } else { speed1 < speed0 - 1.0 } } else { rank1 == 1i64 && speed1 > speed0 + 1.0 }
+                        if second_matters_more {
+                            keep0 = false
+                            keep1 = !model.same_speed_and_fan(cut1.distance, curr.distance) || !model.same_speed_and_fan(cut1.distance, next.distance)
+                        } else {
+                            keep1 = false
+                        }
+                    }
+                }
+                if keep0 { new_points.push(cut0.clone()) }
+                if keep1 { new_points.push(cut1.clone()) }
+            }
+        }
+        new_points.push(next.clone())
+        pi = pi + 1u64
+    }
+    new_points
+}
+
+/// OrcaSlicer ExtrusionQualityEstimator::estimate_extrusion_quality.
+pub fn estimate_extrusion_quality(input_points: Vec<PathPoint>, outline: Outline, width: f64, role: ExtrusionRole, original_speed: f64, ref_speed: f64, bridge_speed: f64, overhang_1_4: f64, overhang_2_4: f64, overhang_3_4: f64, overhang_4_4: f64, overhang_0_4: f64, enable_overhang_speed: bool, allow_overhang_speedup: bool, slow_curled: bool, fan_threshold: f64, max_volumetric_speed: f64, mm3_eff: f64, contour_error: f64) -> Vec<ProcessedPoint> {
+    let overlaps: Vec<f64> = [90.0, 75.0, 50.0, 25.0, 13.0, 0.0]
+    let o14 = if overhang_1_4 < 0.5 { ref_speed } else { overhang_1_4 }
+    let o24 = if overhang_2_4 < 0.5 { ref_speed } else { overhang_2_4 }
+    let o34 = if overhang_3_4 < 0.5 { ref_speed } else { overhang_3_4 }
+    let o44 = if overhang_4_4 < 0.5 { ref_speed } else { overhang_4_4 }
+    let mut_speeds: Vec<f64> = [ref_speed, o14, o24, o34, o44, bridge_speed]
+    if slow_curled && !(role is .BridgeInfill) { mut_speeds[5] = mut_speeds[4] }
+    let mut_overlaps = overlaps.clone()
+    let mild = if overhang_0_4 < 0.5 { ref_speed } else { overhang_0_4 }
+    if enable_overhang_speed && mild >= 0.5 {
+        mut_speeds[0] = mild
+        let ns: Vec<f64> = []
+        ns.push(original_speed)
+        for i in 0..mut_speeds.len() { ns.push(mut_speeds[i]) }
+        mut_speeds = ns
+        let no: Vec<f64> = []
+        no.push(100.0)
+        for i in 0..mut_overlaps.len() { no.push(mut_overlaps[i]) }
+        mut_overlaps = no
+    }
+    let sections: Vec<(f64, f64)> = []
+    let n = if mut_overlaps.len() < mut_speeds.len() { mut_overlaps.len() } else { mut_speeds.len() }
+    for i in 0..n {
+        let distance = width * (1.0 - mut_overlaps[i] / 100.0)
+        sections.push((distance, mut_speeds[i]))
+    }
+    sections.sort_by { a, b => if a.0 == b.0 { cmp_f64(b.1, a.1) } else { cmp_f64(a.0, b.0) } }
+    let last_d = 1.0e300
+    let last_s = 0.0
+    for i in 0..sections.len() {
+        if sections[i].0 == last_d {
+            sections[i].1 = last_s
+        } else {
+            last_d = sections[i].0
+            last_s = sections[i].1
+        }
+    }
+    let mut_max_speed = if allow_overhang_speedup {
+        if max_volumetric_speed > 0.0 && mm3_eff > 0.0 { max_volumetric_speed / mm3_eff } else { 1.0e30 }
+    } else { 0.0 }
+    if mut_max_speed <= 0.0 || (!(role is .ExternalPerimeter) && !(role is .Perimeter)) {
+        mut_max_speed = original_speed
+    }
+    let starts_at_supported_boundary = sections[0].0 <= OH_EPSILON
+    let supported_distance_tolerance = if starts_at_supported_boundary { width * 0.001 } else { 0.0 }
+    let contour_ramp_start = if starts_at_supported_boundary && sections.len() > 1u64 && contour_error > supported_distance_tolerance {
+        std.f64.min(contour_error, sections[1].0)
+    } else {
+        sections[0].0
+    }
+    let mut_model = SpeedModel {
+        sections: sections
+        original_speed: original_speed
+        max_speed: mut_max_speed
+        ext_perimeter_speed: ref_speed
+        ramp_start: contour_ramp_start
+        supported_tol: supported_distance_tolerance
+        width: width
+        fan_threshold: fan_threshold
+    }
+    let mut_has_speedup = false
+    for i in 0..mut_model.sections.len() {
+        if mut_model.is_speedup(i) { mut_has_speedup = true }
+    }
+    let mut_speed_change_distance = -1.0
+    let start_i = if starts_at_supported_boundary { 1u64 } else { 0u64 }
+    let si = start_i
+    while si < mut_model.sections.len() {
+        let section = mut_model.sections[si]
+        let speedup = mut_model.is_speedup(si) && section.1 > original_speed + 1.0
+        if section.1 > original_speed && !speedup {
+            si = si + 1u64
+            continue
+        }
+        let interpolate = si > 0u64 && (speedup || (starts_at_supported_boundary && section.1 < original_speed - 1.0))
+        mut_speed_change_distance = if interpolate {
+            let prev = if si == 1u64 { contour_ramp_start } else { mut_model.sections[si - 1u64].0 }
+            std.f64.max(prev, supported_distance_tolerance)
+        } else {
+            section.0
+        }
+        break
+    }
+    let extended = estimate_points_properties(input_points, outline, width, mut_speed_change_distance, mut_model, fan_threshold, mut_has_speedup)
+    let processed: Vec<ProcessedPoint> = []
+    for i in 0..extended.len() {
+        let curr = extended[i]
+        let next = if i + 1u64 < extended.len() { extended[i + 1u64] } else { curr }
+        let extrusion_speed = std.f64.min(mut_model.speed_at(curr.distance), mut_model.speed_at(next.distance))
+        let overlap = std.f64.min(1.0 - curr.distance / width, 1.0 - next.distance / width)
+        processed.push(ProcessedPoint { x: curr.x, y: curr.y, speed: extrusion_speed, overlap: overlap })
+    }
+    processed
+}
