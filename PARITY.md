@@ -37,9 +37,37 @@ false); long-task profile 1x max 278 ms boot / 442 open3mf / 671 slice-cube20 / 
 slice-medium / 773 preview / 636 export / 241 wizard (0 tasks > 2 s); 20x 3.1–5.4 s on a
 loaded machine (cb4ec15 measured 2.4–3.6 s on the quiet machine); idleGc largest renderer
 299.6 / 497.8 / 370.3 MiB → **mean 389.2 MiB** (3 more runs 480.9 / 218.0 / 340.9 → 346.6
-MiB; 6-run mean 367.9 MiB; loaded machine) — under the 500 MiB goal. Known issue under
-investigation (BORC-139): the 3D viewport renders with a black background and no bed model
-(light on the BORC-88 build; changed with the BORC-88/89 merge).
+MiB; 6-run mean 367.9 MiB; loaded machine) — under the 500 MiB goal. The 3D viewport was
+dark in this build (black background, no bed model; fixed in BORC-139 below).
+
+**BORC-139 (2026-12-27): dark 3D viewport fixed; `index.html` re-embedded.** Root cause:
+the BORC-89 `patchBloodRpc` in `tools/embed.mjs` wrapped every Blood bridge import as an
+async `WebAssembly.Suspending` RPC, including the light calls the render path makes
+synchronously — `orca_blood_wipe_tower_call` (once per frame from `reload_scene` →
+`load_wipe_tower_preview`), `orca_blood_convex_hull` (model load), `orca_blood_calib_call`
+and `orca_blood_preset_index_available`. A JSPI suspension ends the JS task mid-frame; the
+browser composites the partial frame and clears the WebGL drawing buffer
+(`preserveDrawingBuffer:false`), so the resumed draws land on black — the suspension fell
+after the background (231,231,231) and bed-model (68,71,71) draws and before the grid/icons/
+ImGui, giving the black background + missing bed. Fix (`tools/embed.mjs`, 14+/11−): those
+four calls stay synchronous against the main-realm Blood instance (`Module.__orcaBlood`,
+instantiated from the worker's precompiled module); heavy slicing/export/preset-index-build/
+G-code stay on the RPC worker. No GUI or Blood rebuild; `index.html` re-embedded: **104,818,906
+B `b5fcdde3…`** (manifest matches; 213 lazy chunks, 45 patches, jsRaw 569,403 → jsBr 105,998;
+38,694 B under the 100 MiB limit). Viewport light again: Prepare fresh boot background
+(231,231,231), bed model/plate (68,71,71), mean luminance 174.8, darkFrac 0 (was mean 12.17,
+darkFrac 0.8964, bg/plate (0,0,0)); Preview tab light with the plate fill. Verification on
+the re-embedded `index.html`: `test_file_url.mjs` **6/6 PASS** (35.8 s; boot heap
+67,108,864 B; cube20 246,317 B `37f7be4c…` both CLI phases); `test_gui_file_url.mjs`
+**10/10 PASS** (336 s: `gui-tooltip-hover`, `gui-stress`, `gui-view`, `gui-slice-export` +
+`gui-svg-import`, `gui-svg-polygon`, `gui-emboss`, `gui-emboss-font`, `gui-brim-ears`,
+`gui-spiral-vase`; hover baselineMean 174.8 / hoverMeanMin 174.8 / awayMeanMin 174.8;
+`gui-stress` no wasm trap, no renderer crash, no console errors); hover repro 0 console
+errors, baseline vs away 1 px (delta 3), tooltip visible; idleGc largest renderer 498.0 /
+497.0 / 493.8 MiB → **mean 496.3 MiB** (3 more runs 498.8 / 496.3 / 498.8 → 6-run mean
+497.1 MiB; the previous 739ce4a `index.html` measured 497.6 / 497.5 / 498.5 MiB in the same
+session — the fix adds no measurable RAM; loaded machine) — under the 500 MiB goal. Report:
+`reports/borc139.md`.
 
 **BORC-88/89 (2026-12-26): merged the responsiveness fixes into the canonical deliverable.**
 BORC-88: `W/orca/src/slic3r/GUI/GLTexture.cpp` allocates the scene-cache capture texture
@@ -258,9 +286,9 @@ their scripts and message the GUI. `test_file_url.mjs` 6/6, `test_gui_file_url.m
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (final wave) | 104,818,977 B (99.96 MB) | `93c7a1da0b177bc787b00d8bb7edfea469ee873380d9ba1f4a44ddab3cffa4e1` |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix) | 104,818,906 B (99.96 MB) | `b5fcdde31bfbf7e31315ed413188a44f66963a5c713f27c23cf468f80df39b93` |
 | `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix + BORC-137 merge) | 3,433,684 B | `283fdf8805845ff1a0d8a3617717fd6db6443beed6757a9739cb7172deea2544` |
-| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; manifest records the patched JS `007b7869…`) |
+| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; manifest records the patched JS `6d951ade…`) |
 | mt GUI package `2.6.0-dev-1` (`orcaslicer.js` / `.wasm` / `.data`) — reference only, `index-mt.html` is **not in this repo** (127.5 MB > GitHub's 100 MB limit) | 5,835,181 / 72,227,929 / 212,782,657 B | `5047dcc5…` / `2f807873…` / `42d493bf…` (see `build/bundle-manifest-mt.json`) |
 
 The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, **38 exports**
@@ -268,14 +296,15 @@ The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, **38 e
 `__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`; it is
 embedded unchanged in `index.html` (the mt bundle's older Blood wasm is a different build).
 `build/bundle-manifest.json` records the embedded Blood wasm sha256, the GUI version and the
-brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 570,666 = patched
-JS → `jsBrBytes` 106,055, `wasmRawBytes` 36,152,922 → `wasmBrBytes` 10,092,746,
+brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 569,403 = patched
+JS → `jsBrBytes` 105,998, `wasmRawBytes` 36,152,922 → `wasmBrBytes` 10,092,746,
 `dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044, `dataTotalRawBytes` 156,803,307
-→ `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 49 patches: `scriptName, wasmBinary,
+→ `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 45 patches: `scriptName, wasmBinary,
 getWasmBinary, noServiceWorker, wxwvResolveFileOrigin, webviewMemfs, webviewLoad,
 webviewSetHtml, freeWasmBinary, freeWasmBinaryInstantiateWasm, lazyLoadPackage, lazyInstall,
 lazyAsyncOpenat, lazyAsyncOpenatImport, lazyAsyncCtorsExport, lazyAsyncCtorsReturn,
-lazyAsyncInitRuntimeAwait`, the BORC-89 `bloodRpc*` wrappers, `bloodPrecompiledModule`,
+lazyAsyncInitRuntimeAwait`, the BORC-89 `bloodRpc*` wrappers (BORC-139 keeps `convex_hull`,
+`preset_index_available`, `calib_call` and `wipe_tower_call` synchronous), `bloodPrecompiledModule`,
 `bloodSelftestPromising`, `idleWaitFrame`/`idleWaitInput`/`idleWaitTimers`/`idleWait`).
 `build/bundle-manifest-mt.json` records the mt bundle (`jsRawBytes` 5,835,181, `jsBrBytes`
 1,026,732, `wasmBrBytes` 15,234,700, `dataBrBytes` 76,798,289). BORC-50 (memory/perf on file://): ST data payload 212,782,657 →

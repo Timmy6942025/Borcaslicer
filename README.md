@@ -147,9 +147,9 @@ infill output changes; cube20 bridge infill now matches the golden coordinates 1
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (final wave) | 104,818,977 B (99.96 MB) | `93c7a1da0b177bc787b00d8bb7edfea469ee873380d9ba1f4a44ddab3cffa4e1` |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix) | 104,818,906 B (99.96 MB) | `b5fcdde31bfbf7e31315ed413188a44f66963a5c713f27c23cf468f80df39b93` |
 | `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | 3,433,684 B | `283fdf8805845ff1a0d8a3617717fd6db6443beed6757a9739cb7172deea2544` |
-| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; the manifest records the patched JS `007b7869…`) |
+| ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; the manifest records the patched JS `6d951ade…`) |
 
 `index-mt.html` (the previous multi-threaded bundle, 127,504,196 B `b5d21db9…`, launcher-only,
 needs COOP/COEP) is **not in this repo** — it exceeds GitHub's 100 MB file limit and was never
@@ -160,16 +160,17 @@ The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, 38 exp
 `orca_*` functions + `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`,
 `__blood_last_trap_ptr`), 23 structs / 94 constants in `include/orca_slicer_abi.h`.
 `build/bundle-manifest.json` describes `index.html` (`mode: "st"`, GUI `2.6.0-dev-1-st`,
-`jsRawBytes` 570,666 = patched JS → `jsBrBytes` 106,055, `wasmRawBytes` 36,152,922 →
+`jsRawBytes` 569,403 = patched JS → `jsBrBytes` 105,998, `wasmRawBytes` 36,152,922 →
 `wasmBrBytes` 10,092,746, `dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044,
-`dataTotalRawBytes` 156,803,307 → `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 49
+`dataTotalRawBytes` 156,803,307 → `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 45
 patches: `scriptName, wasmBinary, getWasmBinary, noServiceWorker, wxwvResolveFileOrigin,
 webviewMemfs, webviewLoad, webviewSetHtml, freeWasmBinary, freeWasmBinaryInstantiateWasm,
 lazyLoadPackage, lazyInstall, lazyAsyncOpenat, lazyAsyncOpenatImport, lazyAsyncCtorsExport,
 lazyAsyncCtorsReturn, lazyAsyncInitRuntimeAwait`, the BORC-89 `bloodRpc*` wrappers
-(`bloodRpcHelper`, `bloodRpc:session_create` … `bloodRpc:wipe_tower_call`, `bloodRpc`),
-`bloodPrecompiledModule`, `bloodSelftestPromising`, and `idleWaitFrame`/`idleWaitInput`/
-`idleWaitTimers`/`idleWait`).
+(`bloodRpcHelper`, `bloodRpc:session_create` … `bloodRpc:gcode_thumbnail_list`, `bloodRpc` —
+BORC-139 keeps the light render-path calls `convex_hull`, `preset_index_available`,
+`calib_call` and `wipe_tower_call` synchronous), `bloodPrecompiledModule`,
+`bloodSelftestPromising`, and `idleWaitFrame`/`idleWaitInput`/`idleWaitTimers`/`idleWait`).
 
 ## Run
 
@@ -413,9 +414,10 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   Z ramps along the loop; the overhang speed estimator segments the overhanging emboss/SVG
   perimeters: gui-emboss 747,131 → 958,894 B, gui-emboss-font 743,312 → 924,001 B,
   gui-svg-import/gui-svg-polygon 373,159 → 388,395 B, gui-brim-ears 259,563 → 259,867 B) and
-  2 hover checks calibrated on the pre-merge light viewport (the viewport is dark in this
-  build — see Known gaps; the hover checks now compare against the baseline). After updating
-  the expectations the 8 scenarios re-ran **8/8 PASS** (287 s) → **42/42**. `gui-persistence`
+  2 hover checks calibrated on the pre-merge light viewport (the viewport was dark in that
+  build — fixed in BORC-139 below; the hover checks now compare against the baseline). After
+  updating the expectations the 8 scenarios re-ran **8/8 PASS** (287 s) → **42/42**.
+  `gui-persistence`
   (23 checks, 5 loads in one profile): load 1 fresh profile → default conf (en_GB, Creality
   Ender-3 V3 SE 0.4, nothing restored) → region wizard (Welcome → Get Started → Europe,
   `firstguide.finish=true`) → open `cube20__standard.3mf` (recent file + `Uploads/` copy);
@@ -445,6 +447,34 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   export 5.4 s / wizard 4.3 s (all flows ok; cb4ec15 measured 2.4–3.6 s on the quiet
   machine). See `reports/borc137.md`, `reports/BORC-90.md`, `reports/borc138.md`,
   `reports/BORC-99.md`, `reports/borc88-89-merge.md`.
+- **BORC-139 — dark 3D viewport fixed (2026-12-27):** the BORC-89 `patchBloodRpc` in
+  `tools/embed.mjs` wrapped every Blood bridge import as an async `WebAssembly.Suspending`
+  RPC, including the light calls the render path makes synchronously
+  (`orca_blood_wipe_tower_call` once per frame from `reload_scene` →
+  `load_wipe_tower_preview`, `orca_blood_convex_hull` on model load, `calib_call`,
+  `preset_index_available`). A JSPI suspension ends the JS task mid-frame; the browser
+  composites the partial frame and clears the WebGL drawing buffer
+  (`preserveDrawingBuffer:false`), so the rest of the frame drew on black — black background
+  and missing bed model. `tools/embed.mjs` now keeps those four calls synchronous against
+  the main-realm Blood instance (`Module.__orcaBlood`, instantiated from the worker's
+  precompiled module); heavy slicing/export/preset-index-build/G-code stay on the RPC
+  worker. No GUI or Blood rebuild — `index.html` re-embedded: **104,818,906 B sha256
+  `b5fcdde31bfbf7e31315ed413188a44f66963a5c713f27c23cf468f80df39b93`** (45 patches, jsRaw
+  569,403 → jsBr 105,998; 38,694 B under the 100 MiB limit). Viewport light again: Prepare
+  fresh boot background (231,231,231), bed model/plate (68,71,71), mean luminance 174.8,
+  darkFrac 0 (was mean 12.17, darkFrac 0.8964, bg/plate (0,0,0)); Preview tab light with the
+  plate fill. Verification on the re-embedded `index.html`: `test_file_url.mjs` **6/6 PASS**
+  (35.8 s; boot heap 67,108,864 B; cube20 G-code 246,317 B `37f7be4c…` both CLI phases);
+  `test_gui_file_url.mjs` **10/10 PASS** (336 s: `gui-tooltip-hover`, `gui-stress`,
+  `gui-view`, `gui-slice-export` + the 6 G-code-size scenarios `gui-svg-import`,
+  `gui-svg-polygon`, `gui-emboss`, `gui-emboss-font`, `gui-brim-ears`, `gui-spiral-vase`;
+  hover baselineMean 174.8 / hoverMeanMin 174.8 / awayMeanMin 174.8; `gui-stress` no wasm
+  trap, no renderer crash, no console errors); hover repro (`handoffs/borc88/repro.mjs` at
+  535,88): 0 console errors, baseline vs away 1 px (delta 3), tooltip visible on hover;
+  idleGc largest renderer 498.0 / 497.0 / 493.8 MiB → **mean 496.3 MiB** (3 more runs 498.8
+  / 496.3 / 498.8 → 6-run mean 497.1 MiB; the previous 739ce4a `index.html` measured 497.6 /
+  497.5 / 498.5 MiB in the same session, so the fix adds no measurable RAM; loaded machine)
+  — under the 500 MiB goal. Report: `reports/borc139.md`.
 - **ST G-code (final wave):** cube20 standard 246,317 B sha256 `37f7be4c…` (GUI export and
   CLI; unchanged), cube20 Arachne 245,848 B sha256 `625af433…` (GUI export and CLI,
   unchanged), big_sphere_1m CLI (Creality profile defaults, crosshatch) **5,279,088 B sha256
@@ -583,12 +613,16 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   **Fixed in the final wave:** the `gui-emboss` / `gui-emboss-font` Undo/Redo
   `DynamicConfig` snapshot trap (BORC-92 `reduce_noisy_snapshots` bounds check) and the
   Filament Settings colour-picker heap blowup (BORC-92 `ColourPicker::draw_bmp_btn` guards).
-  **Known issue (under investigation, BORC-139):** the 3D viewport renders with a black
-  background (0,0,0) instead of the light grey `DEFAULT_BG_LIGHT_COLOR` (231,231,231) and
-  the bed model is not drawn (the plate area is black with only the grid lines, logo, cube,
-  view cube and toolbars visible); the BORC-88 build rendered it light (mean luminance 174.7
-  vs 12.2 now) and the change came with the BORC-88/89 merge. Hovering no longer blacks out
-  the viewport (hover frames are pixel-identical to the baseline).
+  **Fixed in BORC-139:** the 3D viewport rendered with a black background (0,0,0) instead of
+  the light grey `DEFAULT_BG_LIGHT_COLOR` (231,231,231) with the bed model missing after the
+  BORC-88/89 merge — the BORC-89 Blood RPC wrapper made the per-frame `wipe_tower_call` (and
+  `convex_hull`, `calib_call`, `preset_index_available`) async `WebAssembly.Suspending`
+  imports, suspending the wasm stack mid-frame; the browser composited the partial frame and
+  cleared the WebGL drawing buffer, so the rest of the frame drew on black. Those four calls
+  are synchronous again in `tools/embed.mjs` (heavy slicing/export/preset-index-build/G-code
+  stay on the RPC worker); the viewport is light again (mean luminance 174.8, darkFrac 0,
+  background (231,231,231), bed model (68,71,71)). Hovering does not black out the viewport
+  (hover frames match the baseline; tooltip visible).
 - **Persistence (BORC-82):** IndexedDB is per browser profile and per origin; on `file://`
   Chrome keys it by the file path's origin (`file://`), so a moved/renamed `index.html` or a
   different browser profile starts fresh. Persisted state is capped at 16 MB total, 4 MB per

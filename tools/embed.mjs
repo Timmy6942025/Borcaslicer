@@ -262,9 +262,10 @@ function patchGuiJs(src, opts = {}) {
   }
   // BORC-89: Blood RPC worker. The heavy Blood bridge imports become async functions that await
   // the worker (web/blood-rpc-worker.js) while JSPI suspends the GUI wasm stack, so slicing,
-  // export, support preview, preset index, convex hull and G-code processing never block the
-  // page's main thread. The synchronous probe/selftest instance reuses the module the worker
-  // compiled off the main thread.
+  // export, preset index build and G-code processing never block the page's main thread. The
+  // synchronous probe/selftest instance reuses the module the worker compiled off the main
+  // thread. BORC-139: the light render-path calls (convex hull, wipe tower, calibration, preset
+  // index availability) stay synchronous — see patchBloodRpc.
   if (isSt) {
     patchBloodRpc(src, apply, patches);
     patchIdleWait(apply, patches);
@@ -308,13 +309,10 @@ step:async function(sid){var r=await call("step",[sid]);if(!r)return -11;if(r.ev
 result:async function(sid,outPtr,outCap){var r=await call("result",[sid,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
 progress64:async function(sid){var r=await call("progress64",[sid]);try{return BigInt(r&&r.res!==undefined?r.res:"0");}catch(e){return 0n;}},
 supportPreview:async function(cp,cl,rp,rl,dp,dl,vp,vc,ip,ic,pp,pl,outPtr,outCap){var r=await call("support_preview",[bytes(cp,cl),bytes(rp,rl),bytes(dp,dl),bytes(vp,(vc>>>0)*4),bytes(ip,(ic>>>0)*4),bytes(pp,pl),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
-presetIndexAvailable:async function(){var r=await call("preset_index_available",[]);return r&&r.res?1:0;},
 presetIndexBuild:async function(payloadPtr,payloadLen,outPtr,outCap){var r=await call("preset_index_build",[bytes(payloadPtr,payloadLen),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
-convexHull:async function(ptsPtr,ptCount,outPtr,outCap){var r=await call("convex_hull",[bytes(ptsPtr,(ptCount>>>0)*4),ptCount>>>0,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
 gcodeProcess:async function(cp,cl,gp,gl,op,ol,outPtr,outCap){var r=await call("gcode_process",[bytes(cp,cl),bytes(gp,gl),bytes(op,ol),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
 gcodeReserved:async function(gp,gl,maxCount,isBbl,outPtr,outCap){var r=await call("gcode_reserved",[bytes(gp,gl),maxCount>>>0,isBbl>>>0,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
-gcodeThumbList:async function(sp,sl,ep,el,outPtr,outCap){var r=await call("gcode_thumb_list",[bytes(sp,sl),bytes(ep,el),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
-callOp:async function(name,op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap){var r=await call("call_op",[name,op>>>0,bytes(payloadPtr,payloadLen),bytes(configPtr,configLen),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;}
+gcodeThumbList:async function(sp,sl,ep,el,outPtr,outCap){var r=await call("gcode_thumb_list",[bytes(sp,sl),bytes(ep,el),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;}
 };})();`;
   apply("bloodRpcHelper", "var wasmImports={", helper + "var wasmImports={");
   const wrap = (name, params, body) => {
@@ -338,14 +336,19 @@ callOp:async function(name,op,payloadPtr,payloadLen,configPtr,configLen,outPtr,o
   wrap("destroy", "sid", 'return await __borcaBloodRpc.simple("destroy",sid)');
   wrap("cancel", "sid", 'return await __borcaBloodRpc.simple("cancel",sid)');
   wrap("progress64", "sid", "return await __borcaBloodRpc.progress64(sid)");
-  wrap("convex_hull", "ptsPtr,ptCount,outPtr,outCap", "return await __borcaBloodRpc.convexHull(ptsPtr,ptCount,outPtr,outCap)");
-  wrap("preset_index_available", "", "return await __borcaBloodRpc.presetIndexAvailable()");
   wrap("preset_index_build", "payloadPtr,payloadLen,outPtr,outCap", "return await __borcaBloodRpc.presetIndexBuild(payloadPtr,payloadLen,outPtr,outCap)");
   wrap("gcode_process", "configPtr,configLen,gcodePtr,gcodeLen,optsPtr,optsLen,outPtr,outCap", "return await __borcaBloodRpc.gcodeProcess(configPtr,configLen,gcodePtr,gcodeLen,optsPtr,optsLen,outPtr,outCap)");
   wrap("gcode_contains_reserved_tags", "gcodePtr,gcodeLen,maxCount,isBbl,outPtr,outCap", "return await __borcaBloodRpc.gcodeReserved(gcodePtr,gcodeLen,maxCount,isBbl,outPtr,outCap)");
   wrap("gcode_thumbnail_list", "sPtr,sLen,extPtr,extLen,outPtr,outCap", "return await __borcaBloodRpc.gcodeThumbList(sPtr,sLen,extPtr,extLen,outPtr,outCap)");
-  wrap("calib_call", "op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap", 'return await __borcaBloodRpc.callOp("orca_calib_call",op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap)');
-  wrap("wipe_tower_call", "op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap", 'return await __borcaBloodRpc.callOp("orca_wipe_tower_call",op,payloadPtr,payloadLen,configPtr,configLen,outPtr,outCap)');
+  // BORC-139: the light Blood bridge calls stay synchronous against the main-realm Blood instance
+  // (orca_blood_convex_hull, orca_blood_wipe_tower_call, orca_blood_calib_call,
+  // orca_blood_preset_index_available). They run in the render/UI path — wipe_tower_call once per
+  // frame from reload_scene -> load_wipe_tower_preview, convex_hull on model load, calib_call on
+  // calibration actions — and an async import suspends the wasm stack mid-frame. A JSPI suspension
+  // ends the JS task, the browser composites the partial frame and clears the WebGL drawing buffer
+  // (preserveDrawingBuffer:false), so the resumed draws land on black: the background and the bed
+  // model were lost every frame. Only the heavy slicing/export/preset-index-build/G-code calls go
+  // through the RPC worker (support preview stays synchronous, as before).
   // BORC-90: the RPC worker compiles the Blood module off the main thread and hands it back; the
   // main realm's synchronous loader (selftest, support preview) reuses it without keeping the 3.25 MB
   // bytes alive (the loader's predecoded()/base64 path is only the fallback when no module arrived).

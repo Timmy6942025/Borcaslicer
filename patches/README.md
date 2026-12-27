@@ -35,4 +35,7 @@ plus these patches is the corresponding source of the GUI binary embedded in `in
 
 The Blood backend (the libslic3r port) lives in this repo under `src/`, with the C ABI header
 in `include/orca_slicer_abi.h` and the build scripts in `tools/`. The single-file loader and
-embedding code are in `web/` and `tools/embed.mjs`.
+embedding code are in `web/` and `tools/embed.mjs`; the BORC-139 viewport fix (keep the light
+render-path Blood bridge calls `convex_hull`, `preset_index_available`, `calib_call` and
+`wipe_tower_call` synchronous instead of async `WebAssembly.Suspending` RPCs) is in
+`tools/embed.mjs` (`patchBloodRpc`), not in a GUI patch.
