@@ -158,7 +158,7 @@ infill output changes; cube20 bridge infill now matches the golden coordinates 1
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix + BORC-95 infill/Arachne parity) | 101,349,853 B (96.65 MB) | `c2a6a2f357e25d66b299e533f6b6a0b8a84fd6858e0ec300390766dfa7fa8310` |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix + BORC-95 infill/Arachne parity + BORC-141 post-slice fix) | 101,349,773 B (96.65 MB) | `34a90189ccd03f05bcb68173005ed5f899157610d81e338804bfd363a46361a9` |
 | `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` | 3,783,388 B | `7196a1fd0275e762eeae944635fa01c5ba5c58add2432ca13798d58170c4bad9` |
 | ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; the manifest records the patched JS `6d951ade…`) |
 
@@ -174,7 +174,7 @@ The Blood wasm has **0 host imports**, 16 MB initial / 256 MB max memory, 38 exp
 `bloodWasm` 3,783,388 B `7196a1fd…` embedded brotli-compressed (`brBytes` 831,027, base64
 1,108,036 B instead of 5,044,520 B raw — BORC-95 keeps the bundle under GitHub's 100 MiB
 limit; the loader decodes it asynchronously in `bootGui` with the vendored brotli decoder),
-`jsRawBytes` 569,403 = patched JS → `jsBrBytes` 105,998, `wasmRawBytes` 36,152,922 →
+`jsRawBytes` 569,440 = patched JS → `jsBrBytes` 106,019, `wasmRawBytes` 36,152,922 →
 `wasmBrBytes` 10,092,746, `dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044,
 `dataTotalRawBytes` 156,803,307 → `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 45
 patches: `scriptName, wasmBinary, getWasmBinary, noServiceWorker, wxwvResolveFileOrigin,
@@ -378,12 +378,12 @@ spine-only probe page.
 # 6-phase suite: boot/isolation, Blood selftest, GUI 3MF+STL load/slice, CLI 3MF+STL slice/export
 node tools/test_file_url.mjs --file /Users/Timothy/Borcasclier/index.html --out ~/.capy/work/merge/fileurl --secs 120
 
-# 42-scenario full GUI suite: settings tabs, classic+Arachne, snug+tree supports, support preview,
+# 43-scenario full GUI suite: settings tabs, classic+Arachne, snug+tree supports, support preview,
 # GUI export, drag-drop, project save/new/open, multi-instance clone + undo/redo, import,
 # fresh-boot, wizard, STEP/SVG/polygon import, SVG emboss, text emboss + font dropdown,
 # brim ears, spiral vase, preset edit, project settings, 9 calibration flows, view controls,
 # multi-plate, language switch, persistence across reloads, ironing, fuzzy skin, variable layer
-# height, seam painting
+# height, seam painting, BBL slice + post-slice clicks (BORC-141)
 node tools/test_gui_file_url.mjs --file /Users/Timothy/Borcasclier/index.html --out ~/.capy/work/merge/gui-all
 # (final wave: 42 scenarios — 34/42 in the full run, the 8 stale-expectation scenarios re-ran 8/8
 #  after updating the G-code byte counts and the baseline-relative hover checks; BORC-88/89: 39/39 in
@@ -523,6 +523,41 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   3690 / 3133 / 3762 / 3754 / 3240 ms (all flows ok; load avg 7–8); idleGc largest renderer
   499.0 / 497.6 / 499.0 MiB → **mean 498.6 MiB** (under the 500 MiB goal; loaded machine).
   Report: `reports/BORC-95.md`.
+- **BORC-141 — dead UI after Slice with non-preview (BBL etc.) profiles, fixed (2026-12-30):**
+  with a Bambu/BBL printer preset (or any config that is not a plain single-filament Marlin
+  profile: non-Marlin flavor, M73 enabled, arc fitting, multiple filament diameters,
+  pre-heating, imex, firmware retraction) `preview_config_supported()` is false, so the
+  export streams `ORCA_EVT_GCODE_CHUNK` events and `orca_shim_on_event` calls
+  `GCodeProcessor::process_buffer()` → the suspending `orca_blood_gcode_process` import. The
+  RPC dispatch called `Module._orca_shim_on_event` from a non-promising export, which is an
+  illegal JSPI suspension: the wasm aborted (`TERMINATE type (no active exception)` /
+  `RuntimeError: unreachable`) and every click after Slice was dead. The default Creality
+  Ender-3 V3 SE profile takes the preview-stats path and never hit it. Fix in
+  `tools/embed.mjs` (`patchBloodRpc`, no GUI rebuild): `dispatch()` awaits
+  `Module._orca_shim_on_event` and the `exportPattern` patch now includes
+  `orca_shim_on_event`, so Emscripten wraps it in `WebAssembly.promising`; event dispatch
+  runs on its own promising stack. `tools/test_gui_file_url.mjs`: new scenario
+  `gui-bbl-slice-clicks` (BBL Bambu Lab A1 + cube20.stl, asserts
+  `preview=gcode-processor`, no abort, distinct post-slice screenshots) and scenario-level
+  `conf` override. `index.html` re-embedded: **101,349,773 B sha256
+  `34a90189ccd03f05bcb68173005ed5f899157610d81e338804bfd363a46361a9`** (96.65 MB; jsRaw
+  569,440 → jsBr 106,019; 3 B larger than BORC-141's handoff bundle `bdb18859…` — only the
+  recorded `dataBrSource` string in the embedded build JSON differs). Verification on the
+  re-embedded `index.html`: `gui-bbl-slice-clicks` PASS (base FAIL: `noAbort:false`,
+  `clicksAlive:false`); BBL A1 + cube20.stl export `preview=gcode-processor` (369,096 B,
+  moves=8195) at 1x and 20x throttle, all post-slice tabs/menu/orbit repaint;
+  `test_file_url.mjs` **6/6 PASS** (83.5 s under load; cube20 G-code 246,317 B `37f7be4c…`
+  both CLI phases); `test_gui_file_url.mjs` 43 scenarios: the full run reached 37 scenarios
+  before the 1800 s background limit on a machine at load avg 27–57 (other projects'
+  processes), 6 scenarios failed only load-related timeouts (gui-import title wait, wizard
+  60 s clickUntil, gui-language-switch slice wait, gui-snug/gui-crosshatch/gui-tree 20 s
+  download wait) and all 6 PASS on retry, and the remaining 6 (gui-fuzzy,
+  gui-variable-layer-height, gui-seam-paint, gui-tooltip-hover, gui-stress,
+  gui-bbl-slice-clicks) PASS in the second run → all 43 scenarios pass across the runs;
+  Creality G-code sizes unchanged (gui-slice-export 246,317 B `37f7be4c…`, gui-arachne
+  245,848 B `625af433…`, gui-emboss 747,040 B, gui-svg 373,165 B, gui-project-settings
+  181,956 B, gui-step-import 107,380 B); idleGc largest renderer 488.2 / 495.9 / 494.1 MiB
+  → **mean 492.7 MiB**. Report: `reports/borc141.md`.
 - **ST G-code (final wave):** cube20 standard 246,317 B sha256 `37f7be4c…` (GUI export and
   CLI; unchanged), cube20 Arachne 245,848 B sha256 `625af433…` (GUI export and CLI,
   unchanged), big_sphere_1m CLI (Creality profile defaults, crosshatch) **5,279,088 B sha256
@@ -561,7 +596,7 @@ Oracle = macOS OrcaSlicer nightly CLI (`~/.capy/work/orcaslicer-oracle`, 46 gold
   29 failed = 12 `orca.borc58.*` (need `PARITY_CONFIGS`; 12/12 with env) + 17 `orca.config.*`
   (env-blocked on 0.0.22 too).
 - **ST `index.html` from `file://` (BORC-48/BORC-50/BORC-51):** the original 10 GUI
-  scenarios and the 6-phase `test_file_url.mjs` suite still pass (now 42 scenarios total).
+  scenarios and the 6-phase `test_file_url.mjs` suite still pass (now 43 scenarios total).
 - **cube20 standard (ours vs golden):** total E 1393.4636 vs 1393.0938 (+0.027%), time 696.92
   vs 696.14 (+0.11%); feature E Inner 240.5782, Outer 333.4111, Internal Bridge 37.3652 vs
   37.3538 (+0.03%), Internal solid 142.1821, Sparse 553.2322, Top 26.9082, Bottom 27.7866,

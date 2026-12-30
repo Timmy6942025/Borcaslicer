@@ -301,7 +301,7 @@ function patchBloodRpc(src, apply, patches) {
   const helper = `var __borcaBloodRpc=(function(){
 function client(){var r=globalThis.__BORCA_BLOOD_RPC__;if(!r)throw new Error("Blood RPC client missing");return r;}
 function bytes(ptr,len){var n=len>>>0;if(!n)return new Uint8Array(0);return HEAPU8.slice(ptr>>>0,(ptr>>>0)+n);}
-function dispatch(ev){if(!ev||!ev.length)return;var off=0,res=ev.length;while(off+8<=res){var type=ev[off]|(ev[off+1]<<8);var len=(ev[off+4]|(ev[off+5]<<8)|(ev[off+6]<<16)|(ev[off+7]<<24))>>>0;var p=off+8;if(p+len>res)break;var gptr=_malloc(len||1)>>>0;if(gptr){if(len)HEAPU8.set(ev.subarray(p,p+len),gptr);if(typeof Module._orca_shim_on_event==="function")Module._orca_shim_on_event(type,gptr,len);_free(gptr);}off=p+len;}}
+async function dispatch(ev){if(!ev||!ev.length)return;var off=0,res=ev.length;while(off+8<=res){var type=ev[off]|(ev[off+1]<<8);var len=(ev[off+4]|(ev[off+5]<<8)|(ev[off+6]<<16)|(ev[off+7]<<24))>>>0;var p=off+8;if(p+len>res)break;var gptr=_malloc(len||1)>>>0;if(gptr){if(len)HEAPU8.set(ev.subarray(p,p+len),gptr);if(typeof Module._orca_shim_on_event==="function")await Module._orca_shim_on_event(type,gptr,len);_free(gptr);}off=p+len;}}
 async function call(op,args){try{return await client().call(op,args);}catch(err){console.error("[orca-blood] rpc "+op+" failed: "+((err&&err.stack)||err));return {res:-11};}}
 function intOf(r){return (r&&typeof r.res==="number")?r.res|0:-11;}
 return {
@@ -309,7 +309,7 @@ sessionCreate:async function(cp,cl,rp,rl){return intOf(await call("session_creat
 payload:async function(op,sid,ptr,len){return intOf(await call(op,[sid,bytes(ptr,len)]));},
 simple:async function(op,sid){return intOf(await call(op,[sid]));},
 volumePaint:async function(sid,kind,ptr,len){return intOf(await call("volume_paint",[sid,kind>>>0,bytes(ptr,len)]));},
-step:async function(sid){var r=await call("step",[sid]);if(!r)return -11;if(r.ev)dispatch(r.ev);return r.res|0;},
+step:async function(sid){var r=await call("step",[sid]);if(!r)return -11;if(r.ev)await dispatch(r.ev);return r.res|0;},
 result:async function(sid,outPtr,outCap){var r=await call("result",[sid,outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
 progress64:async function(sid){var r=await call("progress64",[sid]);try{return BigInt(r&&r.res!==undefined?r.res:"0");}catch(e){return 0n;}},
 supportPreview:async function(cp,cl,rp,rl,dp,dl,vp,vc,ip,ic,pp,pl,outPtr,outCap){var r=await call("support_preview",[bytes(cp,cl),bytes(rp,rl),bytes(dp,dl),bytes(vp,(vc>>>0)*4),bytes(ip,(ic>>>0)*4),bytes(pp,pl),outCap>>>0]);if(!r)return -11;if(r.data&&r.data.length&&outPtr)HEAPU8.set(r.data,outPtr>>>0);return r.res|0;},
@@ -361,11 +361,17 @@ gcodeThumbList:async function(sp,sl,ep,el,outPtr,outCap){var r=await call("gcode
     'var pm=globalThis.__ORCA_BLOOD_PRECOMPILED_MODULE__;if(!pre&&!s&&!pm){state.error="no __ORCA_BLOOD_WASM_B64";console.warn("[orca-blood] "+state.error+" in "+state.realm+" realm");return null}var bytes=pre||(s?decode(s):null);state.bytes=bytes?bytes.length:0;state.module=pm||new WebAssembly.Module(bytes);');
   // The selftest calls the now-async session_create; wrap the export as promising so the wasm
   // stack can suspend (Module._orca_blood_selftest() returns a Promise of the rc).
+  // BORC-141: wrap orca_shim_on_event the same way. It dispatches Blood progress/G-code-chunk
+  // events from the RPC continuation; when a printer profile takes the chunked G-code path
+  // (preview_config_supported() false, e.g. Bambu/BBL presets), process_buffer() calls the
+  // suspending orca_blood_gcode_process import inside that event dispatch. On a non-promising
+  // export that is an illegal suspension and the wasm aborts, leaving the UI dead after Slice.
+  // The RPC dispatch() awaits the export so its suspensions run on this promising stack.
   const selftestOld = "var exportPattern=/^(main|__main_argc_argv|__wasm_call_ctors)$/;";
   if (src.includes(selftestOld)) {
-    apply("bloodSelftestPromising", selftestOld, "var exportPattern=/^(main|__main_argc_argv|__wasm_call_ctors|orca_blood_selftest)$/;");
+    apply("bloodSelftestPromising", selftestOld, "var exportPattern=/^(main|__main_argc_argv|__wasm_call_ctors|orca_blood_selftest|orca_shim_on_event)$/;");
   } else {
-    apply("bloodSelftestPromising", "var exportPattern=/^(main|__main_argc_argv)$/;", "var exportPattern=/^(main|__main_argc_argv|orca_blood_selftest)$/;");
+    apply("bloodSelftestPromising", "var exportPattern=/^(main|__main_argc_argv)$/;", "var exportPattern=/^(main|__main_argc_argv|orca_blood_selftest|orca_shim_on_event)$/;");
   }
   patches.push("bloodRpc");
 }

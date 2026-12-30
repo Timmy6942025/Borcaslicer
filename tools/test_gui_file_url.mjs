@@ -156,6 +156,10 @@ const DEFAULT_CONF = {
   app: { log_severity_level: "info" },
   models: [{ vendor: "Creality", model: "Creality Ender-3 V3 SE", nozzle_diameter: "0.4" }],
 };
+const BBL_CONF = {
+  app: { log_severity_level: "info" },
+  models: [{ vendor: "BBL", model: "Bambu Lab A1", nozzle_diameter: "0.4" }],
+};
 const EXPECT = {
   standardSha: "37f7be4c5b755ae2e4d8aefabeeb56560be4e6aadd30223a7b754c1f6bcc3860",
   standardBytes: 246317,
@@ -570,7 +574,7 @@ async function runScenario(sc, outDir, runOpts = {}) {
   if (throttle > 1) { try { await send("Emulation.setCPUThrottlingRate", { rate: throttle }); log("cpu throttle", throttle + "x"); } catch (e) { log("cpu throttle failed", String(e)); } }
 
   const injectFiles = { "/home/web_user/.b3d-console-log": Buffer.from("info") };
-  if (sc.conf !== false) injectFiles["/home/web_user/.OrcaSlicer/OrcaSlicer.conf"] = Buffer.from(JSON.stringify(DEFAULT_CONF, null, 2));
+  if (sc.conf !== false) injectFiles["/home/web_user/.OrcaSlicer/OrcaSlicer.conf"] = Buffer.from(JSON.stringify(sc.conf || DEFAULT_CONF, null, 2));
   for (const [memfs, local] of Object.entries(sc.inject || {})) injectFiles[memfs] = fs.readFileSync(local);
   await send("Page.addScriptToEvaluateOnNewDocument", { source: PERF_INSTRUMENT });
   await send("Page.addScriptToEvaluateOnNewDocument", { source: buildInjectScript(injectFiles) });
@@ -991,6 +995,49 @@ const SCENARIOS = [
         sparseInfillBounded: si.minx >= 99.5 && si.maxx <= 121.5 && si.miny >= 99.5 && si.maxy <= 121.5,
         exportedBytes: g.bytes > 100000 && g.bytes < 400000,
         screenshots: ctx.shots.length >= 2 && ctx.shots.every((s) => s.png && s.bytes > 5000),
+      };
+    },
+  },
+  {
+    // BORC-141: a Bambu/BBL printer preset takes the chunked G-code export path
+    // (preview_config_supported() false): the Blood GCODE_CHUNK events call
+    // GCodeProcessor::process_buffer -> the suspending orca_blood_gcode_process import from the
+    // RPC event dispatch. Before the fix that illegal suspension aborted the wasm (TERMINATE /
+    // RuntimeError: unreachable) and every click after Slice was dead. Asserts the export
+    // completes with preview=gcode-processor, no abort in the log, and the tabs/menus/orbit
+    // still respond after slicing.
+    name: "gui-bbl-slice-clicks",
+    conf: BBL_CONF,
+    inject: { "/tmp/borc141/cube20.stl": path.join(ORACLE_MODELS, "cube20.stl") },
+    actions: [
+      { waitState: "document.title.indexOf(' - OrcaSlicer')>=0", timeout: 60 }, { sleep: 2500 },
+      { click: [110, 51] }, { sleep: 2000 }, { shot: "prepare.png" },
+      { drop: { name: "cube20.stl", file: path.join(ORACLE_MODELS, "cube20.stl"), x: 640, y: 400 } },
+      { waitLog: "Load File: cube20.stl", timeout: 40 }, { sleep: 2500 },
+      { shot: "loaded.png" },
+      { click: [1035, 51] },
+      { waitLog: "process_blood: Blood slice applied", timeout: 60 },
+      { waitLog: "export_gcode_blood: Blood G-code exported .*preview=gcode-processor", timeout: 40 }, { sleep: 2500 },
+      { shot: "sliced.png" },
+      { click: [110, 51] }, { sleep: 2000 }, { shot: "prepare-after.png" },
+      { click: [250, 51] }, { sleep: 4000 }, { shot: "preview-after.png" },
+      { click: [365, 51] }, { sleep: 2000 }, { shot: "device-after.png" },
+      { click: [110, 51] }, { sleep: 1500 },
+      { click: [20, 18] }, { sleep: 1200 }, { shot: "filemenu.png" },
+      { key: { key: "Escape", code: "Escape", keyCode: 27 } }, { sleep: 800 },
+      { drag: { from: [800, 400], to: [900, 450], steps: 12 } }, { sleep: 1500 }, { shot: "orbit.png" },
+      { probe: true },
+    ],
+    check: (ctx) => {
+      const shas = Object.fromEntries(ctx.shots.map((s) => [s.file, s.sha256]));
+      const after = ["sliced.png", "prepare-after.png", "preview-after.png", "device-after.png", "orbit.png"].map((n) => shas[n]);
+      return {
+        bloodSlice: bloodSlice(ctx),
+        bblExportGcodeProcessor: hasLog(ctx, /export_gcode_blood: Blood G-code exported .*preview=gcode-processor/),
+        noAbort: !hasLog(ctx, /TERMINATE type|RuntimeError: unreachable/),
+        noFallback: noFallback(ctx),
+        clicksAlive: after.every((s) => s) && new Set(after).size === after.length,
+        screenshots: ctx.shots.length >= 7 && ctx.shots.every((s) => s.png && s.bytes > 5000),
       };
     },
   },

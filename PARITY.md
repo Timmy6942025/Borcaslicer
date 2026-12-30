@@ -1,4 +1,4 @@
-# Borcaslicer parity tracker (final wave: BORC-137 Blood parity merge + BORC-90 loader/RAM + BORC-138 GUI merge + BORC-99 harness + BORC-139 viewport fix + BORC-95 infill/Arachne parity, 2026-12-27)
+# Borcaslicer parity tracker (final wave: BORC-137 Blood parity merge + BORC-90 loader/RAM + BORC-138 GUI merge + BORC-99 harness + BORC-139 viewport fix + BORC-95 infill/Arachne parity + BORC-141 post-slice fix, 2026-12-30)
 
 Final combined build: all landed work (BORC-24…79) merged into one Blood wasm (v0.0.23), one
 slim LTO GUI wasm, single-file `index.html` repackaged and verified in headless Chrome.
@@ -106,6 +106,35 @@ preview / 324 export / 370 wizard (0 tasks > 2 s); 20x 2990 / 3780 / 3690 / 3133
 3754 / 3240 ms (all flows ok; load avg 7–8); idleGc largest renderer 499.0 / 497.6 / 499.0
 MiB → **mean 498.6 MiB** (under the 500 MiB goal; loaded machine). Report:
 `reports/BORC-95.md`.
+
+**BORC-141 (2026-12-30): dead UI after Slice with BBL / non-preview profiles fixed;
+`index.html` re-embedded.** `preview_config_supported()` returns false for Bambu/BBL presets
+and any config that is not a plain single-filament Marlin profile (non-Marlin flavor, M73,
+arc fitting, multiple filament diameters, pre-heating, imex, firmware retraction): the
+export streams `ORCA_EVT_GCODE_CHUNK` events and `orca_shim_on_event` calls
+`GCodeProcessor::process_buffer()` → the suspending `orca_blood_gcode_process` import. The
+RPC dispatch called `Module._orca_shim_on_event` from a non-promising export — an illegal
+JSPI suspension, so the wasm aborted (`TERMINATE type (no active exception)` /
+`RuntimeError: unreachable`) and every click after Slice was dead; the default Creality
+profile takes the preview-stats path and never hit it. Fix in `tools/embed.mjs`
+(`patchBloodRpc`, no GUI rebuild): `dispatch()` is async and awaits
+`Module._orca_shim_on_event`, and the `exportPattern` patch includes `orca_shim_on_event`
+so Emscripten wraps it in `WebAssembly.promising`. `tools/test_gui_file_url.mjs`: new
+`gui-bbl-slice-clicks` scenario (BBL A1 + cube20.stl, asserts `preview=gcode-processor`, no
+abort, distinct post-slice screenshots) + scenario-level `conf` override.
+`index.html` re-embedded: **101,349,773 B `34a90189…`** (96.65 MB; jsRaw 569,440 → jsBr
+106,019; 3 B larger than BORC-141's handoff bundle `bdb18859…`, only the recorded
+`dataBrSource` string differs). Verification on the re-embedded `index.html`:
+`gui-bbl-slice-clicks` PASS (base FAIL `noAbort:false`, `clicksAlive:false`); BBL A1 +
+cube20.stl export `preview=gcode-processor` (369,096 B, moves=8195) at 1x and 20x; all
+post-slice tabs/menu/orbit repaint; `test_file_url.mjs` **6/6 PASS** (83.5 s; cube20
+246,317 B `37f7be4c…` both CLI phases); `test_gui_file_url.mjs` 43 scenarios — full run
+reached 37 before the 1800 s background limit on a machine at load avg 27–57, 6 scenarios
+failed only load-related timeouts (gui-import, wizard, gui-language-switch, gui-snug,
+gui-crosshatch, gui-tree) and all 6 PASS on retry, the remaining 6 (gui-fuzzy, gui-VLH,
+gui-seam-paint, gui-tooltip-hover, gui-stress, gui-bbl-slice-clicks) PASS in the second
+run → all 43 pass across the runs; Creality G-code sizes unchanged; idleGc largest renderer
+488.2 / 495.9 / 494.1 MiB → **mean 492.7 MiB**. Report: `reports/borc141.md`.
 
 **BORC-88/89 (2026-12-26): merged the responsiveness fixes into the canonical deliverable.**
 BORC-88: `W/orca/src/slic3r/GUI/GLTexture.cpp` allocates the scene-cache capture texture
@@ -324,7 +353,7 @@ their scripts and message the GUI. `test_file_url.mjs` 6/6, `test_gui_file_url.m
 
 | Artifact | Size | sha256 |
 |---|---:|---|
-| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix + BORC-95 infill/Arachne parity) | 101,349,853 B (96.65 MB) | `c2a6a2f357e25d66b299e533f6b6a0b8a84fd6858e0ec300390766dfa7fa8310` |
+| `index.html` — single self-contained **ST (file://)** bundle (final wave + BORC-139 viewport fix + BORC-95 infill/Arachne parity + BORC-141 post-slice fix) | 101,349,773 B (96.65 MB) | `34a90189ccd03f05bcb68173005ed5f899157610d81e338804bfd363a46361a9` |
 | `build/orca_slicer.wasm` = `build/orca_slicer_gui.wasm` (Blood v0.0.23 + BORC-86 infill fix + BORC-137 merge + BORC-95 infill/Arachne parity) | 3,783,388 B | `7196a1fd0275e762eeae944635fa01c5ba5c58add2432ca13798d58170c4bad9` |
 | ST GUI package `2.6.0-dev-1-st` (`orcaslicer.js` / `.wasm` / `.data`) | 7,026,088 / 36,152,922 / 156,803,307 B | `a983acd3…` / `c71544bd…` / `e491092b…` (raw files; manifest records the patched JS `6d951ade…`) |
 | mt GUI package `2.6.0-dev-1` (`orcaslicer.js` / `.wasm` / `.data`) — reference only, `index-mt.html` is **not in this repo** (127.5 MB > GitHub's 100 MB limit) | 5,835,181 / 72,227,929 / 212,782,657 B | `5047dcc5…` / `2f807873…` / `42d493bf…` (see `build/bundle-manifest-mt.json`) |
@@ -337,8 +366,8 @@ embedded in `index.html` brotli-compressed (BORC-95: `bloodWasm` 3,783,388 B `71
 asynchronously in `bootGui` with the vendored brotli decoder) (the mt bundle's older Blood
 wasm is a different build).
 `build/bundle-manifest.json` records the embedded Blood wasm sha256, the GUI version and the
-brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 569,403 = patched
-JS → `jsBrBytes` 105,998, `wasmRawBytes` 36,152,922 → `wasmBrBytes` 10,092,746,
+brotli/base64 payload hashes for `index.html` (`mode: "st"`, `jsRawBytes` 569,440 = patched
+JS → `jsBrBytes` 106,019, `wasmRawBytes` 36,152,922 → `wasmBrBytes` 10,092,746,
 `dataRawBytes` 2,095,123 boot chunk → `dataBrBytes` 436,044, `dataTotalRawBytes` 156,803,307
 → `dataTotalBrBytes` 63,422,589, `lazy.chunks` 213, 45 patches: `scriptName, wasmBinary,
 getWasmBinary, noServiceWorker, wxwvResolveFileOrigin, webviewMemfs, webviewLoad,

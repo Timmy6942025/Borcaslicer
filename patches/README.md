@@ -38,4 +38,6 @@ in `include/orca_slicer_abi.h` and the build scripts in `tools/`. The single-fil
 embedding code are in `web/` and `tools/embed.mjs`; the BORC-139 viewport fix (keep the light
 render-path Blood bridge calls `convex_hull`, `preset_index_available`, `calib_call` and
 `wipe_tower_call` synchronous instead of async `WebAssembly.Suspending` RPCs) is in
-`tools/embed.mjs` (`patchBloodRpc`), not in a GUI patch.
+`tools/embed.mjs` (`patchBloodRpc`), not in a GUI patch; the BORC-141 fix (await
+`Module._orca_shim_on_event` and wrap `orca_shim_on_event` in `WebAssembly.promising` so the
+chunked G-code export path can suspend) is in the same `patchBloodRpc`.
